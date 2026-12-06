@@ -1,9 +1,9 @@
 {
  "service": "manure",
  "recorded": {
-  "commit": "a6e13da384883cd3148cf62ee596f692bff890c0",
+  "commit": "7afa2216e4530097b48a3b96e1ac01bd477420ed",
   "dirty": false,
-  "at": "2026-12-06T14:16:23.512Z",
+  "at": "2026-12-06T14:41:39.738Z",
   "server": "/nix/store/sljh2d2yxn9aakbvgr36qgfdpcws8za4-manure-native-artifact-0.1.0/libexec/manure-server",
   "by": "tests/real/manure.mjs"
  },
@@ -24,40 +24,74 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
      "query": "project:\"/fixture/checkouts/recall-fixture\" text:\"kestrel gateway\"",
-     "limit": 3
+     "limit": 10
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03278688524590164, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03278688524590164, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.016129032258064516, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.016129032258064516, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 3}",
+    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015625, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015625, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 4}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03278688524590164, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03278688524590164, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.016129032258064516, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.016129032258064516, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 3}"
+       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015625, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015625, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 4}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "f0c9e18c-aad6-42eb-b9fc-381898e91af8",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
+        "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 0.03252247488101533
+         }
+        ],
+        "score": 0.03252247488101533
+       },
+       {
+        "artifact": {
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -65,8 +99,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "bb98e330-2e01-4eb8-b373-ec8379d05956",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "3b924d5d-9595-4b59-8118-bb5a45c448c1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -75,32 +109,32 @@
           "field": "name",
           "path": null,
           "text": "Kestrel gateway rollout report",
-          "score": 0.03278688524590164
+          "score": 0.03252247488101533
          }
         ],
-        "score": 0.03278688524590164
+        "score": 0.03252247488101533
        },
        {
         "artifact": {
-         "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82",
+         "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52",
          "name": "Kestrel queue evidence log",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 70,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82",
+         "content_url": "http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52",
          "tags": [
           "evidence"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680",
-        "generation_id": "5c7c49fe-7355-483e-ab11-8610662a0cda",
+        "source_version": "021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c",
+        "generation_id": "868ba578-7be7-4c07-a568-7f16c4ca33f3",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -109,32 +143,32 @@
           "field": "name",
           "path": null,
           "text": "Kestrel queue evidence log",
-          "score": 0.016129032258064516
+          "score": 0.015873015873015872
          }
         ],
-        "score": 0.016129032258064516
+        "score": 0.015873015873015872
        },
        {
         "artifact": {
-         "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25",
+         "artifact_id": "29e47e60758ad89628e862232b926874",
          "name": "Harbour ledger dataset",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 66,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25",
+         "content_url": "http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874",
          "tags": [
           "dataset"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0",
-        "generation_id": "8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a",
+        "source_version": "f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f",
+        "generation_id": "d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -143,13 +177,13 @@
           "field": "hostname",
           "path": null,
           "text": "fixture-host",
-          "score": 0.015873015873015872
+          "score": 0.015625
          }
         ],
-        "score": 0.015873015873015872
+        "score": 0.015625
        }
       ],
-      "total": 3,
+      "total": 4,
       "count_scope": "candidatewindow",
       "ranking_limit": 2000,
       "next_cursor": null,
@@ -165,17 +199,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -185,17 +219,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -205,17 +239,37 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25"
+       "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "29e47e60758ad89628e862232b926874"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -239,40 +293,40 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
      "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"kestrel gateway\"",
-     "limit": 3
+     "limit": 10
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}",
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.025, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.025, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}"
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.025, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.025, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -280,8 +334,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "36b982e0-bd4d-451e-b64f-b1f9ee918887",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "deda81b0-7705-4a03-80ed-5f504a7187d1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": null,
         "embedding_space": null,
@@ -294,9 +348,43 @@
          }
         ],
         "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "b8787c98-374a-4720-86ab-0e3afe0bc854",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 0.025
+         }
+        ],
+        "score": 0.025
        }
       ],
-      "total": 1,
+      "total": 2,
       "count_scope": "exactmatches",
       "ranking_limit": null,
       "next_cursor": null,
@@ -312,17 +400,37 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -346,40 +454,74 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
      "query": "mode:semantic project:\"/fixture/checkouts/recall-fixture\" text:\"the kestrel gateway\"",
-     "limit": 3
+     "limit": 10
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.23891243737262124, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.23891243737262124, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"semantic\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 1000, \"total\": 3}",
+    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.23891243737262124, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.23891243737262124, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"semantic\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 1000, \"total\": 4}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.23891243737262124, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.23891243737262124, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"semantic\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 1000, \"total\": 3}"
+       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 1.0, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 1.0, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.23891243737262124, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.23891243737262124, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"semantic\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 1000, \"total\": 4}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "f0c9e18c-aad6-42eb-b9fc-381898e91af8",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
+        "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 1
+         }
+        ],
+        "score": 1
+       },
+       {
+        "artifact": {
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -387,8 +529,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "bb98e330-2e01-4eb8-b373-ec8379d05956",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "3b924d5d-9595-4b59-8118-bb5a45c448c1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -404,25 +546,25 @@
        },
        {
         "artifact": {
-         "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82",
+         "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52",
          "name": "Kestrel queue evidence log",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 70,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82",
+         "content_url": "http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52",
          "tags": [
           "evidence"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680",
-        "generation_id": "5c7c49fe-7355-483e-ab11-8610662a0cda",
+        "source_version": "021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c",
+        "generation_id": "868ba578-7be7-4c07-a568-7f16c4ca33f3",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -438,25 +580,25 @@
        },
        {
         "artifact": {
-         "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25",
+         "artifact_id": "29e47e60758ad89628e862232b926874",
          "name": "Harbour ledger dataset",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 66,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25",
+         "content_url": "http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874",
          "tags": [
           "dataset"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0",
-        "generation_id": "8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a",
+        "source_version": "f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f",
+        "generation_id": "d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -471,7 +613,7 @@
         "score": 0.23891243737262124
        }
       ],
-      "total": 3,
+      "total": 4,
       "count_scope": "candidatewindow",
       "ranking_limit": 1000,
       "next_cursor": null,
@@ -487,17 +629,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -507,17 +649,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -527,17 +669,37 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25"
+       "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "29e47e60758ad89628e862232b926874"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -561,40 +723,74 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
      "query": "mode:hybrid project:\"/fixture/checkouts/recall-fixture\" text:\"kestrel gateway\"",
-     "limit": 3
+     "limit": 10
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03278688524590164, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03278688524590164, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.016129032258064516, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.016129032258064516, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 3}",
+    "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015625, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015625, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 4}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03278688524590164, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"bb98e330-2e01-4eb8-b373-ec8379d05956\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03278688524590164, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.016129032258064516, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"5c7c49fe-7355-483e-ab11-8610662a0cda\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.016129032258064516, \"source_version\": \"5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680\"}, {\"artifact\": {\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"fixture-host\"}], \"generation_id\": \"8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 3}"
+       "text": "{\"count_scope\": \"candidatewindow\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"f0c9e18c-aad6-42eb-b9fc-381898e91af8\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.03252247488101533, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"3b924d5d-9595-4b59-8118-bb5a45c448c1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.03252247488101533, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.015873015873015872, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"868ba578-7be7-4c07-a568-7f16c4ca33f3\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015873015873015872, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}, {\"artifact\": {\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}, \"embedding_profile\": \"657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0\", \"embedding_space\": \"df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944\", \"evidence\": [{\"field\": \"hostname\", \"path\": null, \"score\": 0.015625, \"text\": \"fixture-host\"}], \"generation_id\": \"d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.015625, \"source_version\": \"f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f\"}], \"mode\": \"hybrid\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": 2000, \"total\": 4}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "f0c9e18c-aad6-42eb-b9fc-381898e91af8",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
+        "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 0.03252247488101533
+         }
+        ],
+        "score": 0.03252247488101533
+       },
+       {
+        "artifact": {
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -602,8 +798,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "bb98e330-2e01-4eb8-b373-ec8379d05956",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "3b924d5d-9595-4b59-8118-bb5a45c448c1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -612,32 +808,32 @@
           "field": "name",
           "path": null,
           "text": "Kestrel gateway rollout report",
-          "score": 0.03278688524590164
+          "score": 0.03252247488101533
          }
         ],
-        "score": 0.03278688524590164
+        "score": 0.03252247488101533
        },
        {
         "artifact": {
-         "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82",
+         "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52",
          "name": "Kestrel queue evidence log",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 70,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82",
+         "content_url": "http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52",
          "tags": [
           "evidence"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "5d6d38b78d0e495148cc8ac82a74d08093c09f813efb446ec82e087f51c13680",
-        "generation_id": "5c7c49fe-7355-483e-ab11-8610662a0cda",
+        "source_version": "021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c",
+        "generation_id": "868ba578-7be7-4c07-a568-7f16c4ca33f3",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -646,32 +842,32 @@
           "field": "name",
           "path": null,
           "text": "Kestrel queue evidence log",
-          "score": 0.016129032258064516
+          "score": 0.015873015873015872
          }
         ],
-        "score": 0.016129032258064516
+        "score": 0.015873015873015872
        },
        {
         "artifact": {
-         "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25",
+         "artifact_id": "29e47e60758ad89628e862232b926874",
          "name": "Harbour ledger dataset",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 66,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25",
+         "content_url": "http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874",
          "tags": [
           "dataset"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "58452b6c2f695b3698cae76e7abc446077e8d97e67129cc907f1608d81c69ad0",
-        "generation_id": "8f16ef5a-5e9b-4322-850e-37d0e8bf6b4a",
+        "source_version": "f15634409079abdf747c6d8c6ef6a888389f532b8c7498b483e850350cf0a36f",
+        "generation_id": "d6c9ff04-9f9a-4b94-8c1c-10b051c89fe7",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": "657e78ff3602ba432c163a49d12bc8925c8705a22db464fd1529e6da3cbd50f0",
         "embedding_space": "df313551245f9e5da18fd00b5261b3483ca3ac6f722bcbc754d263691ba23944",
@@ -680,13 +876,13 @@
           "field": "hostname",
           "path": null,
           "text": "fixture-host",
-          "score": 0.015873015873015872
+          "score": 0.015625
          }
         ],
-        "score": 0.015873015873015872
+        "score": 0.015625
        }
       ],
-      "total": 3,
+      "total": 4,
       "count_scope": "candidatewindow",
       "ranking_limit": 2000,
       "next_cursor": null,
@@ -702,17 +898,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -722,17 +918,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "4e747c9032ff5ae90096ac690f6e4a82"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"4e747c9032ff5ae90096ac690f6e4a82\", \"content_url\": \"http://127.0.0.1:44749/view/4e747c9032ff5ae90096ac690f6e4a82\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -742,17 +938,37 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "8a0ac10dbbb9c8cc3456905d0651bf25"
+       "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"8a0ac10dbbb9c8cc3456905d0651bf25\", \"content_url\": \"http://127.0.0.1:44749/view/8a0ac10dbbb9c8cc3456905d0651bf25\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "29e47e60758ad89628e862232b926874"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"29e47e60758ad89628e862232b926874\", \"content_url\": \"http://127.0.0.1:46105/view/29e47e60758ad89628e862232b926874\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Harbour ledger dataset\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"dataset\"], \"total_bytes\": 66, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -786,30 +1002,30 @@
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"5c18e1c1f8537fd335cb4734788b5ada\", \"content_url\": \"http://127.0.0.1:44749/view/5c18e1c1f8537fd335cb4734788b5ada\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"0bf2b823-704b-41c1-89aa-01013e71002b\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"1f89ec5e6a3dcf857234ba011be20e92b0e7745519ff943be17f3b6cdad4e9fe\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}",
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}, {\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.025, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.025, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 3}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}, {\"artifact\": {\"artifact_id\": \"5c18e1c1f8537fd335cb4734788b5ada\", \"content_url\": \"http://127.0.0.1:44749/view/5c18e1c1f8537fd335cb4734788b5ada\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"0bf2b823-704b-41c1-89aa-01013e71002b\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"1f89ec5e6a3dcf857234ba011be20e92b0e7745519ff943be17f3b6cdad4e9fe\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}"
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}, {\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.025, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.025, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 3}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -817,8 +1033,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "36b982e0-bd4d-451e-b64f-b1f9ee918887",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "deda81b0-7705-4a03-80ed-5f504a7187d1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": null,
         "embedding_space": null,
@@ -834,25 +1050,290 @@
        },
        {
         "artifact": {
-         "artifact_id": "5c18e1c1f8537fd335cb4734788b5ada",
+         "artifact_id": "29618719e140640607f5d594dabbc7a3",
          "name": "Kestrel gateway palette mockup",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:22Z",
+         "created_at": "2026-12-06T14:41:38Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/5c18e1c1f8537fd335cb4734788b5ada",
+         "content_url": "http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3",
          "tags": [
           "mockup"
          ],
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/other-project"
         },
-        "source_version": "1f89ec5e6a3dcf857234ba011be20e92b0e7745519ff943be17f3b6cdad4e9fe",
-        "generation_id": "0bf2b823-704b-41c1-89aa-01013e71002b",
+        "source_version": "e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81",
+        "generation_id": "fca5472c-000f-422f-944c-8cd87011d421",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Kestrel gateway palette mockup",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "b8787c98-374a-4720-86ab-0e3afe0bc854",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 0.025
+         }
+        ],
+        "score": 0.025
+       }
+      ],
+      "total": 3,
+      "count_scope": "exactmatches",
+      "ranking_limit": null,
+      "next_cursor": null,
+      "pending": 0,
+      "mode": "lexical",
+      "notice": null,
+      "pending_note": null
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "29618719e140640607f5d594dabbc7a3"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, no hit",
+   "query": {
+    "query": "zeppelin",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__manure__search",
+    "args": {
+     "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"zeppelin\"",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 0}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 0}"
+      }
+     ],
+     "structuredContent": {
+      "hits": [],
+      "total": 0,
+      "count_scope": "exactmatches",
+      "ranking_limit": null,
+      "next_cursor": null,
+      "pending": 0,
+      "mode": "lexical",
+      "notice": null,
+      "pending_note": null
+     }
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "lexical, a quoted phrase",
+   "query": {
+    "query": "\"kestrel gateway\"",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__manure__search",
+    "args": {
+     "query": "mode:lexical text:\"\\\"kestrel gateway\\\"\"",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 2}"
+      }
+     ],
+     "structuredContent": {
+      "hits": [
+       {
+        "artifact": {
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
+         "name": "Kestrel gateway rollout report",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 74,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
+         "tags": [
+          "report",
+          "kestrel"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "deda81b0-7705-4a03-80ed-5f504a7187d1",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Kestrel gateway rollout report",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "29618719e140640607f5d594dabbc7a3",
+         "name": "Kestrel gateway palette mockup",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:38Z",
+         "expires_at": null,
+         "total_bytes": 74,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3",
+         "tags": [
+          "mockup"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/other-project"
+        },
+        "source_version": "e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81",
+        "generation_id": "fca5472c-000f-422f-944c-8cd87011d421",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": null,
         "embedding_space": null,
@@ -883,17 +1364,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -903,73 +1384,23 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "5c18e1c1f8537fd335cb4734788b5ada"
+       "artifact_id": "29618719e140640607f5d594dabbc7a3"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"5c18e1c1f8537fd335cb4734788b5ada\", \"content_url\": \"http://127.0.0.1:44749/view/5c18e1c1f8537fd335cb4734788b5ada\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"5c18e1c1f8537fd335cb4734788b5ada\", \"content_url\": \"http://127.0.0.1:44749/view/5c18e1c1f8537fd335cb4734788b5ada\", \"created_at\": \"2026-12-06T14:16:22Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
      }
     }
    ]
-  },
-  {
-   "name": "lexical, no hit",
-   "query": {
-    "query": "zeppelin",
-    "mode": "lexical",
-    "scope": "project",
-    "project": {
-     "directory": "/fixture/worktrees/recall-fixture-1",
-     "repository": {
-      "kind": "named",
-      "name": "recall-fixture",
-      "root": "/fixture/checkouts/recall-fixture"
-     }
-    },
-    "after": null,
-    "before": null,
-    "limit": 3
-   },
-   "call": {
-    "tool": "mcp__manure__search",
-    "args": {
-     "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"zeppelin\"",
-     "limit": 3
-    }
-   },
-   "outcome": {
-    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 0}",
-    "isError": false,
-    "structured": {
-     "content": [
-      {
-       "type": "text",
-       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 0}"
-      }
-     ],
-     "structuredContent": {
-      "hits": [],
-      "total": 0,
-      "count_scope": "exactmatches",
-      "ranking_limit": null,
-      "next_cursor": null,
-      "pending": 0,
-      "mode": "lexical",
-      "notice": null,
-      "pending_note": null
-     }
-    }
-   },
-   "reads": []
   },
   {
    "name": "lexical, a quoted phrase and a minus",
@@ -997,30 +1428,30 @@
     }
    },
    "outcome": {
-    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}",
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}",
     "isError": false,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"36b982e0-bd4d-451e-b64f-b1f9ee918887\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}"
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 1}"
       }
      ],
      "structuredContent": {
       "hits": [
        {
         "artifact": {
-         "artifact_id": "37ac179c9319938af78769376c54f6a6",
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
          "name": "Kestrel gateway rollout report",
          "kind": "file",
          "visibility": "internal",
          "state": "ready",
          "created_by_user": "recorder",
-         "created_at": "2026-12-06T14:16:21Z",
+         "created_at": "2026-12-06T14:41:37Z",
          "expires_at": null,
          "total_bytes": 74,
          "file_count": 1,
-         "content_url": "http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6",
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
          "tags": [
           "report",
           "kestrel"
@@ -1028,8 +1459,8 @@
          "hostname": "fixture-host",
          "project_path": "/fixture/checkouts/recall-fixture"
         },
-        "source_version": "f6a5ad77edbb572804965492f800d4ff1a49b41d141b8e27a0a8c034d894345d",
-        "generation_id": "36b982e0-bd4d-451e-b64f-b1f9ee918887",
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "deda81b0-7705-4a03-80ed-5f504a7187d1",
         "policy_id": "manure-metadata-paths-v2",
         "embedding_profile": null,
         "embedding_space": null,
@@ -1060,17 +1491,17 @@
      "call": {
       "tool": "mcp__manure__get_artifact",
       "args": {
-       "artifact_id": "37ac179c9319938af78769376c54f6a6"
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
       }
      },
      "outcome": {
-      "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
       "isError": false,
       "structured": {
        "content": [
         {
          "type": "text",
-         "text": "{\"artifact_id\": \"37ac179c9319938af78769376c54f6a6\", \"content_url\": \"http://127.0.0.1:44749/view/37ac179c9319938af78769376c54f6a6\", \"created_at\": \"2026-12-06T14:16:21Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
         }
        ]
       }
@@ -1094,13 +1525,13 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
      "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"project:/fixture/checkouts/other-project mode:semantic tag:mockup kestrel\"",
-     "limit": 3
+     "limit": 10
     }
    },
    "outcome": {
@@ -1129,9 +1560,318 @@
    "reads": []
   },
   {
-   "name": "a refused query",
+   "name": "lexical, the longest text",
    "query": {
-    "query": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+    "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel ",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__manure__search",
+    "args": {
+     "query": "mode:lexical text:\"kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel \"",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"242e5f28-2847-40ad-9fab-a3290a397ffd\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 4}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"count_scope\": \"exactmatches\", \"hits\": [{\"artifact\": {\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Gateway notes for the kestrel pool\"}], \"generation_id\": \"b8787c98-374a-4720-86ab-0e3afe0bc854\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea\"}, {\"artifact\": {\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway rollout report\"}], \"generation_id\": \"deda81b0-7705-4a03-80ed-5f504a7187d1\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741\"}, {\"artifact\": {\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel gateway palette mockup\"}], \"generation_id\": \"fca5472c-000f-422f-944c-8cd87011d421\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81\"}, {\"artifact\": {\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}, \"embedding_profile\": null, \"embedding_space\": null, \"evidence\": [{\"field\": \"name\", \"path\": null, \"score\": 0.1, \"text\": \"Kestrel queue evidence log\"}], \"generation_id\": \"242e5f28-2847-40ad-9fab-a3290a397ffd\", \"policy_id\": \"manure-metadata-paths-v2\", \"score\": 0.1, \"source_version\": \"021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c\"}], \"mode\": \"lexical\", \"next_cursor\": null, \"notice\": null, \"pending\": 0, \"pending_note\": null, \"ranking_limit\": null, \"total\": 4}"
+      }
+     ],
+     "structuredContent": {
+      "hits": [
+       {
+        "artifact": {
+         "artifact_id": "047a701e379ab1bbdf440df05f0326d0",
+         "name": "Gateway notes for the kestrel pool",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 78,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0",
+         "tags": [
+          "notes"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "3533c503f3c51651d4ac21f0dacfd6060767bb2b0d35aca8b4ed88ea776e2dea",
+        "generation_id": "b8787c98-374a-4720-86ab-0e3afe0bc854",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Gateway notes for the kestrel pool",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "230b353ca075feadaf0b41f613c54476",
+         "name": "Kestrel gateway rollout report",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 74,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476",
+         "tags": [
+          "report",
+          "kestrel"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "bcfb9f734daf23b70b3988f55dbbd06689e69e60843dc424d9cfad5d3d807741",
+        "generation_id": "deda81b0-7705-4a03-80ed-5f504a7187d1",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Kestrel gateway rollout report",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "29618719e140640607f5d594dabbc7a3",
+         "name": "Kestrel gateway palette mockup",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:38Z",
+         "expires_at": null,
+         "total_bytes": 74,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3",
+         "tags": [
+          "mockup"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/other-project"
+        },
+        "source_version": "e355b27849f554147c8ecf8b0a13ed119998418f2928fa5fe0bc508f26fe2d81",
+        "generation_id": "fca5472c-000f-422f-944c-8cd87011d421",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Kestrel gateway palette mockup",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       },
+       {
+        "artifact": {
+         "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52",
+         "name": "Kestrel queue evidence log",
+         "kind": "file",
+         "visibility": "internal",
+         "state": "ready",
+         "created_by_user": "recorder",
+         "created_at": "2026-12-06T14:41:37Z",
+         "expires_at": null,
+         "total_bytes": 70,
+         "file_count": 1,
+         "content_url": "http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52",
+         "tags": [
+          "evidence"
+         ],
+         "hostname": "fixture-host",
+         "project_path": "/fixture/checkouts/recall-fixture"
+        },
+        "source_version": "021cf91607039643ebbe68c577149a0d4187e64d665afa07c405d74ead83c74c",
+        "generation_id": "242e5f28-2847-40ad-9fab-a3290a397ffd",
+        "policy_id": "manure-metadata-paths-v2",
+        "embedding_profile": null,
+        "embedding_space": null,
+        "evidence": [
+         {
+          "field": "name",
+          "path": null,
+          "text": "Kestrel queue evidence log",
+          "score": 0.1
+         }
+        ],
+        "score": 0.1
+       }
+      ],
+      "total": 4,
+      "count_scope": "exactmatches",
+      "ranking_limit": null,
+      "next_cursor": null,
+      "pending": 0,
+      "mode": "lexical",
+      "notice": null,
+      "pending_note": null
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "047a701e379ab1bbdf440df05f0326d0"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"047a701e379ab1bbdf440df05f0326d0\", \"content_url\": \"http://127.0.0.1:46105/view/047a701e379ab1bbdf440df05f0326d0\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Gateway notes for the kestrel pool\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"notes\"], \"total_bytes\": 78, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "230b353ca075feadaf0b41f613c54476"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"230b353ca075feadaf0b41f613c54476\", \"content_url\": \"http://127.0.0.1:46105/view/230b353ca075feadaf0b41f613c54476\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway rollout report\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"report\", \"kestrel\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "29618719e140640607f5d594dabbc7a3"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"29618719e140640607f5d594dabbc7a3\", \"content_url\": \"http://127.0.0.1:46105/view/29618719e140640607f5d594dabbc7a3\", \"created_at\": \"2026-12-06T14:41:38Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel gateway palette mockup\", \"project_path\": \"/fixture/checkouts/other-project\", \"state\": \"ready\", \"tags\": [\"mockup\"], \"total_bytes\": 74, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__manure__get_artifact",
+      "args": {
+       "artifact_id": "ffc438eb0a14d3450dc6a0f626865b52"
+      }
+     },
+     "outcome": {
+      "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"artifact_id\": \"ffc438eb0a14d3450dc6a0f626865b52\", \"content_url\": \"http://127.0.0.1:46105/view/ffc438eb0a14d3450dc6a0f626865b52\", \"created_at\": \"2026-12-06T14:41:37Z\", \"created_by_user\": \"recorder\", \"expires_at\": null, \"file_count\": 1, \"hostname\": \"fixture-host\", \"kind\": \"file\", \"name\": \"Kestrel queue evidence log\", \"project_path\": \"/fixture/checkouts/recall-fixture\", \"state\": \"ready\", \"tags\": [\"evidence\"], \"total_bytes\": 70, \"visibility\": \"internal\"}"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "a refused text: beyond the longest",
+   "query": {
+    "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel k",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__manure__search",
+    "args": {
+     "query": "mode:lexical text:\"kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel k\"",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "{\"code\": \"search-unavailable\", \"message\": \"search-unavailable\"}",
+    "isError": true,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"code\": \"search-unavailable\", \"message\": \"search-unavailable\"}"
+      }
+     ],
+     "isError": true
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "an error: a NUL character",
+   "query": {
+    "query": "kestrel\u0000gateway",
     "mode": "lexical",
     "scope": "project",
     "project": {
@@ -1144,23 +1884,23 @@
     },
     "after": null,
     "before": null,
-    "limit": 3
+    "limit": 10
    },
    "call": {
     "tool": "mcp__manure__search",
     "args": {
-     "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"",
-     "limit": 3
+     "query": "mode:lexical project:\"/fixture/checkouts/recall-fixture\" text:\"kestrel\\u0000gateway\"",
+     "limit": 10
     }
    },
    "outcome": {
-    "text": "{\"code\": \"bad-query\", \"message\": \"Search text exceeds 4096 UTF-16 code units. (UTF-16 range 0:4161)\"}",
+    "text": "{\"code\": \"unavailable\", \"message\": \"unavailable\"}",
     "isError": true,
     "structured": {
      "content": [
       {
        "type": "text",
-       "text": "{\"code\": \"bad-query\", \"message\": \"Search text exceeds 4096 UTF-16 code units. (UTF-16 range 0:4161)\"}"
+       "text": "{\"code\": \"unavailable\", \"message\": \"unavailable\"}"
       }
      ],
      "isError": true
