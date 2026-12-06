@@ -1055,6 +1055,65 @@ reached:
 4. At the next window `input` calls `carryJson` `:462-465`: `metadata` of a summary and tags that `validate` passed
    at their own windows, and the bounds that `boundedTail` just made.
 
+### K2 (findings 2, 6, 7; the review's recorded points; E5, E9, E10, E11, E13): the texts
+
+**The executable of the texts' runs** is of `116ce8a46`:
+`/nix/store/7k9mz8m23gxc2sdywyprwiprf2ql613n-chronicle-native-development-artifact-0.1.0`, built once on the
+coordinator's word (`corrections/native-build.log`: 18:20:35 to 18:23:18 UTC, 163 s, status 0; started after the
+ten minutes' wait with two lanes of other checkouts still running). **The commits after `116ce8a46` change no
+main code and no script**: `git diff --stat 116ce8a46 HEAD -- chronicle/server/src/main chronicle/scripts` is
+empty. So every line that the texts quote is of the executable that printed it and of the code at the head.
+
+What changed in `chronicle/docs/operations.md`, "The count before a change (precondition 1)", and where it was
+read or run:
+
+- **What a complete count says** (E9): a class is what a start makes of the session's rows and what the first
+  attempt of its job takes for the windows that the count read; it is not what the job does about the indexing
+  budget outside them, with the four places in an operator's words, and a sentence before the table of the classes
+  and in its rows `verified`, `nothingExpected` and `unmatched`. Read at `Models.scala:590-602` (the job's first
+  pass over every window that it will index), `:605-606` (its place before the windows), `Database.scala:764-775`
+  (which job continues a publication), `RevisionContent.scala:159-160` (the budget of a message).
+- **`noJob`** (E13): no job is made or rewritten for it under the destination's profile; an unfinished job of
+  another profile is ended and a failed one at its head gets another run all the same. Read at
+  `EmbeddingSpaceChange.scala:148-151` (`ended`), `:156-159` (`closed`); `heads` leaves out a session that is
+  published under the destination's profile at its head (`:91`, `:105`).
+- **Standard error** (E11): the failure's line is the last line of standard error, not always the only one; the
+  four lines of a list that waited out a lock are quoted as printed. Seen in the runs: three lines of the logging
+  library once the executable has reached the database, in a complete count too; none before that (a refused
+  candidate, a configuration that cannot be read); a line of the wait where the database does not answer.
+- **Beside a start** (E10): the two can end each other, and what each then does. The start's side is read from its
+  migrations (`chronicle/migrations/008_problem_passages.sql:1`, `009_transient_security_epoch.sql:22`); the
+  count's end was run (below). **No start was run beside a count.**
+- **The new lines** (K6) and **an owner's id** (K3): both quoted from a run; the complete example is the corrected
+  executable's too, and has its `faulty session=` line.
+- **A stop** (E6): the step in hand; the last line a step of its own; three runs of the native executable.
+- **The script** (E14): its refusals, that a line never holds a value, and one refusal as printed.
+- **How long a count takes** (E5): what was measured; "the longest session of the native command was not
+  measured" in the place of the figure by the two runs' ratio.
+
+`chronicle/README.md:881`: the count is no longer "not built"; one sentence says what the command is.
+
+**The runs** (`corrections/texts/`; each a single command of the native executable on a database of this unit's
+cluster that `EmbeddingChangeCountMeasurement generate` filled, under the marker):
+
+| Files | The run | What it printed |
+|---|---|---|
+| `unknown.*`, `pending.*`, `jvm-unknown.stdout`, `jvm-pending.stdout`, `diff-*.txt` | 22 generated sessions, the rows' own configuration and one of another space; the same by the JVM's command at `116ce8a46` | `counted=new-space … identity=kept` and `counted=pending … identity=adopted`, 8 lines each, `complete`; the native lines are the JVM's but for the seconds (both `diff` files empty) |
+| `plant.sql`, `candidates.*` | four states planted, two candidates: **the text's complete example** | 12 lines; `faulty code=internal sessions=1`, then `embedding change count faulty session=8452f025-f7de-39ba-8712-a80cbb16f20f owner=a code=internal`, then `complete: 22 of 22` |
+| `small/plant.sql`, `small/budget.*` | five sessions; a second owner whose id is `team`, a line feed, `ops`; one of its sessions with a message of 20,095 bytes under a budget of 100,000 | its line begins `embedding change count owner="team\u000aops" indexing=on sessions=2`; `faulty session=… owner="team\u000aops" code=index-budget-exceeded`; `complete` |
+| `small/named.*` | the same, with a lock held on `ch_index_checkpoints` and a lock timeout of 500 ms: **the text's second example** | the faulty line, then `notWalked session=24b56d3a-… owner=a reason=lock`, `notWalked session=67e90f8b-… owner=a reason=lock`, `notWalked session=89214814-… owner="team\u000aops" reason=lock`, `incomplete: 2 of 5 sessions walked in 1 s`; status 1 |
+| `small/unit-statement.*` | the same lock, a statement timeout of 300 ms | the same three sessions with `reason=timeout` |
+| `small/list-lock.*`, `small/list-statement.*` | a lock held on `ch_owner_targets`, so that the list's unit waits | standard error: the three `SLF4J:` lines, then `chronicle failure stage=count-embedding-change code=jdbc-55P03 error=JdbcFailure message="database-unavailable"`; the same with `code=jdbc-57014`; status 1, nothing on standard output |
+| `deadlock/run.sh`, `deadlock/count.*`, `deadlock/b.out`, `deadlock/server-log.txt` | a deadlock that PostgreSQL ends on the count's side: one psql session holds `ch_users` and then asks for `ch_owner_targets`, which the list's unit has read; a second holds `ch_sources` for seven seconds, so that the unit comes to `ch_users` after the first session began to wait for it | the server's log: `ERROR: deadlock detected`, the count's process the one that waits for `AccessShareLock`; standard error: the three `SLF4J:` lines, then `chronicle failure stage=count-embedding-change code=jdbc-40P01 error=JdbcFailure message="database-unavailable"`; status 1 after 6.6 s, nothing on standard output; the psql session got its lock |
+| `invalid.*`, `missing-config.*`, `small/empty.*`, `small/gone.*` | a candidate that is no id; a configuration file that is not there; a database without a schema; a database that does not answer | the failure's line alone (`code=invalid`; `stage=config code=internal error=NoSuchFileException`); the three `SLF4J:` lines and `code=migration-required` with its message; `chronicle database-wait code=jdbc-08001` and then `chronicle failure stage=database-wait code=jdbc-08001 …` |
+| `stop-term-list.out`, `stop-int-list.out`, `stop-term-unit.out` (`stop.py`) | SIGTERM and SIGINT while the list's unit waited for a lock; SIGTERM while a session's unit waited | ended when the wait ended (6.9 s, 6.6 s, 6.5 s after the signal), status 143, 130, 143; nothing printed after the signal |
+| `stop-term-totals.out`, `stop-int-totals.out` (`stop-pipe.py`) | standard output a pipe of 4,096 bytes that nobody read, eight owners: the command blocked in the write of its second total (3,919 bytes in the pipe); the signal; 1.5 s later the pipe was read | still blocked 1.5 s after the signal; then 14 lines in all: the second total, `faulty code=…`, `faulty session=…`, and **no last line** (an unstopped run has a fifteenth, `complete`); status 143 and 130 |
+| `dest/atdestination.*` | after a change by the generator's check `jobs`, one owner's target put back by SQL | `atDestinationOwners=1 atDestinationPublished=21` and the line `not classified`, as the text has it |
+| `script.*`, `script-refusal.*` | the script for the text's example, and with `--annotation-endpoin` for its last option | the four ids of the text; `embedding-profile-ids: refused: --annotation-endpoin: no option of this script`, status 2 |
+
+The examples were put into the text by scripts that read them from these files and fail where a file is not
+what the text says of it (`corrections/texts/texts-k2.py`, `-k2b.py`, `-k2c.py`).
+
 ### Every existing assertion changed by K1 to K6
 
 None outside this unit's own suites, and none of a case that existed before the unit. In this unit's suites:
@@ -1074,15 +1133,11 @@ Added to existing cases, nothing taken away: CC.N4's case of a session's unit (t
 ## Where the build stands (kept current at every commit)
 
 - The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). **The corrections after the
-  review are in hand**: K1, K3, K4, K5 and K6 are committed with their cases (`901ff0fe3`, `30c5c16f6`, `ed02b38cd`,
-  `7fbc36905`, `2c7708678`), K7 needs no case (E15), and the section above has each.
-- **Still to do: K2, the texts**, on the code as it now is: `chronicle/docs/operations.md` (what a complete count
-  says, narrowed for the indexing budget outside the walk; `noJob`; standard error as the native runs print it; a
-  count beside a start; the two new kinds of lines and the owner's id's form, each from a run; the inferred longest
-  native unit goes) and `chronicle/README.md:881`. They need the corrected native executable: one line to the
-  coordinator for the word for the native build, then the runs on a trial database, then the texts; then one line
-  for the word for `chronicle/scripts/test.sh backend`, once; then the report.
+  review, K1 to K7 and K2's texts, are committed**; the section above has each. The native executable of the
+  texts' runs is of `116ce8a46`, and no commit after it changes main code or a script.
+- **Still to do: `chronicle/scripts/test.sh backend`, once**, on the coordinator's word (asked when K2 was
+  committed; other units' lanes are before it), then the corrections' report.
 - `main` is not merged again (the corrections' brief). The specification's section 16 is on the campaign's line
   and not in this branch.
 - This unit's `/tmp` cluster is `/tmp/u7c-pg.ur3meA` (the evidence directory's `cluster.sh stop` removes it); it
-  holds the suites' database and a trial's (`u7c_trial`, named in the cluster's marker file).
+  holds the suites' database and the trials' (`u7c_trial`, `u7c_small`, `u7c_dest`, `u7c_empty`).

@@ -1465,11 +1465,19 @@ retargeting's own statement and with a job's own read of a published decision, o
   the count is taken before that start, on the database as the earlier release left it.
 - **Beside a serving process, not beside a start.** A session's transaction holds its snapshot, and an `ACCESS
   SHARE` lock on the tables that it has read, until the session is classed. An ordinary statement of the serving
-  process does not wait for that. A start does (`migrate`, the start of a server or of a stand-by): its migrations
-  ask for exclusive locks on tables that the count reads, and while such a request waits behind the count, the
-  ordinary statements on that table wait behind the request, each to its own timeout (inferred from PostgreSQL's
-  lock queue; no case runs a start beside a count). A start that retargets while a count runs also divides the
-  count: the sessions classed before its commit are classed on the rows of before, the others on the rows of after.
+  process does not wait for that. A start does (`migrate`, the start of a server or of a stand-by), and the two can
+  end each other. A start takes its tables exclusively, in one transaction and in the order of its migrations: the
+  table of the generations before the table of the users among them
+  (`chronicle/migrations/008_problem_passages.sql:1`, `009_transient_security_epoch.sql:22`). A transaction of the
+  count reads its tables in its own order: the list's reads the users before the generations. So each can come to
+  wait for the other, and PostgreSQL then ends one of the two (`deadlock detected`). A count that is ended so ends as a
+  failed command, with no last line and with `code=jdbc-40P01` in its failure's line (below), and is run again. A
+  start that is ended so has written nothing and is started again ("What the start does" below, "Beside a serving
+  process"). Short of that, a start waits behind the count for its exclusive locks, and the ordinary statements
+  on such a table wait behind the start, each to its own timeout. No start was run beside a count: what a start
+  locks is read from its migrations, and the count's end was seen with two psql sessions that held and asked for
+  locks in a start's place. A start that retargets while a count runs also divides the count: the sessions classed
+  before its commit are classed on the rows of before, the others on the rows of after.
 - **When it is taken: two orders.**
   1. *Before the embedding model is changed*, with the unchanged configuration: the first line says
      `counted=new-space`. No start of this configuration retargets anybody; what is counted is a change to an
@@ -1504,6 +1512,7 @@ retargeting's own statement and with a job's own read of a published decision, o
   embedding change count candidate=1 sessions=0 windows=0
   embedding change count candidate=2 sessions=0 windows=0
   embedding change count faulty code=internal sessions=1
+  embedding change count faulty session=8452f025-f7de-39ba-8712-a80cbb16f20f owner=a code=internal
   embedding change count complete: 22 of 22 sessions walked in 2 s
   ```
 
@@ -1516,8 +1525,27 @@ retargeting's own statement and with a job's own read of a published decision, o
 
   Then a line for each owner that the start retargets, in the order of the owners' ids, each when the owner's last
   session is classed (an owner without a live session has one too); the two totals, `indexing=on` first; a line
-  for each candidate, in the arguments' order; a line for each code under which a session was `faulty`; and the
-  last line. No line holds a session's id, a candidate's id or text of a session.
+  for each candidate, in the arguments' order; a line for each code under which a session was `faulty`; a line for
+  each `faulty` session and then one for each session that was not walked, each in the order of the owners' ids
+  and then of the sessions' ids; and the last line. The end of a run on an archive of five sessions of two
+  owners, one session with a message beyond the indexing budget, while another connection held a lock on the table
+  of the decisions for longer than the lock timeout:
+
+  ```
+  embedding change count faulty code=index-budget-exceeded sessions=1
+  embedding change count faulty session=8452f025-f7de-39ba-8712-a80cbb16f20f owner="team\u000aops" code=index-budget-exceeded
+  embedding change count notWalked session=24b56d3a-72c0-3eca-aee3-ad04c4e91930 owner=a reason=lock
+  embedding change count notWalked session=67e90f8b-1d74-3208-a977-51bc96b84846 owner=a reason=lock
+  embedding change count notWalked session=89214814-a0d3-3149-86f7-aad5117cfe5c owner="team\u000aops" reason=lock
+  embedding change count incomplete: 2 of 5 sessions walked in 1 s
+  ```
+
+  A `faulty` session's line has the failure's code and nothing else of the failure; the reason of a session that
+  was not walked is `timeout` or `lock`. **An owner's id** is written as it is where each of its characters is a
+  printable ASCII character other than the space, `"` and `\`, and otherwise as a JSON string, in double quotes,
+  with every character outside printable ASCII as `\u` and four hexadecimal digits: the second owner above has
+  the id `team`, a line feed, `ops`. So every line is one line whatever an id holds, and an id is read back from
+  its line exactly. No line holds the id of any other session, a candidate's id or text of a session.
 
   | In the first line | Is |
   |---|---|
@@ -1539,22 +1567,27 @@ retargeting's own statement and with a job's own read of a published decision, o
   retargeted like any other, its jobs wait, and the search shows none of its sessions. The total with
   `indexing=on` sums the owners that have it, the other total the others.
 
+  The third column says what follows for a session of the class. For the three classes of a queued job
+  (`verified`, `nothingExpected`, `unmatched`) it holds **unless the job fails `index-budget-exceeded` before its
+  first window**, for a message that the count did not read: "Only an output whose last line reads `complete` is
+  a count" below says where that is.
+
   | Number | The session | After the start |
   |---|---|---|
-  | `verified` | gets a queued job, and every window of its published content takes its stored decision | it is embedded again with no annotation request for that content. A head ahead of its publication then goes on with its pending content as it would without the change |
-  | `nothingExpected` | gets a queued job that has no window of published content to take a decision for: it is not published under its owner's annotation identity; or its head does not continue what is published; or it is published under the destination's embedding space already; or its first window holds a message beyond its publication | pending work, as without the change |
-  | `unmatched` | gets a queued job, and a window of its published content takes no decision | the job fails `annotation-decision-unmatched` at that window, with no annotation request, and the session waits until its owner rebuilds ("The two job errors of a change" below) |
+  | `verified` | gets a queued job, and every window of its published content takes its stored decision | it is embedded again with no annotation request for that content (but for the indexing budget, above). A head ahead of its publication then goes on with its pending content as it would without the change |
+  | `nothingExpected` | gets a queued job that has no window of published content to take a decision for: it is not published under its owner's annotation identity; or its head does not continue what is published; or it is published under the destination's embedding space already; or its first window holds a message beyond its publication | pending work, as without the change (and a job that fails for the indexing budget fails so without the change too) |
+  | `unmatched` | gets a queued job, and a window of its published content takes no decision | the job fails `annotation-decision-unmatched` at that window, with no annotation request, and the session waits until its owner rebuilds ("The two job errors of a change" below); where the indexing budget fails it first, above, it fails `index-budget-exceeded` instead, and the session waits all the same |
   | `unmatchedChain`, `unmatchedAbsent`, `unmatchedOwn`, `unmatchedReference` | the reason at the first such window: the lineage of the published generation is not whole, so that no version of it governs the window; the governing run holds nothing for the window; it holds a decision of its own that is not verified for the window's input; it holds a reference to another run's decision | what the worker's line `window decision unmatched` then says of the same window |
   | `unmatchedOwnKeyed` | of `unmatchedOwn`: the compared decision has a content key. A decision accepted under a profile id of model identity v1 has none, so a keyed one is of another cause. Expected 0 | |
   | `unmatchedOwnCandidate`, `unmatchedOwnCandidateUnfinished` | of `unmatchedOwn`, with candidates: every window of published content to the end takes a decision once a candidate may stand in the place of the decision's job's profile; and those for which a statement that ran or waited too long, or a failure, ended that second walk, so that the candidates' numbers are lower bounds unless this is 0 | nothing: a job tries no candidate, and the session is `unmatched` |
-  | `faulty` | its walk ended by a failure that its job meets too, under the code of a line `faulty code=`: `internal` for a stored decision that does not hash to its output hash, does not decode or cannot be applied; the code of the failure for the reading or the cutting of its messages (`index-budget-exceeded` among them) | a job that fails `internal` ends the worker, and with it the server; one that fails `index-budget-exceeded` fails for good. **Resolved before a change.** The count names no session |
+  | `faulty` | its walk ended by a failure that its job meets too, under the code of a line `faulty code=`: `internal` for a stored decision that does not hash to its output hash, does not decode or cannot be applied; the code of the failure for the reading or the cutting of its messages (`index-budget-exceeded` among them) | a job that fails `internal` ends the worker, and with it the server; one that fails `index-budget-exceeded` fails for good. **Resolved before a change**: each such session has its line `faulty session=<id> owner=<id> code=<code>` |
   | `carriedFailed` | its head's job under the earlier target is `Failed`, and the head is not published under the destination's annotation identity | the failure is carried under the new profile, and nothing runs until its owner retries |
   | `carriedFailedPublished` | of `carriedFailed`: published under another embedding space than the destination's | it waits until its owner's retry has succeeded |
-  | `noJob` | gets no job: it was purged, or its owner is no longer selected, by the time it is read; or its head has no job under the earlier target; or it is published under the destination's profile at its head; or its head's job is `Complete` and the head is not published under the destination's annotation identity | nothing is written for it |
+  | `noJob` | gets no job under the destination's profile: it was purged, or its owner is no longer selected, by the time it is read; or its head has no job under the earlier target; or it is published under the destination's profile at its head; or its head's job is `Complete` and the head is not published under the destination's annotation identity | no job is made or rewritten for it under the destination's profile. What the start does to its jobs under other profiles it does all the same ("The jobs of their sessions" below): an unfinished one ends `embedding-space-superseded`, and a failed one at its head gets another run |
   | `noJobEmbedded` | of `noJob`: published under the destination's profile at its head (`counted=pending` only) | it is published under the deployment's embedding space from the start's commit: a return |
   | `noJobPublished` | of `noJob`: published under another embedding space than the destination's | it waits, with no job to retry, unless a job of its head was under way before the start, which the count does not read |
   | `unregistered` | with `counted=new-space` only: published at its head by a generation whose profile no registry row names, its head's job under the earlier target `Queued`, `Running` or `Failed` | it depends on the destination: no job where the destination is that profile, else a carried failure or a queued job without published content to take decisions for. Counted again when the destination is known |
-  | `notWalked`, `notWalkedTimeout`, `notWalkedLock` | not classed: a statement of its transaction ran longer than the statement timeout, or waited longer than the lock timeout. Nothing is tried again | the count is taken again; a session that no run walks is reported before a change is decided |
+  | `notWalked`, `notWalkedTimeout`, `notWalkedLock` | not classed: a statement of its transaction ran longer than the statement timeout, or waited longer than the lock timeout. Nothing is tried again | the count is taken again; each such session has its line `notWalked session=<id> owner=<id> reason=<timeout\|lock>`, and one that no run walks is reported before a change is decided |
 
   A line `candidate=<its place among the arguments, from 1> sessions=<n> windows=<n>` counts the sessions of
   `unmatchedOwnCandidate` in which that candidate verified a decision, and the windows whose decision it verified.
@@ -1568,20 +1601,46 @@ retargeting's own statement and with a job's own read of a published decision, o
   says in which search modes a waiting session is still found.
 - **Only an output whose last line reads `complete` is a count.** `embedding change count complete: <n> of <n>
   sessions walked in <seconds> s`, with status 0, says that every listed session was classed, each on one snapshot
-  taken during the run: its class is what a start of the counted configuration makes of those rows, and what the first
-  attempt of a queued job takes for its windows of published content. It says nothing of a session that arrived after
-  the list, of a row that changed after its session was read, of a job that fails for another reason, of content
-  beyond a publication, or of how long the change takes. With `notWalked` above 0 the last line reads `incomplete`
-  (`embedding change count incomplete: 5 of 22 sessions walked in 9 s` in a run beside a lock held on the table of the
-  decisions) and the status is 1. A command that is stopped, or that fails, prints no last line; a failure is one line
-  on standard error and status 1: a statement of the list that waited longer than the lock timeout gave `chronicle
-  failure stage=count-embedding-change code=jdbc-55P03 error=JdbcFailure message="database-unavailable"`, and one that
-  ran longer than the statement timeout the same line with `code=jdbc-57014`. An output that is `incomplete` or has no
-  last line decides nothing.
-- **A stop** (SIGINT, SIGTERM) takes effect when the transaction in hand has ended: the session in hand is
-  classed, or the list read, and the process ends with status 130 or 143 and prints nothing more, no line of an
-  owner, no total and no last line. Stopped while a statement of the list waited for a lock, the command printed
-  nothing and ended when the wait ended.
+  taken during the run. A session's class is what a start of the counted configuration makes of its rows, and
+  what the first attempt of its job takes for the windows that the count read.
+  - **It is not what the job does about the indexing budget outside those windows.** A job reads once, before it
+    takes or asks for a decision, every window that it will index, which for a job that embeds a session again is
+    every window of its head, and it fails `index-budget-exceeded` there for a message over the budget
+    (`maxIndexingBudgetBytes`). The count reads the windows of published content alone, and stops where the
+    session's class is decided. So a session with a message over the budget outside what the count read is
+    counted `nothingExpected`, `verified` or `unmatched`, and its job fails `index-budget-exceeded` before any
+    window: where the session was never published under its owner's annotation identity; where the message is in
+    content beyond the publication; where it is in published content behind the window at which the count
+    stopped; and in each of these where the budget was lowered since the session was indexed. Such a job fails
+    with or without a change. `faulty` under `index-budget-exceeded` is of a message that the count did read.
+  - It says nothing of a session that arrived after the list, of a row that changed after its session was read, of
+    a job that fails for another reason, or of how long the change takes.
+  - With `notWalked` above 0 the last line reads `incomplete`, as in the run above, and the status is 1.
+  - A command that is stopped, or that fails, prints no last line. A failed command's status is 1, and **the
+    failure's line is the last line of its standard error**, not always the only one. Once the native executable
+    has reached the database it writes three lines of its logging library there, in a complete count too; a
+    command that fails before that (a refused candidate, a configuration that cannot be read) writes the
+    failure's line alone, and one that waits for a database that does not answer writes a line of that wait
+    before it. Standard error of a run whose list waited for a lock longer than the lock timeout:
+
+    ```
+    SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder".
+    SLF4J: Defaulting to no-operation (NOP) logger implementation
+    SLF4J: See http://www.slf4j.org/codes.html#StaticLoggerBinder for further details.
+    chronicle failure stage=count-embedding-change code=jdbc-55P03 error=JdbcFailure message="database-unavailable"
+    ```
+
+    A list that ran longer than the statement timeout ended with the same four lines but for `code=jdbc-57014`,
+    and one that PostgreSQL ended as the victim of a deadlock but for `code=jdbc-40P01`.
+  - An output that is `incomplete` or has no last line decides nothing.
+- **A stop** (SIGINT, SIGTERM) takes effect when the step in hand has ended: the reading of the list, a session's
+  transaction, or the writing of the lines that are written together. Nothing is printed after that step, and the
+  process ends with the status of its signal, 130 or 143. The last line is a step of its own, after the totals
+  and the lines that follow them: a count that is stopped while those are being written writes them and no last
+  line. In runs of the native executable: stopped while a statement of the list waited for a lock, the command
+  printed nothing and ended when the wait ended; stopped while a session's transaction waited, it printed no
+  owner's line; stopped while its second total was blocked on a pipe that nobody read, it wrote the rest of that
+  step once the pipe was read (that total and the lines of the `faulty` sessions) and no last line.
 - **The profile ids of model identity v1.** One class of `unmatched` sessions is known before any count ("The two
   job errors of a change" below): the decisions that were accepted while their job had a profile id of model
   identity v1. By the code such a session is counted in `unmatchedOwn` and not in `unmatchedOwnKeyed`; no database
@@ -1589,8 +1648,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   accounts for (`unmatchedOwnCandidate`, and the candidate's line): the stored hash of a decision may then equal
   the hash computed with the candidate in the place of the job's profile, every other member as it is. A hash
   that equals the stored one proves the input, so a wrong candidate matches nothing; and a candidate changes no
-  class and nothing that a change does. The server does not compute a v1 id. `chronicle/scripts/embedding-profile-ids.py` does, from the members of the registry rows of the
-  owners' target and of its embedding space, read in psql (`SELECT DISTINCT p.profile, p.descriptor, s.id AS
+  class and nothing that a change does. The server does not compute a v1 id.
+  `chronicle/scripts/embedding-profile-ids.py` does, from the members of the registry rows of the owners' target
+  and of its embedding space, read in psql (`SELECT DISTINCT p.profile, p.descriptor, s.id AS
   embedding_space, s.descriptor AS space_descriptor FROM ch_owner_targets t JOIN ch_index_profiles p ON
   p.profile=t.profile JOIN ch_embedding_spaces s ON s.id=p.embedding_space;`: a profile's descriptor holds the
   annotation model, its revision, the request policy and the response bound, then the passage identity; a
@@ -1617,24 +1677,29 @@ retargeting's own statement and with a job's own read of a published decision, o
   `embedding_space` that the statement above returned for the owners' target. Another id there means that a
   member was mistyped, and the v1 ids of that run are then wrong too. Nothing checks the two addresses: an address
   of another time gives a v1 id that matches nothing. The id of the line `v1-profile` is the `CANDIDATE`. The
-  script reads no database and no file, and refuses with status 2 and a line `embedding-profile-ids: refused: …`
-  on standard error a member with a quote, a backslash or a character outside U+0020 to U+007E, an address that
-  is empty or has a character outside U+0021 to U+007E (give its hash, with `--embedding-endpoint-hash` or
-  `--annotation-endpoint-hash`), dimensions that are no integer, a `--send-dimensions` that is neither `true` nor
-  `false`, and a hash that is not 64 lower-case hexadecimal digits.
-- **How long a count takes.** Measured once, on synthetic rows at the counts of an archive of 13,067 sessions
-  (106,709 windows of published content, 3.4 million messages with about 10 GB of text, lineages of up to 1,041
-  versions), all of them held in memory on a development host
-  (`docs/drafts/20261205-0030-embedding-models/u7c-build-log.md`, slice S9): the command of the native executable
-  took 26 minutes (508 sessions a minute), on one connection at a time, with at most 93 MiB of memory; the same
-  walk on the JVM took 13 minutes. On the JVM most sessions took tens of milliseconds. The longest, and so the
-  longest time for which the count held one snapshot and its locks, took 8.9 s there (a head of 1,419 windows
-  whose lineage has 1,041 versions; then 7.9 s for a head of 911 windows on a revision without an epoch, whose
-  stored snapshot is 96 MB), which by the two runs' ratio is about 17 s for the native executable (inferred, not
-  measured). The time is the command's own work more than the database's, the cutting of the windows and the
-  hashing and decoding of each decision: the native process used 87 % of one processor core throughout. A cold
-  cache, the deployment's processor and its load are in none of these figures, and no bound of a session's
-  transaction is derived from them: one that runs into the statement timeout or the lock timeout is `notWalked`.
+  script reads no database and no file. It refuses with status 2, nothing on standard output and one line
+  `embedding-profile-ids: refused: …` on standard error: a member with a quote, a backslash or a character outside
+  U+0020 to U+007E, an address that is empty or has a character outside U+0021 to U+007E (give its hash, with
+  `--embedding-endpoint-hash` or `--annotation-endpoint-hash`), dimensions that are no integer, a
+  `--send-dimensions` that is neither `true` nor `false`, a hash that is not 64 lower-case hexadecimal digits, an
+  option that it does not have, one without a value or given twice, a missing member, and an argument that is no
+  option. The line names the option, or the argument's place, and never a value: an address that the script is
+  given is in no line that it writes. The command above with `--annotation-endpoin` for its last option printed
+  `embedding-profile-ids: refused: --annotation-endpoin: no option of this script`.
+- **How long a count takes.** Measured, each run once, on generated rows at the counts of an archive of 13,067
+  sessions (106,709 windows of published content, 3.4 million messages with about 10 GB of text, lineages of up
+  to 1,041 versions), all of them held in memory on a development host
+  (`docs/drafts/20261205-0030-embedding-models/u7c-build-log.md`, slice S9). The command of the native executable
+  took 26 minutes (1,543 s, 508 sessions a minute), on one connection at a time, with at most 93 MiB of memory.
+  The same walk on the JVM, with each session's time taken, took 13 minutes (797 s): most sessions took tens of
+  milliseconds, 55 took more than a second and none more than ten, and the longest, and so the longest time for
+  which that run held one snapshot and its locks, took 8.9 s (a head of 1,419 windows whose lineage has 1,041
+  versions; then 7.9 s for a head of 911 windows on a revision without an epoch, whose stored snapshot is 96 MB).
+  **The longest session of the native command was not measured.** The time is the command's own work more than
+  the database's, the cutting of the windows and the hashing and decoding of each decision: the native process
+  used 87 % of one processor core throughout. A cold cache, the deployment's processor and its load are in none
+  of these figures, and no bound of a session's transaction is derived from them: one that runs into the
+  statement timeout or the lock timeout is `notWalked`.
 
 #### The order of a change
 
