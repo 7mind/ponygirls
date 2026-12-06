@@ -43,7 +43,7 @@ import {
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
 import { offeredModes, SearchMemory, type ToolSearchMode } from "./src/search.ts";
-import { parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
+import { parseForwardedSearches, parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
 import { GLYPH, parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
@@ -893,12 +893,22 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const ofMembership = (mark: SearchMark): boolean => batches && membership !== null && mark.endpoint === membership.endpoint && mark.owner === membership.owner
       && mark.room === membership.room;
     let withheld = 0;
+    const withheldText = { type: "text" as const, text: SEARCH_WITHHELD };
     const shown = event.messages.map((message) => {
-      if (message.role !== "toolResult" || message.toolName !== TOOL_NAME) return message;
-      const mark = parseSearchMark(message.details);
-      if (mark === null || ofMembership(mark)) return message;
+      if (message.role !== "toolResult") return message;
+      if (message.toolName === TOOL_NAME) {
+        const mark = parseSearchMark(message.details);
+        if (mark === null || ofMembership(mark)) return message;
+        withheld++;
+        return { ...message, content: [withheldText] };
+      }
+      // A result of another tool that says it holds text of a search (its details name this tool, with the search's
+      // own details): the same rule, for the whole result. One search of another membership, or one whose membership
+      // cannot be read, withholds it. Its details are that tool's and may hold what it found: none of them is sent.
+      if (parseForwardedSearches(message.details).every((mark) => mark !== null && ofMembership(mark))) return message;
       withheld++;
-      return { ...message, content: [{ type: "text" as const, text: SEARCH_WITHHELD }] };
+      const { details: _details, ...sent } = message;
+      return { ...sent, content: [withheldText] };
     });
     // Notices are for the user and never reach a provider; batches do while the session is enabled, under their account.
     const kept = shown.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE

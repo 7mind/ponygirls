@@ -14,10 +14,15 @@ with a status for every source that gave none.
 - **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool,
   the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
   no event, has no setting and keeps nothing on disk.
+- **What a source's own extension guards stays guarded.** Where an extension withholds its tool's results from
+  later requests (Blabber's does, by the session's membership of a room), an answer that holds such a result's
+  text says so in its `details`, and that extension applies its own rule to the answer as a whole
+  ([below](#text-under-another-tools-guard)). `recall` knows no such rule and handles no event for it.
 
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
 section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
-([below](#the-pane-recall)). Reading a hit through `recall` itself is a later unit.
+([below](#the-pane-recall)), and Blabber as a source under its own guard a fourth. Reading a hit through `recall`
+itself is a later unit.
 
 ## The tool
 
@@ -116,7 +121,8 @@ Sources without hits:
   says that it did not search everything (archives not indexed for words yet, a ranking that is still partial).
 - **A hit in at most three lines**: what it is (at most 200 characters); the source's excerpt as one line of at
   most 300 characters, left out where the source gave none; the call that reads the record from the hit on, as
-  the source's tool and its arguments in JSON.
+  the source's tool and its arguments in JSON, left out where no call can be named that reads that record and no
+  other (a Blabber message: its tool's `read` takes no room), which the hit's first line then says.
 - **After the groups every other source that gave no hits**, each with its status and the reason: `empty` (with
   the mode and what was searched), `unavailable`, `not installed`, `not applicable to this query`: the plain
   answer "nothing found" and the standing conditions of a session. Every source that was named is in an answer
@@ -133,22 +139,55 @@ Sources without hits:
   with that source alone gives them. The first line, the headings and the status lines are always there; with
   the sources of this unit each is a line of a few hundred characters at most, far below the bound.
 
-### What it does not search: Blabber
+### Text under another tool's guard
 
-The messages of Blabber's rooms are not a source, though the owner asked for one. Blabber's extension withholds
-the text of a search result from the model once the session's membership changes or Blabber is disabled (its
-`context` handler knows such a result by the tool's name, `blabber`, and by the membership it was made under). A
-copy of a message inside `recall`'s result would outlive that guard, and `recall` cannot rebuild it: it has no view
-of the membership, and it handles no event. It could come in two ways: Blabber's extension knowing a result that
-another tool forwarded, which is a change of that extension; or `recall` returning no message text for it, only
-the call that reads the message, once `recall` reads hits itself (a later unit). `blabber` with the action `search`
-stays the way to search the rooms.
+An extension may withhold its tool's results from the requests that follow: Blabber's replaces the text of a
+search result while the session is disabled or in another membership (endpoint, account, room) than the search
+was made under, and gives it back under the same one. A copy of such text inside `recall`'s result must not
+outlive that. `recall` does not learn the rule; it says that its answer holds the copy, and the tool's own
+extension applies its rule to the answer. This is the contract, for any source and any guard:
+
+- **The source's adapter marks its reading**: a reading of hits (with hits or without) has `forwarded: { tool,
+  details }`: the tool whose result the text came from, and that result's own `details`, unchanged. An outcome
+  carries the result's `details` for this. An error of the tool is not a reading of hits and is not marked.
+- **The answer's `details` name every such source**:
+
+  ```json
+  { "notice": "…", "groups": [], "silent": [],
+    "forwarded": [ { "tool": "blabber",
+                     "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" } } ] }
+  ```
+
+  `forwarded` is a list of `{ tool, details }` and nothing else: the name of the tool, and the `details` of its
+  result as the tool gave them. An extension that guards results of `tool` reads this member of any tool's
+  result and decides by `details` as it decides for its own result.
+- **The guard is over the whole answer.** One stale part withholds the result: its whole content is replaced by
+  the tool's own line for what is withheld, and its `details` are not sent. The hits of the other sources of
+  that answer go with it; the model can call `recall` again. Under the first membership the answer is shown
+  again as it was, since the session keeps it. No part of the content is cut out or looked for: pi can edit a
+  result's content in the context afterwards, and a guard over a part of it could not be shown to hold then.
+- **The content is what it is without a guard**: one block, the same text. Only the `details` differ.
+- **The `details` hold nothing of what a marked source found**: its hits are there, each without its line and
+  its excerpt. Pi hands a result's `details` to a provider's adapter with the message (pi's own encoders send the
+  content alone), so the text of a guarded source is in the content and nowhere else in the result.
+- **The context archive never takes such a result**: a tool result whose `details.forwarded` is a non-empty
+  list stays in the context, where the tool's extension can withhold it. In the archive it would be found
+  again by `context_recall`, or by `recall` itself, without any guard.
+- **An answer without a marked source** has no `forwarded` in its `details`: the same result as before this
+  contract.
+
+Blabber's side is in `nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Search results that another tool
+forwards". The two extensions share no code: each states this shape, and a test of each holds it
+(`tests/blabber.test.mjs` here, `tests/forwarded.test.mjs` there). Only Blabber uses it now.
+
+What this does not cover is what Blabber's own guard does not cover either: a compaction summary and the
+Historian's capture read the session's entries, where a result is whole.
 
 ## A source
 
 A source is one module that exports one `RecallSource` (`src/source.ts`), named in the list `SOURCES` of
 `src/sources.ts`, whose order is the order of the groups: the records of what was decided and learnt first, then
-what happened, then files. Adding a source is adding the module and its name in that list; no
+what happened, then files and chat. Adding a source is adding the module and its name in that list; no
 extension of a source is changed. The contract:
 
 | Member | What it says |
@@ -156,8 +195,8 @@ extension of a source is changed. The contract:
 | `id`, `title`, `holds`, `place` | who it is; what it holds, for the tool's description; `local` or `remote`, which decides its bound |
 | `tools`, `offered` | the tools its calls name, from which the core reads whether it is installed and available; when its extension offers them, as that extension documents it |
 | `abilities`, `ownMode` | what it can apply: for each mode of `recall` its own name of that mode or null, whether it knows a project, whether it applies dates, the longest query; and its own mode for a query without one |
-| `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it. The query carries the session's project: its working directory, and its repository's name and main checkout as the inbox and the Historian resolve them |
-| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match, whether the source searched everything, and the mode it says it answered in where it was asked for its own default; or a failure; or `unreadable`. An outcome is the text of the tool's result, whether it is an error, and its structured content: of an MCP tool the server's whole answer, which pi never cuts, while it cuts the text above 20 KB |
+| `plan(query, registered)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it. The query carries the session's project: its working directory, and its repository's name and main checkout as the inbox and the Historian resolve them. `registered` are the source's own tools as the session has them now, each with the parameters its extension registered last: for a tool whose parameters change while the session runs (Blabber's lists the modes its server serves) |
+| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match, whether the source searched everything, and the mode it says it answered in where it was asked for its own default; or a failure; or `unreadable`. An outcome is the text of the tool's result, whether it is an error, its structured content (of an MCP tool the server's whole answer, which pi never cuts, while it cuts the text above 20 KB) and the result's own `details`. A reading of hits whose text stays under its tool's guard says so with `forwarded` ([above](#text-under-another-tools-guard)) |
 
 The core keeps the rules that `abilities` state: it never asks a source for a mode, a date or a query length
 that the source did not declare. A bound that holds in some of a source's modes only is refused by its `plan`,
@@ -238,6 +277,37 @@ client or wire contract is changed.
   Haystack's and Manure's own structured answers, and for Chronicle, which sends JSON as text only, the whole text
   block. Any other form is `unreadable`.
 
+### Blabber
+
+`blabber` searches the chat rooms of the session's account through the tool `blabber` of the extension
+`ponygirls-blabber`, action `search`. Nothing of that extension, its client or its server is changed for this but
+its guard, which now also covers a result that another tool forwards.
+
+- **Under Blabber's guard.** Every reading of an answered search, with hits or without, is marked as forwarded
+  with the search's own details, in which Blabber's extension finds the membership the search was made under. So a
+  provider gets of a room's text through `recall` what it gets of Blabber's own search result: withheld while
+  Blabber is disabled for the session or the membership is another one, shown again under the same one. What is
+  withheld is the whole answer that holds the search's text, the other sources' hits with it.
+- **Modes.** The tool lists `lexical` until a search of the membership has read which modes its server serves, and
+  then those. The adapter reads the list from the tool as registered when the call begins. A chosen mode that is
+  not on it makes the source not applicable to the query, with the reason; no call is made and no other mode is
+  taken. Without a mode the call names none: the tool takes its own default (hybrid where served, else lexical),
+  and the heading names the mode it answered in. It has no literal mode, knows no project and applies no dates; a
+  query is at most 2,048 UTF-16 units.
+- **No read line.** The tool's `read` takes no room: it shows the room the session is attached to when it is
+  called, which may be another one than the hit's by then. So no hit has a read call; its first line names the
+  message and its room and says `no read line: blabber's read takes no room`. A hit of the session's own room can
+  be read with `blabber` (`action: read`, `before`: the number after the message's, `limit: 1`) while the session
+  is in that room.
+- **Availability.** The extension hides its tool while Blabber is disabled for the session: *unavailable*, with
+  that reason. Without the extension the source is *not installed*. A session that is enabled and whose attach
+  to its room is not confirmed yet has the tool, which answers with its own error: *failed*.
+- **What a search covers** is the tool's own: every room of which the session's account is a member, archived
+  rooms left out. A hit is a message with its number, room, sender and time, and the part of its text that ranked
+  best. The adapter reads the lines the tool defines in its framed text (the first line, each hit's header and
+  text lines, the count, the note of what is not embedded yet) and passes over the rest. An answer in another form
+  fails the source with a fixed reason and shows nothing of its text.
+
 ### What a caller's text can do in each dialect
 
 The text of `query` is passed as the query and nothing else. **No text of a caller can become a mode, a project, a
@@ -268,19 +338,23 @@ services' own documents and were not recorded.
 are made by the on-demand leg:
 
 ```bash
-nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure]
+nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber]
 ```
 
 For each service it builds that service's server from this repository (`.#<service>.nativeArtifact`), starts it on
 the service's database of a disposable PostgreSQL cluster (`with-service-postgres` of `.#service-test-fixture-tools`,
 the fixture of the services' own suites), with a stand-in for the embedding service and, for Chronicle, for the
 annotating model, as those suites do; puts the content (Haystack: `POST /api/v1/put`; Chronicle: `POST /api/ingest`,
-then waits for the indexing jobs; Manure: the repository's `manure upload`); and then, in a real Pi session with
+then waits for the indexing jobs; Manure: the repository's `manure upload`; Blabber: messages posted through the
+extension's own client by sessions of two accounts, in the recording session's room and in another); and then, in
+a real Pi session with
 pi's own MCP support, runs each case's call from inside a tool through `ctx.executeTool`, as `recall`'s nested
 calls run, and every hit's read call after it. The cases and what each must come to are `tests/remote-cases.mjs`,
 which the recording and the check share: the script fails when an answer no longer reads as expected, and the
-check reads the recorded answers. A fixture names the commit it was made at and the server's executable. No
-deployed service is called and no credential is read: every token is made by the run.
+check reads the recorded answers. A fixture names the commit it was made at and the server's executable.
+Blabber's also holds its tool as the session had it registered when the cases were planned (the modes it listed),
+and each of its outcomes holds the result's `details`, which the adapter hands on. No deployed service is called
+and no credential is read: every token is made by the run.
 
 A case is the call that the adapter plans for a query. Four cases put to the tools what `recall` itself never
 sends, to record how they answer it: a query of 2,049 units to Haystack and to Chronicle, a text of 2,049 units to
@@ -357,10 +431,16 @@ program.
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
 - `session.test.mjs`: real Pi with the three real extensions and a scripted model; every call there leaves
-  `sources` out, so each is put to all five and the remote three answer as not installed.
+  `sources` out, so each is put to all six, and the three remote ones and Blabber answer as not installed.
 - `remote.test.mjs`: the three remote sources: the call each makes of every mode, scope and date; generated
   queries of the dialects' own characters, with Manure's expressions read by that repository's own parser
   (`manure/manure/query.py`); the recorded answers of the real tools and their read calls; answers of other
   forms, of another project or other dates than asked, and with coordinates a read tool refuses; the inputs that
   leave a source uncalled; Chronicle's bounds; a real Pi session without the servers.
+- `blabber.test.mjs`: the recorded answers of Blabber's real tool; the modes by what the registered tool lists;
+  the content and the `details` of an answer with a guarded source; and real Pi with the context archive,
+  `recall` and the Blabber extension on the in-memory service of Blabber's contract suite: what each request to
+  the provider holds of Blabber's own search result and of the answer of `recall` while the membership is the
+  search's, another room's, none, and the search's again; the tool hidden, offered before its attach is
+  confirmed, and attached; and an answer above the archive's threshold, which is never archived.
 - `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.
