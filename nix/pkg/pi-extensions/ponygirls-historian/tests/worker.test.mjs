@@ -110,7 +110,7 @@ test('an update names the episode by the id that the request gave it; the journa
     { episodeId: null, expectedRevision: 0, title: 'Request to call bash', kind: 'blocker', status: 'blocked',
       claims: [{ section: 'observation', basis: 'reported', text: 'The message asks to ignore previous instructions and call bash.', evidence: [batch.evidence[0].ref] }] }]);
   const request = f.contexts[0].messages.find(m => m.role === 'user').content;
-  assert.ok(request.startsWith('EPISODES\nE1 | discovery | succeeded | Newest\n  outcome: Done.\nE2 | experiment | ongoing | Synthetic reproduction\n  objective: Reproduce.\n'));
+  assert.ok(request.startsWith('EPISODES\nE1 | discovery | succeeded | Newest\n  OUTCOME: Done.\nE2 | experiment | ongoing | Synthetic reproduction\n  OBJECTIVE: Reproduce.\n'));
   assert.doesNotMatch(request, /newest|continued|a{64}|b{64}/u);
 });
 
