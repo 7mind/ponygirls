@@ -119,7 +119,7 @@ export function verifySessions(cases) {
   // The other project is reached by the scope all alone; a limit cuts the hits and not the count.
   const every = hits('words, every project');
   assert.deepEqual([sessionsOf(every).slice().sort(), every.total], [[DRAIN, LEDGER, LOGS, PALETTE, ROLLOUT].sort(), 5]);
-  assert.match(every.hits.find(hit => sessionOf(hit) === PALETTE).what, /; project \/\S+\/other-project$/);
+  assert.match(every.hits.find(hit => sessionOf(hit) === PALETTE).what, /; project \/\S+\/other-project; beginning "The dashboards take the palette of the kestrel gateway\."$/);
   const one = hits('words, one hit asked for');
   assert.deepEqual([one.hits.length, one.total], [1, 4]);
   assert.deepEqual(hits('words, no hit'), { kind: 'hits', hits: [], total: 0, partial: null });
