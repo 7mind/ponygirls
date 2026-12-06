@@ -1,32 +1,29 @@
+/** Why an answer was refused, by the rule of the contract that it broke (see `parseAnswer`). */
 const RULES = [
-  'json-syntax', 'expected-object', 'missing-field', 'unexpected-fields', 'expected-array',
-  'too-few-items', 'too-many-items', 'invalid-text', 'invalid-choice', 'invalid-revision',
-  'new-episode-revision', 'duplicate-episode', 'invalid-evidence-reference',
+  'empty-answer', 'unknown-line', 'outside-entry', 'missing-field', 'duplicate-field', 'missing-evidence',
+  'invalid-evidence-reference', 'too-few-items', 'too-many-items', 'invalid-text', 'invalid-choice', 'duplicate-episode',
 ] as const;
+export type ResponseValidationRule = typeof RULES[number];
 
 export interface ResponseValidationDiagnostic {
-  readonly rule: typeof RULES[number];
+  readonly rule: ResponseValidationRule;
   readonly path: string;
 }
 
-const INDEX = String.raw`\[(?:0|[1-9][0-9]{0,9})\]`;
-const CLAIM_PATH = String.raw`claims(?:${INDEX}(?:\.(?:section|basis|text|evidence(?:${INDEX})?))?)?`;
-const RESPONSE_PATH = new RegExp(String.raw`^\$(?:\.proposals(?:${INDEX}(?:\.(?:episodeId|expectedRevision|title|kind|status|${CLAIM_PATH}))?)?)?$`);
+const LINE = /^line [1-9][0-9]{0,5}$/u;
 
-/** Only known schema fields and numeric array positions may cross the diagnostics boundary. */
+/** Only a rule of the contract and the number of a line of the answer may cross the diagnostics boundary. */
 export function copyValidationDiagnostic(value: ResponseValidationDiagnostic): ResponseValidationDiagnostic {
   const { rule, path } = value;
-  if (!RULES.includes(rule) || typeof path !== 'string' || !RESPONSE_PATH.test(path) || (rule === 'json-syntax' && path !== '$')) {
-    throw new Error('Invalid response validation diagnostic');
-  }
+  if (!RULES.includes(rule) || typeof path !== 'string' || !LINE.test(path)) throw new Error('Invalid response validation diagnostic');
   return { rule, path };
 }
 
 export class ProposalValidationError extends Error {
   readonly diagnostic: ResponseValidationDiagnostic;
-  constructor(rule: Exclude<ResponseValidationDiagnostic['rule'], 'json-syntax'>, path: string) {
-    super(`${rule} at ${path}`);
+  constructor(rule: ResponseValidationRule, line: number) {
+    super(`${rule} at line ${line}`);
     this.name = 'ProposalValidationError';
-    this.diagnostic = { rule, path };
+    this.diagnostic = { rule, path: `line ${line}` };
   }
 }

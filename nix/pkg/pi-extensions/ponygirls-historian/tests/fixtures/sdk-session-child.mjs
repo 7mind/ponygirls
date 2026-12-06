@@ -5,6 +5,7 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { resolveProject } from '../../../ponygirls-inbox/src/project.ts';
 import { digest } from '../../src/evidence.ts';
 import { JournalStore } from '../../src/store.ts';
+import { journalAnswer } from './journal-answer.ts';
 
 const [directory, sentinel] = process.argv.slice(2);
 const STATE_DEADLINE_MS = 5000;
@@ -30,10 +31,7 @@ for (const provider of ['main', 'historian']) runtime.registerProvider(provider,
     if (provider === 'historian') {
       providerAdmissions++;
       const body = context.messages.find(m => m.role === 'user').content;
-      const payload = JSON.parse(typeof body === 'string' ? body : body.map(c => c.text).join(''));
-      const selected = payload.evidence.find(e => e.text.includes(sentinel));
-      text = JSON.stringify({ proposals: selected === undefined ? [] : [{ episodeId: null, expectedRevision: 0, title: sentinel, kind: 'experiment', status: 'ongoing',
-        claims: [{ section: 'objective', basis: 'reported', text: 'Controlled concurrent experiment', evidence: [selected.ref] }] }] });
+      text = journalAnswer(typeof body === 'string' ? body : body.map(c => c.text).join(''), sentinel, sentinel, 'Controlled concurrent experiment');
     }
     const stream = createAssistantMessageEventStream();
     queueMicrotask(() => {
