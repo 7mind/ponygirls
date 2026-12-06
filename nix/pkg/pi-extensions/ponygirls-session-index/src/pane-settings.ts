@@ -1,7 +1,7 @@
 // The settings pane of the session index: the switch with its three scopes, and the account's setting
 // `Activity indexed`, which is a file of its own. Nothing of this file runs in a session whose pane is not opened.
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { ScopedSettingsController, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
+import { SCOPED_SETTINGS_SCOPES, ScopedSettingsController, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
 import { changeLeft, countedIn, measured, settingNote, valueLines, VALUE_WORDS, type PaneState } from './panes.ts';
 import { DEFAULT_SETTING, isSetting, type Setting } from './setting.ts';
 import { INDEXED_FILE, SWITCH_DEFAULT, type IndexedPlace } from './settings.ts';
@@ -114,9 +114,13 @@ export function sessionIndexSettingsController(ports: SettingsPorts, ctx: Extens
           // failed halfway, since a file may have changed by then.
           ports.reconcile(ctx);
         }
-        // What the pane shows of the index is read again; a reading that fails leaves what was shown, and the
-        // controller's own reading of the settings, which follows, says what is wrong with them.
-        try { state = await ports.gather(ctx, signal); } catch { /* as the comment says */ }
+        // What the pane shows of the index is read again.
+        try {
+          state = await ports.gather(ctx, signal);
+        } catch {
+          // The settings cannot be read now: what was shown stays, and the controller's own reading of them, which
+          // follows a save, says what is wrong.
+        }
       },
       applied(): void {},
     },
@@ -128,8 +132,7 @@ export function settingsText(ports: SettingsPorts, ctx: ExtensionContext, state:
   const controller = sessionIndexSettingsController(ports, ctx, state);
   try {
     const lines = [SETTINGS_TITLE];
-    const scopes: readonly ScopedSettingsScope[] = ['session', 'project', 'global'];
-    const tabs = scopes.map((scope) => { controller.selectScope(scope); return { scope, state: controller.state() }; });
+    const tabs = SCOPED_SETTINGS_SCOPES.map((scope) => { controller.selectScope(scope); return { scope, state: controller.state() }; });
     const reasonOf = (tab: ScopedSettingsState, scope: ScopedSettingsScope): string => {
       const found = tab.scopes.find((candidate) => candidate.scope === scope);
       if (found === undefined) throw new Error(`The settings have no scope ${scope}`);
