@@ -71,6 +71,9 @@ object ModelsMountCases extends munit.Assertions {
     val (_,holder)=UploadHooks.started("models-mount-lock")(db.transaction { c => Sql.exec(c,s"LOCK TABLE $tables IN ACCESS EXCLUSIVE MODE"); taken.countDown(); release.await(90,TimeUnit.SECONDS); () })
     try { assert(taken.await(30,TimeUnit.SECONDS),"the tables are locked"); body } finally { release.countDown(); holder.get(30,TimeUnit.SECONDS) }
   }
+  /** The statements of the database that wait now for a lock of one of `tables`. */
+  def waiters(db: Database,tables: List[String]): Int = db.transaction(c => Sql.one(c,s"""SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype='relation'
+    AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation IN (${tables.map(table => s"to_regclass('$table')::oid").mkString(",")})""")(_.getInt(1)).get)
   /** A browser's socket of the session `secret` on the server at `port`, as the dashboard opens it: a request is
     * answered by the envelope of its id, and the server's pings are answered. */
   final class BrowserSocket(port: Int,config: Config,secret: String) extends AutoCloseable {
@@ -239,18 +242,18 @@ final class ModelsMountTest extends munit.FunSuite {
         assertEquals((answer.status,answer.json.hcursor.get[Int]("version").toOption),(200,Some(1)),path)
         assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List("application/json")),path)
       }
-      def waiting: Int = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")(_.getInt(1)).get)
       // Refused before anything of the readings is read: each answer comes while no reader gets at their tables,
       // and the store is not asked for it. A read of a held table waits for it until its statement's time has run
       // out, and every read of an answer follows the plane's reading of its clock: so, while a refused request is
-      // answered, no statement of the database waits for a lock, and the clock, which the loop leaves alone until
-      // its minute ends, is not read.
+      // answered, no statement waits for a held table, and the clock, which the loop leaves alone until its minute
+      // ends, is not read.
+      val held=List("ch_model_minutes","ch_model_hours","ch_model_adoptions","ch_embedding_manifests")
       minutes.idle()
-      locked(store.db,"ch_model_minutes,ch_model_hours,ch_model_adoptions,ch_embedding_manifests") {
+      locked(store.db,held.mkString(",")) {
         def unread(request: => Answer): Answer = {
           val begun=minutes.readings
           val pending=CompletableFuture.supplyAsync[Answer](() => request)
-          while(!pending.isDone) { assertEquals(waiting,0,"a statement waits for the held tables while a refused request is answered"); Thread.sleep(5) }
+          while(!pending.isDone) { assertEquals(waiters(store.db,held),0,"a statement waits for a held table while a refused request is answered"); Thread.sleep(5) }
           assertEquals(minutes.readings,begun,"the view began an answer to a refused request")
           pending.get(30,TimeUnit.SECONDS)
         }
@@ -282,6 +285,7 @@ final class ModelsMountTest extends munit.FunSuite {
       // A session that ends while the readings are read: the refusal replaces the answer.
       val auth=new Auth(store.db,config)
       val ending=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
+      def waiting: Int = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")(_.getInt(1)).get)
       val read=locked(store.db,"ch_model_adoptions") {
         val pending=CompletableFuture.supplyAsync[Answer](() => ask(summaryPath,"Cookie" -> s"${config.sessionCookieName}=$ending"))
         awaited("the answer's read waits for the readings")(waiting>0)
