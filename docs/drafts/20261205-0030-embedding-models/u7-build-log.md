@@ -2294,3 +2294,16 @@ each; then 0, 0, 0. No server ran: no sbt, no test, no Nix build.
 - Whether the three tables are empty at some time on every archive: a retirement that names chunks which a staged
   or a published generation holds stays queued, which its pass logs as a fault (`PassageStorage.scala:296-301`).
   The text says what puts a row in each and what takes it out, and that the rebuild follows when all three are 0.
+
+**The coordinator's reading of the close against the code (2026-12-06), and one addition.** The four closing places
+were read against `ClaimOrder.scala:107-113`, `ChronicleIndexing.scala:8-11` with `IndexingPreferences.scala:67-76`
+and `IndexingPolicy.scala:21-34`, `IndexProfiles.scala:90-103`, `EmbeddingSpaceChange.scala:60-62`, `:93-103`,
+`Database.scala:764-775`, `:909-922`, `:939-943`, `PassageStorage.scala:79-89`, `:177-186`, `:448-458`, `:482-531`,
+`ReindexCohort.scala:89-101`, `PostgresMaintenance.scala:79-93` and `shared/model-http`'s
+`EmbeddingService.scala:178-181`, `:198-202`: each says what the code does. The second point above (whether the three tables
+are ever empty) left an operator without a next step where a row stays, so the text now says, from
+`PassageStorage.scala:82-84`, `:296-321` and `PostgresMaintenance.scala:79-87`, what such a row is, that the pass
+logs a warning for it at every pass, that no writer of this release queues one, and that the rebuild is not held
+back by it (its chunks are kept, not deleted). `OwnerProfileSwitch.scala:60-62` ends the unfinished jobs of an
+owner's other profiles at a switch, so the first point's other reason (an owner who targets another profile) was
+not found to leave a job `Queued`; a job below its session's head was not read.
