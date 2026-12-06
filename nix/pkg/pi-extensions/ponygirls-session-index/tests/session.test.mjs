@@ -4,7 +4,7 @@
 // off the tool and the worker go.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -18,7 +18,7 @@ import { openSessionIndex } from '../src/session-index.ts';
 import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE, indexedSetting, sessionIndexSwitch } from '../src/settings.ts';
 import { DESCRIPTION, RECALL_TOOL } from '../src/tool.ts';
 import { fixtures } from './recall-support.ts';
-import { Corpus, MARKER, user, write } from './support.ts';
+import { Corpus, MARKER, toolResult, user, write } from './support.ts';
 
 const EXTENSION = process.env.PI_SESSION_INDEX_EXTENSION ?? resolve(import.meta.dirname, '../index.ts');
 const WAIT_MILLISECONDS = 60_000;
@@ -172,7 +172,25 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   assert.deepEqual(fresh.details.hits.map(later => later.session.session), ['written-later', exact.details.hits[0].session.session]);
   const [onward] = await f.turn([{ action: 'find', query: 'alpha bravo', mode: 'literal', scope: 'all', limit: 2, offset: 2, view: fresh.details.view }]);
   assert.equal(onward.details.hits[0].session.session, exact.details.hits[1].session.session, 'and its next page goes on with the session that comes next');
-  if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [found, listed, read]) console.error(`${result.content[0].text}\n`);
+  // A line changes in the middle of a long session file, where the worker's windows do not look: its text is a
+  // candidate of an exact text and can no longer be read back, so the count of sessions is "at least", and why is said.
+  const changing = join(f.agentDir, 'sessions', '--later--', '2027-01-02T10-00-00-000Z_changed-in-the-middle.jsonl');
+  const filler = Array.from({ length: 80 }, (_, at) => toolResult(100 + at, `filler ${'lorem ipsum dolor '.repeat(12)}${at}`));
+  write(changing, [{ type: 'session', version: 3, id: 'changed-in-the-middle', timestamp: '2027-01-02T10:00:00.000Z', cwd: f.cwd }, ...filler.slice(0, 40), user(1, 'the harbour light was told of'), ...filler.slice(40)]);
+  await until('the worker to have indexed the long session', () => index.catalogue.files().length === files.length + 3 && index.catalogue.progress('everything').unread.files === 0);
+  const descriptor = openSync(changing, 'r+');
+  writeSync(descriptor, 'said of', readFileSync(changing).indexOf('told of'));
+  closeSync(descriptor);
+  const [atLeast] = await f.turn([{ action: 'find', query: 'harbour light', mode: 'literal', scope: 'all' }]);
+  assert.equal(atLeast.isError, false);
+  assert.deepEqual({ sessions: atLeast.details.sessions, exact: atLeast.details.exact, unreadable: atLeast.details.unreadable, undecided: atLeast.details.undecided, unchecked: atLeast.details.unchecked }, { sessions: 0, exact: false, unreadable: 1, undecided: 1, unchecked: 0 });
+  assert.deepEqual(atLeast.content[0].text.split('\n').slice(1), ['At least 0 sessions match: what was not compared is said below.',
+    'The text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.',
+    '1 of these candidates is in sessions that are no hit: sessions may be missing.']);
+  // And a literal that is found: its excerpt holds it as written.
+  const [exactly] = await f.turn([{ action: 'find', query: 'alpha bravo once', mode: 'literal', scope: 'all' }]);
+  assert.deepEqual(exactly.details.hits.map(later => [later.session.session, later.excerpt]), [['written-later', 'alpha bravo once more']]);
+  if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [found, exactly, atLeast, listed, read]) console.error(`${result.content[0].text}\n`);
 
   // The account's setting changes: the worker is told at the end of the next turn.
   writeFileSync(join(f.agentDir, INDEXED_FILE), JSON.stringify({ version: 1, indexed: 'conversation-only' }));
