@@ -19,12 +19,16 @@ amendments A5, A7, A11 and A12 of its section 12).
             the primary difference at 256 on the reserved run is at least -1.0 point; among eligible recipes the
             largest mean primary difference at 256 on the whole corpus; its seed-1 run is the chosen checkpoint.
             Writes <student-dir>/choice.json once, with the identity of the chosen run's delivered directory.
-    final   the final test's figures for the arms it names, from a measured final run and its reserved run (A11):
-            the three measures with both intervals, the rule's conditions and the outcome's words read on the
-            interval that resamples clusters (a real query's cluster is the family of the session that asked it,
-            a written query's the session its passage is of), the interval over single queries beside; the
+    final   the final test's one scoring (A4, A11). It reads the manifest (final_prepare.py manifest) and nothing
+            else for what to score: it computes every member again and refuses on a difference or an absence,
+            naming it; each slice of both runs must hold a ranking of exactly the manifest's lists; it scores
+            exactly the manifest's arms; it refuses when the result (<student-dir>/final/final.json) exists. Per
+            arm: the three measures with both intervals, the rule's conditions and the outcome's words read on
+            the interval that resamples clusters (a real query's cluster is the family of the session that asked
+            it, a written query's the session its passage is of), the interval over single queries beside; the
             primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later cohort,
-            and without the queries whose text a training passage holds (A2); the guard apart for the two cohorts.
+            and without the queries whose text a training passage holds (A2); the guard apart for the two
+            cohorts. The verdict is the chosen checkpoint's at 256 on the whole corpus.
 
 A reading (read, final) measures its runs itself, with measure.py: in the judge's view when every pair has a grade.
 Where pairs stay without a grade after their requests, it measures scratch copies of the view under each assignment
@@ -571,15 +575,102 @@ def final_figures(job):
     return out
 
 
+def what_is_read(view, runs):
+    """What a scoring reads beside the manifest's members, by SHA-256: every ranking file and every pool of both
+    runs, and the judge's store."""
+    out = {"judge/grades.jsonl": student_deliver.sha256_of(os.path.join(view, "judge", "grades.jsonl"))}
+    for run in runs:
+        for name in GRADED + ("S",):
+            directory = os.path.join(view, "runs", run, "rankings", name)
+            for file_name in sorted(os.listdir(directory)):
+                out["%s/rankings/%s/%s" % (run, name, file_name)] = student_deliver.sha256_of(os.path.join(directory, file_name))
+        for name in GRADED:
+            path = os.path.join(view, "runs", run, "pool", name + ".jsonl")
+            if not os.path.isfile(path):
+                raise SystemExit("refused: %s is not there" % path)
+            out["%s/pool/%s.jsonl" % (run, name)] = student_deliver.sha256_of(path)
+    return out
+
+
+def embedded_from(student, setting, model, directory):
+    """Refuses unless every table of vectors of the chosen model that a run of the setting ranks with says it was
+    embedded from `directory`, the chosen run's delivered directory (embed.py's record of a table of vectors names
+    the model directory). The reserved run's R, T and H and its corpora are the whole run's by links."""
+    tables = {setting.whole: ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S"), setting.reserved: ("queries/S",)}
+    for run, names in tables.items():
+        for name in names:
+            path = os.path.join(student, "runs", run, "vectors", model, name + ".json")
+            if os.path.realpath(store.required_json(path)["model_path"]) != os.path.realpath(directory):
+                raise SystemExit("refused: %s does not say that it was embedded from the chosen run's delivered directory" % path)
+
+
+def final_reading(setting, student_dir):
+    """The one scoring of a setting's two runs (final_prepare.FINAL for the final test). It reads the manifest and
+    nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
+    of each run must hold a ranking of exactly the manifest's lists; the chosen model's vectors must say that they
+    are of the delivered directory; the judge's view must be of the manifest's judge and of these runs. It scores
+    the manifest's arms. The result is written once: where it exists, nothing is scored.
+
+    Before anything is measured, what is read beside the manifest's members (rankings, pools, the judge's store)
+    is recorded by SHA-256 in <result>.started.json. A stop between that and the result leaves that record and no
+    result; a later call then goes on only if every one of those files is as the record says. The reading is a
+    function of the manifest's members and of those files (the measures and the resamplings are seeded), so that
+    call computes the figures the first would have written: it completes the first scoring and is no second one.
+    If a file differs, it refuses and names it; what is done then is the coordinator's to say. Returns the result."""
+    import final_prepare
+    student = final_prepare.unit_dir(student_dir, setting)
+    result = os.path.join(student, "final", setting.result)
+    if os.path.exists(result):
+        raise SystemExit("refused: %s exists; a run is scored once" % result)
+    manifest = final_prepare.verified_manifest(setting, student)
+    key, arms, runs = manifest["judge"]["key"], manifest["arms"], (setting.whole, setting.reserved)
+    view = judge_view(student, key)
+    if store.required_json(os.path.join(view, "identity.json")) != manifest["judge"]["identity"]:
+        raise SystemExit("refused: the judge's view is not of the manifest's judge")
+    if store.required_json(os.path.join(view, "judge", "exports.json")) != manifest["corpus_exports"]:
+        raise SystemExit("refused: the judge's store was made on other exports of the corpora than the manifest's")
+    for run in runs:
+        for name in student_judge.SHARED:
+            if os.path.realpath(os.path.join(view, "runs", run, name)) != os.path.realpath(os.path.join(student, "runs", run, name)):
+                raise SystemExit("refused: the judge's view of run %s is not of the unit's run (%s)" % (run, name))
+        for name in GRADED + ("S",):
+            ranked, wanted = final_prepare.ranking_arms(os.path.join(view, "runs", run), name), set(manifest["rankings"])
+            if ranked != wanted:
+                raise SystemExit("refused: run %s, slice %s: the rankings are not the manifest's (without a ranking: %s; not in the manifest: %s)" % (
+                    run, name, ", ".join(sorted(wanted - ranked)) or "none", ", ".join(sorted(ranked - wanted)) or "none"))
+    chosen_run = manifest["choice"]["run"]
+    embedded_from(student, setting, os.path.basename(chosen_run), os.path.join(student, chosen_run, "delivered"))
+    # A store that cannot be read yet (a pair that can still be asked) is refused before the scoring begins.
+    read_state(view, runs)
+    reads = what_is_read(view, runs)
+    started_path = result[:-len(".json")] + ".started.json"
+    if os.path.exists(started_path):
+        earlier = store.read_json(started_path)
+        differs = final_prepare.manifest_differences(earlier["reads"], reads)
+        if differs:
+            raise SystemExit("refused: a scoring began at %s and what it read is not what is there now: %s" % (earlier["started_at"], json.dumps(differs)))
+    else:
+        store.write_json(started_path, {"started_at": utc_now(), "of": manifest["of"], "reads": reads})
+    whole = os.path.join(student, "runs", setting.whole)
+    meta = {line["id"]: line for line in store.required_lines(os.path.join(whole, "queries", "meta.jsonl"))}
+    held_by_a_passage = {line["id"] for line in store.required_lines(os.path.join(whole, "results", "audit-queries.jsonl")) if line["passages"]}
+    out = reading(student, view, key, runs, final_figures, (setting.whole, setting.reserved, [arm for arm in arms if arm != benchmark_eval.BASELINE], meta, held_by_a_passage))
+    chosen = "%s-256" % os.path.basename(chosen_run)
+    figures = out["arms"][chosen]["whole_corpus"] if chosen in out["arms"] else None
+    out.update({"of": manifest["of"], "manifest_sha256": student_deliver.sha256_of(os.path.join(student, "final", "manifest.json")), "manifest_arms": arms,
+                "manifest_commit": manifest["scripts"]["commit"], "delivered_identity": manifest["delivered"]["identity"],
+                "the_rule_is_read_on": "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)",
+                "verdict": None if figures is None else {"arm": chosen, "conditions": figures["conditions_on_the_clustered_interval"], "outcome": figures["outcome_on_the_clustered_interval"],
+                                                       "every_condition_holds_under_every_grade": all(held(value) for value in figures["conditions_on_the_clustered_interval"].values())}})
+    if os.path.exists(result):
+        raise SystemExit("refused: %s exists; a run is scored once" % result)
+    store.write_json(result, out)
+    return out
+
+
 def final(arguments):
-    student = store.require_data_dir(arguments.student_dir)
-    view = judge_view(student, arguments.judge)
-    whole = os.path.join(view, "runs", arguments.run)
-    meta = {line["id"]: line for line in store.required_lines(arguments.meta or os.path.join(whole, "queries", "meta.jsonl"))}
-    out = reading(student, view, arguments.judge, (arguments.run, arguments.reserved), final_figures,
-                  (arguments.run, arguments.reserved, arguments.arms.split(","), meta, queries_held_by_a_passage(student, arguments.run)))
-    out["the_rule_is_read_on"] = "the interval that resamples clusters (conditions_on_the_clustered_interval, outcome_on_the_clustered_interval)"
-    store.write_json(os.path.join(whole, "results", "final.json"), out)
+    import final_prepare
+    out = final_reading(final_prepare.FINAL, arguments.student_dir)
     print(json.dumps({key: value for key, value in out.items() if key != "under"}, indent=1))
 
 
@@ -639,11 +730,6 @@ def main():
     three.add_argument("--seeds", required=True)
     four = commands.add_parser("final")
     four.add_argument("--student-dir", required=True)
-    four.add_argument("--judge", required=True)
-    four.add_argument("--run", required=True)
-    four.add_argument("--reserved", required=True)
-    four.add_argument("--arms", required=True, help="comma-separated arms, e.g. LK-s1-256,LK-s1-128,LK-s1-768,student-256,eg2-256")
-    four.add_argument("--meta", default=None, help="the queries' cohorts and clusters; by default the run's queries/meta.jsonl")
     arguments = parser.parse_args()
     {"graded": graded, "read": read, "choose": choose, "final": final}[arguments.command](arguments)
 
