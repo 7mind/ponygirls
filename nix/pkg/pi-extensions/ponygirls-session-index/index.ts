@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { ScopedSettingsOrigin } from '@ponygirls/pi-settings';
@@ -104,7 +105,7 @@ export default function (pi: ExtensionAPI): void {
 
   // The two panes and the /pony entry: they read this session's half here, and a saved change is carried out by `reconcile`.
   registerSessionIndexPanes(pi, {
-    configuration, agentDirectory, root, reconcile, readIndex: readInProcess,
+    configuration, agentDirectory, root, home: homedir(), reconcile, readIndex: readInProcess,
     half: () => ({ offered, setting, worker: worker === null || worker.pid === undefined ? null : worker.pid,
       ended: lastEnd === null ? null : { said: lastEnd, again: ended <= WORKER_RESTARTS } }),
     found: () => ({ on, source }),

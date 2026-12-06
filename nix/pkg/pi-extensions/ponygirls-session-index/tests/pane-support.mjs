@@ -22,6 +22,7 @@ export const WIDE = 100, NARROW = 60;
 const PROMPT_MILLISECONDS = 10_000;
 /** The clock of the fixture's workers and readings: a day that no test's own clock is near. */
 export const DAY = 1_800_000_000_000;
+const NO_HOME = '/home/of-nobody';
 
 /** Waits for `promise`, and fails where it does not settle: a pane that was closed and whose command has not ended. */
 export async function ended(promise, what) {
@@ -87,9 +88,10 @@ export const size = formatBytes;
  * `half` is this session's half and may be changed by a test at any time; `index` is how the index is read: by
  * default in this process, by the function the reading's process runs, with the clock of the fixture. `asked`
  * lists every reading that was asked for, `reconciled` counts the calls of the one function that carries a saved
- * change out; any member of pi that is not scripted here throws.
+ * change out; any member of pi that is not scripted here throws. `home` is the user's home as the panes are given
+ * it: by default one that holds nothing of a test, so that a pane shows the paths of the test whole.
  */
-export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null }) {
+export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME }) {
   const manager = SessionManager.inMemory();
   const commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [], asked = [], entriesAppended = [], selections = [];
   const bus = new EventEmitter();
@@ -112,7 +114,7 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
   } });
   const root = join(agentDir, ROOT_NAME);
   registerSessionIndexPanes(pi, {
-    configuration: sessionIndexSwitch(pi, agentDir), agentDirectory: agentDir, root,
+    configuration: sessionIndexSwitch(pi, agentDir), agentDirectory: agentDir, root, home,
     half: () => state.half, found: () => state.found,
     reconcile: () => { state.reconciled += 1; },
     readIndex: (request, signal) => { asked.push(request); return index === null ? Promise.resolve({ kind: 'answered', answer: readIndex(request, clock) }) : index(request, signal); },
