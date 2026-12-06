@@ -3,11 +3,11 @@
 // is not held meanwhile.
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import test from 'node:test';
-import { OWN_END_GRACE_MILLISECONDS, QUESTION_THREAD, ask } from '../src/asking.ts';
+import { QUESTION_THREAD, ask, type After } from '../src/asking.ts';
 import { find, identityOfFile, list } from '../src/asked.ts';
 import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, type Question } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
@@ -162,7 +162,29 @@ test('what the index lacks is said: a root that no worker has built, files that 
 });
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
-async function until(what: string, holds: () => boolean, milliseconds = 5_000): Promise<void> {
+/** How long a test waits for a state before it says that the state never came: no state is expected to take so long. */
+const WAIT_MILLISECONDS = 60_000;
+/** A bound that the wall clock does not reach in a test. Where a test wants the bound to come while the question
+ *  is in a certain state (inside Git, inside a read of the index), it waits for that state and then brings the
+ *  bound itself: how long a question's process takes to get there is the host's matter, and under load it is more
+ *  than any short bound of the wall clock. */
+const HELD_BOUND_MILLISECONDS = 600_000;
+function heldBound(): { after: After; come(): void; asked(): number | null } {
+  let pending: (() => void) | null = null;
+  let asked: number | null = null;
+  return {
+    after: (milliseconds, come) => { asked = milliseconds; pending = come; return () => { pending = null; }; },
+    come: () => { const come = pending; assert.ok(come !== null, 'the bound is awaited'); come(); },
+    asked: () => asked,
+  };
+}
+/** The numbers in a file that a process of the test wrote, once it has written them all. */
+function numbersIn(path: string, count: number): number[] | null {
+  if (!existsSync(path)) return null;
+  const numbers = readFileSync(path, 'utf8').trim().split(/\s+/).filter((word) => word !== '').map(Number);
+  return numbers.length === count && numbers.every((number) => Number.isInteger(number) && number > 1) ? numbers : null;
+}
+async function until(what: string, holds: () => boolean, milliseconds = WAIT_MILLISECONDS): Promise<void> {
   const end = performance.now() + milliseconds;
   while (!holds()) { if (performance.now() > end) throw new Error(`waited in vain for ${what}`); await new Promise((resolve) => setTimeout(resolve, 20)); }
 }
@@ -183,15 +205,18 @@ test('a question whose Git does not return is ended at the bound, and neither it
     const path = process.env['PATH'];
     process.env['PATH'] = `${bin}:${path}`;
     try {
-      const started = performance.now();
-      const outcome = await ask({ root, question: LIST, projectOf: scratch, bound: SHORT_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
-      const took = performance.now() - started;
-      assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
-      assert.ok(took >= SHORT_BOUND_MILLISECONDS && took < SHORT_BOUND_MILLISECONDS + 1_500, `at the bound, not when Git would have returned: ${took}`);
-      const [git, asker] = readFileSync(told, 'utf8').trim().split(' ').map(Number) as [number, number];
-      assert.ok(git > 1 && asker > 1 && asker !== process.pid, 'Git was started, by a process that is not this one');
-      // At once: the asker ends them, and does not leave it to the question's process, which would a second later.
-      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker), OWN_END_GRACE_MILLISECONDS / 2);
+      // The bound comes when the question is inside Git, however long its process took to get there.
+      const bound = heldBound();
+      const pending = ask({ root, question: LIST, projectOf: scratch, bound: HELD_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, after: bound.after });
+      await until('the question to have started Git', () => numbersIn(told, 2) !== null);
+      const [git, asker] = numbersIn(told, 2) as [number, number];
+      assert.ok(asker !== process.pid, 'Git was started by a process that is not this one');
+      assert.ok(alive(git) && alive(asker), 'and does not return');
+      assert.equal(bound.asked(), HELD_BOUND_MILLISECONDS, 'the question waits for its bound and for nothing shorter');
+      bound.come();
+      assert.deepEqual(await pending, { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
+      // The asker ends them: the question's process would end itself only after its own bound, which is not near.
+      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker));
     } finally {
       process.env['PATH'] = path;
     }
@@ -210,11 +235,15 @@ test('a question that stands still while it reads the index is ended at the boun
     try {
       await bench.pass('everything');
       const told = join(scratch, 'reading');
-      const outcome = await ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER });
-      assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
-      const reader = Number(readFileSync(told, 'utf8'));
-      assert.ok(reader > 1 && reader !== process.pid, 'the read had begun, in another process');
-      await until('the question\'s process to be gone', () => !alive(reader), 2_000);
+      // The bound comes when the question is inside its read of the index, however long its process took to get there.
+      const bound = heldBound();
+      const pending = ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: HELD_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER, after: bound.after });
+      await until('the question to have begun to read the index', () => numbersIn(told, 1) !== null);
+      const [reader] = numbersIn(told, 1) as [number];
+      assert.ok(reader !== process.pid && alive(reader), 'the read has begun, in another process, and stands still');
+      bound.come();
+      assert.deepEqual(await pending, { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
+      await until('the question\'s process to be gone', () => !alive(reader));
       // The worker writes on, and the next question reads what it wrote.
       write(corpus.mainPath('--p--', 'later'), [{ type: 'session', version: 3, id: 'later', timestamp: '2026-12-20T08:00:00.000Z', cwd: scratch }, { type: 'message', id: 'u', parentId: null, timestamp: '2026-12-20T08:00:01.000Z', message: { role: 'user', content: 'written after the question was ended', timestamp: 1 } }]);
       await bench.pass('everything');
@@ -246,15 +275,19 @@ test('the question\'s process ends itself, at its own bound and when the process
     orphan.disconnect();
     assert.equal(await ended(orphan), 'SIGKILL');
     assert.ok(performance.now() - left < 2_000);
-    // And it takes with it the Git that it started and that does not return.
+    // And when it ends itself it takes with it the Git that it started and that does not return. It is left by its
+    // asker once it is inside Git, however long it took to get there; its own bound is not near.
     const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
     mkdirSync(bin);
     writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
     const withGit = fork(fileURLToPath(new URL('../src/question-process.ts', import.meta.url)), [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: `${bin}:${process.env['PATH']}` } });
-    withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: 2 * SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
-    assert.equal(await ended(withGit), 'SIGKILL');
-    const git = Number(readFileSync(told, 'utf8'));
-    assert.ok(git > 1);
-    await until('Git to be gone', () => !alive(git), 1_000);
+    const gone = ended(withGit);
+    withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: HELD_BOUND_MILLISECONDS, heapMegabytes: 64 });
+    await until('the question to have started Git', () => numbersIn(told, 1) !== null);
+    const [git] = numbersIn(told, 1) as [number];
+    assert.ok(alive(git));
+    withGit.disconnect();
+    assert.equal(await gone, 'SIGKILL');
+    await until('Git to be gone', () => !alive(git));
   });
 });
