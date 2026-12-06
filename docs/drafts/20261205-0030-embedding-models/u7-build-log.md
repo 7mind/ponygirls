@@ -766,3 +766,192 @@ script indexes new sessions with one embedding space registered, so none of its 
 
 Nothing failed in the four runs. No PostgreSQL of these runs was left running, and the measurement's directory
 under `/tmp` was removed at its end.
+
+## Group 3, slice S6: search while the archive is embedded again (U7.R19 to U7.R23)
+
+Author's task run `874f0e9a`, 2026-12-06. Before the slice: the merge of `agent/em-u7-g2c` (`58186af45`: the section
+above, and no code). The slice is `d0bc66d39` and the commit that holds this section, which also has one line of the
+memory model and one assertion (point 12). With it a reader is refused semantic and hybrid search only while a
+session of its own view is still to be embedded again, the refusal says how far the change is for that reader, and
+`SearchIndex` answers the three counts. Runs: at the end of this section.
+
+### What was built, and where
+
+- **`main/.../IndexProfiles.scala`.** `visible(c,reader,archive,deployment)` is the statement of U7.R19, the reference
+  form `experiments/refusal.sql` with JDBC parameters where that has psql variables (eight, in the text's order: the
+  deployment's space four times, its profile, the reader three times). It answers `Visible(unknown,progress)`.
+  `semantic` takes the deployment's profile, an `IndexProfile`, where it took the embedding space: the statement
+  needs the profile, and the space is that profile's. Its first two checks and the check of the configured space
+  are as they were; the third check is two: `unknown` refuses with today's text, then `pending` above 0 with
+  `Application.embeddingChange(embedded,pending)`.
+- **`main/.../Search.scala`.** `SearchIndex.embeddingProgress(reader): EmbeddingProgress` (U7.R23) with its contract
+  in the port's comment, and `EmbeddingProgress(embedded,pending,waiting)`; the sentence of `search` on the refusals
+  is the rule of U7.R19 and U7.R20. `PostgresSearch.embeddingProgress` is one `IndexedRead.transaction`:
+  `OwnerTargets.enabled` (`unauthorized`, "owner disabled", as a search), then `IndexProfiles.visible`.
+- **`main/.../Application.scala`.** `embeddingChange(embedded,pending)`, the detail of U7.R22, beside `embeddingHeld`.
+- **`main/.../ArchiveIndex.scala`.** The call, and the one sentence of the port's comment that said an expression
+  fails "for a profile of another embedding space".
+- **`chronicle/eval/relevance/SearchDiagnostics.scala`** (no part of the build): the call. Compiled once on demand
+  (`set Compile / unmanagedSources += …`, `Compile / compile`): exit 0.
+- No statement of U7.R21 changes, and no file of the ClickHouse store: `SearchIndex` has no implementation there.
+
+Test tree:
+
+- **The memory model** (`test/.../MemorySearch.scala`): `registeredSpace(profile)`, which `DummyArchive` answers from
+  its registry; `deployment`, the preferred profile of the process's catalog (S3's note: the space is no longer the
+  first configuration's); `compatible` is "registered on the deployment's space"; `visible`, `semantic` and
+  `embeddingProgress` as on PostgreSQL; the check of the reader's own target asks the registry (point 12).
+- **`test/.../EmbeddingSpaceSearchContract.scala`** (new): `EmbeddingSpaceSearchCases` (the word and the vector of a
+  case, `Route`, `Reach`, `Seen`, the refusal's two texts) and the contract, 7 cases on the memory search and on
+  PostgreSQL, with `EmbeddingSpaceSearchDummyTest` (in `scripts/fast-suites.txt`). A case's `asked(store,reader,seen,
+  clue)` asks at one moment by every route of `routes(store)`, by the lexical mode of the search and of the archive
+  (N19), and the three counts.
+- **`test/.../EmbeddingSpaceSearchPostgresTest.scala`** (new): the contract, each case also by the MCP tool
+  `search_sessions` (semantic and hybrid, without a scope and under one, through an `Application` over the store) and
+  by the hybrid search's statement for many matches; and 3 cases of its own: a published generation of a profile
+  that is not registered (N18, by SQL); N17 where the first pass of the index comes back short; the refusal on the
+  server's wires (the WebSocket's `Search`, `ScopedSearch` and `ArchiveSearch`, and the MCP tool over HTTP).
+- `ArchiveSearchTest`: one case, the table of 6.3 for the archive search with a negated operand and the evidence of
+  a waiting row. `EmbeddingSpaceStartContract`'s N30 case: the session waits and refuses nobody (S3's note).
+  `OwnerProfilePostgresTest`, `EmbeddingHoldTest`, `EmbeddingIdentityStartTest`: D3, below.
+
+### What differs from the plan, and from the specification's letter
+
+1. **Two files beyond the plan's list**: `ArchiveIndex.scala` and the evaluation tool's entry point, both for
+   `semantic`'s parameter (the first also for its comment's sentence).
+2. **The read of U7.R23 is refused `unauthorized` and for nothing else** (ruling D13): it makes neither the check of
+   the reader's own target nor that of the configured space, and it answers whatever `unknown` is. It charges
+   nothing and takes no budget: no operation delivers it yet.
+3. **Where both hold, `unknown` is told before `pending`**: the specification names the two refusals and no order.
+   N18 holds it (today's text while another session is pending).
+4. **A session whose owner's target is no registered profile is not pending**, by the statement (`t.profile` must
+   be the deployment's): N18's case reads the counts 1, 1, 1 after one of two pending sessions' owners is given
+   such a target. The read answers them although a search is refused for `unknown`.
+5. **The MCP tool, the WebSocket and the archive search's operation are PostgreSQL's cases**: `Application` takes
+   the PostgreSQL archive and database. The contract's `routes` is a member that the PostgreSQL suite extends, so
+   every case of the contract asks by the tool there. The memory leg asks the two ports.
+6. **N16's states are made by the ports**: a job failed `annotation-decision-unmatched` is the claim failed with
+   that code (`FailureRecord.terminal` fails it at once), not a worker's run; the sessions are published by the
+   port with a vector of the case's choice, which a worker's publication does not give. N28's second half runs a
+   worker (`EmbeddingSpaceJobCases.Lane`): no annotation request, four embedding parts.
+7. **N16's negated operands and the evidence are `ArchiveSearchTest`'s alone** (PostgreSQL), as the specification
+   names the suite; the contract has the three positive archive routes on both stores.
+8. **The archive's exact leg is reached only after a short first pass**, so N17 in a small store never runs it
+   (mutation S10 on that leg changed nothing there). The PostgreSQL suite has a case with two hidden sessions of
+   `CandidatePolicy.efSearch` pieces each, as `SemanticLegBudgetTest` sizes them, a first pass of one batch
+   (`SemanticLegBudget(1,…)`), and both budgets: without a second pass the leg is refused as incomplete (so the
+   first pass is short), with the exact ranking it holds the embedded session alone.
+9. **Fail first.** On the tree before the code (`58186af45` with the two suites, six cases each): 12 of 12 failed,
+   each at its first assertion after the start, with the refusal of the release before ("visible publications or
+   owner targets have an unknown or incompatible embedding profile") where the case expects the change's two
+   numbers (N13, N14, N28, N18) or an answer (N16, N17). N15, N19 and what each route answers of a waiting session
+   stand behind those assertions and could not be seen to fail there; they were seen against the mutations of
+   10.3, by hand, each on the committed code and then put back (the runs).
+10. **D3, the changed assertions** (four; each expected the refusal of the release before):
+
+    | Case | Before | After | Requirement |
+    |---|---|---|---|
+    | `EmbeddingHoldTest`, "a process that serves without workers holds too…", the process started again | Semantic and Hybrid: `unavailable`, "visible publications or owner targets have an unknown or incompatible embedding profile" | `unavailable`, "semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected" | U7.R19, U7.R22 |
+    | `EmbeddingIdentityStartTest`, "a start after the service's manifest changed…", before the queued job has run | the same | the same | U7.R19, U7.R22 |
+    | `OwnerProfilePostgresTest`, "…incompatible published profiles are explicit availability failures", a generation of a registered profile of another space of the same annotation identity | `search` and `searchLegacy` refused `unavailable` | both answer, total 0; `embeddingProgress` is 0, 0, 1 | U7.R19, U7.R20 |
+    | the same case, a generation of a registered profile on a v1 space | the same | the same | U7.R19, U7.R20 |
+
+    The titles of the cases of `EmbeddingIdentityStartTest` and `OwnerProfilePostgresTest` say what they assert
+    now. In `OwnerProfilePostgresTest` the fixture also gives
+    the session's search rows the profile of its generation in those two states (it changed `ch_generations`
+    alone): with the reader no longer refused, the total would otherwise be of rows that no publication writes.
+    Its states of a profile that is not registered and of a retired policy are refused as before, unchanged.
+11. **A title that says more than its case asserts.** `SearchIndexContract`, "a semantic leg needs every profile of
+    the reader's corpus in the configured embedding space…": every profile of the case is one that is not
+    registered, so its assertions hold unchanged, and under U7.R20 a registered profile of another space refuses
+    nobody. Not renamed (`survey-chronicle.md` cites it).
+12. **The memory search's check of the reader's own target asks the registry**, as `OwnerTargets.read` does on
+    PostgreSQL; it asked the process's catalog ("a profile that this process executes"), which was the same set
+    until a store could start under another configuration (S3). So the owner of another annotation identity, whose
+    own target is a registered profile of another space, is answered on both stores (U7.R20): N16's case asks as
+    that owner. Seen to fail first: with the check as it was, that assertion alone failed in the memory leg
+    (`unavailable`, "index profile has no verified descriptor"). U7.R27 names the third check alone; this is the
+    second. Still the first configuration's in the memory search: the dimensions of a query and of a piece
+    (`searchConfig`); every space of the memory legs' fixtures has 3.
+13. **The README's leg tables** have no row for the new contract (memory 7, PostgreSQL 10): made again in S8 (D5).
+
+### What the next slice must know
+
+- **A moment of a case**: `asked(store,reader,Seen(embedded,pending,waiting,unpublished),clue)`; every session of a
+  case holds the word `topic`. `published(store,owner,name,vector)` publishes a session by the port under the
+  store's process; `publish(store,claim,vector)` embeds a claimed one again; `claimed(store,owner)` is every job
+  the owner's process can claim. A suite of a store with more routes overrides `routes`.
+- **The counts after a start**: `store.search.embeddingProgress(reader)`, on both stores; S7's sequences (a third
+  space, a return) can assert them. After `under` the memory search answers for the process's space.
+- **S8's texts**: the refusal is `Application.embeddingChange`; what a reader is refused for and what the read
+  counts are in the comments of `SearchIndex.search` and `SearchIndex.embeddingProgress`.
+- **The runner's groups.** Two more suites move 157 of the 245 suites that share a group. By the rule of
+  `project/TestGroups.scala` over `Test / definedTestNames`, which reproduces the 16 groups of the last backend run
+  with their order, `OwnerProfilePostgresTest` (the leaked user) now shares a group with 40 other suites, 22 after
+  it, `EmbeddingSpaceJobTest` and `ArchiveLifecyclePostgresTest` among them; `ClaimOrderMigrationTest`,
+  `EmbeddingIdentityStartTest` and the new PostgreSQL suite are in another group, `EmbeddingSpaceStartPostgresTest`
+  in a third. Those two groups were run as `testOnly` in their order, each on one cluster: none failed (the runs).
+  Run by hand after `OwnerProfilePostgresTest` in one database, `EmbeddingSpaceStartPostgresTest` fails 13 of 26
+  (four owners where the cases count three): the same leak as T9's, not this slice's.
+
+### Open
+
+- U7.R26, the measurement (D16). What the statement costs on the team's rows is the specification's figure (6.2);
+  nothing was measured here.
+- The whole backend run and `test.sh clickhouse`: the group's end.
+- Point 12's last sentence, if a case of a later slice starts the memory store under other dimensions.
+
+### Runs
+
+Each by `sbt testOnly` on one PostgreSQL cluster that the run made and removed, inside `nix develop .#chronicle`, one
+sbt at a time; outputs in the author's scratch directory (`/tmp/em-u7-s6.m1Vowo`). No `test.sh backend`, no
+`test.sh clickhouse`, no native build and no heap measurement were made for the slice.
+
+- **Before the code** (`58186af45` with the contract's first six cases): `EmbeddingSpaceSearchDummyTest` 6 of 6 and
+  `EmbeddingSpaceSearchPostgresTest` 6 of 6 failed (point 9).
+- **The mutations of 10.3 that the slice makes runnable**, by hand on `d0bc66d39`, one run each, the tree put back
+  after each; the suite is `EmbeddingSpaceSearchPostgresTest` (with `ArchiveSearchTest` for S11). Every one fails
+  the case that the specification names. Where two were applied in one run they fail different cases, or different
+  moments of one.
+
+  | Mutation | Fails |
+  |---|---|
+  | S1, a session is pending whatever its job's state | N16 at its first moment ("1 of 3": the two failed jobs count); N17; N28 |
+  | S2, pending for a job of any profile | N16 at its first moment: refused for the queued job of the owner of another annotation identity |
+  | S3, an embedded session is pending while its newer revision waits | N15, the last moment of its case ("3 of 4") |
+  | S4, a waiting session refuses (alone, and with S6) | N16 at its first moment ("1 of 1"); N17; N28 |
+  | S5, a session of an owner whose indexing is off counts | N16 at its first moment ("1 of 2") |
+  | S6, a session the reader cannot see counts | the case of N13 and N15 at the counts of its first moment; U7.R23's case |
+  | S7, a profile that is not registered does not refuse | both cases of N18: the change's two numbers in the place of today's text |
+  | S8, a search under a scope is not refused | N13, N14, N28, N18 and the wires, each at the route under a scope |
+  | S9, the numbers exchanged; the second the count of all visible | N13 at the beginning ("4 of 4" for "0 of 4"); N28 ("0 of 2" for "0 of 1") |
+  | S10, the search's index pass | N17 at "the search, Semantic" |
+  | S10, the search's exact ranking and count (one text, `visibleChunks`) | N17 at "the search, Semantic"; N17 with a short first pass |
+  | S10, the hybrid text leg; the same leg of the statement for many matches | N17 at "the search, Hybrid"; N17 at that statement's route |
+  | S10, the archive's index pass; its count | N17 at "the archive, mode:semantic" (the count: refused as incomplete) |
+  | S10, the archive's exact leg | N17 with a short first pass, and no other case (point 8) |
+  | S11, the archive's word legs take the condition on the profile | N16 at the archive's Hybrid route with the word; `ArchiveSearchTest`'s new case |
+
+  T13 (the successor of a failed job of a published head is failed) was not run: N28's first assertion after the
+  start reads that job's row (Queued, no attempt charged).
+- **On `d0bc66d39`**, 00:59 to 01:17 UTC, the 1-minute load between 22 and 46:
+  - the suites that the plan names and the ones that the slice changed (`EmbeddingSpaceSearchDummyTest` 7,
+    `EmbeddingSpaceSearchPostgresTest` 10, `SearchIndexDummyTest` 44, `SearchIndexPostgresTest` 44, `ArchiveSearchTest`
+    13, `OwnerProfilesDummyTest` 5, `OwnerProfilesPostgresTest` 5, `EmbeddingHoldTest` 4, `EmbeddingIdentityStartTest`
+    15, `EmbeddingSpaceStartDummyTest` 8, `EmbeddingSpaceStartPostgresTest` 26, `OwnerProfilePostgresTest` 8, named
+    last): 12 suites, 189 cases, none failed or ignored;
+  - 34 more suites that search or read the archive index by meaning (the legs of `ArchiveIndexContract`,
+    `SearchMaintenanceContract` and `IndexingReadPolicyContract`, `SearchRulesPostgresTest`, `SearchManyMatchesTest`,
+    `SemanticLegBudgetTest`, `SemanticLegCorpusTest`, the MCP suites of search, `VersionedSearchTest`,
+    `PostgresBehaviorTest`, `IndexProgressTest`, `VectorRetentionTest`, `IncrementalPublicationDifferentialTest`
+    and others): 352 cases, none failed;
+  - the two groups of the next backend run that hold `OwnerProfilePostgresTest` and the new PostgreSQL suite (above),
+    each as `testOnly` in the group's order: 41 suites, 465 cases, and 41 suites, 490 cases; none failed.
+- **On the final tree** (`d0bc66d39` with point 12's line and assertion), 01:17 to 01:22 UTC, load 43 to 69:
+  `chronicle/scripts/test-fast.sh`, which holds every memory leg that searches: 85 suites, 997 cases, none failed;
+  and `EmbeddingSpaceSearchDummyTest`, `EmbeddingSpaceSearchPostgresTest`, `EmbeddingPartRetirementDummyTest`,
+  `IndexedSearchTest`, `IndexedSearchSnapshotTest`, `HttpTest`, `BrowserWebSocketTest` and the three Activity
+  suites: 10 suites, 124 cases, none failed. The new suites take about 2 s (memory) and 13 s (PostgreSQL).
+- **An order that fails, and is not the slice's**: `EmbeddingSpaceStartPostgresTest` named after
+  `OwnerProfilePostgresTest` in one run, on the slice's tree before its commit: 13 of 26 failed, each where a case
+  counts three retargeted owners and the database holds a fourth. Named before it (the first run above): 26 of 26.

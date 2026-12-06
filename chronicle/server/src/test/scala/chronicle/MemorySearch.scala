@@ -91,7 +91,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   /** What a semantic leg needs of the reader and of what the index shows it (IndexProfiles.semantic). */
   private def semantic(state: MemoryReading): Unit = {
     Check(state.enabled,"unauthorized","owner disabled")
-    if(state.indexing) Check(searchCatalog.knownProfiles(state.target),"unavailable","index profile has no verified descriptor")
+    if(state.indexing) Check(registeredSpace(state.target).nonEmpty,"unavailable","index profile has no verified descriptor")
     val (unknown,progress)=visible(state)
     Check(!unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
     Check(progress.pending==0,"unavailable",Application.embeddingChange(progress.embedded,progress.pending))

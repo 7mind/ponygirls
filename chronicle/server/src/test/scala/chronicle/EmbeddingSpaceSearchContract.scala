@@ -174,7 +174,7 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     asked(changed,"a",Seen(Set(own,theirs),Set.empty,Set.empty,Set.empty),"published")
   }}
 
-  test("N16, N19, U7.R20: a reader is refused for no waiting session (one whose job failed annotation-decision-unmatched, one with a carried failure, one of an owner of another annotation identity whose own job is queued), for none never published, and for none of an owner whose indexing is off, of a disabled owner or purged, each of which would refuse it otherwise; no semantic leg and no hybrid search holds a waiting session, the lexical modes find it by its words, and the archive's Hybrid mode finds it by a word of the operand and not without one") { store { s =>
+  test("N16, N19, U7.R20: a reader is refused for no waiting session (one whose job failed annotation-decision-unmatched, one with a carried failure, one of an owner of another annotation identity whose own job is queued), for none never published, and for none of an owner whose indexing is off, of a disabled owner or purged, each of which would refuse it otherwise; the owner of another annotation identity is answered too; no semantic leg and no hybrid search holds a waiting session, the lexical modes find it by its words, and the archive's Hybrid mode finds it by a word of the operand and not without one") { store { s =>
     val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
     // Owner a: one session to be embedded again; one whose job will fail; one whose head is ahead of its publication
     // with a failed job, which the start carries; one never published. Owner c: one published session.
@@ -212,6 +212,9 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     asked(changed,"a",pending,"that owner is enabled")
     changed.purge(theirs)
     asked(changed,"a",without,"the pending session is purged")
+    // U7.R20: the owner of another annotation identity is answered as well, its own target being a registered profile
+    // of another embedding space; what it finds is of the deployment's space, which its own session is not.
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(changed.search.search("b",asking(mode),Some(near)))).map(_-kept),Right(Set.empty[UUID]),mode.toString))
   }}
 
   test("N17: with equal dimensions in both spaces, the piece of a waiting session that is nearer to the query than every embedded piece is returned, ranked and counted by no semantic leg, through the index or under a scope that names its session, and is in no answer of the search's hybrid mode") { store { s =>
