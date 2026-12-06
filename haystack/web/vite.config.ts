@@ -15,7 +15,8 @@ function sharedRoot(variable: string, fallback: string): string {
 /**
  * The name under which the dashboard's sources import the client module of the shared Models view, for the one
  * constant they take of it (`src/models-web.d.ts`), and the id that module is loaded under: its own source, read
- * under the view's root where the dashboard is built or served, wherever that root is.
+ * under the view's root where the dashboard is built or served, wherever that root is, and read again after an
+ * edit of that file.
  */
 const MODELS_CLIENT = "models-web/models-client.js";
 const LOADED_MODELS_CLIENT = `\0${MODELS_CLIENT}`;
@@ -42,7 +43,13 @@ function sharedAssets(): Plugin {
   return {
     name: "shared-assets",
     resolveId(source) { return source === MODELS_CLIENT ? LOADED_MODELS_CLIENT : null; },
-    load(id) { return id === LOADED_MODELS_CLIENT ? readFileSync(join(models, "models-client.js"), "utf8") : null; },
+    load(id) {
+      if (id !== LOADED_MODELS_CLIENT) return null;
+      const file = join(models, "models-client.js");
+      // The module is made of this file: an edit of it invalidates the module in a running development server.
+      this.addWatchFile(file);
+      return readFileSync(file, "utf8");
+    },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
         const name = new URL(request.url!, "http://localhost").pathname.slice(1);
