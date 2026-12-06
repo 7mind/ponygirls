@@ -9,7 +9,7 @@ import {
   SELECT_HIGHEST_VECTOR_ID, SELECT_VECTORS_OF_DOCUMENT, SELECT_VECTOR_VERSION,
   VECTOR_FORM_VERSION, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
 } from './vectors/schema.ts';
-import { indexBody, wordExpression } from './word-tokens.ts';
+import { anyWordExpression, indexBody, wordExpression } from './word-tokens.ts';
 
 export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string }
 export type Scope = { readonly kind: 'all' } | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> };
@@ -31,6 +31,8 @@ export interface SearchIndex {
   literalCandidates(literal: string, scope: Scope): Candidates;
   /** The chunks in scope that hold every run of word characters of `query`, best first. */
   words(query: string, scope: Scope, page: Page): WordPage;
+  /** The chunks in scope that hold at least one of the words the query asks for, best first. */
+  anyWords(query: string, scope: Scope, page: Page): WordPage;
   /** Runs `body` in one transaction: all of its calls take effect, or none. */
   transaction<T>(body: () => T): T;
   close(): void;
@@ -349,11 +351,20 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   words(query: string, scope: Scope, page: Page): WordPage {
+    return this.wordPage(wordExpression, query, scope, page);
+  }
+
+  anyWords(query: string, scope: Scope, page: Page): WordPage {
+    return this.wordPage(anyWordExpression, query, scope, page);
+  }
+
+  /** A page of the chunks in scope that match the expression of the query, ranked by BM25, then key, then start. */
+  private wordPage(expressionOf: (query: string) => string, query: string, scope: Scope, page: Page): WordPage {
     if (!Number.isSafeInteger(page.limit) || page.limit < MIN_PAGE_LIMIT || page.limit > MAX_PAGE_LIMIT) {
       throw new SearchRefusal({ kind: 'limit-out-of-range', limit: page.limit, minimum: MIN_PAGE_LIMIT, maximum: MAX_PAGE_LIMIT });
     }
     if (!Number.isSafeInteger(page.offset) || page.offset < 0) throw new SearchRefusal({ kind: 'offset-out-of-range', offset: page.offset });
-    const expression = wordExpression(query);
+    const expression = expressionOf(query);
     return this.reading(() => {
       const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
       const total = keys === null ? this.count(this.wordCountAll, expression) : this.count(this.wordCountScoped, expression, keys);
