@@ -30,7 +30,7 @@ const QUERY_TEXT = `find (required): the literal, case-sensitive, or with mode=w
 const MODE_TEXT = "find: literal (default) or words";
 // The texts of the tool while the hybrid switch is on. Without the switch file none of them is used.
 const HYBRID_FIND_MODES: readonly HybridFindMode[] = [...FIND_MODES, "hybrid"];
-const HYBRID_RECALL_DESCRIPTION = `${RECALL_ABOUT_FIND} For a question or a description in ordinary words, use find with mode=hybrid: it ranks the archived passages by words and by meaning together. It may miss, and its pending counts passages not ranked by meaning yet: confirm an absence with a literal.${RECALL_ABOUT_THE_REST}`;
+const HYBRID_RECALL_DESCRIPTION = `${RECALL_ABOUT_FIND} For a question or a description in ordinary words, use find with mode=hybrid: it ranks the archived passages by words and by meaning together. It may miss, and its pending counts passages not ranked by meaning yet: confirm an absence with a literal. It ranks the best 100 passages only: keep offset + limit at most 100.${RECALL_ABOUT_THE_REST}`;
 const HYBRID_QUERY_TEXT = `find (required): the literal, case-sensitive; with mode=words the words; with mode=hybrid a question or description; at most ${MAX_FIND_QUERY_CHARS} UTF-16 units`;
 const HYBRID_MODE_TEXT = "find: literal (default), words or hybrid";
 /** A request never ends by a signal that nobody holds. */

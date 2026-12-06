@@ -1,6 +1,6 @@
 // The hybrid mode of find: an experiment behind a switch. Nothing of this file runs in a session without the
 // switch file: the extension makes an `ArchiveHybrid` only where the file says so.
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import {
@@ -19,6 +19,8 @@ const MAX_SWITCH_BYTES = 1024;
 const STEP_GRAPH_VECTORS = 2_000;
 /** What one step may do between two waits: the time a boundary gives to filling the text index. */
 const STEP_BUDGET: WorkBudget = { vectors: STEP_GRAPH_VECTORS, milliseconds: FILL_SLICE_MILLISECONDS };
+/** What the engine reports of a step where no embedding service is configured: it did nothing, and nothing is left for it. */
+const WITHOUT_SERVICE: StepReport = { embedded: 0, superseded: 0, cancelled: false, more: false, nextAttemptAt: null };
 
 export type HybridSwitch = { readonly kind: "off" } | { readonly kind: "on" } | { readonly kind: "faulty"; readonly reason: string };
 
@@ -26,12 +28,16 @@ function faulty(reason: string): HybridSwitch {
   return { kind: "faulty", reason };
 }
 
-/** What the switch file at `path` says. No file is off; a file that is there and is not the switch is faulty, and nothing is thrown. */
+/**
+ * What the switch file at `path` says. Nothing at the path is off; whatever is there and is not the switch is faulty,
+ * and nothing is thrown. Whether anything is there is asked of the path itself: a link whose target is gone is
+ * there, and cannot be read. What is read is the link's target, since Home Manager writes files as links.
+ */
 export function readHybridSwitch(path: string): HybridSwitch {
   let text: string;
   try {
-    const status = statSync(path, { throwIfNoEntry: false });
-    if (status === undefined) return { kind: "off" };
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return { kind: "off" };
+    const status = statSync(path);
     if (!status.isFile()) return faulty("it is no regular file");
     if (status.size > MAX_SWITCH_BYTES) return faulty(`it is larger than ${MAX_SWITCH_BYTES} bytes`);
     text = readFileSync(path, "utf8");
@@ -106,6 +112,8 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
   private readonly search: ArchiveSearch;
   /** The service of the settings, asked for once. */
   private service: Promise<EmbeddingService | null> | null = null;
+  /** Whether the settings were found to configure no service: nothing is opened then, the text index neither. */
+  private unconfigured = false;
   /** The engine's object, and the index it was opened over. */
   private semantic: { readonly index: SearchIndex; readonly search: SemanticSearch } | null = null;
   /** The originals the engine may be given texts of, by entry id: those of the step asked for last. */
@@ -127,7 +135,9 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
    * second step while one is running is refused by the engine.
    */
   async step(originals: readonly HybridOriginal[], signal: AbortSignal): Promise<StepReport> {
-    const semantic = await this.opened();
+    const service = await this.configured();
+    if (service === null) return WITHOUT_SERVICE;
+    const semantic = this.opened(service);
     this.originals = new Map(originals.map((original) => [original.record.entryId, original]));
     return semantic.step(STEP_BUDGET, signal);
   }
@@ -169,9 +179,13 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
     let semantic: SemanticSearch;
     let documents: BranchDocuments;
     try {
-      semantic = await this.opened();
+      const service = await this.configured();
+      // The engine's own refusal, made here so that the text index is not opened for a mode that cannot answer.
+      if (service === null) throw new SemanticRefusal({ kind: "not-configured" });
+      semantic = this.opened(service);
       documents = this.search.branch(archives);
     } catch (error) {
+      if (error instanceof SemanticRefusal) throw new Error(`Context archive ${error.message}`);
       throw new Error(this.unavailable(this.failed(error)));
     }
     let page: RankedPage;
@@ -192,6 +206,7 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
   /** One line for the status text. */
   statusLine(): string {
     if (this.failure !== null) return this.failureLine(this.failure);
+    if (this.unconfigured) return "Hybrid search: on, but no embedding service is configured; mode hybrid is refused.";
     if (this.semantic === null) return "Hybrid search: on; the embedding has not begun in this session.";
     let status;
     try {
@@ -199,7 +214,6 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
     } catch (error) {
       return this.failureLine(this.failed(error));
     }
-    if (!status.service) return "Hybrid search: on, but no embedding service is configured; mode hybrid is refused.";
     const embedded = `${status.withVector} of ${status.chunks} passages embedded, ${status.inGraph} of them ready to rank`;
     const unavailable = status.unavailable === 0 ? "" : `; ${status.unavailable} passages are not of this branch or of an original that verifies`;
     const adopted = status.adopted === null ? "; the embedding service has not said what it serves" : "";
@@ -216,11 +230,17 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
     return `Context archive hybrid search is unavailable: ${failure}. Use a literal or a words find.`;
   }
 
-  /** The engine's object, opened over the session's index when it is first needed. */
-  private async opened(): Promise<SemanticSearch> {
+  /** The embedding service of the host's settings, which are read when it is first asked for; null where they configure none. */
+  private async configured(): Promise<EmbeddingService | null> {
     if (this.service === null) this.service = this.ports.service();
     const service = await this.service;
     if (this.released) throw new Error("the session has ended");
+    this.unconfigured = service === null;
+    return service;
+  }
+
+  /** The engine's object, opened over the session's index when it is first needed. */
+  private opened(service: EmbeddingService): SemanticSearch {
     const index = this.search.engine();
     if (this.semantic === null) this.semantic = { index, search: this.ports.open({ index, service, texts: this, dependencies: this.ports.clocks }) };
     // The vectors went with the index that failed: this object is of that index, and a session opens no second one.

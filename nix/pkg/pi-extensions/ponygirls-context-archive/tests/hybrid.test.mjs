@@ -1,14 +1,14 @@
 // The hybrid mode with its switch on: over the engine's real store and graph, with a scripted embedding service.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { SEARCH_SETTINGS_FILE, VectorGraphUnavailable } from "@ponygirls/pi-search";
 import { ArchiveLedger, archivesOnBranch, recallArchive, recallArchiveHybrid } from "../src/archive.ts";
 import { ArchiveHybrid, HYBRID_SWITCH_FILENAME, NO_HYBRID, systemHybrid } from "../src/hybrid.ts";
-import { ArchiveSearch } from "../src/search.ts";
+import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS } from "../src/search.ts";
 import { apply, assistant, manifests, recentTurns } from "./fixtures.mjs";
 import { HYBRID_DESCRIPTION, SECOND_MANIFEST, SWITCHED_ON, ScriptedService, conceptVectors, hybridInstance, settled, watchedHybridPorts } from "./hybrid-fixtures.mjs";
 import { archivedResult, excerptRead, steppingClock, watchedPorts } from "./search-fixtures.mjs";
@@ -271,21 +271,84 @@ test("scope: a hit is never of an archive that is not on the current branch", as
   instance.shutdown();
 });
 
-test("only verified text is sent: an original changed after its manifest is unavailable to the engine", async () => {
+test("only verified text is sent: an original changed after its manifest is unavailable to the engine, also where the change moves no chunk", async () => {
   const { manager, ids } = archivedSession(["coolant", "certificate", "queue"]);
   const { service, instance } = switchedOn(manager);
   instance.request(); instance.turnEnd();
   await settled();
   assert.deepEqual([service.asked, service.documentTexts], [1, []], "the text index is filled and the manifest learnt; no text was sent yet");
-  manager.getEntry(ids.certificate).message.content[0].text = long("the certificate of the proxy was replaced by a forged one");
+  // One word for another of its length: the text cuts into the very chunks the index holds, so only its digest tells it from the archived one.
+  const original = manager.getEntry(ids.certificate).message.content[0];
+  const changed = original.text.replace("march", "april");
+  assert.equal(changed.length, original.text.length);
+  assert.notEqual(changed, original.text);
+  original.text = changed;
   for (let boundary = 0; boundary < 12; boundary++) { instance.beforeSettle(); await settled(); }
   assert.ok(service.documentTexts.some((text) => text.startsWith(PASSAGES.coolant)) && service.documentTexts.some((text) => text.startsWith(PASSAGES.queue)));
-  assert.ok(service.documentTexts.every((text) => !text.includes("certificate") && !text.includes("forged")), "neither the text of the manifest nor the changed one");
-  assert.match(await instance.status(), /\nHybrid search: on; (\d+) of (\d+) passages embedded, \1 of them ready to rank; (\d+) passages are not of this branch or of an original that verifies\.$/);
+  assert.deepEqual(service.documentTexts.filter((text) => text.includes("april") || text.includes("certificate")), [], "neither the changed text nor the archived one");
+  // Every other passage was sent once; those of the changed original, the lines of no interest among them, were not.
+  const perArchive = service.documentTexts.length / 2;
+  assert.match(await instance.status(), new RegExp(`\\nHybrid search: on; ${2 * perArchive} of ${3 * perArchive} passages embedded, ${2 * perArchive} of them ready to rank; ${perArchive} passages are not of this branch or of an original that verifies\\.$`));
   // The passages that could not be embedded are counted with every answer.
   const page = await instance.recall(hybrid("refrigerant"));
-  assert.equal(page.hits[0].entryId, ids.coolant);
-  assert.ok(page.pending > 0);
+  assert.deepEqual([page.hits[0].entryId, page.pending], [ids.coolant, perArchive]);
+  instance.shutdown();
+});
+
+test("without an embedding service a hybrid find is refused before the text index is opened, and leaves it as it was", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "context-archive-hybrid-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, HYBRID_SWITCH_FILENAME), '{"version":1,"enabled":true}');
+  // A session with a file, archived by an instance that has left; its index directory is then open to others.
+  const manager = SessionManager.create(directory, directory);
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  archivedResult(manager, long(PASSAGES.coolant));
+  manager.appendMessage(assistant([{ type: "text", text: "an answer, so that the session has a file" }]));
+  const index = `${manager.getSessionFile()}${SEARCH_DIRECTORY_SUFFIX}`;
+  const earlier = hybridInstance(manager, SYSTEM_SEARCH_PORTS, NO_HYBRID);
+  earlier.request(); earlier.turnEnd(); earlier.shutdown();
+  chmodSync(index, 0o755);
+
+  const resumed = SessionManager.open(manager.getSessionFile());
+  const search = watchedPorts(steppingClock(0));
+  const instance = hybridInstance(resumed, search.ports, systemHybrid(directory));
+  for (let asked = 0; asked < 2; asked++) await assert.rejects(instance.recall(hybrid("refrigerant")), /^Error: Context archive semantic search refused: no embedding service is configured$/);
+  assert.deepEqual(search.openings, [], "the text index was not opened for it");
+  assert.match(await instance.status(), /\nSearch index: not open\. find reads every archive until a boundary has indexed them\.\nHybrid search: on, but no embedding service is configured; mode hybrid is refused\.$/);
+  // The directory is made private again: the next boundary fills the index, and a word find answers from it.
+  chmodSync(index, 0o700);
+  instance.request(); instance.turnEnd();
+  await settled();
+  assert.deepEqual(search.openings, [index]);
+  assert.equal((await instance.recall({ action: "find", mode: "words", query: "coolant pump" })).hits.length, 1);
+  await assert.rejects(instance.recall(hybrid("refrigerant")), /no embedding service is configured$/);
+  assert.equal(statSync(index).mode & 0o777, 0o700);
+  instance.shutdown();
+});
+
+test("the last page of the 100 passages that hybrid ranks is reached with a limit that ends at the hundredth", async () => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  for (let at = 0; at < 40; at++) archivedResult(manager, long(`observation ${at} of the turbine`));
+  const { instance } = switchedOn(manager);
+  assert.ok(await embedToTheEnd(instance) > 100);
+  const seen = [];
+  let offset = 0;
+  // Pages of eight, which do not divide a hundred: the twelfth ends at 96.
+  for (; offset !== null && offset + 8 <= 100;) {
+    const page = await instance.recall(hybrid("turbine", { offset, limit: 8 }));
+    assert.equal(page.hits.length, 8);
+    seen.push(...page.hits);
+    offset = page.nextOffset;
+  }
+  assert.deepEqual([offset, seen.length], [96, 96]);
+  // The same limit would end beyond the hundredth: the engine refuses it and says why.
+  await assert.rejects(instance.recall(hybrid("turbine", { offset, limit: 8 })), /^Error: Context archive semantic search refused: a page of 8 from 96 does not lie within the best 100 of a leg$/);
+  const last = await instance.recall(hybrid("turbine", { offset, limit: 100 - offset }));
+  assert.deepEqual([last.hits.length, last.nextOffset], [4, null]);
+  seen.push(...last.hits);
+  assert.equal(new Set(seen.map((hit) => `${hit.entryId} ${hit.readOffset}`)).size, 100, "a hundred different passages");
+  assert.match(instance.tool().description, /It ranks the best 100 passages only: keep offset \+ limit at most 100\./);
   instance.shutdown();
 });
 
