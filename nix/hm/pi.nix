@@ -841,9 +841,9 @@ in
 
         A literal absolute string (never a store path: do not use
         `types.path` here). The directory must already exist and be writable.
-        When pi runs inside the yolo sandbox, it must additionally be listed
-        in {option}`smind.hm.dev.llm.yolo.extraReadWritePaths` — that option
-        silently skips missing paths, so an unlisted or missing root is not
+        When pi runs inside the yolo sandbox, it must additionally have a
+        read-write grant in {option}`smind.hm.dev.llm.yolo.mounts`. Missing
+        paths are skipped, so an unlisted or missing root is not
         persistently visible there. This module never auto-binds the root
         (that would broaden sandbox authority); wire the binding explicitly.
         Setting this manages `subagents-policy.json` declaratively.

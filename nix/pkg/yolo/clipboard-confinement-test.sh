@@ -517,6 +517,12 @@ run_yolo() {
       YOLO_EXTRA_RO_PATHS="$FAKE_HOME/configured-ro" \
       YOLO_EXTRA_RW_PATHS="$FAKE_HOME/configured-rw" \
       YOLO_EXTRA_DEV_PATHS="$FAKE_HOME/device"$'\t'"gpu" \
+      YOLO_MOUNT_HELPERS="$SCRIPT_DIR/mounts.sh" \
+      YOLO_MOUNTS_JSON="$(jq -nc --arg h "$FAKE_HOME" '[
+        {path:($h+"/configured-ro"),access:"ro",tags:[]},
+        {path:($h+"/configured-rw"),access:"rw",tags:[]},
+        {path:($h+"/device"),access:"device",tags:["gpu"]}
+      ]')" \
       YOLO_CLIPBOARD_PROXY="$_proxy" \
       YOLO_TMUX="$FAKE_BIN/tmux" \
       SENTINEL_SOCKET="$SENTINEL_SOCKET" \
