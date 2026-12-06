@@ -29,6 +29,11 @@ export function nameHolder(index: SearchIndex, holder: string): void {
   index.put({ key: HOLDER_KEY, digest: holder, text: NO_TEXT });
 }
 
+/** Whether a worker ever named itself in the index: false for an index that is new or was emptied. */
+export function namesHolder(index: SearchIndex): boolean {
+  return index.digestOf(HOLDER_KEY) !== null;
+}
+
 /** Runs `body` in one write transaction of the index as its named writer, or throws `LeaseLost` and writes nothing. */
 export function asHolderOf<T>(index: SearchIndex, holder: string, body: () => T): T {
   return index.transaction(() => {

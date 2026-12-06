@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { constants, setPriority } from 'node:os';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { Indexer, LIMITS, SYSTEM_CLOCK, TIMES, type Control } from './indexer.ts';
@@ -29,8 +30,21 @@ function message(value: unknown): WorkerMessage | null {
   return null;
 }
 
+/** Where Linux lists the threads of this process. */
+const OWN_THREADS = '/proc/self/task';
+
+/** On Linux a priority is a thread's, and the runtime started its threads (the collector's among them) before
+ *  this code ran: each is lowered, and threads started later inherit it. Elsewhere the call lowers the process. */
+function lowerPriority(): void {
+  let threads: string[];
+  try { threads = readdirSync(OWN_THREADS); } catch { setPriority(WORKER_PRIORITY); return; }
+  for (const thread of threads) {
+    try { setPriority(Number(thread), WORKER_PRIORITY); } catch { /* a thread that ended since the listing */ }
+  }
+}
+
 async function main(): Promise<void> {
-  setPriority(WORKER_PRIORITY);
+  lowerPriority();
   let stopped = false;
   let setting: Setting | null = null;
   let wake: (() => void) | null = null;
