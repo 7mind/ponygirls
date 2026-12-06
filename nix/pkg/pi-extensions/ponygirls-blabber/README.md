@@ -780,7 +780,7 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   only the read action of a session attached there shows it.
 - **Details**: `{action, mode, defaulted, retried, filterRoom, offset, limit,
   count, shown, total, countScope, rankingLimit, pending, hits: [{room, seq,
-  score}], v, endpoint, owner, room}`, the 64-bit counts as decimal strings.
+  score}]}`, the 64-bit counts as decimal strings.
 - **A result is checked against its request** like history: the requested
   mode with its count scope (a window exactly for Semantic and Hybrid), at most
   `limit` hits, each a Chat message the contract can produce, of the named room,
