@@ -1,4 +1,5 @@
 // The answer of `recall`: text for a model, and the same as values.
+import { createHash } from 'node:crypto';
 import { REASON_MAX_CHARS, beginning, type SourceResult } from './call.ts';
 import type { ForwardedFrom, RecallHit, ToolCall } from './source.ts';
 
@@ -125,13 +126,19 @@ export interface ForwardedPart {
   readonly details: unknown;
   /** The index of the content block that holds the text, and nothing else. */
   readonly block: number;
+  /** The SHA-256 of that block's text, in hexadecimal: by it the block is known again where a later edit of the context has moved it. */
+  readonly sha256: string;
 }
 export interface AnswerContent { readonly blocks: readonly string[]; readonly forwarded: readonly ForwardedPart[] }
 
+/** What parts the text blocks of a result where a provider is sent them: pi joins them with a line break. */
+const BLOCK_SEPARATOR = '\n';
+
 /**
  * The text of an answer as content blocks: what the answer has of each source in `guards` (its group, or its line
- * among the sources without hits) is a block of its own, named in `forwarded`. The blocks joined are
- * `answerText(answer)`, wherever the text of a source stands in it; without a guarded source that is one block.
+ * among the sources without hits) is a block of its own, named in `forwarded`. The blocks joined with a line break,
+ * as pi joins the text blocks of a result for a provider, are `answerText(answer)`, wherever the text of a source
+ * stands in it; without a guarded source that is one block.
  */
 export function answerContent(answer: RecallAnswer, guards: ReadonlyMap<string, ForwardedFrom>): AnswerContent {
   const whole = answerText(answer);
@@ -144,14 +151,31 @@ export function answerContent(answer: RecallAnswer, guards: ReadonlyMap<string, 
     if (text === null || found === -1 || whole.indexOf(text, found + 1) !== -1) throw new Error(`Recall invariant violated: the text of the source ${id} is not in the answer exactly once`);
     return { start: found + lead, end: found + text.length, from };
   }).sort((one, other) => one.start - other.start);
-  const blocks: string[] = [], forwarded: ForwardedPart[] = [];
+  const pieces: { readonly text: string; readonly from: ForwardedFrom | null }[] = [];
   let at = 0;
   for (const span of spans) {
-    if (span.start > at) blocks.push(whole.slice(at, span.start));
-    forwarded.push({ tool: span.from.tool, details: span.from.details, block: blocks.length });
-    blocks.push(whole.slice(span.start, span.end));
+    if (span.start > at) pieces.push({ text: whole.slice(at, span.start), from: null });
+    pieces.push({ text: whole.slice(span.start, span.end), from: span.from });
     at = span.end;
   }
-  if (at < whole.length || blocks.length === 0) blocks.push(whole.slice(at));
+  if (at < whole.length || pieces.length === 0) pieces.push({ text: whole.slice(at), from: null });
+  // Every cut is after the end of a line: that line break is the one that joins the blocks again.
+  const blocks = pieces.map(({ text }, index) => {
+    if (index === pieces.length - 1) return text;
+    if (!text.endsWith(BLOCK_SEPARATOR)) throw new Error('Recall invariant violated: a block of the answer does not end with a line');
+    return text.slice(0, -BLOCK_SEPARATOR.length);
+  });
+  const forwarded = pieces.flatMap(({ from }, block): ForwardedPart[] => from === null ? []
+    : [{ tool: from.tool, details: from.details, block, sha256: createHash('sha256').update(blocks[block], 'utf8').digest('hex') }]);
   return { blocks, forwarded };
+}
+
+/** What a hit of a guarded source says in the values of an answer: its text is in its content block alone. */
+const UNDER_GUARD = 'in the content of this result, under the guard of its tool';
+/**
+ * The values of an answer as a result's `details` keep them: for a source in `guards`, no line and no excerpt of a
+ * hit. What such a source found is in the block that its tool's extension guards, and nowhere else in the result.
+ */
+export function guardedValues(answer: RecallAnswer, guards: ReadonlyMap<string, ForwardedFrom>): RecallAnswer {
+  return { ...answer, groups: answer.groups.map(group => guards.has(group.id) ? { ...group, hits: group.hits.map((): ShownHit => ({ what: UNDER_GUARD, excerpt: null, read: null })) } : group) };
 }
