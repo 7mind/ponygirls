@@ -3,6 +3,7 @@
 // the host's search settings are real files of an agent directory that each test makes.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -781,4 +782,23 @@ test("what a pane holds is released when it closes, when the session ends and wh
   await settled();
   assert.deepEqual(held(), atStart, "no timer, watcher or handle is left of the panes");
   assert.deepEqual(listing(directory), before);
+});
+
+test("a pipe at the path of the switch or of the search settings is not waited for: the panes open and say what is there, and a save replaces the pipe", async (t) => {
+  const directory = agentDirectory(t), path = join(directory, HYBRID_SWITCH_FILENAME);
+  // Nobody writes into these pipes: a pane that opened one to read it, or wrote into one, would never return.
+  for (const pipe of [path, join(directory, SEARCH_SETTINGS_FILE)]) execFileSync("mkfifo", [pipe]);
+  const instance = tuiInstance(SessionManager.inMemory(), systemHybrid(directory), systemHybridPanes(directory));
+  assert.equal((await instance.facts()).Hybrid, `off · ${HYBRID_SWITCH_FILENAME} is faulty: it is no regular file`);
+  const settings = await instance.settings();
+  assert.deepEqual(settings.row(), { box: "[ ]", here: "inherit", effective: "off · default", note: "switch file faulty" });
+  settings.pane().handleInput(SPACE);
+  assert.equal(settings.row().note, "search settings refused");
+  await instance.save();
+  assert.deepEqual(readHybridSwitch(path), { kind: "on" });
+  assert.equal(readFileSync(path, "utf8"), ON, "the pipe was replaced by the file");
+  assert.equal(lstatSync(join(directory, SEARCH_SETTINGS_FILE)).isFIFO(), true, "the other pipe is as it was");
+  await instance.close(settings.showing);
+  assert.deepEqual(instance.notifications.filter(({ level }) => level === "error"), []);
+  instance.shutdown();
 });
