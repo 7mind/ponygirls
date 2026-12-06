@@ -174,7 +174,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
       // A role that answers the wait's probe and may not call the function of the reset's statement.
       store.db.transaction { c => Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${Fixtures.databasePassword}'"); Sql.exec(c,s"REVOKE EXECUTE ON FUNCTION $setConfig FROM PUBLIC") }
       try {
-        assertEquals(migrated(config)._1,(1,"",List(failed("identity","42501","connection-unavailable")),1))
+        val (refused,_)=migrated(config)
         // The role may call it again, and its search path puts a function of that name before the server's own, which
         // does not answer for 20 s: the probe is answered, the reset's statement stalls. The server ends the stalled
         // backend once its client has gone.
@@ -187,7 +187,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
         // The reset's cap is a quarter of the connect timeout of 5 s; the file's socket timeout is 12 s.
         val cap=1250.millis
         val (stalled,took)=migrated(config.copy(databaseLimits=config.databaseLimits.copy(socketTimeout=12.seconds)))
-        assertEquals(stalled,(1,"",List(failed("identity","08006","connection-unavailable")),1))
+        assertEquals((refused,stalled),((1,"",List(failed("identity","42501","connection-unavailable")),1),(1,"",List(failed("identity","08006","connection-unavailable")),1)))
         assert(took>=cap && took<cap+6.seconds,s"the start took ${took.toMillis} ms")
       } finally store.db.transaction { c =>
         Sql.exec(c,s"GRANT EXECUTE ON FUNCTION $setConfig TO PUBLIC"); Sql.exec(c,s"DROP SCHEMA IF EXISTS $shadow CASCADE"); Sql.exec(c,s"DROP OWNED BY $role"); Sql.exec(c,s"DROP ROLE $role")
