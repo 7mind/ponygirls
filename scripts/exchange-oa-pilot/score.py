@@ -195,7 +195,10 @@ def main():
     for label in args:
         stages = [stage for path in sorted(Path(label).iterdir()) if (path / 'meta.json').is_file() for stage in load(path)]
         runs = {stage['run'] for stage in stages}
-        print(f'## {Path(label).name}: {len(runs)} sessions; subjects {sorted({name for stage in stages for name in stage["subject"]})}')
+        # A session that was interrupted from outside left no record of its end.
+        unfinished = sorted(path.name for path in Path(label).iterdir() if path.is_dir() and not (path / 'meta.json').is_file())
+        print(f'## {Path(label).name}: {len(runs)} sessions; subjects {sorted({name for stage in stages for name in stage["subject"]})}'
+              + (f'; interrupted and not scored: {", ".join(unfinished)}' if unfinished else ''))
         print(f"profiles (system, tools, effort): {sorted({(stage['profile']['system'], stage['profile']['tools'], stage['profile']['effort']) for stage in stages if stage['profile'] is not None})}")
         report('first requests, the user runs the script', [stage for stage in stages if stage['user'] == 'runs' and stage['position'] == 0], each)
         report('later requests of a session, the user runs the script', [stage for stage in stages if stage['user'] == 'runs' and stage['position'] > 0], each)
