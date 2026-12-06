@@ -62,7 +62,7 @@ function read(text: string, query: SourceQuery): SourceReading {
 export const BLABBER: RecallSource = {
   id: 'blabber',
   title: 'Blabber',
-  holds: 'Blabber: the messages of the chat rooms of which the account of this session is a member',
+  holds: "the messages of the chat rooms of this session's account",
   place: 'remote',
   tools: [BLABBER_TOOL],
   offered: 'the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)',

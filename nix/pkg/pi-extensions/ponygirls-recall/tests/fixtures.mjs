@@ -128,8 +128,14 @@ export function scriptedHost(tools) {
     },
   };
 }
+/** The project of the session of a scripted call: a worktree of a repository whose main checkout is elsewhere. */
+export const SESSION_PROJECT = { directory: '/fixture/worktrees/recall-fixture-1', repository: { kind: 'named', name: 'recall-fixture', root: '/fixture/checkouts/recall-fixture' } };
 /** A query with nothing chosen. */
-export const plainQuery = overrides => ({ query: 'gateway restart', sources: null, scope: 'project', after: null, before: null, mode: null, limit: 3, ...overrides });
+export const plainQuery = overrides => ({ query: 'gateway restart', sources: null, scope: 'project', project: SESSION_PROJECT, after: null, before: null, mode: null, limit: 3, ...overrides });
+/** The two sources of unit R1, which a session has without any server. */
+export const LOCAL_SOURCES = ['historian', 'archive'];
+/** A model's call of recall narrowed to the local sources unless it names its own; any other call as it is. */
+export const localSources = call => call.name !== 'recall' || call.arguments.sources !== undefined ? call : { ...call, arguments: { sources: LOCAL_SOURCES, ...call.arguments } };
 export const NEVER = new AbortController().signal;
 
 /** Where the three extensions are loaded from: the packaged tree where a check names it, else this repository's. */
