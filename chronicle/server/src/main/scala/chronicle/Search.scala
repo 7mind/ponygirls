@@ -77,8 +77,13 @@ trait SearchIndex {
     *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus
     *    with a piece in the configured space is found and counted; a backend that cannot give a leg its nearest pieces
     *    fails `unavailable` and returns no partial window. These modes also fail `unauthorized` for a reader that is not
-    *    an enabled user and `unavailable` while a session of the corpus is published under, or its owner targets, a
-    *    profile of another or an unknown embedding space.
+    *    an enabled user, and `unavailable`, under a scope as without one, for two states of the sessions that the
+    *    reader may read and whose owner's indexing is on, published or not: while one of them is ''pending''
+    *    ([[embeddingProgress]]), with the detail [[Application.embeddingChange]] of that read's `embedded` and
+    *    `pending`; and while one of them is published under a profile that is not registered, or has an owner
+    *    without a target of a registered profile. No reader is refused for a ''waiting'' session, or for an owner
+    *    whose target is a registered profile of another embedding space: a waiting session has no piece in the
+    *    configured space, so it is in no window, and the lexical mode finds it.
     *  - '''Under a scope''' a semantic leg is complete, whatever the corpus outside the scope holds: its window is the
     *    nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could
     *    not reach them. The refusals of the reader and of the corpus as a whole stay as they are.
@@ -120,7 +125,25 @@ trait SearchIndex {
     * charge: the rows `{"value","n"}` of the page. */
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet]
   final def tags(reader: String,q: TagSearchQuery): List[Facet] = tags(reader,q,ReadBudget.unrestricted)
+  /** How far the reader's sessions are embedded again after a change of the embedding model
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R19, U7.R23). Of the sessions the reader
+    * may read whose owner's indexing is on, each one that is published under a registered profile is in one count:
+    *
+    *  - `embedded`: its published generation is of a profile of the embedding space this deployment searches;
+    *  - `pending`: it is of a profile of another embedding space, the session's owner targets this deployment's
+    *    profile, and the job of the session's head revision under that profile is Queued or Running (held, deferred
+    *    and waiting behind another job included): the change is working on it;
+    *  - `waiting`: it is of a profile of another embedding space and the session is not pending: its job failed, or
+    *    its head has none under this deployment's profile, or its owner targets another profile. It is embedded
+    *    again only after a person acts.
+    *
+    * A session that is not published, and one published under a profile that is not registered, is in none. A
+    * semantic or hybrid [[search]] is refused while `pending` is above 0. Fails `unauthorized` for a reader that is
+    * not an enabled user, and for nothing else that a search is refused for. Nothing is charged. */
+  def embeddingProgress(reader: String): EmbeddingProgress
 }
+/** [[SearchIndex.embeddingProgress]]. */
+final case class EmbeddingProgress(embedded: Long,pending: Long,waiting: Long)
 object SearchPolicy {
   val maxDimensions = Vectors.maxDimensions
   val candidatesPerLeg = CandidatePolicy.candidatesPerLeg
@@ -507,7 +530,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     materialization.begin(c)
     SearchPolicy.validateQuery(q,legacy)
     if(q.mode!=SearchMode.Lexical) {
-      IndexProfiles.semantic(c,reader,archive,EmbeddingSpaceDescriptor.from(config.embedding),materialization)
+      IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred,materialization)
       SemanticLeg.configure(c,budget)
     }
     // A malformed scope or filter is refused before the store is asked for the scope's sessions.
@@ -546,6 +569,10 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     }
     val exact=legacy || q.mode==SearchMode.Lexical
     SearchResult(hits,rows.head._1,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(q.mode)))
+  }
+  def embeddingProgress(reader: String): EmbeddingProgress = IndexedRead.transaction(db) { c =>
+    OwnerTargets.enabled(c,reader,false)
+    IndexProfiles.visible(c,reader,archive,IndexProfileCatalog.current(config).preferred).progress
   }
   def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
     val materialization=ReadMaterialization(readBudget)

@@ -148,11 +148,12 @@ final class EmbeddingHoldTest extends munit.FunSuite {
         assertEquals(server.claims.get,0,"a process without workers claims nothing")
         assertEquals(vectors(store.db),published,"stored vectors are untouched")
       }
-      // Started again, it is bound to the adopted manifest: no hold, and it answers as after a changed embedding block.
+      // Started again, it is bound to the adopted manifest: no hold. The start beside it queued the published session to
+      // be embedded again, and no worker has run that job: the refusal is the change's, with its progress (U7.R22).
       standby(file) { server =>
         assertEquals(manifestLines(server),List(ManifestEvent.Kept(other.id).line))
         List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
-          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")),mode.toString)
+          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
         }
         assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
         assert(!server.lines.exists(_.startsWith("embedding service reports another manifest")),"the restarted process holds nothing")

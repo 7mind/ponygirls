@@ -1,0 +1,286 @@
+package chronicle
+
+import chronicle.api.*
+import java.util.UUID
+import scala.concurrent.duration.*
+
+/** What the cases of search during a change of the embedding space share
+  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 6): the word and the vector that a
+  * case asks with, the ways it asks, and the refusal's two texts. */
+object EmbeddingSpaceSearchCases extends munit.Assertions {
+  /** The word that every session of a case holds in its text, and one that none holds anywhere. */
+  val word="topic"
+  val absent="zinc"
+  /** The vector of every query, which is the vector of a piece published `near`; a piece published `far` is farther
+    * from it. Both have the dimensions of every embedding space of the fixtures. */
+  val near: List[Double]=List(1.0,0.0,0.0)
+  val far: List[Double]=List(0.6,0.8,0.0)
+  val none=SearchFilter(None,None,None,None,Nil)
+  val unmatched="annotation-decision-unmatched"
+  /** What a route finds while no session that its reader may read is pending. */
+  enum Reach {
+    /** The sessions with a piece in the configured embedding space. */
+    case Embedded
+    /** Those, and by the operand's word every published session of an owner whose indexing is on. */
+    case Worded
+  }
+  /** A way to ask a store for sessions by meaning: what it answers a reader, under a scope of sessions where it takes
+    * one. A refusal is raised as the store raises it, or as the wire carries it. */
+  final case class Route(name: String,reach: Reach,ask: (String,List[UUID]) => Set[UUID])
+  /** The code and the detail of the refusal while `pending` of a reader's sessions are still to be embedded again and
+    * `embedded` are (U7.R22). */
+  def refused(embedded: Int,pending: Int): (String,String) = ("unavailable",
+    s"semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: $embedded of ${embedded+pending} sessions that you can read are embedded; word search is not affected")
+  def refusal(embedded: Int,pending: Int): Either[(String,String),Set[UUID]] = Left(refused(embedded,pending))
+  /** The refusal for a profile that is not registered, as it was before a change refused anybody. */
+  val unknownProfile: Either[(String,String),Set[UUID]] = Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile"))
+  def asking(mode: SearchMode): SearchQuery = SearchQuery(word,mode,none,100,0)
+  /** The sessions of a search's hits, each counted. */
+  def hits(result: SearchResult): Set[UUID] = { assertEquals(result.total,result.hits.size,"the count is of the sessions returned"); result.hits.map(_.session.id).toSet }
+  /** The sessions that an archive expression selects for `reader`, each counted. */
+  def rows(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = {
+    val parsed=ArchiveExpression.parse(expression)
+    val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,near)))
+    assertEquals(page.total,page.rows.size.toLong,"the count is of the rows returned"); page.rows.map(_.head.id).toSet
+  }
+  /** What a read answered: the sessions, or its refusal's code and detail. */
+  def answered(read: => Set[UUID]): Either[(String,String),Set[UUID]] = try Right(read) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
+  /** A reader's sessions at one moment, each holding the word in its text: those published under the deployment's
+    * embedding space, those published under another one whose job under the deployment's profile is under way, the
+    * other ones published under another space, and those never published. */
+  final case class Seen(embedded: Set[UUID],pending: Set[UUID],waiting: Set[UUID],unpublished: Set[UUID])
+}
+
+/** Search while an archive is embedded again, on the memory search and PostgreSQL
+  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 6: U7.R19, who is refused; U7.R20,
+  * who is not, and what each route then answers; U7.R21, nothing of another embedding space is returned, ranked or
+  * counted; U7.R22, the refusal's code and detail; U7.R23, the three counts). A case publishes sessions under the
+  * fixture's profile, starts the store under another embedding space (ContractStore.under), and asks at each moment
+  * by every route of [[routes]], by the lexical mode of the search and of the archive, and the three counts. The
+  * routes that only PostgreSQL has (the MCP tool, the statement for many matches), the wires, and a published
+  * generation of a profile that is not registered are EmbeddingSpaceSearchPostgresTest's. */
+abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(2.minutes)
+  import ArchiveStateFixtures.claim
+  import EmbeddingSpaceCases.{annotated,failed,headJob,space}
+  import EmbeddingSpaceSearchCases.*
+  import WindowReuseFixtures.{message,messages,request}
+  protected def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** The ways a case asks the store for sessions by meaning: the search in its semantic and its hybrid mode, without
+    * a scope and under one, and an archive expression with a text operand in the Semantic and in the Hybrid mode,
+    * there with an operand whose word the sessions hold and with one whose word none holds. */
+  protected def routes(s: ContractStore): List[Route] = List(SearchMode.Semantic,SearchMode.Hybrid).flatMap { mode => List(
+    Route(s"the search, $mode",Reach.Embedded,(reader,_) => hits(s.search.search(reader,asking(mode),Some(near)))),
+    Route(s"the search under a scope, $mode",Reach.Embedded,(reader,scope) => hits(s.search.search(reader,asking(mode),SessionScope(scope,Nil),Some(near),ReadBudget.unrestricted))))
+  }++List(
+    Route("the archive, mode:semantic",Reach.Embedded,(reader,_) => rows(s.archiveIndex,reader,s"mode:semantic $word")),
+    Route("the archive, mode:hybrid, an operand whose word the sessions hold",Reach.Worded,(reader,_) => rows(s.archiveIndex,reader,s"mode:hybrid $word")),
+    Route("the archive, mode:hybrid, an operand whose word no session holds",Reach.Embedded,(reader,_) => rows(s.archiveIndex,reader,s"mode:hybrid $absent")))
+  /** What `reader` is answered at one moment. Every route by meaning is refused, with the moment's two numbers, while
+    * a session is pending, and otherwise finds what it reaches; the scope is of the embedded sessions, or of the
+    * others where none is embedded. The lexical mode of the search finds every published session and that of the
+    * archive every head, whatever the moment (N19). */
+  protected def asked(s: ContractStore,reader: String,seen: Seen,clue: String): Unit = {
+    val scope=(if(seen.embedded.nonEmpty) seen.embedded else seen.pending++seen.waiting).toList
+    routes(s).foreach { route =>
+      val expected=if(seen.pending.nonEmpty) refusal(seen.embedded.size,seen.pending.size) else Right(if(route.reach==Reach.Worded) seen.embedded++seen.waiting else seen.embedded)
+      assertEquals(answered(route.ask(reader,scope)),expected,s"$clue: ${route.name}, asked by $reader")
+    }
+    assertEquals(answered(hits(s.search.search(reader,asking(SearchMode.Lexical),None))),Right(seen.embedded++seen.pending++seen.waiting),s"$clue: the search, Lexical, asked by $reader")
+    assertEquals(answered(rows(s.archiveIndex,reader,s"mode:lexical $word")),Right(seen.embedded++seen.pending++seen.waiting++seen.unpublished),s"$clue: the archive, mode:lexical, asked by $reader")
+    assertEquals(s.search.embeddingProgress(reader),EmbeddingProgress(seen.embedded.size,seen.pending.size,seen.waiting.size),s"$clue: the three counts of $reader")
+  }
+  /** A new session of `owner` of one message that holds the word, ingested by the process of `s`. */
+  protected def ingested(s: ContractStore,owner: String,name: String): IngestReceipt = s.archive.ingest(owner,request(List(message("m0",0,s"a session about the $word of $name"))))
+  /** The session's next revision, one message more, ingested by the process of `s`. */
+  protected def appended(s: ContractStore,owner: String,session: UUID): IngestReceipt = {
+    val head=s.headSnapshot(owner,session)
+    s.archive.ingest(owner,request(head.messages:+message(s"m${head.messages.size}",head.messages.size,s"more about the $word"),Some(head.source),s.archive.session(owner,session).revision))
+  }
+  /** The claim's revision published by the port: one piece a message, each with `vector`. */
+  protected def publish(s: ContractStore,taken: Claim,vector: List[Double]): Unit =
+    assert(s.archive.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=taken.sessionId),vector))),s"the job of ${taken.sessionId} publishes")
+  /** A session of `owner`, published at its head under the profile of the process of `s`. */
+  protected def published(s: ContractStore,owner: String,name: String,vector: List[Double]): UUID = {
+    val receipt=ingested(s,owner,name); val taken=claim(s,owner)
+    assertEquals(taken.jobId,receipt.jobId,"the owner's one claimable job")
+    publish(s,taken,vector); receipt.sessionId
+  }
+  /** Every job of `owner` that the process of `s` can claim, one after another. */
+  protected def claimed(s: ContractStore,owner: String): Iterator[Claim] = Iterator.continually(s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).takeWhile(_.nonEmpty).flatten
+  /** The job of the session's head under the profile of the process of `s`, as the store keeps it. */
+  protected def job(s: ContractStore,session: UUID): JobRecord = s.job(headJob(s,session,s.config.profile).getOrElse(fail(s"no job of the head of $session under the deployment's profile")))
+
+  test("N13, N15, N19, U7.R22: one pending session of another owner, seen through a group, refuses a reader among any number of embedded ones, with the two numbers of the moment from the beginning to the last pending session; a reader who cannot see that session is not refused; an embedded session whose newer revision waits to be indexed refuses nobody; word search answers from every session throughout") { store { s =>
+    val own=List("first","second","third").map(published(s,"a",_,near)).toSet
+    val shared=published(s,"b","shared",near); val apart=published(s,"c","apart",near)
+    s.share("b","a")
+    asked(s,"a",Seen(own+shared,Set.empty,Set.empty,Set.empty),"before the change")
+    val changed=s.under(space(s.config,"space-2"))
+    // The beginning: every published session is to be embedded again.
+    asked(changed,"a",Seen(Set.empty,own+shared,Set.empty,Set.empty),"the beginning")
+    asked(changed,"c",Seen(Set.empty,Set(apart),Set.empty,Set.empty),"the beginning")
+    // The reader's own sessions are embedded one after another: half way, and at the last pending session, which is
+    // the other owner's.
+    val embedded=own.toList.scanLeft(Set.empty[UUID]) { (done,_) =>
+      val taken=claim(changed,"a"); publish(changed,taken,near)
+      asked(changed,"a",Seen(done+taken.sessionId,own+shared--done-taken.sessionId,Set.empty,Set.empty),s"${done.size+1} of 4 embedded")
+      done+taken.sessionId
+    }.last
+    assertEquals(embedded,own)
+    // N15: every session that c can read is embedded while b's, which c cannot see, is pending.
+    publish(changed,claim(changed,"c"),near)
+    assertEquals(job(changed,shared).state,JobState.Queued)
+    asked(changed,"c",Seen(Set(apart),Set.empty,Set.empty,Set.empty),"a session that the reader cannot see is pending")
+    publish(changed,claim(changed,"b"),near)
+    asked(changed,"a",Seen(own+shared,Set.empty,Set.empty,Set.empty),"every session embedded")
+    // N15: an embedded session's newer revision waits to be indexed.
+    val newer=appended(changed,"a",own.head)
+    assertEquals((changed.job(newer.jobId).state,changed.archive.session("a",own.head).indexedRevision),(JobState.Queued,Some(1)))
+    asked(changed,"a",Seen(own+shared,Set.empty,Set.empty,Set.empty),"an embedded session's newer revision waits")
+  }}
+
+  test("N14: a reader is refused while the job of a pending session is queued, running, deferred to the large lane, held with a back-off, and waiting behind a running job of an older revision; and by nothing once that job has published") { store { s =>
+    val own=published(s,"a","own",near); val theirs=published(s,"b","theirs",near)
+    s.share("b","a")
+    val changed=s.under(space(s.config,"space-2")); val profile=changed.config.profile
+    publish(changed,claim(changed,"a"),near)
+    val pending=headJob(changed,theirs,profile).getOrElse(fail("the start queued no job for the published session"))
+    def refused(clue: String,state: JobState): Unit = { assertEquals(changed.job(pending).state,state,clue); asked(changed,"a",Seen(Set(own),Set(theirs),Set.empty,Set.empty),clue) }
+    refused("queued",JobState.Queued)
+    val running=claim(changed,"b")
+    assertEquals(running.jobId,pending); refused("running",JobState.Running)
+    assert(changed.archive.defer(running,LargeJobs.windows+1))
+    assertEquals(changed.archive.claim(Set(profile),ClaimScope.Owner("b"),300,LargeJobs.Skipped),None,"a claim without the large-job permit leaves the job")
+    refused("deferred to the large lane",JobState.Queued)
+    changed.archive.holdTransient(claim(changed,"b"),Some(IndexingStage.Embedding),Deadline.now+30.seconds) match {
+      case TransientOutcome.Held(_,_) => ()
+      case other => fail(s"the job was to be held: $other")
+    }
+    val until=changed.job(pending).until.getOrElse(fail("the job has no hold"))
+    assertEquals(changed.archive.claim(Set(profile),ClaimScope.Owner("b"),300),None,"no claim takes a held job")
+    refused("held with a back-off",JobState.Queued)
+    // The hold ends and the job runs; a newer revision arrives meanwhile, whose job waits behind it.
+    changed.advance(java.time.Duration.between(changed.now,until).toMillis.millis+1.second)
+    assertEquals(claim(changed,"b").jobId,pending)
+    val newer=appended(changed,"b",theirs)
+    assertEquals(changed.job(newer.jobId).state,JobState.Queued)
+    assertEquals(changed.archive.claim(Set(profile),ClaimScope.Owner("b"),300),None,"the head's job waits behind the running job of the older revision")
+    refused("waiting behind a running job of an older revision",JobState.Running)
+    // The older job's lease ends; the head's job is claimed and publishes.
+    changed.advance(301.seconds)
+    val head=claim(changed,"b")
+    assertEquals(head.jobId,newer.jobId); publish(changed,head,near)
+    asked(changed,"a",Seen(Set(own,theirs),Set.empty,Set.empty,Set.empty),"published")
+  }}
+
+  test("N16, N19, U7.R20: a reader is refused for no waiting session (one whose job failed annotation-decision-unmatched, one with a carried failure, one of an owner of another annotation identity whose own job is queued), for none never published, and for none of an owner whose indexing is off, of a disabled owner or purged, each of which would refuse it otherwise; no semantic leg and no hybrid search holds a waiting session, the lexical modes find it by its words, and the archive's Hybrid mode finds it by a word of the operand and not without one") { store { s =>
+    val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
+    // Owner a: one session to be embedded again; one whose job will fail; one whose head is ahead of its publication
+    // with a failed job, which the start carries; one never published. Owner c: one published session.
+    val kept=published(s,"a","kept",far); val failing=published(s,"a","failing",near); val carried=published(s,"a","carried",near)
+    failed(s,"a",appended(s,"a",carried).jobId,"model-http")
+    val never=ingested(s,"a","never").sessionId
+    val theirs=published(s,"c","theirs",near)
+    // Owner b is of another annotation identity: published under that identity's profile, on the first embedding
+    // space, and its job queued again by the owner's retry.
+    val foreign=s.under(other)
+    foreign.retarget("b",other.profile)
+    val elsewhere=published(foreign,"b","elsewhere",near)
+    val retried=headJob(foreign,elsewhere,other.profile).getOrElse(fail("no job under the other annotation identity's profile"))
+    foreign.retry(retried)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(next)
+    claimed(changed,"a").foreach { taken =>
+      if(taken.sessionId==kept) publish(changed,taken,far)
+      else if(taken.sessionId==failing) changed.archive.fail(taken,unmatched,IndexingStage.Annotation)
+      else assertEquals(taken.sessionId,never,"the third job of a that the start queued")
+    }
+    assertEquals(List(failing,carried,never).map { session => val record=job(changed,session); (record.state,record.error) },
+      List((JobState.Failed,Some(unmatched)),(JobState.Failed,Some("model-http")),(JobState.Running,None)))
+    assertEquals((headJob(changed,elsewhere,next.profile),changed.job(retried).state,EmbeddingSpaceCases.target(changed,"b")._1),(None,JobState.Queued,other.profile),"the owner of another annotation identity keeps its target and its queued job")
+    val waiting=Set(failing,carried,elsewhere)
+    val without=Seen(Set(kept),Set.empty,waiting,Set(never)); val pending=Seen(Set(kept),Set(theirs),waiting,Set(never))
+    assertEquals(job(changed,theirs).state,JobState.Queued)
+    changed.chooseIndexing("c",false)
+    asked(changed,"a",without,"the owner of the pending session has its indexing off")
+    changed.chooseIndexing("c",true)
+    asked(changed,"a",pending,"that owner's indexing is on")
+    changed.disable("c")
+    asked(changed,"a",without,"that owner is disabled")
+    changed.enable("c")
+    asked(changed,"a",pending,"that owner is enabled")
+    changed.purge(theirs)
+    asked(changed,"a",without,"the pending session is purged")
+  }}
+
+  test("N17: with equal dimensions in both spaces, the piece of a waiting session that is nearer to the query than every embedded piece is returned, ranked and counted by no semantic leg, through the index or under a scope that names its session, and is in no answer of the search's hybrid mode") { store { s =>
+    val next=space(s.config,"space-2")
+    assertEquals(next.embedding.dimensions,s.config.embedding.dimensions)
+    val embedded=published(s,"a","embedded",far); val waiting=published(s,"a","waiting",near)
+    val changed=s.under(next)
+    claimed(changed,"a").foreach(taken => if(taken.sessionId==embedded) publish(changed,taken,far) else changed.archive.fail(taken,unmatched,IndexingStage.Annotation))
+    assertEquals((job(changed,embedded).state,job(changed,waiting).state),(JobState.Complete,JobState.Failed))
+    routes(changed).foreach { route =>
+      assertEquals(answered(route.ask("a",List(embedded,waiting))),Right(if(route.reach==Reach.Worded) Set(embedded,waiting) else Set(embedded)),route.name)
+    }
+    // The one hit of each mode is the embedded session's piece, the first of one.
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      val found=changed.search.search("a",asking(mode),Some(near))
+      assertEquals((found.hits.map(_.session.id),found.total,found.countScope),(List(embedded),1,SearchCountScope.CandidateWindow),mode.toString)
+    }
+    assertEquals(hits(changed.search.search("a",asking(SearchMode.Lexical),None)),Set(embedded,waiting))
+  }}
+
+  test("N28: a published session whose head is ahead of its publication with a failed job is found by meaning before the start, and after it waits and refuses nobody; a session published at its head whose job is failed is pending after the start, and embedded once its queued job has published, with no annotation request sent") { store { s =>
+    val earlier=new EmbeddingSpaceJobCases.Lane(s,"goal")
+    // Owner a: published by a worker, then a newer revision whose job fails for good.
+    val ahead=s.archive.ingest("a",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    failed(s,"a",appended(s,"a",ahead.sessionId).jobId,"model-http")
+    // Owner b: published by a worker at its head; the owner's retry of that job fails for good.
+    val atHead=s.archive.ingest("b",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    s.retry(atHead.jobId)
+    failed(s,"b",atHead.jobId,"model-http")
+    s.share("b","a")
+    val both=Set(ahead.sessionId,atHead.sessionId)
+    asked(s,"a",Seen(both,Set.empty,Set.empty,Set.empty),"before the start")
+    val changed=s.under(space(s.config,"space-2"))
+    assertEquals((job(changed,ahead.sessionId),job(changed,atHead.sessionId)),
+      (JobRecord(JobState.Failed,Jobs.attemptLimit,Some("model-http"),Some(IndexingStage.Annotation),0,None),JobRecord(JobState.Queued,0,None,None,0,None)))
+    asked(changed,"a",Seen(Set.empty,Set(atHead.sessionId),Set(ahead.sessionId),Set.empty),"after the start")
+    val lane=new EmbeddingSpaceJobCases.Lane(changed,"asked")
+    assertEquals(lane.drained(),(Nil,4),"no annotation request, and the 4 embedding parts of the 64 pieces")
+    assertEquals(job(changed,atHead.sessionId).state,JobState.Complete)
+    asked(changed,"a",Seen(Set(atHead.sessionId),Set.empty,Set(ahead.sessionId),Set.empty),"the queued job has published")
+  }}
+
+  test("N18: a reader is refused as before a change, and not with a change's two numbers, while a visible owner's target is a profile that is not registered, also while another session is pending; word search answers, and so do the three counts") { store { s =>
+    val own=published(s,"a","own",near); val pending=published(s,"b","pending",near); val theirs=published(s,"c","theirs",near)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(space(s.config,"space-2"))
+    publish(changed,claim(changed,"a"),near)
+    asked(changed,"a",Seen(Set(own),Set(pending,theirs),Set.empty,Set.empty),"the other owners' sessions are pending")
+    changed.retarget("c","a-profile-that-is-not-registered")
+    routes(changed).foreach(route => assertEquals(answered(route.ask("a",List(own))),unknownProfile,route.name))
+    assertEquals(hits(changed.search.search("a",asking(SearchMode.Lexical),None)),Set(own,pending,theirs))
+    assertEquals(rows(changed.archiveIndex,"a",s"mode:lexical $word"),Set(own,pending,theirs))
+    // The session of the owner without a registered target is no longer one that the change is working on.
+    assertEquals(changed.search.embeddingProgress("a"),EmbeddingProgress(1,1,1))
+  }}
+
+  test("U7.R23: the three counts are of the reader's own view; a session that is not published is in none of them; a reader that is no enabled user is refused unauthorized") { store { s =>
+    List("first","second").foreach(published(s,"a",_,near))
+    ingested(s,"a","never")
+    published(s,"b","shared",near)
+    s.share("b","a")
+    assertEquals(List("a","c").map(s.search.embeddingProgress),List(EmbeddingProgress(3,0,0),EmbeddingProgress(0,0,0)))
+    s.disable("c")
+    List("c","nobody").foreach { reader =>
+      val refused=intercept[DomainError](s.search.embeddingProgress(reader))
+      assertEquals((refused.code,refused.detail),("unauthorized","owner disabled"),reader)
+    }
+  }}
+}
+final class EmbeddingSpaceSearchDummyTest extends EmbeddingSpaceSearchContract(MemoryAdapter)
