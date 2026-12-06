@@ -30,6 +30,7 @@ PROMPT = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
 COMMIT = "c0ffee0000000000000000000000000000000000"
 FIRST, OTHER, BESIDE = final_prepare.FIRST_JUDGE, final_prepare.OTHER_FAMILY_JUDGE, final_prepare.JUDGE_BESIDE
 ARMS = ["eg2-768", "eg2-256", "LK-s1-768", "LK-s1-256", "LK-s1-128", "student-256", "eg2-256>768", "reference-full", "random"]
+MODELS = ("eg2", "LK-s1", "student", "reference")
 RANKINGS = sorted(["%s-%d" % (model, width) for model in ("eg2", "LK-s1", "student") for width in (768, 512, 256, 128)]
                   + ["eg2-256>768", "eg2-128>768", "eg2-128>256", "reference-full", "random"])
 
@@ -108,6 +109,7 @@ class Laid(test_final_prepare.Fabricated):
         self.unrelated = os.path.join(self.temporary.name, "unrelated")
         with open(self.unrelated, "w") as handle:
             handle.write("x")
+        self.corpus_vectors()
         with contextlib.redirect_stdout(io.StringIO()):
             student_runs.reserved(argparse.Namespace(student_dir=self.student, run="final", to="final-reserved", slices="R,T,H"))
         os.makedirs(os.path.join(self.student, "final"), exist_ok=True)
@@ -121,6 +123,20 @@ class Laid(test_final_prepare.Fabricated):
         patched = mock.patch.object(final_prepare, "scripts_commit", lambda: COMMIT, create=True)
         patched.start()
         self.addCleanup(patched.stop)
+
+    def model_path(self, model):
+        return os.path.join(self.chosen, "delivered") if model == "LK-s1" else os.path.join(self.temporary.name, "models", "of-" + model)
+
+    def corpus_vectors(self):
+        """The corpora's tables of vectors of the four models the final test ranks with, as the whole run reuses
+        them: made before the manifest, which holds them."""
+        for model in MODELS:
+            for corpus in ("chronicle", "haystack"):
+                directory = os.path.join(self.student, "runs", "final", "vectors", model, corpus)
+                os.makedirs(os.path.realpath(directory), exist_ok=True)
+                with open(os.path.join(directory, "texts.f16.npy"), "w") as handle:
+                    handle.write("the vectors of %s by %s" % (corpus, model))
+                store.write_json(os.path.join(directory, "texts.json"), {"table": corpus + "/texts", "model_path": self.model_path(model)})
 
     def record_choice(self, **changes):
         delivered = store.read_json(os.path.join(self.chosen, "delivered.json"))
@@ -144,12 +160,16 @@ class Laid(test_final_prepare.Fabricated):
         log that accounts for them (a grading of each run)."""
         delivered = os.path.join(self.chosen, "delivered")
         self.pooled = {}
-        for run, shift, tables in (("final", 0, ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S")), ("final-reserved", 5, ("queries/S",))):
+        for run, shift, tables in (("final", 0, ("queries/R", "queries/T", "queries/H", "queries/S")), ("final-reserved", 5, ("queries/S",))):
             self.pooled[run] = fabricate_rankings(os.path.join(self.student, "runs", run), RANKINGS, shift)
-            for table in tables:
-                path = os.path.join(self.student, "runs", run, "vectors", "LK-s1", table + ".json")
-                os.makedirs(os.path.dirname(os.path.realpath(path)), exist_ok=True)
-                store.write_json(path, {"table": table, "model_path": delivered})
+            for model in MODELS:
+                for table in tables:
+                    path = os.path.join(self.student, "runs", run, "vectors", model, table + ".json")
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    store.write_json(path, {"table": table, "model_path": self.model_path(model)})
+                if run == "final-reserved":
+                    for corpus in ("chronicle", "haystack"):
+                        os.symlink(os.path.join(self.student, "runs", "final", "vectors", model, corpus), os.path.join(self.student, "runs", run, "vectors", model, corpus))
         whole = {(query, piece_id) for query, piece_id, _ in self.pooled["final"]}
         later = {(query, piece_id) for query, piece_id, _ in self.pooled["final-reserved"]} - whole
         self.views = {}
@@ -585,6 +605,47 @@ class Accounted(Laid):
         store.write_lines(self.log(BESIDE), records + [dict(records[0], asked_again=True, requests=3)])
         store.write_lines(grades, lines + [dict(lines[0], attempt=number) for number in (2, 3, 4)])
         self.not_admitted(BESIDE, "a pooled pair has 4 answers, more than its first and 2 further ones")
+
+
+class Corpus(Laid):
+    """The manifest binds the corpus's payload (the reviewer's check of the final test's code, finding 1): the texts
+    the pool gives the judges and the tables of vectors the rankings reuse are read after the manifest is written."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest()
+
+    def changed(self, name):
+        path = os.path.realpath(os.path.join(self.student, "runs", "final", name))
+        with open(path, "rb") as handle:
+            data = handle.read()
+        with open(path, "wb") as handle:
+            handle.write(data.replace(b'"t": "', b'"t": "another ', 1) if name.endswith("texts.jsonl") else data + b"!")
+        self.assertNotEqual(open(path, "rb").read(), data)
+
+    def test_a_passage_changed_after_the_manifest_is_a_refusal(self):
+        # The review's case: one passage of Chronicle's texts is altered after the manifest is written.
+        self.assertEqual(final_prepare.verified_manifest(final_prepare.FINAL, self.student), self.stored_manifest())
+        self.changed("chronicle/texts.jsonl")
+        self.assertIn("chronicle/texts.jsonl", self.refused(final_prepare.verified_manifest, final_prepare.FINAL, self.student))
+
+    def test_a_reused_table_of_vectors_changed_after_the_manifest_is_a_refusal(self):
+        for name in ("vectors/eg2/chronicle/texts.f16.npy", "vectors/reference/haystack/texts.f16.npy", "vectors/LK-s1/chronicle/texts.json", "haystack/texts.jsonl", "haystack/records.jsonl"):
+            self.manifest()
+            self.changed(name)
+            self.assertIn(name, self.refused(final_prepare.verified_manifest, final_prepare.FINAL, self.student))
+            os.remove(os.path.join(self.student, "final", "manifest.json"))
+
+    def test_the_manifest_holds_the_texts_and_the_reused_tables_of_the_four_models(self):
+        self.assertEqual(sorted(self.stored_manifest()["corpus"]), sorted(["chronicle/texts.jsonl", "haystack/texts.jsonl", "haystack/records.jsonl"] + [
+            "vectors/%s/%s/texts.%s" % (model, corpus, kind) for model in MODELS for corpus in ("chronicle", "haystack") for kind in ("f16.npy", "json")]))
+
+    def test_queries_embedded_from_another_directory_than_the_corpus_are_a_refusal(self):
+        self.rank_and_judge()
+        record = os.path.join(self.student, "runs", "final", "vectors", "eg2", "queries", "T.json")
+        store.write_json(record, dict(store.read_json(record), model_path=self.model_path("student")))
+        self.assertIn("does not say that it was embedded from the directory the corpus's vectors of eg2 were embedded from", self.refused(self.score))
+        self.assertFalse(os.path.exists(self.result_path()))
 
 
 class Bound(Laid):

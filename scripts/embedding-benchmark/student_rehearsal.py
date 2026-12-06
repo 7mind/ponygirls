@@ -610,10 +610,14 @@ def dress(arguments):
     link(os.path.join(sources[whole], "vectors"), os.path.join(whole, "vectors"))
     # The reserved tuning run's vectors of S are rows of the whole run's and have no record of their own.
     chosen = final_prepare.recorded_choice(student)["chosen"]["run"]
-    record_of_vectors = os.path.join(reserved_run, "vectors", os.path.basename(chosen), "queries", "S.json")
-    os.makedirs(os.path.dirname(record_of_vectors), mode=0o700)
-    store.write_json(record_of_vectors, {"table": "queries/S", "model_path": os.path.realpath(os.path.join(student, chosen, "delivered")),
-                                         "dressed_from": "the rows of the whole run's vectors that the reserved tuning run kept"})
+    for model in final_prepare.corpus_models(chosen):
+        of_the_whole = os.path.join(whole, "vectors", model)
+        record_of_vectors = os.path.join(reserved_run, "vectors", model, "queries", "S.json")
+        os.makedirs(os.path.dirname(record_of_vectors), mode=0o700)
+        store.write_json(record_of_vectors, {"table": "queries/S", "model_path": store.required_json(os.path.join(of_the_whole, "chronicle", "texts.json"))["model_path"],
+                                             "dressed_from": "the rows of the whole run's vectors that the reserved tuning run kept"})
+        for corpus in ("chronicle", "haystack"):
+            link(os.path.join(of_the_whole, corpus), os.path.join(reserved_run, "vectors", model, corpus))
     counts = {}
     for name in ("R", "T", "H"):
         counts[name] = {cohort: {"queries": 0, "scored": 0} for cohort in (final_prepare.HELD_OUT_COHORT, final_prepare.LATER_COHORT)}
