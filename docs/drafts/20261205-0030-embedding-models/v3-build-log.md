@@ -190,9 +190,151 @@ admissions give.
   job, its retry (the notice returns), a session that was never published, an owner whose indexing is off and a
   disabled owner.
 
-## Slice 4: the mount (P9 to P13), with S1, S3, S5, S7 (in progress)
+## Slice 4: the mount (P9 to P13), with S1, S3, S5, S7
 
-Built and passing what was run of it (`E/s4-failfirst.log`, `E/s4-pass.log`): `S/ServingModels.scala` (new),
-the graph's bindings, `Main.serve`'s resource, the route and the three static names in `Http`, `ModelsMountTest`
-(6 cases), nine more cases of `StaticHttpTest`, one of `TimingDefaultsTest`, the three suites that gained a start.
-Open at this commit: the neighbouring suites, this section's text, the two whole lanes on the coordinator's word.
+**Built.**
+- P9, `S/ServingModels.scala` (new). `ModelsTiming(clock, sleep, probeDeadline)` and its `production` (the system's
+  clock, real waits, `ModelReadingsWriter.ProbeDeadline`). `ServingModels(measurements, recorder, identity,
+  annotation, adopted, timing, say)`: `recording`, a resource that runs the shared writer loop under a writer id drawn
+  at its acquisition and the key of the adoption the process is bound under, and whose release cancels the loop and
+  returns when the loop has written its last minute; `plane(settings)`, the shared plane with Chronicle's binding
+  (the identity's manifest, source and live state, that key, `ModelMeasurements.rebuilding`), the ledger's history and
+  the annotation model. `ModelsMount`: `Mounted(models)` or `Absent(reason)`, with `recording(told)`: of an absent
+  view nothing but one line.
+- P10, `S/plugins/ChroniclePlugin.scala:14-24`, where the graph chooses the storage: the lifecycle is bound as
+  `PostgresLifecycle` and the port to it, so that the mount can ask the object for the start's adoption;
+  `ModelsTiming.production`; `ModelMeasurements` of the preferred profile and the timing's deadline; `ServingModels`
+  with the annotation model's three texts (`annotation.model`, `annotation.revision`, the request policy's
+  `identity`) and the service's log (the loop's lines, as warnings); `ModelsMount.Mounted`.
+- P11, `S/Main.scala:17` (`RuntimeServices.models`) and `:177-186`: `serve` holds `models.recording` in a stage
+  `models` around the stage `bind`, in `serve` and `serve-standby` alike: acquired after the archive's start and
+  before the listener, released after the worker and the listener and before the graph closes the pool.
+- P12, `S/Http.scala:19` (the constructor's last parameter, `models: ModelsMount`), `:177-204` (the plane with this
+  server's settings, and the answer with its second check), `:206` (the first case of `declaredRoutes`: every request
+  under `/api/models/` of a server whose mount is `Mounted`), `:593-603` (the path and the plane's codes).
+- P13, `S/Http.scala:447`: `/models.js`, `/models-client.js` and `/models.css` are entry points: served with
+  `no-store` and without validators, as the account's three.
+
+**The route's answers** (rule 2; every answer has exactly one `Cache-Control: no-store` and no `Set-Cookie`):
+
+| Request | Status | Body |
+|---|---|---|
+| a live browser session, `GET /api/models/v1` or `/api/models/v1/history/{1h,24h,7d,30d}` | 200 | the plane's answer |
+| no cookie, or a cookie that names no live session | 401 | `Failure` `unauthorized` (with `WWW-Authenticate`, as every 401 of this server) |
+| an `Authorization` header, with or without a cookie; an `Origin` other than the configured one; a `Host` other than the configured origin's; more than one `Origin`, `Host` or cookie | 403 | `Failure` `forbidden` |
+| a query string | 400 | `Failure` `invalid` |
+| a live session, any other path or method under `/api/models/` | 404 | `Failure` `not-found` |
+| a live session, the store fails or a statement of the read runs out of its 5 s | 503 with `Retry-After: 5` | `Failure` `unavailable` |
+| a live session, anything else fails the answer (a stored row that fails its read) | 500 | `Failure` `unavailable`, "request failed"; one fixed line in the log |
+| a session that ended while the readings were read | 401 | `Failure` `unauthorized`, in the place of whatever the plane answered |
+| a server whose mount is `Absent` | 404 | none: the answer to any path the server does not have |
+
+The first check (`ModelsPlaneSettings.authorized`) is the account boundary of a browser's read
+(`Http.accountBoundary(r, false)`) and `auth.browser`; nothing of the readings, of the ledger or of the index is
+read before it (S3 holds it with those tables locked against every reader). No scope is asked (rule 3).
+
+**Failed first** (`E/s4-failfirst.log`: `serve` without the mount's resource, the plane's `authorized` and the
+second check left out, the three names not among the entry points, an absent mount taken for a mounted one):
+`ModelsMountTest` 5 failed of 6, `StaticHttpTest` 9 failed of 29. S1 and S5: "the loop waits for its minute
+boundary" and "the loop comes to wait for its next minute" (no loop). S3: its first refusal, a 401, was the plane's
+answer after a read of the locked tables. The case of a server without a start: `TimeoutException: 30 seconds` (it
+served). S7: the answer of an absent mount was no 404. `StaticHttpTest`, for each of the three names and each
+validator: line 117, a stale answer. The sixth case of `ModelsMountTest` passed: it holds the graph's recorder,
+which slice 2 wired.
+
+**Runs.** `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `TimingDefaultsTest` 8,
+`ClaimOrderStartLineTest` 2, `ProviderBackoffConfigTest` 4, `WorkerFailureServeTest` 1: 50 cases, 0 failed.
+`E/s4-neighbours.log`: `EmbeddingSpaceSearchPostgresTest` 11, `MessageContextHttpTest` 8, `VersionedSearchTest` 1,
+`EmbeddingHoldTest` 4, `EmbeddingIdentityStartTest` 15, `ModelGraphTest` 1, `LiveMcpGraphTest` 2, `PoolWiringTest` 4,
+`AccountHttpTest` 15, `ModelMarksTest` 6, `ModelMeasurementsTest` 6, `ModelReadingsMigrationTest` 2,
+`EmbeddingSpaceJobTest` 18, `StartFailureLineTest` 2: 95 cases, 0 failed. The two whole lanes: the last section.
+
+**Existing suites.** No assertion was changed or removed.
+- P6 and P11, the three suites that serve through `Main.serve` gained the archive's start of their graph's own
+  lifecycle before it (`Main.start`), and an identity decided on the adoption their database's ledger holds
+  (`ModelFixtures.declared(config, db)`): `ClaimOrderStartLineTest:30,35`, `ProviderBackoffConfigTest:57,63`,
+  `WorkerFailureServeTest:35,57`. Without the start their `serve` is refused in the stage `models`.
+- P12, the five constructions of `Http` outside a graph gained `ModelFixtures.noModels`, an absent mount:
+  `BrowserWebSocketTest`, `EmbeddingSpaceSearchPostgresTest`, `MessageContextHttpTest`, `StoreFailureHttpTest`,
+  `VersionedSearchTest`.
+- P13, `StaticHttpTest:89`: the three names joined the list of entry points, nine more cases of its existing
+  assertions.
+- Fixtures: `IdentityCases.timed` (a server whose Models view has a case's clock; the other entries give
+  `ModelsTiming.production`); `ProviderStub.usage` (the stub's 200 answers of `/chat` and `/embedding` report a usage
+  when a case sets one; unset, they are as before).
+
+**Differences from the plan.**
+- The plane is made when a request first asks for it (`Http`'s `lazy val`), not when `Http` is: the graph builds
+  `Http` before the archive's start, and the plane's binding needs the start's adoption. The loop is acquired first,
+  so a process without that adoption never listens (`stage=models code=internal`).
+- `ModelsTiming` also holds the probe's deadline, so that one value says what a process is wired with, and
+  `TimingDefaultsTest` holds it (the system's clock, real waits, 5 s, the loop's minute).
+- An absent mount logs one line when the server serves (`chronicle models view absent: <reason>`); the plan has no
+  line. No wiring of this tree is absent (the ClickHouse storage has no server wiring).
+- S1's MCP test is asked of the production graph's own model client (the sixth case of `ModelsMountTest`), not
+  through a browser's socket: it holds that the three clients tell the one recorder that the mount's loop drains.
+  Through the server S1 has the three other pairs.
+- S5's "a failed start leaves no row" is a start that PostgreSQL's registry refuses in its first phase (the
+  registered embedding space is not the one the profile states); and S5 holds the brief's case of a probe that does
+  not answer in time (the probe's table held exclusively: the minute has `recorder/minute` and no `index/` reading,
+  the log has the loop's line, the summary keeps the last reading, and the next minute has all four again).
+- S7's static part is `StaticHttpTest`'s; its absent mount is a case of `ModelsMountTest` on the production graph
+  with the mount overridden.
+
+**Not established in group 1.**
+- Nothing ran on a native executable (group 2's check E); that the shared classes need no entry in Chronicle's
+  native metadata is as the plan left it.
+- The readings' reads and the probe were run on the fixtures' archives only; the two figures below are the
+  coordinator's reading of the team's database, not this unit's.
+- A real minute: every case moves a clock of its own. That the production loop writes at a real minute boundary is
+  the shared loop's own suite and group 2's real-minute scenario.
+- Two serving processes at once (`serve` beside `serve-standby`): S5 runs them one after another, each under its
+  own writer; the shared store's contract holds two writers of one minute.
+- An earlier release beside the three tables: read, not run.
+
+## What group 2 needs of group 1
+
+- **The route**: the table above. The page asks `GET /api/models/v1` with the session's cookie and no
+  `Authorization`; only 404 without a body's `Failure` means "no view" (an absent mount); a 404 with `not-found` is
+  a path the plane does not have.
+- **The answer's members that Chronicle fills** (`ModelsPlane`'s Scaladoc states every member): `embedding.manifest`,
+  `source` and `identity` from the process's embedding identity (`declared`, or `verified`, `unverified`,
+  `changed` of a reported one); `embedding.rebuilding`, present and true exactly while a session of the archive is
+  pending under the answering process's profile (`IndexProfiles.rebuilding`), read at each summary; `adopted` and
+  `earlier` from `ch_embedding_manifests`; `earlier[].embedded` and `.at` from `ch_model_adoptions` (the last
+  reading written under that adoption; absent for an adoption that no process of this release wrote under);
+  `annotation` (`model`, `revision`, `policy`: the configuration's `annotation.model`, `annotation.revision` and the
+  request policy's `identity`), always present; `index`, null until the answering process has written its first
+  minute under its adoption, and after a start that adopted. `history`: the four pairs `embedding/documents`,
+  `embedding/queries`, `annotation/annotation`, `annotation/mcp-test`; `inFlightMax` of a pair is at most its slots
+  (`indexing.embeddingRequests`, and `indexing.annotationSessions` for the two annotation purposes together, which
+  share one gate); Chronicle's queue has no bound, so `model-busy` never occurs.
+- **The probe's function, and where its unit is decided**: `IndexProfiles.archive` and `IndexProfiles.Archive.index`
+  (`S/IndexProfiles.scala:104-147`); its cases are `ModelMeasurementsTest`'s first two. The unit is pieces of
+  published sessions (the owner's Q487): `sources` the pieces of the three classes, `embedded` those published under
+  the process's embedding space, `pending` those to be embedded again whose job is queued or running, `failed` the
+  class *waiting* (Q2 (a): a session that waits without a failed job among them). A session that was never published
+  is in no number.
+- **`rebuilding` and the operations text** (Q3): the notice goes when no session is pending, which can be before
+  the operator's read of "How far the change is" shows the end, and it returns when an owner retries a failed job
+  (`ModelMeasurementsTest`, "the failed job retried").
+- **Tokens** (Q5 (a)): the tokens of an answer that Chronicle refused are in no sum; the call is under
+  `failed`/`model-output`. A response beyond its byte bound and an answer that is no JSON are `model-output` here.
+- **The two figures of the reading** (the coordinator's, on the team's database, 2026-12-06 10:35 UTC;
+  `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/production-readings/`, `sql/57…`,
+  `58…`, `58a…`, `58b…` and `out/` of the same names; 13,299 published sessions, 5,220,730 recorded pieces, 3,349
+  published generations without a recorded count): the probe's statement took **19.3 s the first time, eleven
+  minutes after PostgreSQL had started** (12,628 pages read from disk in 18.6 s, all in the count of the generations
+  without a recorded one), and **0.32 s the second time** (under a space that no profile has, every session asking
+  `ch_jobs`). With the probe's deadline of 5 s: after a restart of PostgreSQL the probe runs out for some minutes
+  (the log has `model readings: index probe late` or `model readings: index probe failed code=…` each minute, the
+  view no index reading for those minutes: a gap, never a zero), and afterwards costs about a third of a second a
+  minute. The texts state the figures as read on that database on that day and promise nothing of another.
+- **The log's lines** (fixed texts, for the operations text): the loop's, from the shared writer, each
+  `model readings: …` (`index probe late`; `index probe failed code=<code>`; `write failed code=<code> waiting=<n>`;
+  `minute dropped waiting=10 dropped=<n>`; `settle failed code=<code>`; `expiry failed code=<code>`) and
+  `model recorder: faults=<n>`, as warnings; the plane's `models plane: a stored row failed its read` and
+  `models plane: an answer failed`, as errors; `chronicle models view absent: <reason>`; and of a process that would
+  serve without its start, the failure line `chronicle failure stage=models code=internal …`.
+- **The tables**: `ch_model_minutes` (kept 2 days), `ch_model_hours` (30 days), `ch_model_adoptions` (kept), all
+  under the namespace `chronicle`; `chronicle/models` (the model manifests' directory) gains nothing.
