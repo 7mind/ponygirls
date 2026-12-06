@@ -56,6 +56,8 @@ const ms = (value) => value.toFixed(1);
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 const quantile = (values, q) => { const ordered = [...values].sort((a, b) => a - b); return ordered.length === 0 ? NaN : ordered[Math.min(ordered.length - 1, Math.floor(q * ordered.length))]; };
 const spread = (values) => values.length === 0 ? 'none' : `median ${ms(quantile(values, 0.5))}, p90 ${ms(quantile(values, 0.9))}, longest ${ms(Math.max(...values))}`;
+/** The spread of how long a write lock was held, with its far end: other writers wait 5 s for it. */
+const lockSpread = (values) => values.length === 0 ? 'none' : `${spread(values)}; p99 ${ms(quantile(values, 0.99))}; above 1 s ${values.filter((value) => value > 1000).length}, above 5 s ${values.filter((value) => value > 5000).length} of ${values.length}`;
 const directoryBytes = (directory) => sum(readdirSync(directory).map((name) => statSync(join(directory, name)).size));
 const peakResident = () => megabytes(process.resourceUsage().maxRSS * 1024);
 
@@ -142,6 +144,8 @@ const perFile = new Map();
 /** With --groups, the session files of each project directory that have documents in the index. */
 const filesOfProject = new Map();
 const state = { documents: 0, textBytes: 0, putMilliseconds: 0, measureMilliseconds: 0, filesRead: 0, fileBytes: 0, unparsable: 0 };
+/** With --groups, how long each transaction of `put` took: what a writer on another connection would have waited. */
+const putTransactions = [];
 
 function sampled(text, bytes) {
   if (bytes >= MIN_SOURCE_BYTES) {
@@ -259,6 +263,7 @@ function flush() {
   const started = performance.now();
   index.transaction(() => { for (const document of batch) index.put(document); });
   state.putMilliseconds += performance.now() - started;
+  if (options.groups) putTransactions.push(performance.now() - started);
   batch = [];
 }
 outer: for (const [ordinal, file] of files.entries()) {
@@ -431,7 +436,8 @@ if (options.groups && performance.now() < deadline && perFile.size > 0) {
     left = told.left;
   }
   const after = index.counts();
-  console.log(`   removeGroup of the group with the most documents (${largestPlaces.length / 2} documents): ${callTimes.length} calls, ms a call ${spread(callTimes)}, ${(sum(callTimes) / 1000).toFixed(1)} s together; documents removed a call ${counts(removedByCall)}; left ${left}`);
+  console.log(`   the write lock of a transaction of ${BATCH_DOCUMENTS} puts while the index was filled, ms: ${lockSpread(putTransactions)}`);
+  console.log(`   removeGroup of the group with the most documents (${largestPlaces.length / 2} documents): ${callTimes.length} calls, ms a call ${lockSpread(callTimes)}, ${(sum(callTimes) / 1000).toFixed(1)} s together; documents removed a call ${counts(removedByCall)}; left ${left}`);
   console.log(`     documents ${before.documents} before and ${after.documents} after (${before.documents - after.documents} removed), chunks ${before.chunks} and ${after.chunks} (${before.chunks - after.chunks} removed, ${((before.chunks - after.chunks) / Math.max(1, callTimes.length)).toFixed(0)} a call)`);
   const gone = index.words(lastQueries.wordQueries[0], { kind: 'groups', groups: new Set([String(largestFile)]) }, PAGE).total;
   console.log(`     a words query narrowed to the removed group counts ${gone}`);
