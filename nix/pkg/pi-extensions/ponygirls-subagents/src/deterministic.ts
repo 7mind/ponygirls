@@ -280,17 +280,19 @@ interface SummaryContext {
 
 /**
  * Version-pinned protocol literal (TEST DRIVER ONLY, not a runtime SDK import).
- * Exact text of SUMMARIZATION_SYSTEM_PROMPT from pinned pi-coding-agent 1.1.0
- * `dist/core/compaction/utils.js` (verified by execution against the store
- * path; the package export map does not re-export it, so no supported
- * package import exists). If the SDK changes this text, summary identity
+ * Exact text of SUMMARIZATION_SYSTEM_PROMPT from pi-coding-agent
+ * `dist/core/compaction/utils.js`, pinned at 1.1.0 (hence the names) and
+ * found equal in 1.8.0 (verified by execution against the store path; the
+ * package export map does not re-export it, so no supported package import
+ * exists). If the SDK changes this text, summary identity
  * fails closed to main and compaction fixtures fail loudly for re-pinning.
  */
 export const PINNED_SDK_1_1_0_SUMMARIZATION_SYSTEM_PROMPT =
   "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
-/** SDK-built user-frame openers (verified builders in pinned 1.1.0
- * `dist/core/compaction/compaction.js`: history `promptText` opens with
+/** SDK-built user-frame openers (the builders in
+ * `dist/core/compaction/compaction.js`; pinned at 1.1.0, read again in
+ * 1.8.0: history `promptText` opens with
  * `<conversation>\\n`; prefix opens with `# Conversation\\n`). */
 export const PINNED_SDK_1_1_0_HISTORY_FRAME_OPEN = "<conversation>\n";
 export const PINNED_SDK_1_1_0_PREFIX_FRAME_OPEN = "# Conversation\n";
