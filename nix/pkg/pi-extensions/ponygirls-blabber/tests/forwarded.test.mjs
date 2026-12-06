@@ -1,8 +1,7 @@
-// The guard over a search's text that another tool's result forwards. The other tool is known by data only: the
+// The guard over a result of another tool that holds text of a search. The other tool is known by data only: the
 // shape of `details.forwarded` that the README states ("Search results that another tool forwards"). No code of a
 // forwarding tool is used here; the results are written out as that shape says.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
@@ -13,7 +12,7 @@ import { registerBlabber } from "../index.ts";
 import { MARKER_ALPHABET } from "../src/framing.ts";
 import { OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT } from "../src/policy.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
-import { parseForwardedSearches, parseSearchMark, SEARCH_WITHHELD, TOOL_NAME, withholdForwarded } from "../src/tool.ts";
+import { parseForwardedSearches, parseSearchMark, SEARCH_WITHHELD, TOOL_NAME } from "../src/tool.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./support/manual-scheduler.ts";
 import { ScriptedService } from "./support/contract.ts";
 
@@ -66,32 +65,35 @@ async function enabledSession() {
   return { host, command, context: (messages) => emit("context", { messages }), search: (id, query) => tool.execute(id, { action: "search", query }, undefined, undefined, ctx) };
 }
 
-const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
-/** A result of another tool that forwards the text of `found` in the block `block` of its content, among blocks of its own. */
-function forwarding(found, block, overrides = {}) {
-  const content = [{ type: "text", text: "the forwarding tool's own first line" }, { type: "text", text: "the forwarding tool's own last lines\n" }];
-  const text = `\n## A group with ${found.content[0].text}`;
-  content.splice(block, 0, { type: "text", text });
-  return { role: "toolResult", toolCallId: "call_f", toolName: "recall", content, isError: false, timestamp: 2,
-    details: { groups: ["the forwarding tool's own values"], forwarded: [{ tool: TOOL_NAME, details: found.details, block, sha256: sha256(text), ...overrides }] } };
+/** A result of another tool whose content holds the text of `found` among text of its own, with details of its own. */
+function forwarding(found, overrides = {}) {
+  return { role: "toolResult", toolCallId: "call_f", toolName: "recall", isError: false, timestamp: 2,
+    content: [{ type: "text", text: `the forwarding tool's own first line\n\n## A group with ${found.content[0].text}\n\n## A group of another source\n1. a hit of that source\n` }],
+    details: { groups: ["the forwarding tool's own values"], forwarded: [{ tool: TOOL_NAME, details: found.details, ...overrides }] } };
+}
+/** What a provider gets of a result that is withheld: the tool's call keeps an answer, which is the one line, and no details. */
+function withheldOf(message) {
+  const { details: _details, ...sent } = message;
+  return { ...sent, content: [WITHHELD] };
 }
 
-test("a search's text that another tool's result forwards is withheld and shown as the search's own result is, in each state, and the rest of that result stays", async () => {
+test("a result of another tool that holds a search's text is withheld whole and shown again as the search's own result is, in each state", async () => {
   const f = await enabledSession();
   const found = await f.search("call_s", "harbour");
   assert.match(found.content[0].text, /harbour notes/);
   const direct = { role: "toolResult", toolCallId: "call_s", toolName: TOOL_NAME, content: found.content, details: found.details, isError: false, timestamp: 1 };
-  const forwarded = forwarding(found, 1);
+  const forwarded = forwarding(found);
   const messages = [{ role: "user", content: "find it" }, direct, forwarded];
   const sent = () => { const rewritten = f.context(messages); return rewritten === undefined ? messages : rewritten.messages; };
-  const shown = (label) => assert.deepEqual(sent(), messages, `${label}: both as they are`);
+  const shown = (label) => assert.deepEqual(sent(), messages, `${label}: both as they are, the details of each with them`);
   const withheld = (label) => {
     const [user, own, other] = sent();
     assert.deepEqual(user, messages[0], label);
-    assert.deepEqual(own, { ...direct, content: [WITHHELD] }, `${label}: the search's own result`);
-    // The block that holds the search's text is replaced by the same text, and only that block.
-    assert.deepEqual(other, { ...forwarded, content: [forwarded.content[0], WITHHELD, forwarded.content[2]] }, `${label}: the forwarded block, and no other`);
-    assert.equal(JSON.stringify(other.content).includes("harbour"), false, label);
+    assert.deepEqual(own, { ...direct, content: [WITHHELD] }, `${label}: the search's own result, as before`);
+    // The whole content in one block of the same text, and no details: the other source's group goes with it.
+    assert.deepEqual(other, withheldOf(forwarded), `${label}: the other tool's result`);
+    assert.deepEqual(Object.keys(other).sort(), ["content", "isError", "role", "timestamp", "toolCallId", "toolName"], label);
+    assert.equal(JSON.stringify(other).includes("harbour"), false, label);
   };
   shown("under the membership the search was made under");
   await f.command(`enable ${OTHER_ROOM}`);
@@ -107,108 +109,75 @@ test("a search's text that another tool's result forwards is withheld and shown 
   withheld("another account");
 });
 
-test("a forwarded part whose membership cannot be read is withheld; a part of another tool is left alone; details of another shape forward nothing", async () => {
+test("one search of another membership, or one whose membership cannot be read, withholds the result; a part of another tool is left alone; details of another shape forward nothing", async () => {
   const f = await enabledSession();
   const found = await f.search("call_s", "harbour");
   const one = (message) => { const rewritten = f.context([message]); return rewritten === undefined ? message : rewritten.messages[0]; };
-  const whole = forwarding(found, 1);
+  const whole = forwarding(found);
   assert.deepEqual(one(whole), whole, "its membership is the session's: sent as it is");
   // A mark that does not parse: details of another version, of another action, without a room, or none at all. The
-  // search's own result with such details is no search to the guard and is sent; a part that another tool says is a
-  // search's is withheld, since nothing shows that it may be sent.
+  // search's own result with such details is no search to the guard and is sent; a result that says it holds a
+  // search's text and gives no membership for it gives no ground to send it.
   for (const [label, details] of [["another version", { ...found.details, v: 2 }], ["another action", { ...found.details, action: "read" }], ["no room", { ...found.details, room: undefined }],
     ["no endpoint", { ...found.details, endpoint: 7 }], ["no details", undefined], ["a text", "search"], ["null", null]]) {
     assert.equal(parseSearchMark(details), null, label);
-    const unmarked = forwarding(found, 1, { details });
-    assert.deepEqual(one(unmarked), { ...unmarked, content: [unmarked.content[0], WITHHELD, unmarked.content[2]] }, label);
+    assert.deepEqual(one(forwarding(found, { details })), withheldOf(whole), label);
   }
+  // Several searches in one result: all of the session's membership, it is sent; one of another room, it is withheld.
+  const elsewhere = { ...found.details, room: OTHER_ROOM };
+  const many = (...parts) => ({ ...whole, details: { ...whole.details, forwarded: parts.map((details) => ({ tool: TOOL_NAME, details })) } });
+  assert.deepEqual(one(many(found.details, found.details)), many(found.details, found.details));
+  for (const parts of [[found.details, elsewhere], [elsewhere, found.details], [found.details, null], [found.details, found.details, { ...found.details, owner: "carol" }]]) {
+    assert.deepEqual(one(many(...parts)), withheldOf(whole), JSON.stringify(parts.map((part) => part && [part.owner, part.room])));
+  }
+  // Members that an earlier or a later version of the shape may carry change nothing: the tool and the details decide.
+  assert.deepEqual(one(forwarding(found, { block: 1, sha256: "0".repeat(64), anything: true })), forwarding(found, { block: 1, sha256: "0".repeat(64), anything: true }));
   await f.command("disable");
+  assert.deepEqual(one(forwarding(found, { block: 1, sha256: "0".repeat(64) })), withheldOf(whole));
   // A part of another tool is that tool's to guard, and details that are not of the shape forward nothing.
   for (const tool of ["blabber_other", "historian_recall", "", 7, undefined]) {
-    const foreign = forwarding(found, 1, { tool });
+    const foreign = forwarding(found, { tool });
     assert.deepEqual(one(foreign), foreign, `tool ${JSON.stringify(tool)}`);
   }
-  for (const forwarded of [undefined, null, "blabber", { tool: TOOL_NAME, details: found.details, block: 1 }, [null, "blabber", 3, [TOOL_NAME]]]) {
+  for (const forwarded of [undefined, null, "blabber", { tool: TOOL_NAME, details: found.details }, [null, "blabber", 3, [TOOL_NAME]], []]) {
     const shapeless = { ...whole, details: { ...whole.details, forwarded } };
     assert.deepEqual(parseForwardedSearches(shapeless.details), [], JSON.stringify(forwarded));
     assert.deepEqual(one(shapeless), shapeless, JSON.stringify(forwarded));
   }
   for (const details of [undefined, null, "text", [{ forwarded: [] }]]) assert.deepEqual(one({ ...whole, details }), { ...whole, details });
-  // The session disabled: the part of this tool is withheld, as the search's own result is.
-  assert.deepEqual(one(whole), { ...whole, content: [whole.content[0], WITHHELD, whole.content[2]] });
+  // The session disabled: the result is withheld, as the search's own result is.
+  assert.deepEqual(one(whole), withheldOf(whole));
 });
 
-test("the block is known by its text: where a later edit of the context moved it, it is found again; where it cannot be found, the whole content is withheld", async () => {
-  const f = await enabledSession();
-  const found = await f.search("call_s", "harbour");
-  const one = (message) => { const rewritten = f.context([message]); return rewritten === undefined ? message : rewritten.messages[0]; };
-  const whole = forwarding(found, 1);
-  const [first, guarded, last] = whole.content;
-  const edited = (content) => ({ ...whole, content });
-  await f.command("disable");
-  // The content as the tool wrote it: the block the part names, and no other.
-  assert.deepEqual(one(whole).content, [first, WITHHELD, last]);
-  // An edit of the context dropped the first block: the part still names block 1, which is now the tool's last lines.
-  // The guarded text is at 0 and is found there; the last lines stay.
-  assert.deepEqual(one(edited([guarded, last])).content, [WITHHELD, last]);
-  // Moved behind, put in twice, or alone.
-  assert.deepEqual(one(edited([first, last, guarded])).content, [first, last, WITHHELD]);
-  assert.deepEqual(one(edited([guarded, first, guarded])).content, [WITHHELD, first, WITHHELD]);
-  assert.deepEqual(one(edited([guarded])).content, [WITHHELD]);
-  // A part that names no block, or one that the content does not have: the text is found all the same.
-  for (const block of [3, 17, -1, 1.5, "1", null, undefined]) {
-    const astray = forwarding(found, 1, { block });
-    assert.deepEqual(one(astray).content, [first, WITHHELD, last], `block ${JSON.stringify(block)}`);
-  }
-  // The text is not in the content as it was marked: rewritten, cut, joined with its neighbours, or replaced by
-  // another extension's stub. Nothing says where the room's text is, so nothing of the content is sent.
-  const rewritten = [
-    ["a character added", [first, { type: "text", text: `${guarded.text} ` }, last]],
-    ["cut", [first, { type: "text", text: guarded.text.slice(0, -1) }, last]],
-    ["joined into one block", [{ type: "text", text: `${first.text}\n${guarded.text}\n${last.text}` }]],
-    ["the block left out, others kept", [first, last]],
-    ["a stub in its place", [{ type: "text", text: "[Context archived: entryId=1a2b3c4d]" }]],
-    ["no block", []],
-  ];
-  for (const [label, content] of rewritten) {
-    assert.deepEqual(one(edited(content)).content, [WITHHELD], label);
-    assert.equal(JSON.stringify(one(edited(content)).content).includes("harbour"), false, label);
-  }
-  // A part without a digest of its text, or with one that is none: no block can be known, so the whole content.
-  for (const digest of [undefined, null, "", "abc", sha256(guarded.text).toUpperCase(), 7, sha256("another text")]) {
-    const unsigned = forwarding(found, 1, { sha256: digest });
-    assert.deepEqual(one(unsigned).content, [WITHHELD], `sha256 ${JSON.stringify(digest)}`);
-  }
-  // Two parts: both found, each replaced, the block between them kept; one of them lost, the whole content.
-  const both = forwarding(found, 0);
-  both.content.push({ type: "text", text: "a second group of a search" });
-  both.details.forwarded.push({ tool: TOOL_NAME, details: found.details, block: 3, sha256: sha256("a second group of a search") });
-  assert.deepEqual(one(both).content, [WITHHELD, both.content[1], both.content[2], WITHHELD]);
-  assert.deepEqual(one({ ...both, content: both.content.slice(0, 3) }).content, [WITHHELD]);
-  // Under the search's own membership nothing is withheld, whatever became of the content.
-  await f.command(`enable ${ROOM}`);
-  for (const content of [[guarded, last], [first, last], []]) assert.deepEqual(one(edited(content)), edited(content));
-});
-
-test("a result whose content is no list of blocks does not stop the guard: it is withheld whole, and every other result of the request is treated as it would be alone", async () => {
+test("a withheld result carries nothing to the provider but the line: no details of any shape, and no content of any shape", async () => {
   const f = await enabledSession();
   const found = await f.search("call_s", "harbour");
   const direct = { role: "toolResult", toolCallId: "call_s", toolName: TOOL_NAME, content: found.content, details: found.details, isError: false, timestamp: 1 };
-  const forwarded = forwarding(found, 1);
+  const whole = forwarding(found);
   await f.command("disable");
-  // As a session file written by another version, or damaged, may hold it: a recognised part beside unusable content.
-  for (const content of [null, undefined, "the room's harbour notes as a text", 7, { type: "text", text: "harbour" }, [null, "harbour", 7, { type: "image" }, { type: "text" }, { type: "text", text: 7 }]]) {
-    const malformed = { ...forwarding(found, 0), toolCallId: "call_m", content };
-    const messages = [{ role: "user", content: "find it" }, direct, malformed, forwarded];
-    const rewritten = f.context(messages);
-    assert.notEqual(rewritten, undefined, JSON.stringify(content));
-    assert.deepEqual(rewritten.messages, [messages[0], { ...direct, content: [WITHHELD] }, { ...malformed, content: [WITHHELD] }, { ...forwarded, content: [forwarded.content[0], WITHHELD, forwarded.content[2]] }], JSON.stringify(content));
-    assert.equal(JSON.stringify(rewritten.messages.map((message) => message.content)).includes("harbour"), false, JSON.stringify(content));
-  }
-  // The function alone, on what is not content at all and on parts of every kind: it returns blocks and does not throw.
-  for (const content of [null, undefined, 7, "text", {}, [], [null], [[]]]) {
-    for (const parts of [[{ mark: null, block: 0, sha256: sha256("x") }], [{ mark: null, block: null, sha256: null }], [{ mark: null, block: -1, sha256: "x" }]]) {
-      assert.deepEqual(withholdForwarded(content, parts), [WITHHELD], JSON.stringify([content, parts]));
+  const part = { tool: TOOL_NAME, details: found.details };
+  // Details as a forwarding tool of this version, of an earlier one or of another one may have written them: with
+  // the text of what was found in its values, with members of an earlier shape of the mark, with anything beside it.
+  const shapes = [
+    { forwarded: [part] },
+    { notice: "n", groups: [{ id: "blabber", hits: [{ what: "message #1 of room deploy-sync: alice/worker", excerpt: "harbour notes", read: null }] }], silent: [], forwarded: [part] },
+    { forwarded: [{ ...part, block: 1, sha256: "0".repeat(64), text: "harbour notes" }], copies: ["harbour notes"] },
+    { forwarded: [part, { tool: "another_tool", details: { found: "harbour notes" } }], harbour: { notes: "harbour notes" } },
+  ];
+  // Content as a session file written by another version, or damaged, may hold it.
+  const contents = [whole.content, [{ type: "text", text: "harbour notes" }, { type: "text", text: "harbour notes again" }], [], null, undefined, "the room's harbour notes as a text", 7,
+    { type: "text", text: "harbour" }, [null, "harbour", 7, { type: "image" }, { type: "text" }, { type: "text", text: 7 }]];
+  for (const details of shapes) {
+    for (const content of contents) {
+      const forwarded = { ...whole, toolCallId: "call_m", content, details };
+      // In one request with the search's own result and a well-formed forwarding result: none stops the guard for another.
+      const messages = [{ role: "user", content: "find it" }, direct, forwarded, whole];
+      const rewritten = f.context(messages);
+      assert.notEqual(rewritten, undefined);
+      assert.deepEqual(rewritten.messages, [messages[0], { ...direct, content: [WITHHELD] }, { role: "toolResult", toolCallId: "call_m", toolName: "recall", isError: false, timestamp: 2, content: [WITHHELD] }, withheldOf(whole)],
+        JSON.stringify([details, content]));
+      // The excerpt is in no part of a tool result as the provider's side gets it.
+      assert.equal(JSON.stringify(rewritten.messages.slice(1)).includes("harbour"), false, JSON.stringify([details, content]));
     }
   }
 });
@@ -218,10 +187,7 @@ test("the shape of a forwarded part, as the README states it and as the guard re
   const found = await f.search("call_s", "harbour");
   const mark = { v: 1, endpoint: ENDPOINT, owner: "pavel", room: ROOM };
   assert.deepEqual(parseSearchMark(found.details), mark);
-  // {tool, details, block, sha256}: the tool's name, the search's own details unchanged, the index of the content
-  // block, and the SHA-256 of that block's text in hexadecimal.
-  const digest = sha256("the text of the block");
-  assert.deepEqual(parseForwardedSearches({ forwarded: [{ tool: "blabber", details: found.details, block: 1, sha256: digest }] }), [{ mark, block: 1, sha256: digest }]);
-  assert.deepEqual(parseForwardedSearches({ other: true, forwarded: [{ tool: "blabber", details: found.details, block: 0, sha256: digest }, { tool: "another", details: {}, block: 1, sha256: digest },
-    { tool: "blabber", details: {}, block: 2.5 }] }), [{ mark, block: 0, sha256: digest }, { mark: null, block: null, sha256: null }]);
+  // {tool, details}: the tool's name and the search's own details, unchanged.
+  assert.deepEqual(parseForwardedSearches({ forwarded: [{ tool: "blabber", details: found.details }] }), [mark]);
+  assert.deepEqual(parseForwardedSearches({ other: true, forwarded: [{ tool: "blabber", details: found.details }, { tool: "another", details: found.details }, { tool: "blabber", details: {} }] }), [mark, null]);
 });
