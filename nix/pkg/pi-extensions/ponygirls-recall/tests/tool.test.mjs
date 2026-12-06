@@ -43,6 +43,9 @@ test('what is wrong with a call refuses it, and an unknown source id names the k
     [{ query: 'q', after: 'yesterday' }, /^Error: after must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z$/],
     [{ query: 'q', before: '2026-13-41' }, /^Error: before must be a date as /],
     [{ query: 'q', after: '2026-02-31' }, /^Error: after must be a date as /],
+    [{ query: 'q', after: '2026-02-31T00:00:00Z' }, /^Error: after must be a date as /],
+    [{ query: 'q', before: '2026-02-30T10:00:00+01:00' }, /^Error: before must be a date as /],
+    [{ query: 'q', before: '2025-02-29' }, /^Error: before must be a date as /],
     [{ query: 'q', after: '2026-04-31T10:00:00Z' }, /^Error: after must be a date as /],
     [{ query: 'q', before: '2026-12-06T10:00:00' }, /^Error: before must be a date as /],
   ];
