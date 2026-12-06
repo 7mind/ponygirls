@@ -71,7 +71,10 @@ def main():
         shutil.copyfile(source, target)
     shutil.copytree(INSTALLED / 'skills', agent / 'skills', symlinks=False)
     if args.environment_skill is not None:
-        (agent / 'skills/environment/SKILL.md').write_text(skill_text(args.environment_skill))
+        # The installed file is read-only, and so is its copy.
+        installed_skill = agent / 'skills/environment/SKILL.md'
+        installed_skill.unlink()
+        installed_skill.write_text(skill_text(args.environment_skill))
 
     files = {str(path.relative_to(agent)): sha256(path) for path in sorted(agent.rglob('*')) if path.is_file()}
     record = {
