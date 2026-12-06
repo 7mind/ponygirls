@@ -96,6 +96,8 @@ export const BLABBER: RecallSource = {
   offered: 'the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)',
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: false, dates: false, longestQuery: BLABBER_LONGEST_QUERY },
   ownMode: OWN_DEFAULT,
+  // No hit has a read call: the tool's read takes no room.
+  reads: null,
   plan,
   read: (outcome, query) => outcome.isError ? { kind: 'failed', reason: errorReason(outcome.text) } : read(outcome, query),
 };

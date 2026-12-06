@@ -2,10 +2,12 @@
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { mcpAnswer, mcpOffered, mcpTool } from './mcp.ts';
-import { errorReason, wholeFrom, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { errorReason, readCall, wholeFrom, type RecallSource, type SourceQuery, type SourceRead, type SourceReading } from './source.ts';
 
 export const HAYSTACK_RETRIEVE = mcpTool('haystack', 'retrieve');
 export const HAYSTACK_GET = mcpTool('haystack', 'get');
+/** A read of a record: the tool `get`, which does nothing else. */
+const READ: SourceRead = { tool: HAYSTACK_GET, always: {} };
 /** The longest query `retrieve` takes, in UTF-16 units. */
 export const HAYSTACK_LONGEST_QUERY = 2_048;
 /** The bounds of one part of a key, the project or the item's name: UTF-16 units of the part, and bytes of it in UTF-8. */
@@ -66,7 +68,7 @@ function read(structured: unknown, query: SourceQuery): SourceReading {
   const hits = structured.sources.map((source: Static<typeof found>) => ({
     what: `record ${source.key} (revision ${source.revision}): its ${source.field === 'fields' ? `field ${source.pointer}` : source.field}`,
     excerpt: source.text,
-    read: { tool: HAYSTACK_GET, args: { key: source.key } },
+    read: readCall(READ, { key: source.key }),
   }));
   return {
     kind: 'hits', hits, mode: structured.effective_mode,
@@ -85,6 +87,7 @@ export const HAYSTACK: RecallSource = {
   offered: mcpOffered('haystack'),
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: true, dates: false, longestQuery: HAYSTACK_LONGEST_QUERY },
   ownMode: OWN_DEFAULT,
+  reads: READ,
   plan(query) {
     const { repository } = query.project;
     if (query.scope === 'project' && repository.kind === 'unknown') return { kind: 'not-applicable', reason: `the project of this session could not be named (${repository.reason}); scope all asks every project` };

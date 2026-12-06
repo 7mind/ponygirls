@@ -11,6 +11,7 @@ import { ScriptedService, hybridToolOn, journalIn, manualClock, toolOn, watchedP
 import { MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, RECALL_TOOL as ARCHIVE_RECALL } from '../../ponygirls-context-archive/src/archive.ts';
 import { ARCHIVE, ARCHIVE_LONGEST_QUERY, ARCHIVE_PAGE_HITS, ARCHIVE_TOOL } from '../src/archive.ts';
 import { HISTORIAN, HISTORIAN_FIRST_LINE, HISTORIAN_LONGEST_WORD_QUERY, HISTORIAN_TOOL } from '../src/historian.ts';
+import { RECALL_FIRST_LINE } from '../src/answer.ts';
 import { MAX_LIMIT } from '../src/tool.ts';
 import { ARCHIVED_NOTES, archivableHistory, archive, archivedNote, journalOf, localSources, realSession, scratch } from './fixtures.mjs';
 
@@ -75,6 +76,17 @@ test('real tools in a real session: every mode both sources have answers through
   const hits = [own, lexical, literal, title].flatMap(answer => answer.groups.flatMap(group => group.hits.map(hit => ({ source: group.id, hit }))));
   assert.ok(hits.length >= 20);
   const reads = await f.turn(hits.map(({ hit }, index) => ({ id: `read-${index}`, name: hit.read.tool, arguments: hit.read.args })));
+  // The same read lines, each given to recall as `read`: after its two head lines the answer is the text that the
+  // real tool gave to the model's own call, and the nested call is the read line's, with nothing added or left out.
+  const through = await f.turn(hits.map(({ hit }, index) => ({ id: `through-${index}`, name: 'recall', arguments: { read: hit.read } })));
+  hits.forEach(({ source, hit }, index) => {
+    const what = `${source}: ${JSON.stringify(hit.read)}`;
+    assert.equal(through[index].isError, false, `${what}: ${through[index].content[0].text}`);
+    assert.equal(through[index].content[0].text, `${RECALL_FIRST_LINE}\nRead by ${source === 'archive' ? 'Context archive' : 'Historian'} (${source}) with ${hit.read.tool}:\n${reads[index].content[0].text}`, what);
+    assert.deepEqual(nested(`through-${index}`), [[hit.read.tool, hit.read.args]], what);
+  });
+  // Among them the Historian's hit of a title, whose read line has no offset, and its claims, whose lines have one.
+  assert.deepEqual([...new Set(hits.filter(({ source }) => source === 'historian').map(({ hit }) => Object.keys(hit.read.args).join(',')))].sort(), ['action,episodeId,revision', 'action,episodeId,revision,offset']);
   hits.forEach(({ source, hit }, index) => {
     const message = reads[index], text = message.content[0].text;
     assert.equal(message.isError, false, `${JSON.stringify(hit.read)}: ${text}`);
