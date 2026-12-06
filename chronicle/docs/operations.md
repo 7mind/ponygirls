@@ -1587,8 +1587,9 @@ the owner rebuilt the archive index.
 
 They are the preconditions of **every start that retargets** ("What the start does" below). Two of them precede the
 installation of this release in every case: **the backup (2) and the stop of every process of an earlier release
-(7)**. The others are no preconditions of installing it. The server checks none of them, and nothing warns before
-the start: the `embedding` block is read, and the embedding server is asked, by a start alone.
+(7)**. The others are no preconditions of installing it. The server checks none of them, and a start retargets
+without a warning: what it would do is told beforehand by the count, where one is taken ("The count before a change"
+below).
 
 **The first start of this release is itself the change, with every precondition below, if the profile it resolves
 selects an owner.** That is so where an earlier release adopted another manifest, or was started with a changed
@@ -2367,9 +2368,10 @@ retargeting's own statement and with a job's own read of a published decision, o
 Six values of a declared `embedding` block are the identity: `model`, `revision`, `dimensions`, `sendDimensions`,
 `queryPrefix` and `documentPrefix`. An edit of any of them, a new revision text for the same weights included, is
 another embedding space: the next start adopts it, retargets the owners of the deployment's annotation identity and
-queues jobs that embed published sessions again, with every precondition above. Nothing warns before the start:
-the edit is in a file that only a start reads. Restoring the value before any session was replaced costs nothing ("A
-change during a change, and a return" below). The block's other values (`endpoint`, `credentialFile`,
+queues jobs that embed published sessions again, with every precondition above. That start gives no warning: the
+count, taken with the edited file before it, says what it would do ("The count before a change" above, its second
+order). Restoring the value before any session was replaced costs nothing ("A change during a change, and a return"
+below). The block's other values (`endpoint`, `credentialFile`,
 `timeoutSeconds`, `maxResponseBytes`) are no part of the identity: a change of the endpoint alone changes no
 embedding space and embeds nothing again, whatever model answers there.
 
@@ -2525,8 +2527,8 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   than this one has no such check, and no release registers such a space yet: the unit that gives a new space's
   vectors their stored form (precondition 5) is not built.
 
-Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
-another embedding space as it is. It has no Models view either ("The Models view" below).
+Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
+is. It has no Models view either ("The Models view" below).
 
 ### The Models view (migration 041)
 
