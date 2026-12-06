@@ -955,3 +955,297 @@ sbt at a time; outputs in the author's scratch directory (`/tmp/em-u7-s6.m1Vowo`
 - **An order that fails, and is not the slice's**: `EmbeddingSpaceStartPostgresTest` named after
   `OwnerProfilePostgresTest` in one run, on the slice's tree before its commit: 13 of 26 failed, each where a case
   counts three retargeted owners and the database holds a fourth. Named before it (the first run above): 26 of 26.
+
+## Group 3, slice S7: a change after a change, a return, and the claim order's reseed (U7.R15, U7.R24, the cases of U7.R30 and U7.R14 over two changes); and the users that suites left behind
+
+Author's task run `0dbe4ce0`, 2026-12-06, on `9ca534181` (S6's head with the campaign's line merged: the
+specification's entries B9 to B11). The slice has two parts. **Part A** is `3f9f01ac4`: the renewal of the claim
+order and a start's fill file a job that embeds a published session again as bulk work, and the suites hold a third
+space and a return with jobs. **Part B** is `619f59bb0` and the commit of the fixtures' reset: a case of a
+PostgreSQL suite begins with the users of its own configuration alone. This section is committed after them. Runs:
+at the end of this section.
+
+### What was built, and where
+
+- **`main/.../ClaimOrderSeed.scala`.** `bulkSql` has the third case of U7.R15: the job's source has an earlier
+  publication, that is, its published generation is of a registered profile of the policy and the descriptor of the
+  job's profile on another embedding space (`ch_sources.published`, `ch_generations.profile`, two rows of
+  `ch_index_profiles`: four reads by primary key for a job). It is the one expression of the start's fill and of
+  the reseed (ruling D12): the fill evaluates it for the unfinished jobs that lack a value, the reseed for every
+  unfinished job. Nothing else of the file changes.
+- **`main/.../ArchiveLifecycle.scala`.** The port's two sentences: what a start's first phase files a job without a
+  class as, and that `reseedClaimOrder` files as bulk work a job that a start had queued as fresh work in the place
+  of an unfinished job of a published session.
+- **`main/.../storage/clickhouse/ChronicleQueue.scala`.** One sentence of the comment of `QueueStart.bulkWork`, which
+  names `ClaimOrderSeed.bulkSql` as its rule: that store has no publications, so no job there has an earlier
+  publication. No code of that store changes.
+- No migration, no wire, no operator's text (S8).
+
+Test tree:
+
+- **The memory model** (`test/.../ArchiveContract.scala`): `bulkWork` has the third case, from the registry and the
+  profile of the published generation, as the statement reads them.
+- **`EmbeddingSpaceStartContract`** (memory, PostgreSQL), one case, U7.R15 through the port. Six unfinished jobs
+  after a start under another space: of a session published at its head (the start queued it bulk); of a head
+  ahead of its publication, whose job was waiting as fresh work (the start queued it fresh, in that job's place);
+  of a session never published; of a session published under another annotation identity on the earlier space,
+  with a later revision under the first profile (the state of N30 and N7); of a later revision of a session that
+  was embedded again; of a new session. `reseedClaimOrder` answers 6 and 2: the first two are bulk, the second of
+  them only since the reseed, and the other four fresh. Then the six lose their values (`plant`) and a second
+  start files them alike.
+- **`ClaimOrderMigrationTest`** (PostgreSQL), one case: the operator's command after a start under another space
+  prints `claim order reseed rows=2 bulk=1 fresh=1` for the job of a published session, whose stored class the
+  case had set to fresh, and the job of a new session; then `ClaimOrderSeed.startFill` in a transaction of the
+  test files the two alike once their values are NULL.
+- **`EmbeddingSpaceJobContract`** (memory, PostgreSQL), two cases and two helpers. `moment(store,reader,embedded,
+  pending,clue)` asserts a reader's three counts and its semantic search at one moment (the refusal with the two
+  numbers while a session is pending); `taken(store,claim,window,input)` is a worker's read of a decision that
+  was to come from another run.
+  - *A third space* (7.1): owner `a`'s session is embedded again under the second space and then under the
+    third, from the references that the run of the second space's root holds (each followed to the first
+    profile's decision; the root of the third space reads as the first publication did); owner `b`'s is still
+    published under the first space, its job of the second profile running when the third comes, and takes the
+    published decisions; owner `c`'s was never published: its first job had decided windows 0 (under a content
+    hash), 1 and 2 (without one), its job of the second profile had read windows 0 and 1 and stopped, and its
+    job of the third profile takes windows 0 and 1 through that run's references and window 2 from the first
+    run, two links back, and asks the annotation model for windows 3 and 4 alone. The rows of
+    `ch_run_continuations` after each start (U7.R30 after two changes).
+  - *A return* (7.2): of owner `a`'s two sessions neither was replaced; one is not written at all and both are
+    counted embedded and found by a semantic search from the return's start on; the head of the other moved
+    during the change, and the job of that head under the earlier profile publishes version 1 of the lineage
+    that was never replaced, with one request, for the window the move added. Owner `b`'s session was embedded
+    again under the later space; its job of the earlier profile, the row it was, under another run, takes every
+    window through the references of the later root's run, which name the decisions of this job's own run of
+    before the change, sends no request and publishes a root that reads as before. Owner `c`'s session was never
+    published: its job is written again in the place of the later profile's, continues that job's run, which
+    continues the run that the same job had before the change; window 0 comes through the later run's reference
+    and window 1 from the job's own earlier run, two links back; the walk ends there and window 2 is asked.
+- **`EmbeddingPartRetirementContract`** (memory, PostgreSQL), one case, U7.R14 for a session that changed twice
+  before a job of it finished: the removal takes the five embedding parts of the first run after the first start
+  and those of the second profile's run after the second, and both decisions stay; the job of the third profile
+  sends requests for the two windows that no run decided and embeds all 13 parts itself.
+- **`OwnerProfilePostgresTest`** and **`PostgresAdapter`**: part B, below.
+
+### What differs from the plan, and from the specification's letter
+
+1. **U7.R15's case stands in two suites.** The specification names `ClaimOrderMigrationTest`, which only
+   PostgreSQL has. The memory model's rule changes too, so the classes are held on both stores through the port
+   (`EmbeddingSpaceStartContract`), and `ClaimOrderMigrationTest` holds what only PostgreSQL has: the command's
+   line and the fill's statement.
+2. **The fill has a case** although U7.R15 names the reseed: ruling D12 makes it one rule. A job that lacks its
+   class and has an earlier publication is a state that only a release before migration 033 writes, on a database
+   that holds a second space; the cases make it with the fixtures' `plant` and with `unset`, as the cases of the
+   fill do.
+3. **What failed first.** The three cases of U7.R15, before the code (`3f9f01ac4`'s tests on `619f59bb0`'s main
+   tree): the memory and the PostgreSQL leg at `ClaimOrderReseed(6,0)` where 6 and 2 are expected, and
+   `ClaimOrderMigrationTest` at `claim order reseed rows=2 bulk=0 fresh=2`. The fill's assertions stand behind
+   those; they were seen to fail against the fill alone under the earlier rule (by hand, below). The cases of
+   U7.R24, U7.R30 and U7.R14 pass on the code of slices S4 and S5 and need nothing more of it: they were seen to
+   fail against the mutations M29 and T8, by hand.
+4. **A read through two links can be told only for a decision without a content hash.** With one, step 4 of
+   U7.R11 finds the first run's decision by its content hash under the first profile, verifies it and records the
+   same reference. So the window that is two links back is stored without a content hash in both cases (window 2
+   of the third space's case, window 1 of the return's), and M29 fails each there and nowhere else: the case of
+   U7.R14 in `EmbeddingPartRetirementContract`, whose decisions a worker stored under content hashes, passes
+   under M29.
+5. **T8 fails S3's case too.** The plan lists T8 under S7. `EmbeddingSpaceStartContract`'s case of a return
+   (S3) fails under it on both stores, where the job of the session that was not replaced is compared with what
+   it was; S7's case fails at the same comparison. "Searched at once" is not what T8 changes: a session that is
+   published under the deployment's profile is embedded whatever job it gets.
+6. **7.2's third sentence has a case** (a head that moved during the change), although 10.2 does not name it.
+7. **U7.R14's case shows what the hooks can show.** A removal's check that no decision and no reference changes
+   reads the references of each job's current run (`ContractStore.references`). The references of the second
+   profile's run are of an ended run after the second start, and no hook reads those; that they are still there
+   is not asserted. That the first run's decisions are still read is: the third job takes them without a request.
+8. **The difference between the stores that S4 found is not met.** No sequence of the slice makes two candidates
+   of one content hash, and none publishes a generation without a lineage that a job then reads: every publication
+   of the job cases is a worker's, the start cases publish by the port's `publishProblems` and run no job, and
+   `ClaimOrderMigrationTest`'s case publishes by `publish` and runs no job. The memory model is not changed for it.
+9. **The memory model** (ruling D11): no branch for a state it cannot reach. A job whose profile is not
+   registered has no earlier publication by the lookup's own answer, as the statement's join answers it.
+10. **D3: no existing assertion changes in the slice**, in part A or in part B.
+11. **Sizes.** The plan estimated 25 lines of the main tree and 500 of the test tree; part A adds 18 and 244.
+
+### Part B: the users that suites left in the runner's database
+
+**What was known**: `ClaimOrderMigrationTest` T9 fails behind `OwnerProfilePostgresTest` in one database, and since
+S3 so do 13 cases of `EmbeddingSpaceStartPostgresTest` (four owners where a case counts three). Which suites share
+a database follows from the list of all suites (`project/TestGroups.scala`), so every new suite moves the groups.
+
+**The cause, read before anything was changed.** A start writes the users it is given and never removes one: a
+user that the next start does not declare is disabled and kept, with its owner target. One case of
+`OwnerProfilePostgresTest` ("a restart under the same configuration…") started a configuration with one more user
+on a pool of its own (`new Database(next,catalog).initialize()`), outside what the adapter knows of a case's
+declarations (`ContractStore.declaration`, which `PostgresAdapter.forget` takes back). psql after the suite alone:
+a fourth row of `ch_users`, `new-owner-<uuid>`, disabled, and its row of `ch_owner_targets`.
+
+**The first correction, at the suite** (`619f59bb0`): that case makes the start through `ContractStore.under`, whose
+declaration the adapter takes back when the case ends. No assertion changes.
+
+**The finding.** It was not the only suite. Two more leave a user, and behind either the two suites fail alike:
+`ClaimOrderTest` (the PostgreSQL leg of `ClaimOrderQueueContract`: its case T2 runs on a store whose own
+configuration declares a fourth user, `d`, and the adapter kept the users of a store's own configuration) and
+`CursorWebSocketTest` (a user whose id is `x` times `DeclaredDirectoryRule.maximumLength`, 128, login `long-owner`,
+declared by a start on a pool of the case's own; its fixture is `ApplicationFixture`'s, not the adapter).
+`AccountHttpTest` leaves none. The coordinator ruled: the reset belongs to the fixture, as ruling D2 put the
+profile registry there.
+
+**The reset** (the commit after part A; `test/.../PostgresAdapter.scala` alone). `unregistered`, the function of
+ruling D2 that every reset after a start calls (the adapter's own, at the beginning of a case, and 40 calls in 39
+other files of the test tree: suites with a fixture of their own, and fixtures that several suites share), now also
+removes every user that the case's configuration does not declare, with what refers to it (`undeclared`). So a case begins with the users of its own configuration
+alone. When a case ends the adapter takes back the registry's part alone (`registry`): the case's sources are still
+there then. `forget`, for the users that a case declared through its store, empties the store again, which now
+removes them; its two statements of its own are gone.
+
+What refers to a user row, how it was reset between cases before, and how it goes now. "The adapter" is
+`PostgresAdapter.empty`, at the beginning of each of its cases; "a fixture of its own" is one of those 39 files,
+whose statements differ (each empties `ch_sources` with what references it, read at all 40 calls, and some of the
+other tables).
+
+| Refers to a user by | Table and column | Before | Now, for a user that the configuration does not declare |
+|---|---|---|---|
+| a foreign key to `ch_users(id)` | `ch_owner_targets.owner` | kept; every row set to the configuration's profile at epoch 0 | deleted |
+| | `ch_sources.owner` (and, through it, revisions, jobs, generations and all of theirs) | emptied by the adapter and by every fixture of its own before `unregistered` | nothing to do; a source that is left refuses the removal of its owner (the foreign key), which fails the reset aloud |
+| | `ch_ingest_receipts.owner`, `ch_uploads.owner` (parts and parents by cascade), `ch_tokens.owner`, `ch_mutations.owner`, `ch_collector_progress.owner` | emptied by the adapter; by a fixture of its own only where it names the table | its rows deleted |
+| | `ch_reindex_requests.owner`, with `ch_reindex_members` (a foreign key to the request, none to a source) | emptied by the adapter (the members by cascade); by few fixtures of their own | the members deleted, then the requests |
+| | `ch_groups.owner`, `ch_members.user_id`, `ch_invites.target` | the groups emptied by the adapter, members and invitations by cascade | its memberships, the invitations to it and its groups deleted (their members and invitations by cascade) |
+| the owner's id, no foreign key | `ponygirls_account_sessions.owner` | emptied by the adapter | its rows deleted |
+| | `ponygirls_account_users.id` (the shared directory's fingerprint of each user that a start declared) | never reset: `forget` left the fingerprint of a user it removed | deleted |
+| | `ponygirls_imperative_users.id` (an imperative account; its projection is a row of `ch_users`) and `ponygirls_imperative_enrollments.username` | not reset by the adapter; the three suites that make accounts clear them before and after each fixture (`clearImperative`) | deleted: an account is no declared user, and an active one without its projection refuses a start |
+| | `ponygirls_account_tokens.owner` | not reset | not touched: Chronicle writes no row of it (its tokens are `ch_tokens`'; read in `Auth.scala`, and counted 0 after the runs below) |
+| a hash of the owner's id | `ponygirls_indexing_preferences(service,owner_key)` | all rows of the service deleted by the adapter, before and after a case; by some fixtures of their own | the rows of every key but the declared users' deleted |
+| the row itself | `ch_users` | kept | deleted, last |
+
+Deleting a membership or a browser session advances the security epoch (its triggers), which the fixtures let
+grow; nothing is deleted, and nothing advances, in a database that holds the declared users alone. No production
+statement, migration, port or foreign key changes.
+
+**Seen to fail first, and what passes now.** Each line is one PostgreSQL cluster that the run made and removed,
+each suite an sbt run of its own in the order given, the users read by psql after each (`ch_users`,
+`ch_owner_targets`, `ponygirls_account_users`).
+
+| Tree | Behind | `EmbeddingSpaceStartPostgresTest` | `ClaimOrderMigrationTest` | The users after the leaking suite, and after the suite that follows it |
+|---|---|---|---|---|
+| `9ca534181` | `OwnerProfilePostgresTest` | 13 of 26 failed | 1 of 5 failed (T9, `owners=4`) | a, b, c and `new-owner-<uuid>`, disabled; the same four |
+| `619f59bb0` (the suite's correction) | `OwnerProfilePostgresTest` | 26 of 26 | 5 of 5 | a, b, c; a, b, c |
+| `3f9f01ac4` (before the reset) | `ClaimOrderTest` | 13 of 27 failed | 1 of 6 failed (`owners=4`) | a, b, c and `d`; the same four, `d` disabled |
+| `3f9f01ac4` | `CursorWebSocketTest` | 13 of 27 failed | 1 of 6 failed (`owners=4`) | a, b, c and the user whose id is 128 `x`; the same four, that user disabled |
+| `3f9f01ac4` | `ClaimOrderTest`, `CursorWebSocketTest`, `AccountHttpTest`, in one database | 13 of 27 failed (five owners) | 1 of 6 failed (`owners=5`) | five after the first two suites; `AccountHttpTest` adds none |
+| the reset, in one database | `OwnerProfilePostgresTest` | 27 of 27 | 6 of 6 | a, b, c; a, b, c |
+| | then `ClaimOrderTest` | 27 of 27 | 6 of 6 | a, b, c and `d` (its last case's own configuration declares `d`, and no case followed); a, b, c |
+| | then `CursorWebSocketTest` | 27 of 27 | 6 of 6 | a, b, c (the suite's own next case had removed the user); a, b, c |
+
+Every failure of the table is one cause: a start's count of owners, or the record of a retargeting, over the rows
+of `ch_owner_targets`, which were more than the fixture's configuration declares. Why each passes now:
+`OwnerProfilePostgresTest`'s extra owner is declared through the store and taken back when its case ends, and
+would be removed at the next case's beginning anyway; `ClaimOrderTest`'s `d` stays after T2, which is that suite's
+last case, and the first case of the suite that follows begins by removing it, with its target and fingerprint;
+`CursorWebSocketTest`'s user is removed at the beginning of that suite's own next case, by `ApplicationFixture`'s
+reset, which calls `unregistered`.
+
+**What the runs showed of the reset's statements.** Rows of a user that the configuration does not declare were
+seen deleted from `ch_owner_targets`, `ponygirls_account_users`, `ch_users` (`d`, and the user of 128 `x`) and
+`ch_ingest_receipts`: behind `ClaimOrderTest`, whose last case ingests two sessions for each of a, b, c and `d`,
+`HttpTest`'s fixture empties `ch_sources` alone; psql counted 8 receipts before `HttpTest` and 6 after it, and `d`
+gone, whose removal the foreign key of a receipt would have refused. The other
+statements ran at every reset over no row of such a user: no sequence that was run leaves a token, a group, a
+membership, an invitation, a mutation receipt, a collector report, an upload, a rebuild request, a browser
+session, an indexing choice or an imperative account of a user that the next configuration does not declare.
+Their tables and columns are checked by every reset (a statement that names none fails it); their effect on rows
+was not seen.
+
+**The dependence on the runner's groups is gone for user rows** wherever a fixture resets: a case of the adapter,
+and a case of any fixture that calls `unregistered`, begins with the users of its own configuration alone, whatever
+suite ran before it in the database.
+
+**What a case still inherits from an earlier one** (seen while this was read; named, not corrected):
+
+- *The fixtures that call no reset of the registry.* These suites start the runner's database and empty a few
+  tables of their own (tokens, browser sessions, mutation receipts, or none): `AccountHttpTest`,
+  `AccountHttpCharacterisationTest`, `LoginAttemptsHttpTest`, `AccountAuthorityTest`, `PersistentBrowserSessionTest`,
+  `StaticTokenTest`, `TokenVisibilityTest`, `CollectorProgressHttpTest`, `SnapshotAdmissionTest`, `UploadBoundaryTest`,
+  `RawStreamTest`, `StaticHttpTest`, `ModelGraphTest`, `ChronicleJdbcRuntimeTest`, `TimingDefaultsTest`,
+  `EpochDownScriptTest`, `LegacyFreeCheckTest` (found by a search of each file for the calls; not each read in
+  full). A case of them finds the users, the profiles, the embedding spaces and the retargeting's records that
+  the suite before left, and what it leaves stays until the next fixture that resets. None of them counts owners in
+  an assertion that was seen to fail.
+- *In a fixture of its own, the tables that its statements do not name* keep the rows of the declared users from
+  the case before: `HttpTest` empties `ch_sources` alone, so tokens, browser sessions, groups, receipts, collector
+  reports, uploads and rebuild requests of a, b and c stay; the owners' indexing choices stay where a fixture does
+  not delete them; `ch_epochs` stays where a fixture empties `ch_sources` alone (no foreign key leads from an epoch
+  to a source).
+- *When a case of the adapter ends* a user that the case declared on a pool of its own (not through its store)
+  stays until the next reset: the adapter removes no user while the case's sources are there.
+- *Kept by design*: the schema ledger, the security epoch, and the ledger of adopted manifests
+  (`ch_embedding_manifests`), which a start under another `embedding` block adds a row to (not examined here).
+
+### What the next slice must know
+
+- **S8's texts.** `chronicle/docs/operations.md`, "Start fill" (`:426-428`) states the rule with two cases ("a
+  member of its owner's current rebuild cohort … or was ever retried …; every other job fresh") and "Reseed"
+  (`:429`) refers to it: U7.R15 adds the third, and the sentence that a job which a change queued as fresh work
+  for a published session becomes bulk at a reseed. `chronicle/CONTRACT.md:311` describes `bulk` as "`true` retry-all
+  and rebuild, `false` uploads and single retries": since S3 a job that a start queues for a published session is
+  bulk too. `chronicle/README.md:283` (the ClickHouse store's `reseedClaimOrder`) needs no third case: that store
+  has no publications.
+- **The README's leg tables** (D5): `EmbeddingSpaceStartContract` is 9 cases in memory and 27 on PostgreSQL (18 of
+  them the PostgreSQL suite's own), `EmbeddingSpaceJobContract` 11 and 16, `EmbeddingPartRetirementContract` 25 and
+  48, `ClaimOrderMigrationTest` 6.
+- **The runner's groups**: the slice adds no suite, so the groups are as S6 left them.
+- **`moment`** (`EmbeddingSpaceJobContract`) is the short form of S6's `asked` for a sequence of spaces: the three
+  counts and one semantic search of a reader.
+- **A fixture that declares a user** needs nothing more: the next case that resets removes it. A case that needs a
+  user beyond its configuration declares it itself; none was found that relied on a user of an earlier case in the
+  runs below (the whole backend: see the runs).
+
+### Open
+
+- U7.R26, the measurement (D16).
+- `test.sh clickhouse` and the README's leg tables: S8 (D5).
+- Whether a case of a suite that was not run here depended on a user that an earlier case declared: the whole
+  backend run, on the coordinator's second word, is the check (the runs).
+
+### Runs
+
+Each inside `nix develop .#chronicle`, one sbt at a time; a PostgreSQL run on one cluster that the run made and
+removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The 1-minute load was between 31 and
+136. No `test.sh clickhouse`, no native build, no heap measurement and no `scripts/verify` were made for the slice.
+
+- **Part B, the suite's correction** (01:33 to 01:40 UTC): the first four lines of the table above.
+- **Part A, before the code** (01:47): `EmbeddingSpaceStartDummyTest` 1 of 9 failed, `EmbeddingSpaceStartPostgresTest`
+  1 of 27, `ClaimOrderMigrationTest` 1 of 6: the three cases of U7.R15 (point 3).
+- **Part A, on the code** (01:55, the tree of `3f9f01ac4`): `EmbeddingSpaceStartDummyTest` 9, `EmbeddingSpaceJobDummyTest`
+  11, `EmbeddingPartRetirementDummyTest` 25, `EmbeddingSpaceStartPostgresTest` 27, `EmbeddingSpaceJobTest` 16,
+  `EmbeddingPartRetirementTest` 48, `ClaimOrderMigrationTest` 6: 7 suites, 142 cases, none failed. Every count of
+  requests and of embedding parts in the new cases was written from the specification before this run.
+- **By hand on `3f9f01ac4`**, one run each, the tree put back after each (01:58 to 02:02):
+
+  | Change | Fails | Passes |
+  |---|---|---|
+  | M29 on both stores (the walk of the runs that a run continues ends after the first link) | the two new cases of `EmbeddingSpaceJobContract`, in memory and on PostgreSQL: the third space's (the annotation model is asked for `s128`, window 2) and the return's (asked for `s64`, window 1) | every other case of `EmbeddingSpaceJob…`, `EmbeddingPartRetirement…`, `PublishedDecision…` and `EmbeddingSpaceStart…`, both legs each |
+  | T8 on both stores (a head published under the deployment's profile gets a job) | the return's case of `EmbeddingSpaceStartContract` (S3) and the new return's case of `EmbeddingSpaceJobContract`, in memory and on PostgreSQL, each where the job of the session that was not replaced is compared | the other cases of those four suites, and both `EmbeddingSpaceSearch…` suites |
+  | the fill alone under the rule of before the slice (the reseed unchanged) | the three cases of U7.R15, each at its assertion of the fill | `ArchiveLifecycleDummyTest`, `ArchiveLifecyclePostgresTest` |
+
+- **Part B, the reset**: before it (02:03 to 02:05 and 02:21 to 02:23) and after it (02:24 to 02:27), the table
+  above. Then, with the reset (02:28 to 02:35): `ClaimOrderTest` 7 and `HttpTest` 3, each an sbt run of its own in
+  that order, none failed; and in one run 46 suites, 604 cases, none failed or ignored: the suites that declare
+  more or other users than the fixtures' configuration, or accounts (`AccountHttpTest`,
+  `AccountHttpCharacterisationTest`, `LoginAttemptsHttpTest`, `AccountAuthorityTest`, `PersistentBrowserSessionTest`,
+  `StaticTokenTest`, `TokenVisibilityTest`, `ArchiveLifecyclePostgresTest`, `ArchiveLifecycleDummyTest`,
+  `OwnerProfilePostgresTest`, `OwnerProfilesPostgresTest`, `OwnerProfilesDummyTest`, `ArchiveProjectionTest`,
+  `ClaimOrderTest`, `CursorWebSocketTest`); part A's suites and the plan's for the slice (`ClaimOrderMigrationTest` 6,
+  `EmbeddingSpaceStartDummyTest` 9, `EmbeddingSpaceStartPostgresTest` 27, `EmbeddingSpaceJobDummyTest` 11,
+  `EmbeddingSpaceJobTest` 16, `EmbeddingPartRetirementDummyTest` 25, `EmbeddingPartRetirementTest` 48,
+  `PublishedDecisionDummyTest`, `PublishedDecisionPostgresTest`, `EmbeddingSpaceSearchDummyTest`,
+  `EmbeddingSpaceSearchPostgresTest`, `EmbeddingIdentityStartTest`, `StoreFailureDummyTest`, `StoreFailurePostgresTest`,
+  `ClaimOrderAuthorityTest`, `RetryFailedJobsTest`); and suites of fixtures of their own that call the reset
+  (`RetryFailedActionsTest`, `OwnerProfileSwitchHttpTest`, `JobOperationsHttpTest`, `OperationRecordHttpTest`,
+  `DashboardOperationsTest`, `OwnerReindexActionsTest`, `PostgresBehaviorTest`, `IndexProgressTest`,
+  `UploadProtocolTest`, `EpochIngestTest`, `ClaimOrderLaneTest`, `ReindexCohortTest`, `OwnerIndexingJobsTest`,
+  `StagedGenerationTest`, `WindowReuseTest`). psql after it: a, b, c; no row of `ponygirls_account_tokens`.
+- **The memory legs, with the reset's tree** (02:37 to 02:39): `chronicle/scripts/test-fast.sh`, 85 suites, 1,000
+  cases, none failed (997 at S6's end, and the three new cases of the memory legs).
+- **The whole backend** (`chronicle/scripts/test.sh backend`): the one exception that the coordinator ruled for
+  this slice, since the reset is the fixture of every PostgreSQL suite; made once, on the coordinator's word, after
+  the commit of the reset. Its result is the last entry of this section.
