@@ -14,9 +14,16 @@ import scala.util.Using
 /** The measurement of the count before a change of the embedding space
   * (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R20): synthetic rows at the counts of
   * the team's archive, which the count walks as it walks stored sessions, and the walk over them with the time of
-  * each unit. A runnable object of the test tree: no suite runs it and no case is about it. It is run by hand, on a
-  * scratch cluster that the runner made for it and removes afterwards, never on a database that holds anything else:
-  * `generate` refuses a database that has a source.
+  * each unit. A runnable object of the test tree: no suite runs it, and the one case about it is of its interlock
+  * (PostgresAdapterInterlockTest). It is run by hand, on a scratch cluster that the runner made for it and removes
+  * afterwards, never on a database that holds anything else: every mode refuses, before its first statement, a
+  * database that the fixtures' marker does not name ([[run]]), and `generate` refuses one that has a source.
+  *
+  * '''How its cluster gets the marker.''' As chronicle/scripts/test-postgres.sh gives its clusters theirs: whoever
+  * makes the scratch cluster writes the file `.owned-test-only` into a root directory of that run's own, a line a
+  * database with the word `ponygirls-owned-chronicle-postgres-test-v1`, a space and the database's JDBC URL as it is
+  * given to this object, and names that directory in PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT for this object's
+  * process. Nothing else makes a database this object's to open.
   *
   *     Test/runMain chronicle.EmbeddingChangeCountMeasurement generate JDBC_URL SESSIONS.tsv DIRECTORY
   *     Test/runMain chronicle.EmbeddingChangeCountMeasurement walk JDBC_URL SESSIONS.tsv DIRECTORY
@@ -294,15 +301,31 @@ object EmbeddingChangeCountMeasurement {
       Check(unpublished.isEmpty && asked.get==pending,"test",s"the trial's jobs did not take every decision: ${unpublished.map(spec => spec.i -> states.get(spec.session))}, ${asked.get} annotation requests where $pending are of pending windows")
     }
   }
-  def main(arguments: Array[String]): Unit = try arguments.toList match {
-    case List("generate",url,sessions,directory) => generate(url,Path.of(sessions),Path.of(directory))
-    case List("walk",url,sessions,directory) => walk(url,Path.of(sessions),Path.of(directory))
-    case List("jobs",url,sessions,directory) => jobs(url,Path.of(sessions),Path.of(directory))
-    case List("space",url,directory,revision) =>
-      val next=EmbeddingSpaceCases.space(config(url,Path.of(directory)),revision)
-      Files.writeString(Path.of(directory).resolve(s"config-$revision.json"),IdentityCases.json(next,IdentityCases.declared(next)).noSpaces); ()
-    case _ =>
+  /** The mode that `arguments` name, for a runner whose environment is `environment`; false where they name none.
+    * In every mode, before anything else: the database that the arguments name is one that the runner's marker
+    * names, by the fixtures' own interlock (`PostgresAdapter.owned`), and any other is refused as the fixtures
+    * refuse it (an IllegalStateException of `PostgresAdapter.unowned`). `generate` and `jobs` start the server on
+    * that database, and `jobs` starts it under another embedding space, which retargets its owners: on a database
+    * that is not the run's own no file is written, no connection is asked for and nothing is started. */
+  private[chronicle] def run(arguments: List[String],environment: String => Option[String]): Boolean = {
+    def own(url: String): String = if(PostgresAdapter.owned(environment)(url)) url else throw new IllegalStateException(PostgresAdapter.unowned)
+    arguments match {
+      case List("generate",url,sessions,directory) => generate(own(url),Path.of(sessions),Path.of(directory)); true
+      case List("walk",url,sessions,directory) => walk(own(url),Path.of(sessions),Path.of(directory)); true
+      case List("jobs",url,sessions,directory) => jobs(own(url),Path.of(sessions),Path.of(directory)); true
+      case List("space",url,directory,revision) =>
+        val next=EmbeddingSpaceCases.space(config(own(url),Path.of(directory)),revision)
+        Files.writeString(Path.of(directory).resolve(s"config-$revision.json"),IdentityCases.json(next,IdentityCases.declared(next)).noSpaces); true
+      case _ => false
+    }
+  }
+  def main(arguments: Array[String]): Unit = try {
+    if(!run(arguments.toList,sys.env.get)) {
       System.err.println("usage: EmbeddingChangeCountMeasurement generate|walk|jobs JDBC_URL SESSIONS.tsv DIRECTORY | space JDBC_URL DIRECTORY REVISION")
       sys.exit(2)
-  } catch { case refused: DomainError => System.err.println(s"refused: ${refused.code}: ${refused.detail}"); sys.exit(1) }
+    }
+  } catch {
+    case refused: DomainError => System.err.println(s"refused: ${refused.code}: ${refused.detail}"); sys.exit(1)
+    case unowned: IllegalStateException if unowned.getMessage==PostgresAdapter.unowned => System.err.println(unowned.getMessage); sys.exit(1)
+  }
 }
