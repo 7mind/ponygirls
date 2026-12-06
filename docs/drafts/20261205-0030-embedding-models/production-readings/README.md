@@ -159,3 +159,26 @@ by several owners is a state the team's database has.
 What follows: on the team's database every piece is of one owner, so "one vector for each distinct text of the
 space" and "one for each distinct text of an owner" store the same vectors there; the difference between the two is
 of a deployment with several owners.
+
+### `42`: equal stored vectors in a block sample of the search rows (2026-12-05 23:49 UTC; owner's answer Q443)
+
+One statement of counts through the same wrapper, 2.0 s (no vector, no text and no id is returned: the rows are
+grouped by a digest of the stored vector and only the groups' sizes are counted); restart counts zero before and
+after (`out/42-restarts-*.txt`); one session of ours at the end. Asked for the first of the three handed-over
+retrieval findings (rows of exactly one vector in the vector index) and for the specification of a `text`
+space's vectors: whether the stored rows of the team's database hold equal vectors across sessions, as the
+campaign's sample does.
+
+| File | What | Answer |
+|---|---|---|
+| `42-equal-stored-vectors-sample` | in a block sample of 0.2 % of `ch_search_chunks` (12,717 rows): the distinct vectors, the vectors that several sampled rows hold, of them those whose rows are of several sessions, the largest group | 12,670 distinct vectors; **18 vectors held by several sampled rows (65 rows), 15 of them by rows of several sessions (58 rows), 8 by rows of three or more sessions**; the largest group in the sample 7 rows, of 7 sessions; no group larger than one request to the embedding service holds (16) |
+
+What follows, and what does not: the team's stored rows hold exactly equal vectors in rows of different
+sessions, which cannot come from one request; so the state the finding needs exists there. **The sample does not
+give the size of a group in the table**: a group of n rows shows about n/500 of them in a sample of 0.2 %, so
+the sample's largest group of 7 is what a group of a few thousand rows would show, and it would equally be the
+chance of a smaller one; the campaign's benchmark sample (1,858,117 rows of the same service, read through the
+API) has groups of up to 3,137 rows (the campaign's own count over that sample, by scripts that print counts; it
+is not in a document of this repository yet: the specification of a `text` space's vectors will carry it). A count of the groups
+over the whole table was not made: it reads every stored vector (about 48 GiB), which is not a reading of
+seconds.

@@ -4,12 +4,14 @@ import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,EmbeddingClient,EmbeddingManifest,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestEvent,ManifestLedger,RetrievalError,RetrievalProfile}
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
 
 /** The embedding of a serving process: its embedding service bound to the manifest the index is built with, for the
   * life of the server, and the one client of that binding, which the indexing worker and the queries share under the
   * admission bounds of the configuration (`retrieval.maxConcurrent`, `retrieval.maxQueued`). `binding` is what a
-  * status view reads: the manifest, its source and the state of the binding. */
+  * status view reads: the manifest, its source and the state of the binding. No embedding call of a server passes
+  * another client: what the client's telemetry is told is every call. */
 final class ServingEmbedding(val binding:BoundEmbedding,val client:EmbeddingClient)
 
 /** What a start decided of the embedding identity of a server whose configuration has the block
@@ -19,12 +21,23 @@ final class EmbeddingStart private(service:EmbeddingService,saved:Option[Adopted
   def manifest:EmbeddingManifest=adoption.manifest
   /** The profile of the index: the space of the manifest under the corpus policy. */
   val profile:RetrievalProfile=RetrievalProfile(manifest.space,retrieval.policy.id)
+  /** What [[record]] read of the ledger in the unit that ran it last; none before. */
+  private val recorded=new AtomicReference(Option.empty[AdoptedManifest])
   /** The decision made durable (`Adoption.record`): what the storage that serves is given for the unit of work in
     * which it opens its index under `profile` (`IndexManifests.openIndex`). It fails `conflict` when the ledger no
     * longer holds the adoption the decision was made on: another start adopted while the service was asked, this one
     * writes nothing and fails, and the next start decides on what it finds. An adoption is written with the service's
-    * source and the time the start read its clock at; a kept and an unverified manifest write nothing. */
-  val record:ManifestLedger=>Unit=ledger=>Adoption.record(ledger,saved,adoption,service.source,at)
+    * source and the time the start read its clock at; a kept and an unverified manifest write nothing. The adoption
+    * the ledger then holds as its last is read in the same unit, for [[adopted]]. */
+  val record:ManifestLedger=>Unit=ledger=>{
+    Adoption.record(ledger,saved,adoption,service.source,at)
+    recorded.set(ledger.current)
+  }
+  /** The adoption of `manifest` the server runs under, as the ledger gave it in the unit that recorded the decision:
+    * the one this start made, or the one it found and kept (verified or not). Its time is the ledger's, cut as the
+    * ledger cuts it, so it is the key the readings of the index are kept under (`AdoptionKey.of`). Asked once that
+    * unit has ended; before, there is none to tell, and the question is a fault of the caller. */
+  def adopted:AdoptedManifest=recorded.get.getOrElse(throw new IllegalStateException("haystack invariant: the start's adoption is asked before the unit that records it"))
   /** Tells the decision, once the unit that recorded it has ended: the line of its event, and after an adoption that
     * replaced another manifest [[EmbeddingStart.EmbeddedAgain]]. */
   def opened:IO[Unit]={
@@ -42,9 +55,10 @@ final class EmbeddingStart private(service:EmbeddingService,saved:Option[Adopted
     * binding. After the index was opened under `profile` and the projection at start has run. What the binding then
     * does while the server runs is `BoundEmbedding`'s: a reported identity is watched, an answer of another manifest
     * is refused, and the binding holds while the service reports another manifest; the server builds nothing on top
-    * of it. */
-  def bound:Resource[IO,ServingEmbedding]=service.bind(manifest,adoption.verified)
-    .evalMap(binding=>binding.client(retrieval.maxConcurrent,retrieval.maxQueued,EmbeddingTelemetry.noop).map(new ServingEmbedding(binding,_)))
+    * of it. `telemetry` is told the marks of every call of the client, a call the binding holds among them
+    * (`EmbeddingTelemetry`); a server that measures nothing gives `EmbeddingTelemetry.noop`. */
+  def bound(telemetry:EmbeddingTelemetry):Resource[IO,ServingEmbedding]=service.bind(manifest,adoption.verified)
+    .evalMap(binding=>binding.client(retrieval.maxConcurrent,retrieval.maxQueued,telemetry).map(new ServingEmbedding(binding,_)))
 }
 object EmbeddingStart {
   /** How a reported identity is asked: the interval of a binding's watch and the deadline of one request for the manifest. */

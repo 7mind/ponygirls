@@ -55,7 +55,7 @@ STATE_DIR="$REPO_DIR/debug/haystack-ui/$PORT"
 node web/tests-browser/preview-state.mjs "$STATE_DIR" "$PORT" "$REPO_DIR"
 if ! mkdir -m 700 -- "$STATE_DIR/launcher.lock"; then echo "quick-ui: preview is already running or its lock needs operator inspection: $STATE_DIR/launcher.lock" >&2; exit 2; fi
 LOCK_HELD=1
-if [[ ! -f web/dist/index.html ]] || [[ -n "$(find web/src generated/typescript web/index.html web/vite.config.ts web/package.json package-lock.json ../shared/account-web -type f -newer web/dist/index.html -print -quit 2>/dev/null)" ]]; then
+if [[ ! -f web/dist/index.html ]] || [[ -n "$(find web/src generated/typescript web/index.html web/vite.config.ts web/package.json package-lock.json ../shared/account-web ../shared/models-web -type f -newer web/dist/index.html -print -quit 2>/dev/null)" ]]; then
   echo 'quick-ui: building browser…' >&2
   [[ -d node_modules ]] || npm ci --offline --no-audit --no-fund >&2
   npm run build -w web >&2

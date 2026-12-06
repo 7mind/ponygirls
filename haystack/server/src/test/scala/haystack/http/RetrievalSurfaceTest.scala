@@ -64,7 +64,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
       _<-repository.commit(TestSupport.op("p:a",document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       _<-(1 to LongItems).toList.traverse_(i=>repository.commit(TestSupport.op(f"$LongProject:i$i%02d",document=TestSupport.doc(LongTitle)),TestSupport.Bot,TestSupport.Now))
       service=new ItemService(repository,(_,_)=>IO.unit)
-      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts)
+      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
     } yield Servers(http(lexical),http(configured),http(failing)))
   } yield servers
   private val surface=new Fixture[Servers]("three retrieval servers over one store") {
@@ -185,7 +185,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
         repo=storage.items
         _<-storage.initializeProjection
         accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative)
-      } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts),repo)
+      } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts,None),repo)
       def browseKeys(http:Http,query:String):List[String]={
         val search=api.SearchRequest(query,Some("p"),10,None,api.SearchSort("key","asc"))
         val (status,browse)=call(http,Method.POST,"/api/v1/search",Some(Wire.encode(api.SearchRequest.codecJson,search)))

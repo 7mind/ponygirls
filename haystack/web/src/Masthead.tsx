@@ -54,7 +54,7 @@ function ThemeMenu() {
 
 export interface Identity { userId: string; type: "human" | "agent"; activityProjectId: string; admin: boolean }
 
-function UserMenu({ identity }: { identity: Identity }) {
+function UserMenu({ identity, models }: { identity: Identity; models: boolean }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
@@ -72,6 +72,7 @@ function UserMenu({ identity }: { identity: Identity }) {
       <button type="button" {...item} data-account-settings=""><UiIcon name="user" />Account settings</button>
       <button type="button" {...item} data-account-settings="tokens"><UiIcon name="key" />Access tokens</button>
       {identity.admin && <a {...link} href="#account/users"><UiIcon name="users" />Users</a>}
+      {models && <><div className="menu-sep" role="separator" /><a {...link} href="#models"><UiIcon name="activity" />Models</a></>}
       <div className="menu-sep" role="separator" />
       <button type="button" {...item} data-account-logout=""><UiIcon name="arrow-right" />Sign out</button>
     </div>}
@@ -93,7 +94,8 @@ function showCurrentEntry(strip: HTMLElement): void {
   strip.scrollLeft += Math.min(before, Math.max(beyond, 0));
 }
 
-export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
+/** `models`: whether the server has a Models view, which the user menu then offers. */
+export function Masthead({ identity, nav, models }: { identity: Identity; nav: NavState; models: boolean }) {
   const strip = useRef<HTMLElement>(null);
   // Where the navigation does not fit it is a strip that scrolls sideways (components.css). Its current entry is brought into view
   // when the strip is rendered, when another entry becomes current and when the count beside Inbox moves the entries behind it.
@@ -120,7 +122,7 @@ export function Masthead({ identity, nav }: { identity: Identity; nav: NavState 
     <div className="masthead-end">
       <ConnectionIndicator />
       <ThemeMenu />
-      <UserMenu identity={identity} />
+      <UserMenu identity={identity} models={models} />
     </div>
   </header>;
 }

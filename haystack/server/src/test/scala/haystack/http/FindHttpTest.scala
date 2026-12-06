@@ -95,7 +95,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       // Committed and queued after the worker ran: never published.
       _<-commit(unpublished,published.length+1)
       service=new ItemService(repository,(_,_)=>IO.unit)
-      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts)
+      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
     } yield Servers(http(lexical),http(configured),http(failing),embeddings))
   } yield servers
   private val surface=new Fixture[Servers]("three find servers over one store") {
