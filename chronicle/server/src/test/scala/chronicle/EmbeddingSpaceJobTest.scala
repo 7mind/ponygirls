@@ -17,10 +17,14 @@ object EmbeddingSpaceJobCases extends munit.Assertions {
   import WindowReuseFixtures.{Annotator,Vectors}
   /** The code of a job that failed at an expected window without a decision. */
   val unmatchedCode="annotation-decision-unmatched"
+  /** The value of every component that a lane's embedder answers beyond the three of WindowReuseFixtures.Vectors. */
+  val furtherComponent=0.5
   /** A worker of the process of `s`. Its annotation model decides as WindowReuseFixtures.Annotator does under
     * `label`, and the lane keeps the first message of every window that the model was asked for; its embedder counts
-    * its requests; its archive keeps, for every window whose decision the worker read, the claim and whether the
-    * worker said that the window is of published content. */
+    * its requests and answers vectors of the dimensions of the process's embedding space, as that process's
+    * embedding service does (the three components of WindowReuseFixtures.Vectors, and `furtherComponent` for each
+    * dimension beyond them); its archive keeps, for every window whose decision the worker read, the claim and
+    * whether the worker said that the window is of published content. */
   final class Lane(s: ContractStore,label: String) {
     private val (annotator,asked)=(new Annotator(label),new ConcurrentLinkedQueue[String]())
     private val said=new ConcurrentLinkedQueue[(UUID,Int,Boolean)]()
@@ -34,7 +38,11 @@ object EmbeddingSpaceJobCases extends munit.Assertions {
     private val archive=new ForwardingArchive(s.archive) {
       override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = { claims.put(c.jobId,c); said.add((c.jobId,key.window,published)); super.windowDecision(c,key,published) }
     }
-    private val worker=ModelFixtures.worker(archive,recording,vectors,s.config,log.logger)
+    private val embedder=new Embedder {
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = vectors.documents(owner,text).map(_.map(_.padTo(s.config.embedding.dimensions,furtherComponent)))
+      def query(owner: String,text: String): IO[List[Double]] = vectors.query(owner,text)
+    }
+    private val worker=ModelFixtures.worker(archive,recording,embedder,s.config,log.logger)
     private def counted(body: => Unit): (List[String],Int) = { asked.clear(); vectors.calls.set(0); body; (asked.asScala.toList,vectors.calls.get) }
     /** One job, claimed and run to the end of its attempt: the first message of each window that the annotation
       * model was asked for, in the order of the requests, and the number of embedding requests. */
@@ -78,7 +86,8 @@ object EmbeddingSpaceJobCases extends munit.Assertions {
   * it, its run's references and what a reader then reads. The states that no port writes are
   * EmbeddingSpaceJobTest's, by SQL. What the read of one window answers in each state is
   * PublishedDecisionContract's. Two cases go through a sequence of spaces (U7.R24: a third space while the archive is
-  * embedded again, and a return to the earlier one), with what each reader is answered after each start. */
+  * embedded again, and a return to the earlier one), with what each reader is answered after each start; a third
+  * goes to a space of other dimensions and back, from the start to the answers ([[resized]]). */
 abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(2.minutes)
   import ArchiveStateFixtures.claim
@@ -88,6 +97,11 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
   import WindowReuseFixtures.{message,messages,request}
   import IndexCheckpoints.annotation
   protected def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** The case of a change to an embedding space of `dimensions` dimensions, which the fixture's space does not have,
+    * on a store of this suite: `run` is given the store, and what the case calls with the store's process under the
+    * other space once that start is made. A store's suite frames the case with what only that store keeps for vectors
+    * of one width, and asserts there what only it can read of the start (U7.R7). */
+  protected def resized(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit
   private val decision=IndexingStage.Annotation
   private val none=Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)]
   private def appended(s: ContractStore,owner: String,session: UUID,values: List[Message],revision: Int): IngestReceipt =
@@ -287,6 +301,31 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(lane.once(),(List("z0"),1))
     assertEquals((changed.job(embedding).state,lane.published(embedding),changed.references(embedding)),(JobState.Complete,List(0->false),none))
     assertEquals(summaries(changed,"a",first.sessionId),List("asked z0"))
+  }}
+
+  test("U7.R13: a job of a revision of another epoch that holds as many messages as the published revision, or more, has no expected window either: the annotation model decides every window, nothing of the publication is taken, and the job publishes, where it would fail annotation-decision-unmatched if its windows were of published content") { store { s =>
+    /** `count` short messages of a content of its own, one fragment each and 64 to a window: no message of it is a
+      * message of another content. */
+    def content(name: String,count: Int): List[Message] = List.tabulate(count)(position => message(s"$name$position",position,s"another message $position of the $name content"))
+    val earlier=new Lane(s,"goal")
+    // Owner a: 64 messages published, replaced by 64 others. Owner b: 64 published, replaced by 70 others.
+    val equal=s.archive.ingest("a",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    val longer=s.archive.ingest("b",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    appended(s,"a",equal.sessionId,content("y",64),1)
+    appended(s,"b",longer.sessionId,content("z",70),1)
+    val changed=s.under(space(s.config,"space-2"))
+    val lane=new Lane(changed,"asked")
+    val (requests,embedded)=lane.drained()
+    val jobs=List(equal,longer).map(receipt => job(changed,receipt.sessionId))
+    assertEquals(jobs.map(changed.job),List.fill(2)(JobRecord(JobState.Complete,1,None,None,0,None)))
+    assertEquals((requests.sorted,embedded),(List("y0","z0","z64"),4+5),"a request for every window, and every embedding part of the 64 and the 70 pieces")
+    List(("a",equal,List("asked y0")),("b",longer,List("asked z0","asked z64"))).zip(jobs).foreach { case ((owner,receipt,passages),embedding) =>
+      assertEquals((lane.published(embedding),changed.references(embedding),lane.lines(embedding).count(_.startsWith("window decision unmatched"))),(passages.indices.toList.map(_ -> false),none,0),owner)
+      assert(lane.lines(embedding).exists(_.matches(s"windows accepted jobId=$embedding fence=\\d+ totalWindows=${passages.size} reusedDecisions=0")),lane.lines(embedding).toString)
+      assertEquals(summaries(changed,owner,receipt.sessionId),passages,owner)
+    }
   }}
 
   test("N7: a session published under another annotation identity has no earlier publication for the job: it is no job of another space, has no expected window, takes no decision of that identity's job, and the annotation model is called") { store { s =>
@@ -506,8 +545,96 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     moment(back,"a",Set(untouched.sessionId,moved.sessionId),0,"at the end")
     List("b"->replaced,"c"->unpublished).foreach((reader,receipt) => moment(back,reader,Set(receipt.sessionId),0,"at the end"))
   }}
+
+  test("U7.R7, U7.R19 to U7.R22, U7.R24, U7.R27, a change to an embedding space of other dimensions, from the start to the answers: the start retargets every owner and queues a job for each published head; before a publication a reader is refused semantic and hybrid search with the two numbers and word search answers; the worker embeds a session again with vectors of its process's dimensions, and a query of those dimensions finds it; a session whose job fails for good waits, is found by no query by meaning and refuses nobody; a query of the earlier dimensions is refused invalid; and after a return to the earlier space the session that was not replaced is found by a query of its dimensions from the start on, and the replaced one once its job has embedded it again") { resized(4) { (s,started) =>
+    import EmbeddingSpaceSearchCases.{answered,asking,hits,near,refusal,rows,word}
+    val first=s.config; val wider=space(first,"space-of-four",4)
+    val (three,four)=(near,near:+0.0)
+    assertEquals((first.embedding.dimensions,wider.embedding.dimensions),(three.size,four.size))
+    /** What `reader` is answered at one moment by a query of `vector`: by the search in its semantic and its hybrid
+      * mode and by the archive in its Semantic mode the sessions `embedded`, or the refusal with the moment's two
+      * numbers while a session is pending; by word search every published session; and the three counts. */
+    def asked(of: ContractStore,reader: String,vector: List[Double],embedded: Set[UUID],pending: Set[UUID],left: Set[UUID],clue: String): Unit = {
+      val expected=if(pending.nonEmpty) refusal(embedded.size,pending.size) else Right(embedded)
+      List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(of.search.search(reader,asking(mode),Some(vector)))),expected,s"$clue: the search of $reader, $mode"))
+      assertEquals(answered(rows(of.archiveIndex,reader,s"mode:semantic $word",vector)),expected,s"$clue: the archive of $reader, mode:semantic")
+      assertEquals(answered(hits(of.search.search(reader,asking(SearchMode.Lexical),None))),Right(embedded++pending++left),s"$clue: the word search of $reader")
+      assertEquals(of.search.embeddingProgress(reader),EmbeddingProgress(embedded.size,pending.size,left.size),s"$clue: the three counts of $reader")
+    }
+    /** A query of `vector`, whose dimensions are not those of the space of the process of `of`, is refused as no
+      * query of that process, where nothing else refuses `reader` first. */
+    def unasked(of: ContractStore,reader: String,vector: List[Double],clue: String): Unit = {
+      val invalid: Either[(String,String),Set[UUID]]=Left(("invalid","invalid search vector dimension/value"))
+      List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(of.search.search(reader,asking(mode),Some(vector)))),invalid,s"$clue: the search of $reader, $mode"))
+      assertEquals(answered(rows(of.archiveIndex,reader,s"mode:semantic $word",vector)),invalid,s"$clue: the archive of $reader, mode:semantic")
+    }
+    val queued=JobRecord(JobState.Queued,0,None,None,0,None)
+    val earlier=new Lane(s,"goal")
+    // Owner a: a session that a worker published under the space of three dimensions. Owner b: one that the port
+    // published, which stores no decision: its job under another space finds none to take. a reads its own session,
+    // b its own, and c both.
+    val republished=s.archive.ingest("a",request(messages(0,64)))
+    assertEquals(earlier.once(),(List("s0"),4))
+    val stranded=s.archive.ingest("b",request(List(message("m0",0,s"a session about the $word that is left waiting"))))
+    val port=claim(s,"b",lease)
+    assertEquals(port.jobId,stranded.jobId)
+    assert(s.archive.publish(port,Fragments.split(port.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=port.sessionId),three))))
+    s.share("a","c"); s.share("b","c")
+    val (ofA,ofB)=(republished.sessionId,stranded.sessionId)
+    assertEquals(List(ofA,ofB).map(s.vectorWidths),List(Set(3),Set(3)))
+    asked(s,"a",three,Set(ofA),Set.empty,Set.empty,"before the change"); asked(s,"b",three,Set(ofB),Set.empty,Set.empty,"before the change")
+    asked(s,"c",three,Set(ofA,ofB),Set.empty,Set.empty,"before the change")
+    unasked(s,"c",four,"before the change")
+
+    val changed=s.under(wider)
+    started(changed)
+    // U7.R1, U7.R3, U7.R5, U7.R8: every owner at its next epoch under the profile of the other space, a job for each
+    // published head, queued with no attempt charged, and the record.
+    assertEquals(List("a","b","c").map(EmbeddingSpaceCases.target(changed,_)),List.fill(3)((wider.profile,1L)))
+    val (embedding,failing)=(job(changed,ofA),job(changed,ofB))
+    assertEquals(List(embedding,failing).map(changed.job),List(queued,queued))
+    assertEquals(changed.spaceChanges.map(record => (record.profile,record.space,record.earlierProfiles,record.owners,record.jobsEnded,record.jobsQueued,record.failuresCarried,record.runsContinued)),
+      List((wider.profile,EmbeddingSpaceDescriptor.from(wider.embedding).id,1,3,0,2,0,0)))
+    // U7.R19, U7.R22: before a publication.
+    asked(changed,"a",four,Set.empty,Set(ofA),Set.empty,"before a publication"); asked(changed,"c",four,Set.empty,Set(ofA,ofB),Set.empty,"before a publication")
+    // The job of b's session runs under a lease, so the one job that the lane can claim is a's. It takes the
+    // published decision, embeds every piece with the four components of its process's space and publishes a root.
+    assertEquals(claim(changed,"b",lease).jobId,failing)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,4),"no annotation request, and the 4 embedding parts of the 64 pieces")
+    assertEquals((changed.job(embedding),root(lane,embedding,1)),(JobRecord(JobState.Complete,1,None,None,0,None),true))
+    assertEquals(List(ofA,ofB).map(changed.vectorWidths),List(Set(4),Set(3)),"every piece of the new generation has the dimensions of its process's space, and the other session's pieces are as they were")
+    asked(changed,"a",four,Set(ofA),Set.empty,Set.empty,"the session of a is embedded again"); asked(changed,"c",four,Set(ofA),Set(ofB),Set.empty,"the session of a is embedded again")
+    // U7.R20: the lease ends, and the worker finds no decision to take for the one window of b's session, which is of
+    // published content: the job fails for good, the session stays published as it was and waits.
+    val generation=changed.archive.session("b",ofB).view.generationId
+    changed.advance((lease+1).seconds)
+    assertEquals(lane.once(),(Nil,0),"no annotation request, and nothing embedded")
+    val failed=changed.job(failing)
+    assertEquals((failed.state,failed.error,failed.stage,lane.lines(failing).count(_.startsWith("window decision unmatched"))),(JobState.Failed,Some(unmatchedCode),Some(IndexingStage.Annotation),1))
+    assertEquals((changed.archive.session("b",ofB).view.generationId,changed.vectorWidths(ofB)),(generation,Set(3)))
+    asked(changed,"b",four,Set.empty,Set.empty,Set(ofB),"the job of b's session has failed"); asked(changed,"c",four,Set(ofA),Set.empty,Set(ofB),"the job of b's session has failed")
+    asked(changed,"a",four,Set(ofA),Set.empty,Set.empty,"the job of b's session has failed")
+    unasked(changed,"c",three,"after the change")
+
+    // U7.R24, the return to the space of three dimensions. b's session was not replaced: it is published under the
+    // earlier profile at its head, gets no job, and is found from the start on. a's was: its job of the earlier
+    // profile is queued again, and embeds it with three components.
+    val back=s.under(first)
+    assertEquals(List("a","b","c").map(EmbeddingSpaceCases.target(back,_)),List.fill(3)((first.profile,2L)))
+    assertEquals((back.job(republished.jobId),EmbeddingSpaceCases.jobs(back,ofB).keySet),(queued,Set((1,first.profile),(1,wider.profile))))
+    asked(back,"b",three,Set(ofB),Set.empty,Set.empty,"after the return's start"); asked(back,"a",three,Set.empty,Set(ofA),Set.empty,"after the return's start")
+    asked(back,"c",three,Set(ofB),Set(ofA),Set.empty,"after the return's start")
+    unasked(back,"b",four,"after the return's start")
+    assertEquals(new Lane(back,"asked").once(),(Nil,4),"no annotation request, and the 4 embedding parts of the 64 pieces")
+    assertEquals((back.job(republished.jobId).state,List(ofA,ofB).map(back.vectorWidths)),(JobState.Complete,List(Set(3),Set(3))))
+    asked(back,"a",three,Set(ofA),Set.empty,Set.empty,"embedded again under the earlier space"); asked(back,"c",three,Set(ofA,ofB),Set.empty,Set.empty,"embedded again under the earlier space")
+  }}
 }
-final class EmbeddingSpaceJobDummyTest extends EmbeddingSpaceJobContract(MemoryAdapter)
+final class EmbeddingSpaceJobDummyTest extends EmbeddingSpaceJobContract(MemoryAdapter) {
+  /** The memory search compares every piece with a query: it keeps no vector index, and a start builds none. */
+  protected def resized(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit = store(s => run(s,_ => ()))
+}
 
 /** The contract on PostgreSQL, and the jobs of the states that no port writes
   * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, 10.1: N8, N10, N20, N21), each written by
@@ -519,6 +646,27 @@ final class EmbeddingSpaceJobTest extends EmbeddingSpaceJobContract(PostgresAdap
   import PublishedDecisionCases.{Lineage,Session,decisionOf,inputs,lease,lineage,plain,published}
   import IndexCheckpoints.annotation
   private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  /** U7.R7 and section 3.5 of the specification: over search rows within its bound a start builds the vector index
+    * of the configured dimensions itself, and it drops none: the index of the earlier dimensions stays the relation
+    * that it was. The index of the other dimensions is the case's own: absent when the case begins, so that the start
+    * is seen to build it, and dropped when it ends, in whatever state the case left it. */
+  protected def resized(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit = database { s =>
+    /** The index of the search rows of `width` dimensions as the catalog has it: the relation, its definition and
+      * whether it is valid. */
+    def index(width: Int): Option[(Long,String,Boolean)] =
+      s.db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",StoredVector.index(width))(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
+    def dropped(): Unit = s.db.transaction { c => Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.index(dimensions)}"); () }
+    val earlier=s.config.embedding.dimensions
+    dropped()
+    val before=index(earlier)
+    assert(before.exists(_._3) && index(dimensions).isEmpty,s"the index of the fixture's $earlier dimensions, and none of $dimensions: $before")
+    try run(s,_ => {
+      // As PostgreSQL states the index that StoredVector.indexDefinition builds.
+      val built=s"CREATE INDEX ${StoredVector.index(dimensions)} ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec($dimensions)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = $dimensions)"
+      assertEquals(index(dimensions).map(found => (found._2,found._3)),Some((built,true)),"the start built the index of the configured dimensions")
+      assertEquals(index(earlier),before,"the index of the earlier dimensions stays the relation that it was")
+    }) finally dropped()
+  }
   /** A reference of `holder`'s run at window 0, as that run records one for `input`: its own input hash for the
     * input, and the coordinates of the decision of `named`'s run at window 0, with the output hash that this decision
     * holds, or with `output` in its place. */

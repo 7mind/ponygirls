@@ -12,7 +12,8 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   val word="topic"
   val absent="zinc"
   /** The vector of every query, which is the vector of a piece published `near`; a piece published `far` is farther
-    * from it. Both have the dimensions of every embedding space of the fixtures. */
+    * from it. Both have the dimensions of the fixtures' configuration, which every embedding space of these cases
+    * has; a case of a space of other dimensions gives its own vector. */
   val near: List[Double]=List(1.0,0.0,0.0)
   val far: List[Double]=List(0.6,0.8,0.0)
   val none=SearchFilter(None,None,None,None,Nil)
@@ -38,9 +39,11 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   /** The sessions of a search's hits, each counted. */
   def hits(result: SearchResult): Set[UUID] = { assertEquals(result.total,result.hits.size,"the count is of the sessions returned"); result.hits.map(_.session.id).toSet }
   /** The sessions that an archive expression selects for `reader`, each counted. */
-  def rows(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = {
+  def rows(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = rows(index,reader,expression,near)
+  /** The same, where every text operand of an expression by meaning is embedded as `vector`. */
+  def rows(index: ArchiveIndex,reader: String,expression: String,vector: List[Double]): Set[UUID] = {
     val parsed=ArchiveExpression.parse(expression)
-    val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,near)))
+    val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector)))
     assertEquals(page.total,page.rows.size.toLong,"the count is of the rows returned"); page.rows.map(_.head.id).toSet
   }
   /** What a read answered: the sessions, or its refusal's code and detail. */
@@ -213,8 +216,11 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     changed.purge(theirs)
     asked(changed,"a",without,"the pending session is purged")
     // U7.R20: the owner of another annotation identity is answered as well, its own target being a registered profile
-    // of another embedding space; what it finds is of the deployment's space, which its own session is not.
-    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(changed.search.search("b",asking(mode),Some(near)))).map(_-kept),Right(Set.empty[UUID]),mode.toString))
+    // of another embedding space. It reads a's sessions too (on PostgreSQL already, through the group that shares
+    // its own with a; the memory archive shares one way), and finds the one of them that is of the deployment's
+    // space: not its own session, which is published under another space, and no waiting one.
+    changed.share("a","b")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(answered(hits(changed.search.search("b",asking(mode),Some(near)))),Right(Set(kept)),mode.toString))
   }}
 
   test("N17: with equal dimensions in both spaces, the piece of a waiting session that is nearer to the query than every embedded piece is returned, ranked and counted by no semantic leg, through the index or under a scope that names its session, and is in no answer of the search's hybrid mode") { store { s =>

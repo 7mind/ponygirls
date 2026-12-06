@@ -44,6 +44,10 @@ for (( i = 0; i < groups; i++ )); do
   urls+=("jdbc:postgresql://127.0.0.1:${ports[i]}/chronicle")
 done
 export CHRONICLE_TEST_GROUP_JDBC="${urls[*]}"
+# The fixtures' safety interlock (PostgresAdapter.owned): the suites migrate and empty only a database that the marker
+# file of this run's root names, one line for each group's database, the marker word and its JDBC URL.
+printf 'ponygirls-owned-chronicle-postgres-test-v1 %s\n' "${urls[@]}" > "$base/.owned-test-only"
+export PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base"
 # Every group JVM receives its own CHRONICLE_TEST_JDBC from the sbt grouping.
 unset CHRONICLE_TEST_JDBC
 export CHRONICLE_REQUIRE_POSTGRES=1

@@ -345,5 +345,36 @@ abstract class PublishedDecisionContract(adapter: StoreAdapter) extends munit.Fu
     val replaced=claim(s,"a",lease)
     assertEquals((replaced.revision,s.archive.publishedContent(replaced)),(3,None))
   }}
+
+  test("U7.R13's read, for a revision of another epoch that holds as many messages as the published revision, and for one that holds more: nothing of the publication is of the claim's content, under the publication's own profile and for a job of another embedding space, and the read of its first window takes nothing") { store { s =>
+    import WindowReuseFixtures.{message,request}
+    /** `count` messages of a content of its own: no message of it is a message of another content. */
+    def content(name: String,count: Int): List[Message] = List.tabulate(count)(position => message(s"$name$position",position,s"message $position of the $name content"))
+    val published=content("published",1)
+    /** A session of `owner` published at a revision of one message, with a decision of its one window, whose content
+      * is then replaced by `replacement`: a revision that continues nothing of the published one, so of an epoch of
+      * its own, whatever number of messages it holds. */
+    def replaced(owner: String,replacement: List[Message]): IngestReceipt = {
+      val first=s.archive.ingest(owner,request(published))
+      val publishing=claim(s,owner,lease)
+      s.archive.checkpoint(publishing,annotation(publishing,0,inputs(published,"goal").head._2),value("published"))
+      s.storePublication(publishing,Nil)
+      s.archive.ingest(owner,request(replacement,Some(s.headSnapshot(owner,first.sessionId).source),1))
+    }
+    val replacements=List("a" -> content("equal",published.size),"b" -> content("longer",published.size+1))
+    val heads=replacements.map((owner,replacement) => replaced(owner,replacement))
+    /** The claims of both heads under the process of `of`: nothing of either publication is of the claim's content,
+      * and the read of the first window, as a worker makes it for a window that is not of published content, takes
+      * nothing and records nothing. */
+    def unpublished(of: ContractStore,clue: String): Unit = {
+      val taken=replacements.map((owner,_) => claim(of,owner,lease))
+      assertEquals(taken.map(head => (head.sessionId,head.revision,head.messages.count)),heads.zip(replacements).map((head,replacement) => (head.sessionId,2,replacement._2.size)),clue)
+      assertEquals(taken.map(of.archive.publishedContent),List(None,None),s"$clue: what is published of the claim's content, for as many messages and for more")
+      assertEquals(taken.zip(replacements).map((head,replacement) => of.archive.windowDecision(head,annotation(head,0,inputs(replacement._2,"goal").head._2),false)),List.fill(2)(WindowDecision.Undecided),clue)
+      assertEquals(taken.map(head => of.references(head.jobId)),List.fill(2)(Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)]),clue)
+    }
+    unpublished(s,"under the publication's own profile")
+    unpublished(s.under(space(s.config,"space-2")),"a job of another embedding space")
+  }}
 }
 final class PublishedDecisionDummyTest extends PublishedDecisionContract(MemoryAdapter)
