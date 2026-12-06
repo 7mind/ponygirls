@@ -109,7 +109,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   } yield {
     val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(60)).header("Accept", "application/json")
     val answer = client.send(credential.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code
+    // An answer of the view is no failure to decode: it is named as what it is.
+    answer.statusCode -> (if (answer.statusCode == 200) "answered"
+      else Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code)
   }
   /** The store keeps no readings of the models: the paths are no operation of a server on it, whoever asks. */
   private val NoSuchOperation = List((404, "not-found"))
