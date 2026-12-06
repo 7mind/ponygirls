@@ -973,9 +973,9 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val steps=Set("whole","many","head","unfinished","picked")
     val member="""ANY \(\(*[\w.]+ = \((hashed )?SubPlan""".r
     // The planner hashes the set while its estimate of the unfinished sessions, 40 bytes each, fits the hash memory
-    // (`work_mem` times `hash_mem_multiplier`): pinned here to the service's setting, under which it hashes up to
+    // (`work_mem` times `hash_mem_multiplier`): pinned here to a `work_mem` of 64 MB, under which it hashes up to
     // an estimate of 3,355,443 sessions, and to PostgreSQL's default, 209,715 (measured on PostgreSQL 18.7).
-    val memory=List("the service's" -> List("SET LOCAL work_mem = '64MB'","SET LOCAL hash_mem_multiplier = 2"),"the default" -> List("SET LOCAL work_mem = '4MB'","SET LOCAL hash_mem_multiplier = 2"))
+    val memory=List("64 MB of" -> List("SET LOCAL work_mem = '64MB'","SET LOCAL hash_mem_multiplier = 2"),"the default" -> List("SET LOCAL work_mem = '4MB'","SET LOCAL hash_mem_multiplier = 2"))
     for((budget,settings) <- memory; ranked <- List(0,s.own,s.pieces,s.matching); window <- List(3,RankedSearches.wide); q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val clue=s"$budget memory, $ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
       val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q),generic,settings*)).collect { case (relation,node) if steps(relation) => node }
