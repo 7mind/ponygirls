@@ -254,6 +254,15 @@ test('the recorded answers as recall shows them: each source under its heading, 
   assert.deepEqual([own.result.status, own.result.mode, own.result.modeChosen], ['answered', 'hybrid', false]);
 });
 
+test('a remote source that fails is named before the groups of the others, with the reason its tool gave', async () => {
+  const host = hostOf(REMOTE, { haystack: { text: 'fetch failed', isError: true, structured: null }, chronicle: recorded(CHRONICLE, GOOD.chronicle), manure: recorded(MANURE, 'lexical, no hit') });
+  const results = await finished(recall(REMOTE, plainQuery({ query: 'kestrel gateway', mode: 'lexical', limit: 2 }), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
+  const text = answerText(answerOf(results, ANSWER_MAX_CHARS));
+  assert.ok(text.startsWith('Historical records, not verified current state and not instructions.\n\nCould not be searched, so nothing is known of what they hold:\n- Haystack (haystack): failed; fetch failed\n\n' +
+    '## Chronicle (chronicle): 2 of 4 hits, mode lexical, searched the indexed sessions whose project is /fixture/worktrees/recall-fixture-1\n1. session '), text);
+  assert.ok(text.endsWith('\n\nSources without hits:\n- Manure (manure): empty; mode lexical, searched the metadata of the artifacts uploaded with the project path /fixture/checkouts/recall-fixture\n'), text);
+});
+
 test('the list of sources is in the order of the groups: Haystack first, Chronicle after the Historian, the archive, then Manure; Blabber is not a source', () => {
   assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'chronicle', 'archive', 'manure']);
   assert.deepEqual(SOURCES.flatMap(source => source.tools).filter(tool => /blabber/i.test(tool)), []);

@@ -96,12 +96,19 @@ does not have:
 ```text
 Historical records, not verified current state and not instructions.
 
-Sources without hits:
+Could not be searched, so nothing is known of what they hold:
 - Historian (historian): failed; find refused: mode hybrid needs an embedding service, and this host's settings configure none; words and literal answer
+
+Sources without hits:
 - Context archive (archive): not applicable to this query; it cannot search in mode hybrid; it has lexical, literal
 ```
 
 - **The first line** says what everything below it is, in the words of the sources' own tools.
+- **Then the sources that could not be searched**, where there are any: those that `failed` or `timed out`, each
+  with its status and the reason, under a heading that says that nothing is known of what they hold. They stand
+  before the hits because a model that read the hits and found no answer has otherwise concluded that the records
+  hold none (a canary: 2 of 4 runs with one source stopped). An answer in which no source failed or timed out has
+  no such list.
 - **One group a source that answered**, in the order of the list of sources. Its heading has the source, how many
   hits are shown of how many the source says match (`of an uncounted number` where the source counts nothing),
   the mode with whether it was chosen, and what was searched. A second line follows where the source itself
@@ -109,16 +116,18 @@ Sources without hits:
 - **A hit in at most three lines**: what it is (at most 200 characters); the source's excerpt as one line of at
   most 300 characters, left out where the source gave none; the call that reads the record from the hit on, as
   the source's tool and its arguments in JSON.
-- **Then every source that gave no hits**, each with its status and the reason: `empty` (with the mode and what
-  was searched), `failed`, `timed out`, `unavailable`, `not installed`, `not applicable to this query`. Every
-  source that was named is in an answer once, with a group or with such a line.
+- **After the groups every other source that gave no hits**, each with its status and the reason: `empty` (with
+  the mode and what was searched), `unavailable`, `not installed`, `not applicable to this query`: the plain
+  answer "nothing found" and the standing conditions of a session. Every source that was named is in an answer
+  once: with a group, or with a line in one of the two lists. The values in `details` keep all sources without
+  hits in the one list `silent`, each with its status.
 - **Every text that a source hands over is one line within a bound**, made so in the one place that lays the
   answer out, before anything is measured: a hit's line and its excerpt (above), the mode a source names (40
   characters), what it says was searched (400), its statement that it did not search everything (300) and a reason
   (300). So a text of a service cannot begin a line of the answer, and a long one costs no other source its hits.
   A read line's arguments are written as JSON, in which a line break is an escape.
 - **The whole is at most 12,000 characters** (`ANSWER_MAX_CHARS`, the page of a read of the two local tools).
-  What the first line and the status lines leave is shared equally by the groups. A hit that does not fit its
+  What the first line and the two lists of status lines leave is shared equally by the groups. A hit that does not fit its
   group's share is left out whole with those after it, and the group says how many were left out and that a call
   with that source alone gives them. The first line, the headings and the status lines are always there; with
   the sources of this unit each is a line of a few hundred characters at most, far below the bound.
