@@ -1061,7 +1061,9 @@ the list in `PostgresLifecycle`, and the numbers of a database need not be conti
 **A6. How the unit reaches `main`, and the guard before it (SV.R23; P5).** The unit lands whole, in one landing:
 until its last change of production code no start registers a `text` space (the plan's order: the registration is
 its slice 7), and no build between "before the unit" and "the unit" is on `main`, so "a release before this unit"
-is one thing. P5's guard G2 is built as a unit of its own before this one, on the recommended answer to the
-owner's open question Q481 (its second point) and to be removed or kept as that answer says: a start of a release
-before this unit that finds the column `ch_embedding_spaces.vector_form` and a row of the value `text` is refused,
-`migration-required`. This unit removes that check where its start learns to serve the form.
+is one thing. **Which guard stands before the one-way step is the owner's open question** (Q481, its second point;
+P5's G0, G1 or G2), and nothing of a guard is built before the answer: the step is this unit's slice 7, so the
+answer is needed before that slice lands and not before the slices that precede it. If the answer is the
+recommended G2, it is a unit of its own that reaches `main` before this one: a start of a release before this unit
+that finds the column `ch_embedding_spaces.vector_form` and a row of the value `text` is refused,
+`migration-required`; this unit then removes that check where its start learns to serve the form.
