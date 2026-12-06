@@ -254,10 +254,9 @@ test('the recorded answers as recall shows them: each source under its heading, 
   assert.deepEqual([own.result.status, own.result.mode, own.result.modeChosen], ['answered', 'hybrid', false]);
 });
 
-test('the list of sources is in the order of the groups: Haystack first, Chronicle after the Historian, the archive, then Manure; Blabber is not a source', () => {
-  assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'chronicle', 'archive', 'manure']);
-  assert.deepEqual(SOURCES.flatMap(source => source.tools).filter(tool => /blabber/i.test(tool)), []);
-  for (const source of REMOTE) assert.deepEqual([source.abilities.modes.literal, source.abilities.modes.lexical, source.abilities.modes.semantic, source.abilities.modes.hybrid], [null, 'lexical', 'semantic', 'hybrid'], source.id);
+test('the list of sources is in the order of the groups: Haystack first, Chronicle after the Historian, the archive, then Manure and Blabber', () => {
+  assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'chronicle', 'archive', 'manure', 'blabber']);
+  for (const source of [...REMOTE, BLABBER]) assert.deepEqual([source.abilities.modes.literal, source.abilities.modes.lexical, source.abilities.modes.semantic, source.abilities.modes.hybrid], [null, 'lexical', 'semantic', 'hybrid'], source.id);
 });
 
 /** The status and the reason of one source for a scripted answer. */
@@ -478,9 +477,9 @@ test('real Pi: a session without their servers has the three remote sources not 
   assert.ok(message.content[0].text.endsWith('- Manure (manure): not installed; its tool mcp__manure__search is not registered in this session: no MCP server manure is configured, or it has not connected in this session (/mcp shows which)\n'), message.content[0].text);
   assert.deepEqual(f.seen.filter(call => call.parent !== undefined), [], 'no nested call');
   assert.deepEqual(f.errors, []);
-  // Blabber is no source: a call that names it is refused before any source is asked.
-  const [refused] = await f.turn([{ id: 'blabber', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
-  assert.equal(refused.isError, true);
+  // Without its extension Blabber is not installed either, and its tool is no MCP server's.
+  const [none] = await f.turn([{ id: 'blabber', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
+  assert.deepEqual(none.details.silent, [{ id: 'blabber', title: 'Blabber', status: 'not-installed', reason: 'its tool blabber is not registered in this session' }]);
   assert.deepEqual(f.seen.filter(call => call.parent !== undefined), []);
 });
 
