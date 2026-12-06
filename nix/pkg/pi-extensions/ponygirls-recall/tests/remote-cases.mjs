@@ -4,9 +4,10 @@
 import assert from 'node:assert/strict';
 import { mcpAnswer } from '../src/mcp.ts';
 import { HAYSTACK, HAYSTACK_GET, HAYSTACK_LONGEST_QUERY, HAYSTACK_RETRIEVE } from '../src/haystack.ts';
+import { MANURE, MANURE_GET, MANURE_LONGEST_TEXT, MANURE_SEARCH } from '../src/manure.ts';
 
 /** The project of the session that the cases ask from, and the working directory it has. */
-export const FIXTURE_PROJECT = { directory: '/fixture/checkouts/recall-fixture', repository: { kind: 'named', name: 'recall-fixture' } };
+export const FIXTURE_PROJECT = { directory: '/fixture/worktrees/recall-fixture-1', repository: { kind: 'named', name: 'recall-fixture', root: '/fixture/checkouts/recall-fixture' } };
 const query = (text, mode, overrides = {}) => ({ query: text, mode, scope: 'project', project: FIXTURE_PROJECT, after: null, before: null, limit: 3, ...overrides });
 const byName = (cases, name) => { const found = cases.find(each => each.name === name); assert.ok(found !== undefined, `the case "${name}" is recorded`); return found; };
 
@@ -90,5 +91,56 @@ export function verifyHaystack(cases) {
   // Each read call returned the record of its hit.
   for (const recorded of cases) {
     for (const read of recorded.reads) assert.equal(mcpAnswer(read.outcome).structured.key, read.call.args.key, `${recorded.name}: get returned ${read.call.args.key}`);
+  }
+}
+
+// Manure. Four artifacts: three uploaded with the project path of recall-fixture's main checkout, one with another's.
+const ROOT = FIXTURE_PROJECT.repository.root;
+export const MANURE_CASES = [
+  { name: 'its own default, the project', query: query('kestrel gateway', 'default') },
+  { name: 'lexical, the project', query: query('kestrel gateway', 'lexical') },
+  { name: 'semantic, the project', query: query('the kestrel gateway', 'semantic') },
+  { name: 'hybrid, the project', query: query('kestrel gateway', 'hybrid') },
+  { name: 'lexical, every project', query: query('kestrel gateway', 'lexical', { scope: 'all', limit: 10 }) },
+  { name: 'lexical, no hit', query: query('zeppelin', 'lexical') },
+  { name: 'lexical, a quoted phrase and a minus', query: query('"kestrel gateway" -palette', 'lexical', { scope: 'all', limit: 10 }) },
+  { name: 'lexical, a colon', query: query('project:/fixture/checkouts/other-project mode:semantic tag:mockup kestrel', 'lexical') },
+  { name: 'a refused query', query: query('k'.repeat(MANURE_LONGEST_TEXT + 1), 'lexical') },
+];
+const namesOf = reading => reading.hits.map(hit => /^artifact [0-9a-f]{32} "([^"]+)" /.exec(hit.what)[1]);
+export function verifyManure(cases) {
+  const readings = readCases(MANURE, cases, MANURE_CASES);
+  const plan = name => byName(cases, name).call;
+  assert.deepEqual(plan('its own default, the project'), { tool: MANURE_SEARCH, args: { query: `project:"${ROOT}" text:"kestrel gateway"`, limit: 3 } }, 'no mode term: the tool takes its own default');
+  assert.equal(plan('semantic, the project').args.query, `mode:semantic project:"${ROOT}" text:"the kestrel gateway"`);
+  assert.equal(plan('lexical, every project').args.query, 'mode:lexical text:"kestrel gateway"', 'scope all: no project term');
+  assert.equal(plan('lexical, a colon').args.query, `mode:lexical project:"${ROOT}" text:"project:/fixture/checkouts/other-project mode:semantic tag:mockup kestrel"`);
+
+  assert.equal(hitsOf(readings, 'its own default, the project').mode, 'hybrid', 'the mode the tool says it answered in: its default where the server has an embedding service');
+  const lexical = hitsOf(readings, 'lexical, the project');
+  assert.deepEqual([lexical.mode, lexical.total, lexical.partial], ['lexical', lexical.hits.length, null], 'a lexical answer counts its matches');
+  assert.deepEqual(namesOf(lexical), ['Kestrel gateway rollout report']);
+  const [first] = lexical.hits;
+  assert.match(first.what, /^artifact [0-9a-f]{32} "Kestrel gateway rollout report" \(file; tags (report, kestrel|kestrel, report); created \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/);
+  assert.equal(first.excerpt, 'matched its name: Kestrel gateway rollout report');
+  assert.deepEqual(first.read, { tool: MANURE_GET, args: { artifact_id: /^artifact ([0-9a-f]{32}) /.exec(first.what)[1] } });
+  for (const name of ['semantic, the project', 'hybrid, the project']) {
+    const ranked = hitsOf(readings, name);
+    assert.deepEqual([ranked.mode, ranked.total, ranked.partial], [name.split(',')[0], null, null], `${name}: a ranking counts candidates, not matches`);
+    assert.ok(ranked.hits.length >= 1, name);
+  }
+  for (const name of ['its own default, the project', 'lexical, the project', 'semantic, the project', 'hybrid, the project', 'lexical, a colon']) {
+    assert.ok(!namesOf(hitsOf(readings, name)).includes('Kestrel gateway palette mockup'), `${name}: nothing of another project under the scope project`);
+  }
+  assert.deepEqual(namesOf(hitsOf(readings, 'lexical, every project')).sort(), ['Kestrel gateway palette mockup', 'Kestrel gateway rollout report'], 'scope all reaches the other project');
+  assert.deepEqual(hitsOf(readings, 'lexical, no hit'), { kind: 'hits', hits: [], total: 0, partial: null, mode: 'lexical' });
+  // Inside the text the lexical engine keeps its own operators: a quoted phrase, and a leading minus that leaves an artifact out.
+  assert.deepEqual(namesOf(hitsOf(readings, 'lexical, a quoted phrase and a minus')), ['Kestrel gateway rollout report']);
+  // A colon in the caller's text makes no field: the project, the mode and the tags stay what recall asked for, and the words are words to find.
+  assert.deepEqual([hitsOf(readings, 'lexical, a colon').hits, hitsOf(readings, 'lexical, a colon').mode], [[], 'lexical']);
+  assert.equal(readings.get('a refused query').kind, 'failed', JSON.stringify(readings.get('a refused query')));
+  // Each read call returned the artifact of its hit.
+  for (const recorded of cases) {
+    for (const read of recorded.reads) assert.equal(JSON.parse(mcpAnswer(read.outcome).text).artifact_id, read.call.args.artifact_id, `${recorded.name}: get_artifact returned ${read.call.args.artifact_id}`);
   }
 }

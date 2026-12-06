@@ -4,12 +4,19 @@ import { SOURCES } from './src/sources.ts';
 import { RecallStatistics } from './src/statistics.ts';
 import { recallTool, type RecallParts } from './src/tool.ts';
 import type { SessionProject } from './src/source.ts';
+import { basename, dirname } from 'node:path';
 import { projectDisplayName, resolveProject } from '../ponygirls-inbox/src/project.ts';
 
-/** The project as the inbox and the Historian resolve it: the repository of the working directory, or the directory itself outside one. */
-function sessionProject(cwd: string): SessionProject {
-  try { return { directory: cwd, repository: { kind: 'named', name: projectDisplayName(resolveProject(cwd)) } }; }
-  catch (error) { return { directory: cwd, repository: { kind: 'unknown', reason: error instanceof Error ? error.message : String(error) } }; }
+const GIT_DIRECTORY = '.git';
+/**
+ * The project as the inbox and the Historian resolve it: the repository of the working directory, whichever of its
+ * worktrees that is, or the directory itself outside one. Its root is where the main checkout is.
+ */
+export function sessionProject(cwd: string): SessionProject {
+  try {
+    const identity = resolveProject(cwd);
+    return { directory: cwd, repository: { kind: 'named', name: projectDisplayName(identity), root: basename(identity) === GIT_DIRECTORY ? dirname(identity) : identity } };
+  } catch (error) { return { directory: cwd, repository: { kind: 'unknown', reason: error instanceof Error ? error.message : String(error) } }; }
 }
 
 /** Registers the tool and nothing else: no handler, no command, nothing on disk. */

@@ -39,7 +39,10 @@ for service in "$@"; do
     *) printf 'record.sh: unknown service %s\n' "$service" >&2; exit 2 ;;
   esac
   server=$(build "$service.nativeArtifact")/libexec/$service-server
+  # Manure's tools are those of its own command-line clients, which the session starts as the MCP server.
+  clients=""
+  [[ "$service" != manure ]] || clients=$(build manure-clients)
   printf 'record.sh: recording %s\n' "$service" >&2
-  env "RECALL_REAL_${service^^}_SERVER=$server" "RECALL_REAL_PACKAGE=$package" \
+  env "RECALL_REAL_${service^^}_SERVER=$server" "RECALL_REAL_MANURE_CLIENTS=$clients" \
     "$tools/bin/with-service-postgres" "--child-timeout-seconds=$service_timeout_s" node "$here/$service.mjs"
 done

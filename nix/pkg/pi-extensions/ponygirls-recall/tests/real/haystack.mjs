@@ -3,11 +3,10 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { HAYSTACK } from '../../src/haystack.ts';
 import { HAYSTACK_CASES, verifyHaystack } from '../remote-cases.mjs';
-import { finish, freePort, newToken, ownedDatabase, piSession, recordCases, scratch, serverExecutable, startServer, until, writeFixture, writePrivate } from './support.mjs';
+import { embeddingStub, finish, freePort, newToken, ownedDatabase, piSession, recordCases, scratch, serverExecutable, startServer, until, writeFixture, writePrivate } from './support.mjs';
 
 const EXAMPLE_CONFIG = resolve(import.meta.dirname, '../../../../../../haystack/docs/scala-config.example.json');
 const VERSION = '1.0.0';
@@ -31,31 +30,19 @@ const RECORDS = [
 ];
 const document = fields => JSON.stringify({ title: 't', description: 'd', fields: {}, type: 'fact', status: 'actual', importance: 'low', 'human-attention': 'cleared', links: [], tags: [], ...fields });
 
-/** An embedding service of two dimensions: one for texts about the kestrel gateway or a restart, one for the rest. */
-async function embeddingStub() {
-  const server = createServer(async (request, response) => {
-    const body = [];
-    for await (const chunk of request) body.push(chunk);
-    const { input } = JSON.parse(Buffer.concat(body).toString());
-    const data = input.map((text, index) => ({ index, embedding: /kestrel|gateway|restart|reboot/i.test(text) ? [1, 0] : [0, 1] }));
-    response.setHeader('Content-Type', 'application/json');
-    response.end(JSON.stringify({ data }));
-  });
-  await new Promise(done => server.listen(0, '127.0.0.1', done));
-  return server;
-}
-
 try {
   const directory = scratch('haystack');
   const database = ownedDatabase('haystack');
   const port = await freePort(), base = `http://127.0.0.1:${port}`;
   const { token, sha256 } = newToken();
-  const embedding = await embeddingStub();
+  // Two dimensions: one for texts about the kestrel gateway or a restart, one for the rest.
+  const embedding = await embeddingStub('/embeddings', text => /kestrel|gateway|restart|reboot/i.test(text) ? [1, 0] : [0, 1]);
   const config = JSON.parse(readFileSync(EXAMPLE_CONFIG, 'utf8'));
   Object.assign(config, { listenPort: port, webRoot: null, authReloadMs: 100, database });
   Object.assign(config.auth, { cookieSecure: false, allowedHosts: ['127.0.0.1', 'localhost'], allowedOrigins: [base],
     users: [{ id: 'recorder', type: 'agent', displayName: 'Recorder', enabled: true, tokens: [{ id: 'default', hashFile: writePrivate(join(directory, 'recorder.sha'), `${sha256}\n`) }] }] });
-  Object.assign(config.retrieval, { embedding: { operationUrl: `http://127.0.0.1:${embedding.address().port}/embeddings`, model: 'controlled-fixture', revision: 'immutable-fixture-v1',
+  // A chunk with the document prefix before it has to fit one input of the embedding service.
+  Object.assign(config.retrieval, { maxChunkBytes: 4096, embedding: { operationUrl: embedding, model: 'controlled-fixture', revision: 'immutable-fixture-v1',
     dimensions: 2, sendDimensions: true, documentPrefix: 'DOC:', queryPrefix: 'QUERY:', normalization: 'cosine', credentialFile: writePrivate(join(directory, 'model-key'), ''),
     deadlineMs: 5000, maxResponseBytes: 65536, maxBatch: 4, maxInputBytes: 8192, maxRequestBytes: 65536 } });
   writeFileSync(join(directory, 'config.json'), JSON.stringify(config));
