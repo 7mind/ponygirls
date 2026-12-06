@@ -830,8 +830,9 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   result was current, may repeat what it found, and the handler sees only the
   results themselves. Results of `read` and `who` are not withheld.
 - **A search's result says that it is guarded**: its details have
-  `guarded: true`, and no other action's result has it. The contract, which the
-  context archive keeps: a tool result whose `details.guarded` is `true` holds text that its tool's
+  `guarded: true`, and no other action's result has it. The contract, in the
+  words of the context archive's README, which keeps it:
+  A tool result whose `details.guarded` is `true` holds text that its tool's
   extension may withhold from a provider; a result whose `details.forwarded` is
   a non-empty array holds such text of other tools. Whoever copies a tool
   result out of the context to a place where that extension cannot withhold it
