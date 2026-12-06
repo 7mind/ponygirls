@@ -100,9 +100,9 @@ const DIFFERENT_ON_PURPOSE = [
     }
   },
   {
-    name: 'change-sentence', what: 'what a model change means for search in Chronicle, as its server decides it: a reader is refused a search by meaning while a session that the reader can read waits to be embedded again, and that refusal waits for no session that is counted as failed; the mockups\' "return when everything you can see is embedded again" was written before that was decided',
+    name: 'change-sentence', what: 'what a model change means for search in Chronicle, as its server decides it: a reader is refused a search for a text by its meaning while a session that the reader can read waits to be embedded again, and that refusal waits for no session that is counted as failed; the mockups\' "return when everything you can see is embedded again" was written before that was decided',
     apply: items => text(items, 'paragraph', 'Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected.',
-      'Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.')
+      'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.')
   }
 ];
 

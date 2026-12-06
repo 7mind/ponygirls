@@ -224,7 +224,7 @@ test('a model change being worked off: the notice needs `rebuilding`; its rate c
   assert.equal(texts(notice.progress.line), '1,801,857 of 5,812,443 pieces embedded again · 31 %');
   assert.equal(notice.progress.pace, '1,880 pieces per minute over the last hour · about 36 h left at this rate');
   assert.deepEqual([notice.progress.bar.label, barWidth(notice.progress.bar.share), notice.progress.bar.done], ['1,801,857 of 5,812,443 pieces embedded again, 31 per cent', '310', 'bar-again']);
-  assert.deepEqual(notice.after.map(texts), ['Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.']);
+  assert.deepEqual(notice.after.map(texts), ['A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.']);
   assert.equal(described.index.bar, null, 'the one bar is the notice\'s');
   assert.deepEqual(described.earlier.rows.map(row => row.embedded), ['5,811,960', '5,204,118']);
   // Without the member the same answer shows no notice: nothing is derived in its place.
