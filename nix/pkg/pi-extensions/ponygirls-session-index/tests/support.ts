@@ -170,7 +170,13 @@ export function embeddingOf(index: SessionIndex, root: string, brought: Partial<
   });
 }
 
-export interface Bench { readonly index: SessionIndex; readonly indexer: Indexer; readonly steps: Step[]; pass(setting: Setting): Promise<PassResult>; close(): void }
+export interface Bench {
+  readonly index: SessionIndex; readonly indexer: Indexer; readonly steps: Step[]; readonly embedding: Embedding;
+  pass(setting: Setting): Promise<PassResult>;
+  /** Embeds until a step finds nothing more to do now; how many steps it took. */
+  embed(): Promise<number>;
+  close(): void;
+}
 
 export interface BenchOptions {
   readonly root: string;
@@ -192,9 +198,9 @@ export function bench(options: BenchOptions): Bench {
   const redaction = options.redaction ?? NO_REDACTION;
   const index = openSessionIndex(options.root, redaction);
   const steps: Step[] = [];
+  const embedding = embeddingOf(index, options.root, options.embedding ?? {});
   const ports: IndexerPorts = {
-    catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction,
-    embedding: embeddingOf(index, options.root, options.embedding ?? {}),
+    catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction, embedding,
     clock: options.clock ?? new ManualClock(1_000_000),
     resolveProject: options.resolveProject ?? OWN_DIRECTORY,
     observe: (step) => { steps.push(step); options.observe?.(step); },
@@ -202,7 +208,12 @@ export function bench(options: BenchOptions): Bench {
   };
   const indexerOptions: IndexerOptions = { agentDirectory: options.agentDirectory, holder: options.holder ?? 'worker-one', pid: process.pid, times: options.times ?? TIMES, limits: options.limits ?? LIMITS };
   const indexer = new Indexer(ports, indexerOptions);
-  return { index, indexer, steps, pass: (setting) => indexer.pass(setting, RUNNING), close: () => index.close() };
+  const embed = async (): Promise<number> => {
+    const before = steps.filter((step) => step === 'embedded').length;
+    while (await indexer.embed(RUNNING)) { /* the time between two looks was used up: the test's clock moved */ }
+    return steps.filter((step) => step === 'embedded').length - before;
+  };
+  return { index, indexer, steps, embedding, pass: (setting) => indexer.pass(setting, RUNNING), embed, close: () => { embedding.close(); index.close(); } };
 }
 
 /** A bench whose worker holds the lease. */
