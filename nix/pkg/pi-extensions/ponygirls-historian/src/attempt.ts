@@ -1,4 +1,7 @@
 import type { Usage } from '@earendil-works/pi-ai';
+import type { ResponseValidationDiagnostic } from './validation.ts';
+
+export const MAX_RESPONSE_FAILURES = 10;
 
 export const FAILURE_MESSAGES = {
   busy: 'Historian provider is busy; previous request has not drained',
@@ -25,13 +28,18 @@ export interface AttemptFinish extends AttemptMetrics {
   endedAt: string;
   durationMs: number | null;
   failure: FailureCode | null;
+  validation?: ResponseValidationDiagnostic;
 }
 export interface Attempt extends AttemptMetrics {
   id: string; owner: string; batchId: string; contextDigest: string;
   provider: string; model: string; thinking: string; objective: string;
   startedAt: string; endedAt: string | null; durationMs: number | null;
   outcome: AttemptOutcome; failure: FailureCode | null;
+  validation?: ResponseValidationDiagnostic;
 }
+export type ResponseFailureReceipt = Attempt & {
+  outcome: 'failed'; failure: 'invalid-json' | 'invalid-proposals'; endedAt: string; validation: ResponseValidationDiagnostic;
+};
 export interface AttemptSummary {
   total: number; running: number; validated: number; failed: number;
   cancelled: number; interrupted: number; recovered: number;
@@ -39,9 +47,11 @@ export interface AttemptSummary {
 export class WorkerFailure extends Error {
   readonly code: FailureCode;
   readonly metrics: AttemptMetrics;
-  constructor(code: FailureCode, metrics: AttemptMetrics) {
+  readonly validation: ResponseValidationDiagnostic | undefined;
+  constructor(code: FailureCode, metrics: AttemptMetrics, validation?: ResponseValidationDiagnostic) {
     super(FAILURE_MESSAGES[code]); this.name = 'WorkerFailure'; this.code = code;
     this.metrics = { responseChars: metrics.responseChars, usage: metrics.usage };
+    this.validation = validation;
   }
 }
 export function attemptUsage(usage: Usage): AttemptUsage {

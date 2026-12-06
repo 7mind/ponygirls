@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { digest, redact } from './evidence.ts';
 import { projectDisplayName } from '../../ponygirls-inbox/src/project.ts';
 import { CHRONICLE_MAX_ATTEMPTS, chronicleTarget, summaryDocument, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt, type ChronicleStatus } from './chronicle-model.ts';
-import { FAILURE_MESSAGES, type Attempt, type AttemptFinish, type AttemptSummary } from './attempt.ts';
+import { FAILURE_MESSAGES, MAX_RESPONSE_FAILURES, type Attempt, type AttemptFinish, type AttemptSummary, type ResponseFailureReceipt } from './attempt.ts';
+import { copyValidationDiagnostic } from './validation.ts';
 import type { WorkerModel } from './worker.ts';
 import { text, MAX_BATCH_CHARS, MAX_BATCH_EVENTS, MAX_PENDING_EVENTS, validateProposals, type Batch, type CaptureState, type Evidence, type Proposal, type ReceiptMeta, type Revision, type SourceCursor } from './model.ts';
 
@@ -26,6 +27,8 @@ const SESSION_LOCK_TIMEOUT_MS = 0;
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 const SQLITE_PRIMARY_CODE_MASK = 0xff;
+const HAS_VALIDATION_DIAGNOSTIC = "json_type(body, '$.validation') = 'object'";
+const VALIDATION_SEQUENCE = "json_extract(body, '$.validationSequence')";
 type SettingsLockScope = 'global' | 'project' | 'Chronicle';
 
 function lockContention(cause: unknown): boolean {
@@ -115,6 +118,7 @@ export class JournalStore implements JournalReader {
           this.db.prepare('UPDATE identity SET journal=?').run(randomUUID());
         }
         if (typeof this.db.prepare('SELECT journal FROM identity').get()!.journal !== 'string') throw new Error('Historian journal identity missing');
+        this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS attempts_validation_tail ON attempts(${VALIDATION_SEQUENCE}) WHERE ${HAS_VALIDATION_DIAGNOSTIC}`);
         this.db.exec('UPDATE projection SET dirty=1');
         const checks = this.db.prepare('PRAGMA quick_check').all();
         if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Historian integrity check failed');
@@ -184,14 +188,28 @@ export class JournalStore implements JournalReader {
     const usage = finish.usage === null ? null : { input: finish.usage.input, output: finish.usage.output,
       cacheRead: finish.usage.cacheRead, cacheWrite: finish.usage.cacheWrite, totalTokens: finish.usage.totalTokens };
     if (usage !== null && !Object.values(usage).every(value => Number.isFinite(value) && value >= 0)) throw new Error('Invalid attempt usage');
+    const validation = finish.validation === undefined ? undefined : copyValidationDiagnostic(finish.validation);
+    if (validation !== undefined && (finish.outcome !== 'failed' || finish.failure !== (validation.rule === 'json-syntax' ? 'invalid-json' : 'invalid-proposals'))) {
+      throw new Error('Invalid response validation diagnostic');
+    }
     this.transaction(() => {
       const row = this.db.prepare("SELECT body FROM attempts WHERE id=? AND outcome='running'").get(id);
       if (row === undefined) throw new Error('Attempt missing or already finalized');
       const attempt = JSON.parse(String(row.body)) as Attempt;
       const completed: Attempt = { ...attempt, outcome: finish.outcome, endedAt: finish.endedAt, durationMs: finish.durationMs,
         failure: finish.failure, responseChars: finish.responseChars, usage };
-      this.db.prepare('UPDATE attempts SET outcome=?,body=? WHERE id=?').run(completed.outcome, JSON.stringify(completed), id);
+      const body = validation === undefined ? completed : { ...completed, validation, validationSequence: this.nextValidationSequence() };
+      this.db.prepare('UPDATE attempts SET outcome=?,body=? WHERE id=?').run(completed.outcome, JSON.stringify(body), id);
+      if (validation !== undefined) this.db.prepare(`UPDATE attempts SET body=json_remove(body, '$.validation', '$.validationSequence') WHERE seq IN (
+        SELECT seq FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC} ORDER BY ${VALIDATION_SEQUENCE} DESC LIMIT -1 OFFSET ?)
+      `).run(MAX_RESPONSE_FAILURES);
     });
+  }
+  private nextValidationSequence(): number {
+    // Receipt transactions serialize completions across the project; wall time and admission order need not.
+    const value = this.db.prepare(`SELECT coalesce(max(${VALIDATION_SEQUENCE}), 0) + 1 AS next FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC}`).get()!.next;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('Invalid response validation sequence');
+    return value;
   }
   interruptAttempts(owner: string): void {
     // The caller must hold the session lease: a surviving process may still be draining.
@@ -203,6 +221,10 @@ export class JournalStore implements JournalReader {
   attempts(owner: string, limit: number): Attempt[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid attempt limit');
     return this.db.prepare('SELECT body FROM attempts WHERE owner=? ORDER BY seq DESC LIMIT ?').all(owner, limit).map(row => JSON.parse(String(row.body)) as Attempt);
+  }
+  recentResponseFailures(): ResponseFailureReceipt[] {
+    return this.db.prepare(`SELECT body FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC} ORDER BY ${VALIDATION_SEQUENCE} DESC LIMIT ?`)
+      .all(MAX_RESPONSE_FAILURES).map(row => JSON.parse(String(row.body)) as ResponseFailureReceipt);
   }
   attemptSummary(owner: string): AttemptSummary {
     const result: AttemptSummary = { total: 0, running: 0, validated: 0, failed: 0, cancelled: 0, interrupted: 0, recovered: 0 };

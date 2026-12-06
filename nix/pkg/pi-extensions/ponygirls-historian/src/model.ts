@@ -1,7 +1,13 @@
+import { ProposalValidationError } from './validation.ts';
+
 export const MAX_EVENT_CHARS = 48000;
 export const MAX_BATCH_CHARS = 96000;
 export const MAX_BATCH_EVENTS = 48;
 export const MAX_PROPOSALS = 12;
+export const MAX_CLAIMS_PER_PROPOSAL = 30;
+export const MAX_EPISODE_ID_CHARS = 100;
+export const MAX_TITLE_CHARS = 300;
+export const MAX_CLAIM_CHARS = 8000;
 export const MAX_OUTPUT_CHARS = 48000;
 export const MAX_PENDING_EVENTS = 10000;
 
@@ -30,41 +36,71 @@ export interface Revision extends Omit<Proposal, 'episodeId' | 'expectedRevision
 export interface Batch { id: string; owner: string; epoch: number; evidence: Evidence[]; gaps: string[] }
 export interface ReceiptMeta { provider: string; model: string; thinking: string; objective: string; usage: unknown; attemptId?: string; chronicle?: import('./chronicle-model.ts').ChronicleBinding }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 export function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Expected an object');
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error('Expected an object');
+  return value;
 }
 export function exactObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
   const result = object(value);
   if (Object.keys(result).length !== keys.length || !keys.every(key => Object.hasOwn(result, key))) throw new Error('Unexpected object fields');
   return result;
 }
+function validText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && Boolean(value.trim()) && value.length <= max && !value.includes('\0');
+}
 export function text(value: unknown, name: string, max: number): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) throw new Error(`Invalid ${name}`);
+  if (!validText(value, max)) throw new Error(`Invalid ${name}`);
   return value;
 }
-function choice<T extends string>(value: unknown, name: string, values: readonly T[]): T {
-  if (typeof value !== 'string' || !values.includes(value as T)) throw new Error(`Invalid ${name}`);
+export function validationObject(value: unknown, keys: readonly string[], path: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new ProposalValidationError('expected-object', path);
+  for (const key of keys) if (!Object.hasOwn(value, key)) throw new ProposalValidationError('missing-field', `${path}.${key}`);
+  if (Object.keys(value).length !== keys.length) throw new ProposalValidationError('unexpected-fields', path);
+  return value;
+}
+function validationArray(value: unknown, min: number, max: number, path: string): unknown[] {
+  if (!Array.isArray(value)) throw new ProposalValidationError('expected-array', path);
+  if (value.length < min) throw new ProposalValidationError('too-few-items', path);
+  if (value.length > max) throw new ProposalValidationError('too-many-items', path);
+  return value;
+}
+function validationText(value: unknown, max: number, path: string): string {
+  if (!validText(value, max)) throw new ProposalValidationError('invalid-text', path);
+  return value;
+}
+function choice<T extends string>(value: unknown, path: string, values: readonly T[]): T {
+  if (typeof value !== 'string' || !values.includes(value as T)) throw new ProposalValidationError('invalid-choice', path);
   return value as T;
 }
 export function validateProposals(value: unknown, allowedEvidence: ReadonlySet<string>): Proposal[] {
-  if (!Array.isArray(value) || value.length > MAX_PROPOSALS) throw new Error('Expected a bounded proposals array');
   const seen = new Set<string>();
-  return value.map(raw => {
-    const p = exactObject(raw, ['episodeId', 'expectedRevision', 'title', 'kind', 'status', 'claims']);
-    const episodeId = p.episodeId === null ? null : text(p.episodeId, 'episode ID', 100);
-    if (!Number.isSafeInteger(p.expectedRevision) || (p.expectedRevision as number) < 0 || (episodeId === null && p.expectedRevision !== 0)) throw new Error('Invalid expected revision');
-    if (episodeId !== null && seen.has(episodeId)) throw new Error('Duplicate episode update');
+  return validationArray(value, 0, MAX_PROPOSALS, '$.proposals').map((raw, index) => {
+    const path = `$.proposals[${index}]`;
+    const p = validationObject(raw, ['episodeId', 'expectedRevision', 'title', 'kind', 'status', 'claims'], path);
+    const episodeId = p.episodeId === null ? null : validationText(p.episodeId, MAX_EPISODE_ID_CHARS, `${path}.episodeId`);
+    if (typeof p.expectedRevision !== 'number' || !Number.isSafeInteger(p.expectedRevision) || p.expectedRevision < 0) {
+      throw new ProposalValidationError('invalid-revision', `${path}.expectedRevision`);
+    }
+    if (episodeId === null && p.expectedRevision !== 0) throw new ProposalValidationError('new-episode-revision', `${path}.expectedRevision`);
+    if (episodeId !== null && seen.has(episodeId)) throw new ProposalValidationError('duplicate-episode', `${path}.episodeId`);
     if (episodeId !== null) seen.add(episodeId);
-    if (!Array.isArray(p.claims) || !p.claims.length || p.claims.length > 30) throw new Error('Expected bounded nonempty claims');
-    const claims = p.claims.map(rawClaim => {
-      const c = exactObject(rawClaim, ['section', 'basis', 'text', 'evidence']);
-      if (!Array.isArray(c.evidence) || !c.evidence.length || c.evidence.length > MAX_BATCH_EVENTS || !c.evidence.every(e => typeof e === 'string' && allowedEvidence.has(e))) throw new Error('Unknown or missing evidence');
-      return { section: choice(c.section, 'section', ['objective', 'procedure', 'observation', 'outcome', 'learning', 'decision']),
-        basis: choice(c.basis, 'basis', ['observed', 'reported', 'hypothesis', 'decision']), text: text(c.text, 'claim', 8000), evidence: [...new Set(c.evidence)] as string[] };
+    const claims = validationArray(p.claims, 1, MAX_CLAIMS_PER_PROPOSAL, `${path}.claims`).map((rawClaim, claimIndex) => {
+      const claimPath = `${path}.claims[${claimIndex}]`;
+      const c = validationObject(rawClaim, ['section', 'basis', 'text', 'evidence'], claimPath);
+      const evidencePath = `${claimPath}.evidence`;
+      const evidence = validationArray(c.evidence, 1, MAX_BATCH_EVENTS, evidencePath).map((ref, i) => {
+        if (typeof ref !== 'string' || !allowedEvidence.has(ref)) throw new ProposalValidationError('invalid-evidence-reference', `${evidencePath}[${i}]`);
+        return ref;
+      });
+      return { section: choice(c.section, `${claimPath}.section`, ['objective', 'procedure', 'observation', 'outcome', 'learning', 'decision']),
+        basis: choice(c.basis, `${claimPath}.basis`, ['observed', 'reported', 'hypothesis', 'decision']),
+        text: validationText(c.text, MAX_CLAIM_CHARS, `${claimPath}.text`), evidence: [...new Set(evidence)] };
     });
-    return { episodeId, expectedRevision: p.expectedRevision as number, title: text(p.title, 'title', 300),
-      kind: choice(p.kind, 'kind', ['experiment', 'investigation', 'deployment', 'blocker', 'discovery']),
-      status: choice(p.status, 'status', ['ongoing', 'succeeded', 'failed', 'inconclusive', 'blocked', 'interrupted']), claims };
+    return { episodeId, expectedRevision: p.expectedRevision, title: validationText(p.title, MAX_TITLE_CHARS, `${path}.title`),
+      kind: choice(p.kind, `${path}.kind`, ['experiment', 'investigation', 'deployment', 'blocker', 'discovery']),
+      status: choice(p.status, `${path}.status`, ['ongoing', 'succeeded', 'failed', 'inconclusive', 'blocked', 'interrupted']), claims };
   });
 }
