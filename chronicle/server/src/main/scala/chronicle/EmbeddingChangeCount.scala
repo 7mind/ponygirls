@@ -40,10 +40,15 @@ import scala.util.control.NonFatal
   * holds nothing at its first attempt and no rebuild's cohort names it: for an expected window it takes the
   * published decision or fails. What the job does beyond its expected windows is pending work and is not walked.
   *
+  * '''Candidates.''' `candidates` are profile ids that the caller names beside the profile of a decision's job: a
+  * session whose first unmatched window holds a decision of its published run's own that is not verified is walked
+  * on with them ([[continuation]]), to tell how many such sessions a retired profile id accounts for. They change no
+  * session's class: a job tries no candidate.
+  *
   * `reading` gives a unit its reader of the published chain and of the values of a decision's job from the one that
   * asks the database at each call: [[EmbeddingChangeCount.once]] for the command, which reads each once a unit. One
   * snapshot makes that exact: what was read once is what a read at each window returns. */
-final class EmbeddingChangeCount(db: Database,config: Config,resolution: EmbeddingResolution,reading: PublishedDecisions.Reader => PublishedDecisions.Reader) {
+final class EmbeddingChangeCount(db: Database,config: Config,resolution: EmbeddingResolution,candidates: List[String],reading: PublishedDecisions.Reader => PublishedDecisions.Reader) {
   import EmbeddingChangeCount.*
   private val resolved: IndexProfile = db.profiles.preferred
   private val fetch=MessageFetch(config.maxIndexingBudgetBytes,admitted)
@@ -142,12 +147,45 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
           case None => if(index>0) Outcome.Verified else Outcome.NothingExpected
           case Some(window) => PublishedDecisions.publishedDecision(c,reader,id,earlier,PublishedDecisions.noCandidates,generation,index,ProblemPassages.input(window,state.carry)) match {
             case Right(taken) => from(applied(state,window,taken.decision.value),index+1)
-            case Left(unmatched) => Outcome.Unmatched(Reason.of(unmatched),unmatched.contentKey)
+            case Left(unmatched) =>
+              // Where the job stops. The class and the reason are fixed here, whatever a continuation then finds.
+              val reason=Reason.of(unmatched)
+              val continued=if(reason==Reason.Own && candidates.nonEmpty) continuation(c,id,earlier,generation,reader,source,of,state,index,observe) else Continued.Without
+              Outcome.Unmatched(reason,unmatched.contentKey,continued)
           }
         }
         from(ProblemPassages.State.start(id,UUID.randomUUID()),0)
       case _ => Outcome.NothingExpected
     }
+  }
+  /** The continuation under candidates of a walk that stopped at the window `index` with the state `state`, where
+    * the published run holds a decision of its own that is not verified for the window's input: the same walk from
+    * that window on, in which the stored input hash of a decision may also be the one computed with a candidate in
+    * the place of its job's profile (`PublishedDecisions.verified`), the candidates tried in their order after the
+    * job's own. `Whole` when every expected window to the end of the walk then takes a decision, with the windows
+    * that each candidate verified; `Short` at a window that takes none.
+    *
+    * It is a diagnostic of its own, in a savepoint of its own that is rolled back and released at its end: a
+    * statement of it that ran or waited too long, and a failure of the walk's own code in it, end it `Unfinished`
+    * and leave the unit as it was, so that the session keeps its class and the count its completeness. Any other
+    * failure of the store ends the unit, as in the walk before. */
+  private def continuation(c: Connection,id: UUID,earlier: String,generation: UUID,reader: PublishedDecisions.Reader,source: ProblemPassages.Source,of: PublishedContent,
+      state: ProblemPassages.State,index: Int,observe: Moment => Unit): Continued = {
+    val point=c.setSavepoint()
+    try {
+      observe(Moment.Continuing(id,c))
+      @annotation.tailrec def from(state: ProblemPassages.State,index: Int,verified: Map[Int,Int]): Continued = source.next(state.nextSource).filter(of.covers) match {
+        case None => Continued.Whole(verified)
+        case Some(window) => PublishedDecisions.publishedDecision(c,reader,id,earlier,candidates,generation,index,ProblemPassages.input(window,state.carry)) match {
+          case Right(taken) => from(applied(state,window,taken.decision.value),index+1,if(taken.place>0) verified.updated(taken.place,verified.getOrElse(taken.place,0)+1) else verified)
+          case Left(_) => Continued.Short
+        }
+      }
+      from(state,index,Map.empty)
+    } catch {
+      case _: DomainError => Continued.Unfinished
+      case failed: java.sql.SQLException if PostgresFailures.statementCancelled(failed) || PostgresFailures.lockTimeout(failed) => Continued.Unfinished
+    } finally { c.rollback(point); c.releaseSavepoint(point) }
   }
   /** The class of the source `id` for `destination`, as the unit of `c` finds the source: by its row of the
     * retargeting, and for a head that gets a queued job by that job's walk. */
@@ -191,7 +229,7 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
         case _: Adoption.Unverified => "unverified"
       }
       val counted=IO.blocking {
-        Lines.head(list,resolved.profile,identity,0).foreach(print)
+        Lines.head(list,resolved.profile,identity,candidates.size).foreach(print)
         observe(Moment.Listed)
       } *> list.owners.traverse { owner =>
         owner.sessions.traverse(id => IO.blocking { observe(Moment.Before(id)); val outcome=session(list.destination,id,observe); observe(Moment.Classed(id,outcome)); outcome })
@@ -200,7 +238,7 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
       }
       counted.flatMap { owners =>
         val complete=owners.forall(_._2.forall(outcome => !outcome.isInstanceOf[Outcome.NotWalked]))
-        IO.monotonic.flatMap(ended => IO.blocking(Lines.tail(owners,(ended-began).toSeconds).foreach(print)).as(complete))
+        IO.monotonic.flatMap(ended => IO.blocking(Lines.tail(owners,candidates.size,(ended-began).toSeconds).foreach(print)).as(complete))
       }
     }
   }
@@ -264,8 +302,9 @@ object EmbeddingChangeCount {
     /** A queued job with expected windows, each of which takes its published decision. */
     case Verified
     /** A queued job that fails `annotation-decision-unmatched` at its first expected window without a decision.
-      * `keyed`: the decision that was compared carries a content hash. */
-    case Unmatched(reason: Reason,keyed: Boolean)
+      * `keyed`: the decision that was compared carries a content hash. `continued`: what the continuation under
+      * candidates gave, which is no part of the class. */
+    case Unmatched(reason: Reason,keyed: Boolean,continued: Continued)
     /** Its walk ended by a failure of the walk's own code, under the failure's `code`: the session's job meets the
       * same failure, which ends the worker where the code is `internal`. */
     case Faulty(code: String)
@@ -275,15 +314,30 @@ object EmbeddingChangeCount {
   /** Why a session was not walked: a statement of its unit ran into the statement timeout, or waited out the lock
     * timeout. */
   enum Missed { case Timeout,Lock }
+  /** What the continuation under candidates gave for an unmatched session (`EmbeddingChangeCount.continuation`). */
+  enum Continued {
+    /** There was none: no candidate was named, or the published run holds no decision of its own at the window. */
+    case Without
+    /** Every expected window to the end of the walk took a decision. `windows`: for each candidate that verified a
+      * decision, by its place among the candidates from 1, the windows whose decision it verified. */
+    case Whole(windows: Map[Int,Int])
+    /** A window took no decision under the candidates either. */
+    case Short
+    /** A statement that ran or waited too long, or a failure of the walk's own code, ended it: what the candidates
+      * account for is a lower bound. */
+    case Unfinished
+  }
   /** What the walk tells its observer, in the walk's own thread: the list's unit after its first statement; the
     * end of the list's unit; a session before its unit begins; a session's unit after its first statement; a read
-    * of a session's messages that has ended; a session's class. The command observes nothing. */
+    * of a session's messages that has ended; the beginning of a continuation under candidates, inside its
+    * savepoint; a session's class. The command observes nothing. */
   enum Moment {
     case Listing(c: Connection)
     case Listed
     case Before(session: UUID)
     case Begun(session: UUID,c: Connection)
     case Read(session: UUID,c: Connection)
+    case Continuing(session: UUID,c: Connection)
     case Classed(session: UUID,outcome: Outcome)
   }
   /** Whether the source `s` is published of another space than the destination `n`: by a generation of a registered
@@ -320,9 +374,10 @@ object EmbeddingChangeCount {
     * sessions: `sessions` is the sum of the eight classes `verified`, `nothingExpected`, `unmatched`, `faulty`,
     * `carriedFailed`, `noJob`, `unregistered` and `notWalked`; `unmatched` is the sum of its four reasons, and
     * `notWalked` of its two. `unmatchedOwnKeyed` counts the `unmatchedOwn` sessions whose compared decision carries
-    * a content hash; `carriedFailedPublished` and `noJobPublished` the sources of their classes that are published
-    * of another space; `noJobEmbedded` the `noJob` sources that are published under the known destination's profile
-    * at their head. */
+    * a content hash; `unmatchedOwnCandidate` those whose continuation under candidates was whole, and
+    * `unmatchedOwnCandidateUnfinished` those whose continuation did not end; `carriedFailedPublished` and
+    * `noJobPublished` the sources of their classes that are published of another space; `noJobEmbedded` the `noJob`
+    * sources that are published under the known destination's profile at their head. */
   enum Field {
     case sessions,verified,nothingExpected,unmatched,unmatchedChain,unmatchedAbsent,unmatchedOwn,unmatchedOwnKeyed,unmatchedOwnCandidate,unmatchedOwnCandidateUnfinished,
       unmatchedReference,faulty,carriedFailed,carriedFailedPublished,noJob,noJobEmbedded,noJobPublished,unregistered,notWalked,notWalkedTimeout,notWalkedLock
@@ -331,12 +386,16 @@ object EmbeddingChangeCount {
   def counted(outcome: Outcome): Set[Field] = Set(Field.sessions)++(outcome match {
     case Outcome.Verified => Set(Field.verified)
     case Outcome.NothingExpected => Set(Field.nothingExpected)
-    case Outcome.Unmatched(reason,keyed) => Set(Field.unmatched,reason match {
+    case Outcome.Unmatched(reason,keyed,continued) => Set(Field.unmatched,reason match {
       case Reason.Chain => Field.unmatchedChain
       case Reason.Absent => Field.unmatchedAbsent
       case Reason.Own => Field.unmatchedOwn
       case Reason.Reference => Field.unmatchedReference
-    })++Option.when(reason==Reason.Own && keyed)(Field.unmatchedOwnKeyed)
+    })++Option.when(reason==Reason.Own && keyed)(Field.unmatchedOwnKeyed)++(continued match {
+      case _: Continued.Whole => Set(Field.unmatchedOwnCandidate)
+      case Continued.Unfinished => Set(Field.unmatchedOwnCandidateUnfinished)
+      case Continued.Without | Continued.Short => Set.empty
+    })
     case Outcome.CarriedFailed(another) => Set(Field.carriedFailed)++Option.when(another)(Field.carriedFailedPublished)
     case Outcome.NoJob(embedded,another) => Set(Field.noJob)++Option.when(embedded)(Field.noJobEmbedded)++Option.when(another)(Field.noJobPublished)
     case Outcome.Unregistered => Set(Field.unregistered)
@@ -347,7 +406,7 @@ object EmbeddingChangeCount {
     })
   })
   /** The lines of the count, on standard output. They hold owners' ids, a profile's id, fixed codes of the server
-    * and counts; never a session's id or text. */
+    * and counts; never a session's id, a candidate's id or text. */
   object Lines {
     private val prefix="embedding change count"
     private def numbers(outcomes: List[Outcome]): String = {
@@ -368,17 +427,21 @@ object EmbeddingChangeCount {
     /** A selected owner's line, when its last session is done. */
     def owner(of: Owner,outcomes: List[Outcome]): String = s"$prefix owner=${of.id} indexing=${indexing(of.indexing)} ${numbers(outcomes)}"
     /** What follows the last owner: the total of the owners that a claim would ask and the total of the others; a
+      * line for each of the `candidates` candidates, in their order, by its place from 1, with the sessions whose
+      * continuation was whole and in which it verified a decision, and the windows that it verified in them; a
       * line for each code under which a session was faulty, in the order of the codes; and the last line, which
       * says `complete` only where every listed session was walked. */
-    def tail(owners: List[(Owner,List[Outcome])],seconds: Long): List[String] = {
+    def tail(owners: List[(Owner,List[Outcome])],candidates: Int,seconds: Long): List[String] = {
       val totals=List(true,false).map { on =>
         val of=owners.filter(_._1.indexing==on)
         s"$prefix total indexing=${indexing(on)} owners=${of.size} ${numbers(of.flatMap(_._2))}"
       }
       val outcomes=owners.flatMap(_._2)
+      val whole=outcomes.collect { case Outcome.Unmatched(_,_,Continued.Whole(windows)) => windows }
+      val verified=(1 to candidates).toList.map(place => s"$prefix candidate=$place sessions=${whole.count(_.contains(place))} windows=${whole.map(_.getOrElse(place,0)).sum}")
       val faulty=outcomes.collect { case Outcome.Faulty(code) => code }.groupMapReduce(identity)(_ => 1)(_+_).toList.sortBy(_._1).map((code,sessions) => s"$prefix faulty code=$code sessions=$sessions")
       val walked=outcomes.count(outcome => !outcome.isInstanceOf[Outcome.NotWalked])
-      totals++faulty:+s"$prefix ${if(walked==outcomes.size) "complete" else "incomplete"}: $walked of ${outcomes.size} sessions walked in $seconds s"
+      totals++verified++faulty:+s"$prefix ${if(walked==outcomes.size) "complete" else "incomplete"}: $walked of ${outcomes.size} sessions walked in $seconds s"
     }
   }
 }
