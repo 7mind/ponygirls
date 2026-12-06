@@ -4,7 +4,7 @@
 // off the tool and the worker go.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -36,8 +36,10 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 const children = () => process.getActiveResourcesInfo().filter(resource => resource === 'ProcessWrap').length;
 
 /** A real session of Pi with the extension loaded as pi loads it, an agent directory of its own, and a model that
- *  answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session exists. */
-async function realSession(t, prepare) {
+ *  answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session exists. `ownInIndex`:
+ *  the session keeps its own file among the session files of the agent directory, as a session of Pi does; without
+ *  it the file is kept apart, so that the index holds the fixture's files and no other. */
+async function realSession(t, prepare, { ownInIndex = false } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'session-index-session-')));
   const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -65,7 +67,7 @@ async function realSession(t, prepare) {
       });
       return stream;
     } });
-  const manager = sdk.SessionManager.create(cwd, join(directory, 'own-sessions'));
+  const manager = sdk.SessionManager.create(cwd, ownInIndex ? join(agentDir, 'sessions', '--own--') : join(directory, 'own-sessions'));
   const { session } = await sdk.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('main', 'scripted'), thinkingLevel: 'off',
     settingsManager: settings, resourceLoader: loader, sessionManager: manager });
   const errors = []; await session.bindExtensions({ mode: 'rpc', onError: error => errors.push(error) });
@@ -231,6 +233,46 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   assert.ok(!late.content[0].text.includes('newest first'));
   await f.end();
   assert.equal(index.catalogue.lease(), null);
+  assert.deepEqual(f.errors, []);
+});
+
+test('asked from a session whose own file is indexed: the count says that this session is among the matches', async t => {
+  const f = await realSession(t, (agentDir, cwd) => {
+    mkdirSync(join(agentDir, 'sessions', '--p--'), { recursive: true });
+    write(join(agentDir, 'sessions', '--p--', '2026-12-01T10-00-00-000Z_chart-room.jsonl'), [{ type: 'session', version: 3, id: 'chart-room', timestamp: '2026-12-01T10:00:00.000Z', cwd }, user(1, 'the brass sextant is in the chart room')]);
+    write(join(agentDir, 'sessions', '--p--', '2026-12-02T10-00-00-000Z_chat.jsonl'), [{ type: 'session', version: 3, id: 'chat', timestamp: '2026-12-02T10:00:00.000Z', cwd }, user(1, 'what did the room say')]);
+    writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+    writeFileSync(join(agentDir, INDEXED_FILE), JSON.stringify({ version: 1, indexed: 'everything' }));
+  }, { ownInIndex: true });
+  f.replies.push('I shall look.');
+  await f.session.prompt('Where is the brass sextant?');
+  const own = f.manager.getSessionFile();
+  assert.ok(own.startsWith(join(f.agentDir, 'sessions')));
+  const index = openSessionIndex(f.root, repositoryRedaction());
+  t.after(() => index.close());
+  // Both fixture files read to their ends, and of this session's own file, which goes on growing, its prompt.
+  const fixtureFiles = ['2026-12-01T10-00-00-000Z_chart-room.jsonl', '2026-12-02T10-00-00-000Z_chat.jsonl'].map(name => join(f.agentDir, 'sessions', '--p--', name));
+  await until('the worker to have indexed this session\'s own prompt and both other sessions whole', () => {
+    const row = index.catalogue.fileAt(own);
+    return index.built() && row !== null && index.catalogue.textSeenOf(row.id).user.parts >= 1
+      && fixtureFiles.every(path => { const fixture = index.catalogue.fileAt(path); return fixture !== null && fixture.offset === statSync(path).size && index.catalogue.textSeenOf(fixture.id).user.parts === 1; });
+  });
+  // The line of the count, wherever it stands: this session's own file grows during the turn, and where the
+  // worker has seen its new size the answer says first what the index has not read yet.
+  const countLine = result => { const lines = result.content[0].text.split('\n').filter(line => /^(At least )?\d+ sessions?( match(es)?)?[ ,.:(]/.test(line)); assert.equal(lines.length, 1, result.content[0].text); return lines[0]; };
+  const [sextant, alone, other, listed] = await f.turn([
+    { action: 'find', query: 'brass sextant', scope: 'all' }, { action: 'find', query: 'brass sextant', scope: 'all', session: f.manager.getSessionId() },
+    { action: 'find', query: 'room say', scope: 'all', session: 'chat' }, { action: 'list', scope: 'all' }]);
+  for (const result of [sextant, alone, other, listed]) assert.equal(result.isError, false, result.content[0].text);
+  assert.deepEqual({ sessions: sextant.details.sessions, ownAmong: sextant.details.ownAmong, own: sextant.details.hits.map(hit => [hit.session.session, hit.session.own]).sort() },
+    { sessions: 2, ownAmong: true, own: [['chart-room', false], [f.manager.getSessionId(), true]].sort() });
+  assert.equal(countLine(sextant), '2 sessions match, this session among them.');
+  assert.equal(countLine(alone), '1 session matches (this session).');
+  // A count without this session is the line as it was.
+  assert.deepEqual([other.details.ownAmong, countLine(other)], [false, '1 session matches.']);
+  assert.deepEqual([listed.details.ownAmong, countLine(listed)], [true, '3 sessions, this session among them, newest first by the last entry.']);
+  if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [sextant, listed]) console.error(`${result.content[0].text}\n`);
+  await f.end();
   assert.deepEqual(f.errors, []);
 });
 
