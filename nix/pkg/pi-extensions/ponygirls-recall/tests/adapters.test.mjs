@@ -3,13 +3,14 @@
 // against the real tool, gives that hit's text. A change of either tool's answer breaks this suite.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { MAX_QUERY_UNITS } from '@ponygirls/pi-search';
 import { JOURNAL_INTERPRETATION } from '../../ponygirls-historian/src/chronicle-model.ts';
 import { HYBRID_BUDGET_MILLISECONDS } from '../../ponygirls-historian/src/journal-hybrid.ts';
 import { RECALL_TOOL as HISTORIAN_RECALL, MAX_PAGE_ITEMS } from '../../ponygirls-historian/src/recall.ts';
 import { ScriptedService, hybridToolOn, journalIn, manualClock, toolOn, watchedPorts, watchedSemantic } from '../../ponygirls-historian/tests/recall-fixtures.mjs';
 import { MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, RECALL_TOOL as ARCHIVE_RECALL } from '../../ponygirls-context-archive/src/archive.ts';
 import { ARCHIVE, ARCHIVE_LONGEST_QUERY, ARCHIVE_PAGE_HITS, ARCHIVE_TOOL } from '../src/archive.ts';
-import { HISTORIAN, HISTORIAN_FIRST_LINE, HISTORIAN_TOOL } from '../src/historian.ts';
+import { HISTORIAN, HISTORIAN_FIRST_LINE, HISTORIAN_LONGEST_WORD_QUERY, HISTORIAN_TOOL } from '../src/historian.ts';
 import { MAX_LIMIT } from '../src/tool.ts';
 import { ARCHIVED_NOTES, archivableHistory, archive, archivedNote, journalOf, realSession, scratch } from './fixtures.mjs';
 
@@ -27,6 +28,7 @@ test("the adapters name the sources' own tools and their own bounds", () => {
   assert.equal(HISTORIAN_TOOL, HISTORIAN_RECALL);
   assert.equal(HISTORIAN_FIRST_LINE, JOURNAL_INTERPRETATION);
   assert.ok(MAX_LIMIT <= MAX_PAGE_ITEMS, 'the Historian takes every limit recall takes');
+  assert.equal(HISTORIAN_LONGEST_WORD_QUERY, MAX_QUERY_UNITS, "the bound of the engine's word query, which the Historian's words and hybrid modes pass on");
   assert.equal(ARCHIVE_TOOL, ARCHIVE_RECALL);
   assert.equal(ARCHIVE_LONGEST_QUERY, MAX_FIND_QUERY_CHARS);
   assert.equal(ARCHIVE_PAGE_HITS, MAX_FIND_ITEMS);
@@ -90,6 +92,15 @@ test('real tools in a real session: every mode both sources have answers through
     assert.ok(hit.what.endsWith(`: claim ${heading.match(/^Claim (\d+) of \d+: /)[1]}, ${heading.split(': ')[1]}`), `${hit.what} is the claim the read begins with: ${heading}`);
     assert.ok(claim.includes(hit.excerpt), `the claim holds the excerpt: ${hit.excerpt}`);
   });
+  // What the adapter takes for another form of answer is what the real read refuses: an offset below 0, a digest in another notation.
+  const { entryId, sha256, offset } = ownArchive.hits[0].read.args;
+  const refusedReads = await f.turn([
+    { id: 'offset', name: ARCHIVE_TOOL, arguments: { action: 'read', entryId, sha256, offset: -1 } },
+    { id: 'prefixed', name: ARCHIVE_TOOL, arguments: { action: 'read', entryId, sha256: `sha256:${sha256}`, offset } },
+    { id: 'upper', name: ARCHIVE_TOOL, arguments: { action: 'read', entryId, sha256: sha256.toUpperCase(), offset } },
+  ]);
+  assert.deepEqual(refusedReads.map(message => message.isError), [true, true, true]);
+  assert.match(sha256, /^[0-9a-f]{64}$/);
   assert.deepEqual(f.errors, []);
 });
 
@@ -137,6 +148,41 @@ test('real tools in a real session: the bounds of the archive are kept, and what
   assert.deepEqual(f.errors, []);
 });
 
+test("real tools in a real session: the Historian's bound on a query by words is kept in its words and hybrid modes, and a literal has none", { timeout: 60000 }, async t => {
+  const f = await realSession(t, { history: archivableHistory, prepare: (agentDir, cwd) => writeJournal(t, agentDir, cwd) });
+  await archive(f);
+  // Queries of many short words, so that no word is too long: one of the longest length, and one unit longer.
+  const fits = `${'a '.repeat(HISTORIAN_LONGEST_WORD_QUERY / 2 - 1)}aa`, tooLong = `${'a '.repeat(HISTORIAN_LONGEST_WORD_QUERY / 2)}a`;
+  assert.deepEqual([fits.length, tooLong.length], [HISTORIAN_LONGEST_WORD_QUERY, HISTORIAN_LONGEST_WORD_QUERY + 1]);
+  const results = await f.turn([
+    { id: 'lexical-fits', name: 'recall', arguments: { query: fits, mode: 'lexical' } },
+    { id: 'lexical-long', name: 'recall', arguments: { query: tooLong, mode: 'lexical' } },
+    { id: 'own-fits', name: 'recall', arguments: { query: fits } },
+    { id: 'own-long', name: 'recall', arguments: { query: tooLong } },
+    { id: 'hybrid-long', name: 'recall', arguments: { query: tooLong, mode: 'hybrid' } },
+    { id: 'literal-long', name: 'recall', arguments: { query: tooLong, mode: 'literal' } },
+    // The bound is the real tool's own: asked directly, it refuses the longer query by words and takes it as a literal.
+    { id: 'tool-fits', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'words', query: fits } },
+    { id: 'tool-long', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'words', query: tooLong } },
+    { id: 'tool-literal', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'literal', query: tooLong } },
+  ]);
+  const historian = id => { const message = results.find(each => each.toolCallId === id); assert.equal(message.isError, false); return message.details.silent.find(source => source.id === 'historian'); };
+  const searched = mode => ({ id: 'historian', title: 'Historian', status: 'empty', reason: `mode ${mode}, searched this project's journal` });
+  const refused = mode => ({ id: 'historian', title: 'Historian', status: 'not-applicable',
+    reason: `in mode ${mode} its tool takes a query of at most ${HISTORIAN_LONGEST_WORD_QUERY} UTF-16 units; this one has ${HISTORIAN_LONGEST_WORD_QUERY + 1}` });
+  assert.deepEqual(historian('lexical-fits'), searched('words'));
+  assert.deepEqual(historian('lexical-long'), refused('words'));
+  assert.deepEqual(historian('own-fits'), searched('words (its own: none was chosen)'));
+  assert.deepEqual(historian('own-long'), refused('words'));
+  assert.deepEqual(historian('hybrid-long'), refused('hybrid'));
+  assert.deepEqual(historian('literal-long'), searched('literal'));
+  assert.deepEqual(f.seen.filter(call => call.parent !== undefined).map(call => [call.parent, call.tool]),
+    [['lexical-fits', HISTORIAN_TOOL], ['own-fits', HISTORIAN_TOOL], ['literal-long', HISTORIAN_TOOL]], 'every nested call: the archive takes none of these queries, and the Historian no longer one by words');
+  assert.deepEqual(['tool-fits', 'tool-long', 'tool-literal'].map(id => results.find(each => each.toolCallId === id).isError), [false, true, false]);
+  assert.match(results.find(each => each.toolCallId === 'tool-long').content[0].text, /query/);
+  assert.deepEqual(f.errors, []);
+});
+
 test('the real historian_recall in the mode hybrid, with a scripted embedding service: the adapter reads its ranking and says while it is partial', async t => {
   const directory = scratch(t, 'hybrid');
   const journal = journalIn(t, directory, '/fixture/project');
@@ -169,6 +215,14 @@ test('the real historian_recall in the mode hybrid, with a scripted embedding se
     const page = (await tool.call(hit.read.args)).details;
     assert.ok(page.text.split('\n')[1].includes(hit.excerpt), hit.excerpt);
   }
+  // The bound of a query by words holds in the mode hybrid too: the real tool takes the longest and refuses one unit more.
+  const longest = { ...query, query: `${'a '.repeat(HISTORIAN_LONGEST_WORD_QUERY / 2 - 1)}aa` }, longer = { ...query, query: `${longest.query}a` };
+  const fitting = HISTORIAN.plan(longest);
+  assert.equal(fitting.kind, 'call');
+  assert.equal(HISTORIAN.read({ text: (await tool.call(fitting.call.args)).text, isError: false }, longest).kind, 'hits');
+  assert.deepEqual(HISTORIAN.plan(longer), { kind: 'not-applicable',
+    reason: `in mode hybrid its tool takes a query of at most ${HISTORIAN_LONGEST_WORD_QUERY} UTF-16 units; this one has ${HISTORIAN_LONGEST_WORD_QUERY + 1}` });
+  await assert.rejects(tool.call({ action: 'find', mode: 'hybrid', query: longer.query }), /query/);
   // An answer in another mode than the one asked is not read as if it were the one asked.
   const words = await tool.call({ action: 'find', mode: 'words', query: 'restarted' });
   assert.deepEqual(HISTORIAN.read({ text: words.text, isError: false }, query), { kind: 'unreadable' });
@@ -184,6 +238,16 @@ test('an answer that an adapter does not know is unreadable, never guessed at; a
   const changed = [text.replace('"readOffset"', '"offset"'), text.replace('"total":1', '"total":"one"'), text.replace('"mode":"words"', '"mode":"literal"'),
     text.replace(HISTORIAN_FIRST_LINE, 'Another first line'), text.replace('"matched":"claim"', '"matched":"evidence"'), `${text}}`, ''];
   for (const each of changed) assert.deepEqual(HISTORIAN.read({ text: each, isError: false }, words), { kind: 'unreadable' }, each);
+  // Coordinates that the tool's own read refuses are another form of answer, never a read call.
+  const drifted = [text.replace('"readOffset":0', '"readOffset":-1'), text.replace('"readOffset":0', '"readOffset":1e300'), text.replace('"revision":1', '"revision":0'),
+    text.replace(/"episodeId":"[^"]+"/, '"episodeId":""'), text.replace('"claim":1', '"claim":0'), text.replace('"nextOffset":null', '"nextOffset":-1')];
+  for (const each of drifted) {
+    assert.notEqual(each, text);
+    assert.deepEqual(HISTORIAN.read({ text: each, isError: false }, words), { kind: 'unreadable' }, each);
+  }
+  for (const refusedByRead of [{ action: 'read', episodeId: journal.store.latest()[0].episodeId, revision: 0 }, { action: 'read', episodeId: journal.store.latest()[0].episodeId, offset: -1 }]) {
+    await assert.rejects(tool.call(refusedByRead), undefined, `the real read refuses ${JSON.stringify(refusedByRead)}`);
+  }
   assert.deepEqual(HISTORIAN.read({ text: `${HISTORIAN_FIRST_LINE}\nfind refused:\n  the reason`, isError: true }, words), { kind: 'failed', reason: 'find refused: the reason' });
   assert.deepEqual(HISTORIAN.read({ text: 'find mode must be one of: words, literal', isError: true }, words), { kind: 'failed', reason: 'find mode must be one of: words, literal' });
 
@@ -198,7 +262,12 @@ test('an answer that an adapter does not know is unreadable, never guessed at; a
     hits: [{ what: 'archived tool text of entry e1', excerpt: 'an excerpt', read }] });
   assert.equal(ARCHIVE.read({ text: JSON.stringify({ ...literalAnswer, nextOffset: 1 }), isError: false }, literal).total, null);
   const unknown = [[JSON.stringify(literalAnswer), words], [JSON.stringify(wordsAnswer), literal], [JSON.stringify({ ...wordsAnswer, hits: [{ ...place }] }), words],
-    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, sha256: 5 }] }), literal], ['[Context archived: stub]', words], ['', literal]];
+    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, sha256: 5 }] }), literal], ['[Context archived: stub]', words], ['', literal],
+    // Coordinates and digests that the tool's own read refuses.
+    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, readOffset: -1 }] }), literal], [JSON.stringify({ ...wordsAnswer, hits: [{ ...place, score: 1, readOffset: -1 }] }), words],
+    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, sha256: `sha256:${place.sha256}` }] }), literal], [JSON.stringify({ ...literalAnswer, matches: [{ ...place, sha256: place.sha256.toUpperCase() }] }), literal],
+    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, sha256: place.sha256.slice(1) }] }), literal], [JSON.stringify({ ...literalAnswer, matches: [{ ...place, entryId: '' }] }), literal],
+    [JSON.stringify({ ...literalAnswer, matches: [{ ...place, readOffset: 1e300 }] }), literal], [JSON.stringify({ ...literalAnswer, nextOffset: -1 }), literal]];
   for (const [each, query] of unknown) assert.deepEqual(ARCHIVE.read({ text: each, isError: false }, query), { kind: 'unreadable' }, each);
   assert.deepEqual(ARCHIVE.read({ text: 'Invalid context archive range (limit 1..8)', isError: true }, words), { kind: 'failed', reason: 'Invalid context archive range (limit 1..8)' });
 });

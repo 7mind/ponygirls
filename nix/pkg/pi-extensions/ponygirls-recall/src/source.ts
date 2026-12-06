@@ -1,4 +1,5 @@
 // The contract of a recall source: one module a source, named in the one list of `sources.ts`.
+import { Type } from 'typebox';
 
 /** The modes a caller of `recall` can choose. A source names its own mode for each one it can search in. */
 export const RECALL_MODES = ['lexical', 'semantic', 'hybrid', 'literal'] as const;
@@ -82,6 +83,11 @@ export interface RecallSource {
   plan(query: SourceQuery): SourcePlan;
   /** How the outcome of that call becomes hits, or a failure. */
   read(outcome: ToolOutcome, query: SourceQuery): SourceReading;
+}
+
+/** A whole number that a tool takes as an offset or a count from `least` on. */
+export function wholeFrom(least: number) {
+  return Type.Integer({ minimum: least, maximum: Number.MAX_SAFE_INTEGER });
 }
 
 /** The text of an error outcome as a reason: one line. */
