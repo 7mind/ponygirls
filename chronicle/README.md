@@ -538,7 +538,19 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     miss, from one head; where it finds another run's work for the key's content hash (the published lineage's
     first: the work of a run that published a version of the source's published lineage, up to the published one,
     by one statement over the lineage's versions where the candidates are of more than one run; then the newest
-    revision's) one unit decides again and records the run's reference. `discardCheckpoints` of embedding parts
+    revision's) one unit decides again and records the run's reference. `windowDecision`, by which a
+    worker reads a window's decision, is `windowWork` and nothing else where no profile of the claim's annotation
+    identity (its profile's policy and descriptor) is registered on another embedding space than the claim's
+    (slice A3-3): the same rows read and the same reference recorded, in a unit of its own name, whatever the caller
+    says of the window. Whether a second space is registered it asks of the registry's rows (`ch.profile`), which
+    are a range more of the statement that reads the claim's authority. Where one is registered it raises `NotBuilt`
+    (slice A3-4), in the read and again in the unit at its own head, and writes nothing: `windowWork`'s answer
+    would be a wrong answer there. `publishedContent`, which a job reads once before its first window, is a unit
+    that only reads: the source's row names the published generation, whose row gives its profile, which must be a
+    registered profile of the claim's annotation identity; a generation of another revision than the claim's is
+    answered, with its own revision's count of messages, when the two revisions are of one epoch and the published
+    one holds no more messages (the typed columns of the two revisions' rows). It answers the same whatever spaces
+    are registered. `discardCheckpoints` of embedding parts
     reads the run's staged generation in its unit and, where its pieces are being staged, has them written again
     from the first step. The ledger and the kept parts of a window are keyed by the job's run and retry epoch, as on both
     other stores: a rebuild's new run starts an empty ledger. A job that ends superseded loses the rows of its
@@ -648,8 +660,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     these statements reads the segments and recorded parts of the lineage for one kind of row: they grow with the
     lineage's versions and parts, not with the archive.
 
-  Of `SessionArchive` and `SessionReads` no member is left that raises `NotBuilt` (`UnbuiltPorts` holds none since
-  the slices A3 and A4a met); the two counts of imperative accounts of `ArchiveLifecycle` do, until slice A5.
+  Of `SessionArchive` and `SessionReads` no member is left in `UnbuiltPorts`, which holds
+  `SearchIndex.embeddingProgress` alone (slice A4b-3). `windowDecision` raises `NotBuilt` where a second embedding
+  space of the claim's annotation identity is registered (slice A3-4), and the two counts of imperative accounts of
+  `ArchiveLifecycle` do, until slice A5.
 
   - **`SearchIndex`** (`SearchPorts`, `SearchStatements`; slice A4b-1): `search` in its three modes, `facets` and
     `tags`, each under a `SessionScope`. A read is one unit that only reads, and the port's last step, a second
@@ -742,13 +756,15 @@ this one, with the rows the server read for them at two sizes of an owner.
 | `continueAnnotation` | 1, writing | 7; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 104 ms (load 56) |
 | `loadPartial`, a partial found | 1, reading | 4: the 2, the kept parts from their stage and `floor` | 49 ms (load 56) |
 | `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 10: 5 (the authority with the content hash's rows, the checkpoint the newest names, its value and `floor`); a unit of 5 that decides again (the value is not read twice) and puts the reference | 116 ms (load 56) |
+| `windowDecision`: a window no run has decided; the run's own decision; another run's decision taken by reference | as `windowWork` | 2; 4 (5 through a reference); 10 with one block of one row version: `windowWork`'s statements in every answer. Whether a second embedding space is registered costs no statement: the registry's rows are a range of the statement that reads the authority | 29 ms; 44 ms; 99 ms (load 18) |
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 10: 2 and each part's value with `floor` after it, held to its hash outside the writers' queue; a unit of 4 | 133 ms (load 56) |
 | `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 6: the opening read, the user's row and the collector's in one statement, the owner's count and `floor` after it, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 95 ms; 47 ms; 28 ms (load 31) |
 | `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
 | `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 9: the opening read, the viewer and its target, the row of the target's profile, its collectors, a page of its heads and a page of its jobs, each followed by `floor`, the revisions' rows by key | 98 ms (load 32) |
 | `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 15: those 9, the targets and the users, a page of the queue's index and `floor` after it, the rows of the other owners' unfinished jobs and of their sources | 152 ms (load 31) |
 | `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 5: the opening read, the reader's row, a page of its heads and `floor` after it, their revisions' rows by key; 8, an Activity read's; 2 without a field | 42 ms; 74 ms; 13 ms (load 32) |
-| a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 28: 3 × 2, 2 × 4, and for each of the 2 values the clock, its staged `INSERT` and a unit of 5; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
+| a window with one embedding part, annotation continuations off (`windowDecision`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 28: 3 × 2, 2 × 4, and for each of the 2 values the clock, its staged `INSERT` and a unit of 5; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
+| `publishedContent`: nothing published; a generation of the claim's revision (or of another annotation identity); a generation of an earlier revision | 1, reading | 2: the opening read, the authority with the registry's rows; 3 with the generation's key; 5 with one statement for the extents of the two revisions and `floor` after it. What a job's run gains, once | 27 ms (load 18); 48 ms (load 32) |
 | `publicationParent`: nothing published; a published root without a cut; a parent | 1, reading | 2: the opening read, the source's key; 3 with the generation's key; 5 with one statement for the extents of the two revisions and `floor` after it | 25 ms; 28 ms (load 27) |
 | `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 28: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); the engine's `clock` and 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 5 (the engine's row where the unit records the part's stages; a block of 5 rows: three recorded parts, the generation's row, the staged generation); the `clock` and 2 staged `INSERT`s (pieces, vectors) and a unit of 6 (one statement more: the staged generation's counts of the tags the part changes; 6 rows: the part, the staged generation and a change of the count of each of the pieces' four tags); the switch's unit of 6 (the runs of pieces the generation holds, by a statement of the storage's, and `floor` after it), a block of 14 rows and two for each tag of the generation's pieces, 22 here (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys; the scope row and the tags' row of the search; each tag's count of the lineage put and its staged change deleted) | 406 ms at the median of 12 runs, p90 439 ms; its units 53, 66, 80 and 102 ms (load 70; before the search's rows, slice A3: 25 statements, a switch's block of 12 rows; 443 ms and 76, 94, 64 and 58 ms at a load of 27) |
 | a part of a publication | 1, writing | the engine's `clock`, once, and its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 5 (the engine's row where the unit records the part's stages), 6 for a part of pieces that have tags (the staged generation's counts of the tags it changes, in one statement) and 8 for such a part of a version (before it the tags of the parent's pieces that its own replace, by a statement of the storage's, and `floor`); a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 64 to 94 ms the unit (load 27) |
@@ -1031,7 +1047,14 @@ indexing choice (A5), so every owner's indexing is the configuration's default i
 under a configuration whose default is off, and a Running job is shown parked only then or with another indexing
 epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; a publication's
-resume hint, which this store never has (it has no last phase: the port's sentence). In the reuse of accepted work the second
+resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
+(U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
+start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
+another embedding space registers its profile for good (the registered rows are immutable) and retargets nobody
+here, so from that start on every job of that annotation identity ends at the read of its first window's decision
+(`NotBuilt`, each attempt recorded as `worker-fault`, no model called) until that slice: it is binding before this
+store can be selected. `SearchIndex.embeddingProgress` and the widths of a session's vectors are A4b-3's. In the
+reuse of accepted work the second
 precedence, of a checkpoint that the published lineage's root took by reference, is not built (PostgreSQL prefers
 it; this store keeps no row by which a reference is found from the checkpoint it names). Only a run that accepts
 work of its own while a candidate exists can show the difference, which here a rebuild's run alone does: it is a
@@ -1126,7 +1149,10 @@ that waits needs the account plane (A5: sharing, an owner's indexing choice, a p
 for accounts as well; `ClickHouseSearchTest` holds the bound on this store until then). Or its expectation rests on the
 removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
 (`StorePart.PartRetirement`: two registrations of `StorageMaintenanceContract` and six of `StoreFailureContract`): this
-store retires the lineage alone until a slice of its own builds the removal. A
+store retires the lineage alone until a slice of its own builds the removal. Or it needs a second registered
+embedding space of an annotation identity (`StorePart.SecondSpace`: two registrations of `IndexCheckpointsContract`,
+one of them for one of the two values it is written over, whose other case runs): this store refuses a window's
+decision there until slice A3-4. A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -1149,7 +1175,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
-| `IndexCheckpointsContract` | 7 | 8 | 6 | 1: Accounts 1 |
+| `IndexCheckpointsContract` | 11 | 16 | 7 | 3: Accounts 1, SecondSpace 2 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
 | `MessageContextContract` | 15 | 16 | 13 | 2: Accounts 2 |
 | `ProviderBackoffContract` | 8 | 8 | 8 | none |
@@ -1163,13 +1189,14 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `StorageMaintenanceContract` | 14 | 14 | 3 | 11: Accounts 5, PartRetirement 2, Uploads 4 |
 | `StoreFailureContract` | 33 | 33 | 21 | 11: Accounts 5, PartRetirement 6 |
 | `TransientRecordContract` | 25 | 25 | 24 | 1: Accounts 1 |
-| `WindowReuseContract` | 6 | 12 | 2 | 3: Accounts 3 |
+| `WindowReuseContract` | 6 | 16 | 2 | 3: Accounts 3 |
 
 | Suite of the ClickHouse storage alone | Cases |
 |---|---|
 | `ClickHouseActivityTest` | 8 |
 | `ClickHouseClaimRuleTest` | 2 |
 | `ClickHouseCollectorsTest` | 3 |
+| `ClickHouseDecisionsTest` | 7 |
 | `ClickHouseFindTest` | 6 |
 | `ClickHouseIngestTest` | 21 |
 | `ClickHouseJobCostsTest` | 2 |
@@ -1183,9 +1210,9 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 49 suites, 491 cases: 34 legs of 32 contracts with 349 cases, and 15 suites of the storage alone with 142.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, PartRetirement 8, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+The ClickHouse lane: 50 suites, 499 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 149.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, PartRetirement 8, SecondSpace 2, Uploads 4.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
@@ -1273,6 +1300,13 @@ What only this store has, by suite:
   indexing is off; the tag catalog's pages under a lower bound of the start.
 - `ClickHouseSearchCostsTest`: the statements of each read of the search index, pinned, and each read at two sizes
   of an owner, with the rows the server read for it.
+- `ClickHouseDecisionsTest`: what a job reads of its source's publication, in each answer: nothing before a
+  publication, the generation of the claim's revision and of an earlier one of its epoch, nothing across an epoch or
+  for a published revision that holds more messages, and nothing of a generation whose profile is of another
+  annotation identity or was never registered; a window's decision read as `windowWork` reads it where one embedding
+  space is registered, with the reference it records; and where a second space is registered its refusal, by the
+  read and by the unit at its own head (a start registers the space between the two, or while the unit is open),
+  which leaves the store's rows as they were, and a worker's attempt there.
 
 Nine of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
 `ClickHouseStartTest` (`security`, `indexing`, `start`), `ClickHouseIngestTest` (`ingest`),
