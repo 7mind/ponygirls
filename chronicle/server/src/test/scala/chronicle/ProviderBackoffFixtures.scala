@@ -29,6 +29,9 @@ final class ProviderStub(val base: String) {
   @volatile var dimensions: Int = 3
   /** What a 200 answer of `/chat` and of `/embedding` reports as its `usage`, when there is one. */
   @volatile var usage: Option[Json] = None
+  /** The body of a 200 answer of `/chat` to the request body it is given, where a case gives one (the reply of an MCP
+    * test's model); none, as for every request while no case sets it: the annotation of the request's fragments. */
+  @volatile var chatReply: String => Option[String] = _ => None
   @volatile var beforeManifest: Int => Unit = _ => ()
   val embeddingRequests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
   /** Runs before an `/embedding` call is answered, after its stamp was taken. */
@@ -74,7 +77,7 @@ object ProviderStub {
       val stub=holder.get
       val path=request.uri.path.renderString
       val (call,status,answer)=path match {
-        case "/chat" => val n=stub.chatCalls.incrementAndGet(); stub.beforeChat(n); (n,stub.chat(n),() => chatAnswer(body,stub.partial(n)))
+        case "/chat" => val n=stub.chatCalls.incrementAndGet(); stub.beforeChat(n); (n,stub.chat(n),() => stub.chatReply(body).getOrElse(chatAnswer(body,stub.partial(n))))
         case "/embedding" => val n=stub.embeddingCalls.incrementAndGet(); stub.embeddingRequests.add(body); val dimensions=stub.dimensions; (n,stub.embedding(n),() => embeddingAnswer(body,dimensions))
         case "/manifest" => val n=stub.manifestCalls.incrementAndGet(); val served=stub.manifest; stub.beforeManifest(n); (n,served.fold(503)(_ => 200),() => served.get)
         case other => (0,404,() => "{}")

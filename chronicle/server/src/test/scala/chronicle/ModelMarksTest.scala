@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.api.Message
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
 import org.http4s.{Http as _,Message as _,*}
 import org.http4s.client.Client
 import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,EmbeddingCall,EmbeddingCallEnd,EmbeddingGuard,EmbeddingPurpose,EmbeddingTelemetry,FailureName,IdentityState,ModelRecorder,MonotonicNanos,
@@ -45,7 +46,7 @@ final class ModelMarksTest extends munit.FunSuite {
   private val asked=Vector(Json.obj("role"->Json.fromString("system"),"content"->Json.fromString(McpToolModelCodec.system)),Json.obj("role"->Json.fromString("user"),"content"->Json.fromString("synthetic request")))
   private def mcp(http: ModelHttp): IO[McpModelReply] = {
     val model=new OpenAIMcpTestModel(http,config.annotation)
-    model.complete("a",model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions)
+    model.complete("a",model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions,Set.empty)
   }
   private val refusal=RetrievalError("model-identity","synthetic refusal of the guard")
   /** An embedder whose identity's guard refuses as `guard` does. */
@@ -122,6 +123,49 @@ final class ModelMarksTest extends munit.FunSuite {
       "annotation/mcp-test/completed" -> 1L,"annotation/mcp-test/input_tokens" -> 11L,"annotation/mcp-test/output_tokens" -> 7L,"annotation/mcp-test/usage_calls" -> 1L,
       "annotation/mcp-test/failed/model-output" -> 1L,"annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,
       "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
+  }
+
+  /** A model that answers each round of a run with tool calls of the ids that `ids` gives for the round (the replies
+    * the run was given before it), and with its usage. */
+  private def calling(ids: Int => List[String]): HttpApp[IO] = cats.data.Kleisli(_.as[String].map { body =>
+    val round=Wire.parse(body).hcursor.get[Vector[Json]]("messages").toOption.get.count(_.hcursor.get[String]("role").toOption.contains("assistant"))
+    Response[IO](Status.Ok).withEntity(McpTestFixtures.toolReply(ids(round).map(id => (id,"search",Json.obj())),None).mapObject(_.add("usage",tokens)).noSpaces)
+  })
+  /** One run of the MCP test to its end, over the model's own client on `http` and tools that answer at once. */
+  private def run(http: ModelHttp): McpRunSnapshot = (for {
+    authorization <- McpTestFixtures.authorization
+    clock <- McpTestFixtures.clock
+    tools <- McpTestFixtures.tools((access,_,_,admission) => access.fresh *> IO { admission.consume(1L); Json.obj() })
+    ended <- McpTestRuns.resource(tools,new OpenAIMcpTestModel(http,config.annotation),authorization,clock,McpTestFixtures.encoding,IO(UUID.randomUUID())).use { runner =>
+      runner.connection(UUID.randomUUID()).use { connection =>
+        for {
+          catalog <- runner.catalog(McpTestFixtures.identity)
+          id <- IO(UUID.randomUUID())
+          _ <- runner.start(McpTestFixtures.identity,connection,catalog.instanceId,id,"synthetic request")
+          ended <- McpTestFixtures.settled(runner,McpTestFixtures.identity,catalog.instanceId,id)
+        } yield ended
+      }
+    }
+  } yield ended).unsafeRunSync()
+  test("what a run of the MCP test refuses of a reply that the model's client accepted: a reply that uses a tool call id of an earlier round again fails the run `model-output`, and its call is failed `model-output` without tokens; a reply that takes the run beyond its tool calls fails the run `mcp-call-limit`, and its call is completed, with its tokens") {
+    val held=recorder
+    // Each round asks for one search under the same id: the second reply is the one refused.
+    val reused=run(http(calling(_ => List("call-1")),ModelMarks.of(held)))
+    assertEquals((reused.state,reused.failure.map(_.code)),(McpRunState.Failed,Some("model-output")))
+    assertEquals(drained(held),Map(
+      "annotation/mcp-test/completed" -> 1L,"annotation/mcp-test/input_tokens" -> 11L,"annotation/mcp-test/output_tokens" -> 7L,"annotation/mcp-test/usage_calls" -> 1L,
+      "annotation/mcp-test/failed/model-output" -> 1L,"annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,
+      "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
+    // Each round asks for four searches under ids of its own: the reply of the round after the last that the run's
+    // tool calls admit is the one the run stops at.
+    val each=4
+    val rounds=(McpRunLimits.maximumToolCalls/each+1).toLong
+    val limited=run(http(calling(round => (0 until each).toList.map(index => s"call-$round-$index")),ModelMarks.of(held)))
+    assertEquals((limited.state,limited.failure.map(_.code)),(McpRunState.Failed,Some("mcp-call-limit")))
+    assertEquals(drained(held),Map(
+      "annotation/mcp-test/completed" -> rounds,"annotation/mcp-test/input_tokens" -> 11L*rounds,"annotation/mcp-test/output_tokens" -> 7L*rounds,"annotation/mcp-test/usage_calls" -> rounds,
+      "annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> rounds,
+      "annotation/mcp-test/wait" -> rounds,"annotation/mcp-test/request" -> rounds,"annotation/mcp-test/total" -> rounds,"annotation/all/ended_max" -> rounds))
   }
 
   test("a call whose caller cancels it is a cancelled call, and one that waits for the slot of its purpose is not in flight: the most in flight is the purpose's slots") {
