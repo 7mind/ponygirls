@@ -207,8 +207,8 @@ what the sections above say; a `find` with `mode: "hybrid"` is refused as any un
 engine's semantic half is made and no request is sent anywhere. The opening sentence of this README ("no
 summarizer, janitor model, timer, or extra inference request") is true of every session without the file. The
 file is read once when a session starts; there is no command, pane or Home Manager option for it. A file that is
-there and is not the switch (no JSON, another version, another member, no regular file, above 1,024 bytes) leaves
-the mode off, and the last line of the status text says why. `{"version":1,"enabled":false}` is off as well.
+there and is not the switch (no JSON, another version, another member, no regular file, above 1,024 bytes, a link
+whose target is gone) leaves the mode off, and the last line of the status text says why. `{"version":1,"enabled":false}` is off as well.
 
 **With the file, two things change that a user must know:**
 
@@ -218,16 +218,18 @@ the mode off, and the last line of the status text says why. `{"version":1,"enab
   and so is the text of every hybrid query. Their vectors are stored in the session's index directory.
 - **The extension makes requests that are not the model's**: at most one request to that service is started at a
   completed boundary and is not waited for (the service's manifest first, then at most 16 passages a request), and
-  each hybrid `find` sends its query. There is still no timer and no loop: a session that reaches no boundary
-  sends nothing, and a large session is embedded slowly.
+  each hybrid `find` sends its query, also while a step's request is out. There is still no timer and no loop: a
+  session that reaches no boundary sends nothing, and a large session is embedded slowly. At each step the engine
+  also counts the live keys of its graph, whatever the step's budget, which is felt at the largest sessions.
 
 What the mode is, with the switch on:
 
 - **The tool** names it: its description gains "For a question or a description in ordinary words, use find with
   mode=hybrid: it ranks the archived passages by words and by meaning together. It may miss, and its pending counts
-  passages not ranked by meaning yet: confirm an absence with a literal.", and the `mode` parameter reads "find:
-  literal (default), words or hybrid". The description follows the switch alone: it names the mode also where no
-  service is configured, and the mode is then refused with that reason.
+  passages not ranked by meaning yet: confirm an absence with a literal. It ranks the best 100 passages only: keep
+  offset + limit at most 100.", and the `mode` parameter reads "find: literal (default), words or hybrid". The
+  description follows the switch alone: it names the mode also where no service is configured. The mode is then
+  refused with that reason, before anything is opened: the text index is not touched for it.
 - **The answer** of `{"action":"find","mode":"hybrid","query":"why did the deployment stop"}` has `hits`, `pending`,
   `unindexed` and `nextOffset`. A hit is a passage of an archive of the current branch, best first by the engine's
   `hybrid` (the word ranking and the nearest vectors, joined by reciprocal rank) under a scope of this branch's
@@ -235,9 +237,10 @@ What the mode is, with the switch on:
   other modes. The excerpt stands around the first word of the query that the passage holds; a passage that holds
   none is shown from its start, 192 UTF-16 units. `pending` is the number of passages of the branch that could not
   be ranked by meaning (not embedded yet, or not yet in the graph that each start of a session builds again);
-  `unindexed` is as in a word find. The engine ranks the best 100 passages and no more; `query`, `limit` and
-  `offset` have the bounds of the other modes. Every original that contributes a hit is serialised and hashed at
-  that moment.
+  `unindexed` is as in a word find. `query` and `limit` have the bounds of the other modes. The engine ranks the
+  best 100 passages and no more, and a page must end within them: `offset + limit` is at most 100, so after a
+  `nextOffset` of 96 the last page takes a `limit` of at most 4, and a page that would end beyond the hundredth is
+  refused with that reason. Every original that contributes a hit is serialised and hashed at that moment.
 - **What is embedded** comes from the originals of the current branch, serialised and compared with their
   manifests' digests as `read` does it, at the moment the engine asks for a text. An original that does not
   verify is not sent, and neither is the text of an archive of another branch of the session: the engine counts

@@ -3,7 +3,7 @@
 // registration that knows no hybrid mode.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -98,8 +98,22 @@ test("the switch is on only for a file that says so; a file that is there and fa
   assert.deepEqual(readHybridSwitch(path), { kind: "faulty", reason: "it is no regular file" });
   assert.equal(systemHybrid(directory)().kind, "faulty");
 
-  // A session with a faulty switch file: everything as without one, and one line of the status text more.
+  // A link is read through, as Home Manager writes files; a link whose target is gone is there, and is faulty, not absent.
   rmSync(path, { recursive: true });
+  const target = join(directory, "target-of-the-switch.json");
+  writeFileSync(target, '{"version":1,"enabled":true}');
+  symlinkSync(target, path);
+  assert.deepEqual(readHybridSwitch(path), { kind: "on" });
+  rmSync(target);
+  assert.deepEqual(readHybridSwitch(path), { kind: "faulty", reason: "it could not be read (ENOENT)" });
+  assert.deepEqual(systemHybrid(directory)(), { kind: "faulty", reason: "it could not be read (ENOENT)" });
+
+  // Sessions with a faulty switch, the dangling link and a file of another version: everything as without one, and one line of the status text more.
+  const dangling = hybridInstance(SessionManager.inMemory(), watchedPorts(steppingClock(0)).ports, systemHybrid(directory));
+  assert.equal(dangling.tool().description, BASE_DESCRIPTION);
+  assert.match(await dangling.status(), /\nHybrid search: off; context-archive-hybrid\.json is faulty: it could not be read \(ENOENT\)\.$/);
+  dangling.shutdown();
+  rmSync(path);
   writeFileSync(path, '{"version":2,"enabled":true}');
   const manager = SessionManager.inMemory();
   history(manager);
