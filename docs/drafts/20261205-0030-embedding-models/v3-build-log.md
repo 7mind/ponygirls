@@ -378,3 +378,41 @@ cluster, which was stopped by its pid file and removed (11:35 UTC).
 `0180e0218` slice 1; `4565d8bf4` slice 2; `6ab2408a7` slice 3; `0203a8e86` slice 4 (work in progress),
 `b57d6e799` its build log, `161e7710c` the read deadline of the ledger's history and of `rebuilding`; then this log's
 last sections. Nothing was pushed; `main` was not merged again.
+
+## Corrections after the review of group 1
+
+Of 2026-12-06, by another author, on `agent/em-v3` from `da99d6cab`: what the review of group 1 found
+(`…/evidence/V3/group1/review-1.md`, classified in `classification-review-1.md` beside it), corrected as the brief
+`campaign/unit-V3-group1-corrections.md` says: each correction's case first, seen to fail for its own reason, then
+the change, then the suites that reach it; one commit a correction. `C/` is
+`/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group1-corrections/`: the logs of the
+runs, each of one sbt on a PostgreSQL cluster of its own, made with the runner's marker and removed when the run
+ended (`C/one-suite.sh`). No existing assertion was changed or removed by a correction, but where a correction's
+paragraph lists one.
+
+### C2 (finding 2, ruling Q3): no notice of a rebuild in a hold
+
+**The case**, `T/ModelsMountTest.scala`, "S5 with a reported identity that is held": a session of two pieces is
+published under one embedding space; a process without workers starts under another, which its embedding service
+reports (it adopts that manifest, and the session is pending under its profile); the service then reports a third
+manifest, without a restart. Through the route: before the hold `identity.state` is `verified`, `rebuilding` is
+true and the minute's reading has 2 pieces pending; in the hold the state is `changed` with the reported manifest
+and `rebuilding` is absent, while the minute that follows still reads 2 pieces pending and none embedded; once the
+service reports the bound manifest again, `verified` and `rebuilding` true.
+
+**Failed first** (`C/c2-failfirst.log`, the case alone added to `da99d6cab`): `ModelsMountTest`, 1 failed of 7, at
+"the hold, and no notice of a rebuild": obtained `(Some(changed), Some(<the reported id>), Some(true))` where the
+third is expected `None`: the hold with the notice.
+
+**The change**, `S/ServingModels.scala:57-63`: the binding's `rebuilding` is `ServingModels.rebuilding`, which asks
+the identity whether it is held (`EmbeddingIdentity.held`) each time it is asked, answers false in a hold without
+asking the store, and otherwise what `ModelMeasurements.rebuilding` answers. `IndexProfiles.rebuilding` and
+`ModelMeasurements.rebuilding` are as they were: they say what is pending, and the three statements stay equal
+(`ModelMeasurementsTest`).
+
+**A limit.** The shared plane reads the identity's state and then `rebuilding`, one after the other
+(`ModelsPlane.scala:166-167`), and `rebuilding` reads the state again: a summary made in the moment the state
+changes can have the state of the one moment and the notice of the next. Both are right a summary later.
+
+**Runs** (`C/c2-pass.log`): `ModelsMountTest` 7 cases, `ModelMeasurementsTest` 6, `EmbeddingHoldTest` 4: 17 cases,
+0 failed.

@@ -55,12 +55,19 @@ final class ServingModels(measurements: ModelMeasurements,recorder: ModelRecorde
     loop = new ModelReadingsWriter(recorder,measurements.recording,writer,Some(under),measurements.probe,timing.clock,timing.sleep,say)
     _ <- Resource.make(loop.run.start)(_.cancel)
   } yield ()
+  /** Whether the view says that the archive is being embedded again, decided anew each time it is asked: never
+    * while the identity is held ([[EmbeddingIdentity.held]]: the embedding service reports another manifest than the
+    * bound one, this process embeds nothing, and the view shows the hold), whatever is pending under the process's
+    * profile, and the store is not asked then; otherwise what the store answers ([[ModelMeasurements.rebuilding]]).
+    * The identity's state is read here a second time, after the plane read it for the same summary: a summary made
+    * while the state changes can have the state of the one moment and this answer of the next. */
+  private val rebuilding: IO[Boolean] = identity.held.flatMap(held => if(held) IO.pure(false) else measurements.rebuilding)
   /** The plane behind the routes' own admission (`settings`). The index it answers is the last reading under the
     * adoption this process is bound under: none until the loop has written one, whatever an earlier process read
-    * under another adoption, which the plane answers among the earlier models. `rebuilding` is asked of the store at
-    * each summary ([[ModelMeasurements.rebuilding]]). */
+    * under another adoption, which the plane answers among the earlier models. `rebuilding` is decided at each
+    * summary ([[rebuilding]]). */
   def plane(settings: ModelsPlaneSettings): ModelsPlane =
-    new ModelsPlane(measurements.readings,Some(ModelsBinding(identity.manifest,identity.source,adoption,identity.state,measurements.rebuilding)),measurements.adoptions,Some(annotation),timing.clock,settings)
+    new ModelsPlane(measurements.readings,Some(ModelsBinding(identity.manifest,identity.source,adoption,identity.state,rebuilding)),measurements.adoptions,Some(annotation),timing.clock,settings)
 }
 
 /** The Models view of a serving process as its wiring has it: mounted, on a storage that keeps the models' readings,
