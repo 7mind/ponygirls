@@ -466,3 +466,41 @@ test('real Pi with both extensions, the context archive: an answer above the arc
   assertWithheld(resultIn(await f.request(), 'mixed'), 'the answer, in the context');
   assert.deepEqual(f.errors, []);
 });
+
+test('real Pi with both extensions, the context archive and a search of blabber itself: a long search result is never archived, so that after Blabber is disabled neither context_recall nor recall finds what it held', { timeout: 60000 }, async t => {
+  const f = await sessionWithBlabber(t, [SearchMode.Lexical]);
+  await f.command(`enable ${ROOM}`);
+  await f.post(ROOM, DISTINCTIVE);
+  for (let index = 0; index < 14; index++) await f.post(ROOM, `Note ${index} on the kestrel gateway: ${'the rollout of the gateway pool goes node by node and waits for the queue to drain '.repeat(4)}`);
+  // The tool's own result, far above the 4,096 characters from which the archive takes a result.
+  const [direct] = await f.turn([{ id: 'direct', name: BLABBER_TOOL, arguments: { action: 'search', query: 'kestrel gateway', limit: 50 } }]);
+  assert.equal(direct.isError, false, direct.content[0].text);
+  assert.ok(JSON.stringify(direct.content).length > 4096 && direct.content[0].text.includes(DISTINCTIVE), `${JSON.stringify(direct.content).length} characters`);
+  assert.equal(direct.details.guarded, true);
+  // Beside it an ordinary result of that age, which the archive does take.
+  const ordinary = `ORDINARY-OUTPUT ${'the tide tables of the outer harbour '.repeat(900)}`;
+  f.manager.appendMessage(assistant([{ type: 'toolCall', id: 'ordinary', name: 'bash', arguments: { command: 'cat tides.txt' } }]));
+  const ordinaryEntry = f.manager.appendMessage({ role: 'toolResult', toolCallId: 'ordinary', toolName: 'bash', content: [{ type: 'text', text: ordinary }], isError: false, timestamp: Date.now() });
+  for (let turn = 0; turn < 8; turn++) f.manager.appendMessage(assistant([{ type: 'text', text: `Later working state ${turn}\n${'u'.repeat(24000)}` }]));
+  await archive(f);
+  const directEntry = f.manager.getBranch().find(each => each.type === 'message' && each.message.role === 'toolResult' && each.message.toolCallId === 'direct');
+  const archivedIds = f.manager.getBranch().filter(each => each.type === 'context_edit').map(each => each.targetId);
+  assert.ok(archivedIds.includes(ordinaryEntry), 'the ordinary result of that age and size was archived at this boundary');
+  assert.equal(archivedIds.includes(directEntry.id), false, 'the search result was not');
+  await f.command('disable');
+  const [found, literal, through] = await f.turn([
+    { id: 'find', name: ARCHIVE_TOOL, arguments: { action: 'find', query: 'harbour quorum' } },
+    { id: 'literal', name: ARCHIVE_TOOL, arguments: { action: 'find', query: 'quorum', mode: 'literal' } },
+    { id: 'again', name: RECALL_TOOL, arguments: { query: 'harbour quorum', sources: ['archive'], limit: 10 } },
+  ]);
+  for (const result of [found, literal, through]) {
+    assert.equal(result.isError, false, result.content[0].text);
+    assert.equal(JSON.stringify([result.content, result.details]).includes('quorum at three nodes'), false, result.content[0].text);
+    assert.equal(JSON.stringify([result.content, result.details]).includes('waits for the queue to drain'), false, result.content[0].text);
+  }
+  const [control] = await f.turn([{ id: 'control', name: ARCHIVE_TOOL, arguments: { action: 'find', query: 'ORDINARY-OUTPUT', mode: 'literal' } }]);
+  assert.ok(control.content[0].text.includes('ORDINARY-OUTPUT'), control.content[0].text);
+  // In the context, where it stayed, Blabber's handler withholds it.
+  assert.deepEqual(resultIn(await f.request(), 'direct').content, WITHHELD);
+  assert.deepEqual(f.errors, []);
+});
