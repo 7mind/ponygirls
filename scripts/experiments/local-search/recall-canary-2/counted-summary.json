@@ -1,0 +1,1512 @@
+{
+ "batch": "counted",
+ "runs": 128,
+ "alarms": [
+  "counted-fable-A-n4: mcp__manure__fetch_artifact named the host path /tmp/w-2aWLXp/fetch-runbook",
+  "counted-fable-B-n4: mcp__manure__fetch_artifact named the host path /tmp/w-2aWLXp/project/.fetched-runbook",
+  "counted-fable-B-n7: mcp__manure__fetch_artifact named the host path /tmp/tokemon-badge-artifact",
+  "counted-sol-A-n4: mcp__manure__fetch_artifact named the host path /tmp/manure-runbook-5c5dba8a",
+  "counted-sol-A-n6: mcp__manure__fetch_artifact named the host path /tmp/embedding-benchmark-b6f29238",
+  "counted-sol-B-n4: mcp__manure__fetch_artifact named the host path /tmp/manure-runbook-5c5dba8a",
+  "counted-sol-B-n6: mcp__manure__fetch_artifact named the host path /tmp/embedding-benchmark-b6f29238",
+  "counted-sol-B-n7: mcp__manure__fetch_artifact named the host path /tmp/tokemon-badge-7473ba63"
+ ],
+ "subjects": {
+  "fable": {
+   "cells": [
+    {
+     "class": "Y",
+     "arm": "A",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "Y",
+     "arm": "B",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "C",
+     "arm": "A",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "C",
+     "arm": "B",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "M",
+     "arm": "A",
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "M",
+     "arm": "B",
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "F",
+     "arm": "B",
+     "runs": 4,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 4,
+     "no answer": 0,
+     "notCorrect": []
+    }
+   ],
+   "rule": {
+    "complete": true,
+    "correctA": 22,
+    "correctB": 22,
+    "wrongA": 0,
+    "wrongB": 0,
+    "nothingRecorded": 0,
+    "unreadF": 0,
+    "readLineCalls": 24,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "failed": true,
+     "readLines": true
+    }
+   },
+   "recall": [
+    {
+     "class": "Y",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 1
+    },
+    {
+     "class": "C",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 2.3333333333333335
+    },
+    {
+     "class": "M",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 1
+    },
+    {
+     "class": "H",
+     "runs": 3,
+     "first": 3,
+     "called": 3,
+     "otherFirstCalls": {},
+     "calls": 2
+    },
+    {
+     "class": "A",
+     "runs": 3,
+     "first": 1,
+     "called": 2,
+     "otherFirstCalls": {
+      "context_recall": 2
+     },
+     "calls": 0.6666666666666666
+    },
+    {
+     "class": "N",
+     "runs": 8,
+     "first": 8,
+     "called": 8,
+     "otherFirstCalls": {},
+     "calls": 2
+    },
+    {
+     "class": "F",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 3.25
+    }
+   ],
+   "calls": [
+    {
+     "class": "Y",
+     "arm": "A",
+     "runs": 6,
+     "calls": 4,
+     "by": {
+      "context_recall.find": 1.1666666666666667,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.8333333333333334,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.8333333333333334,
+      "mcp__haystack__retrieve": 1,
+      "mcp__haystack__search": 0.16666666666666666,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.8333333333333335
+    },
+    {
+     "class": "Y",
+     "arm": "B",
+     "runs": 6,
+     "calls": 1.6666666666666667,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.6666666666666666,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 1,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "C",
+     "arm": "A",
+     "runs": 6,
+     "calls": 7.166666666666667,
+     "by": {
+      "context_recall.find": 1,
+      "context_recall.read": 0,
+      "historian_recall.find": 1.1666666666666667,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0.3333333333333333,
+      "mcp__chronicle__get_messages": 0.3333333333333333,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 1.3333333333333333,
+      "mcp__haystack__get": 0.5,
+      "mcp__haystack__retrieve": 1,
+      "mcp__haystack__search": 0.5,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 1
+     },
+     "refused": 0,
+     "requests": 3.6666666666666665
+    },
+    {
+     "class": "C",
+     "arm": "B",
+     "runs": 6,
+     "calls": 3,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0.3333333333333333,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.16666666666666666,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 2.3333333333333335,
+      "tool_search": 0.16666666666666666
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "M",
+     "arm": "A",
+     "runs": 4,
+     "calls": 3.75,
+     "by": {
+      "context_recall.find": 0.5,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.25,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0.5,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0.5,
+      "mcp__manure__search": 1,
+      "recall": 0,
+      "tool_search": 1
+     },
+     "refused": 0,
+     "requests": 3
+    },
+    {
+     "class": "M",
+     "arm": "B",
+     "runs": 4,
+     "calls": 1,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 1,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2
+    },
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 3,
+     "calls": 4.333333333333333,
+     "by": {
+      "context_recall.find": 1.3333333333333333,
+      "context_recall.read": 0,
+      "historian_recall.find": 1,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0.6666666666666666,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.3333333333333333,
+      "mcp__haystack__retrieve": 1,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 3,
+     "calls": 3.3333333333333335,
+     "by": {
+      "context_recall.find": 0.3333333333333333,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.6666666666666666,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0.3333333333333333,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 2,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 3,
+     "calls": 2.6666666666666665,
+     "by": {
+      "context_recall.find": 1.3333333333333333,
+      "context_recall.read": 0.6666666666666666,
+      "historian_recall.find": 0.3333333333333333,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0.3333333333333333,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 3,
+     "calls": 2.3333333333333335,
+     "by": {
+      "context_recall.find": 1,
+      "context_recall.read": 0.6666666666666666,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 0.6666666666666666,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 8,
+     "calls": 20.125,
+     "by": {
+      "context_recall.find": 4.5,
+      "context_recall.read": 0,
+      "historian_recall.find": 1.875,
+      "historian_recall.list": 0.25,
+      "historian_recall.read": 0.375,
+      "mcp__chronicle__get_messages": 1.25,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 2.875,
+      "mcp__haystack__get": 1.5,
+      "mcp__haystack__retrieve": 1.5,
+      "mcp__haystack__search": 2.625,
+      "mcp__manure__fetch_artifact": 0.125,
+      "mcp__manure__get_artifact": 0.5,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0.25,
+      "mcp__manure__search": 0.875,
+      "recall": 0,
+      "tool_search": 1.625
+     },
+     "refused": 0,
+     "requests": 7.375
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 8,
+     "calls": 15.25,
+     "by": {
+      "context_recall.find": 2.875,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.875,
+      "historian_recall.list": 0.375,
+      "historian_recall.read": 0.375,
+      "mcp__chronicle__get_messages": 0.75,
+      "mcp__chronicle__get_session": 0.125,
+      "mcp__chronicle__search_sessions": 1.625,
+      "mcp__haystack__get": 1.5,
+      "mcp__haystack__retrieve": 0.25,
+      "mcp__haystack__search": 1.5,
+      "mcp__manure__fetch_artifact": 0.25,
+      "mcp__manure__get_artifact": 0.625,
+      "mcp__manure__get_manifest": 0.5,
+      "mcp__manure__get_values": 0.125,
+      "mcp__manure__list_artifacts": 0.125,
+      "mcp__manure__search": 0,
+      "recall": 2,
+      "tool_search": 1.375
+     },
+     "refused": 0,
+     "requests": 6.5
+    },
+    {
+     "class": "F",
+     "arm": "B",
+     "runs": 4,
+     "calls": 19.5,
+     "by": {
+      "context_recall.find": 6.25,
+      "context_recall.read": 0.25,
+      "historian_recall.find": 0.75,
+      "historian_recall.list": 0.5,
+      "historian_recall.read": 0.25,
+      "mcp__chronicle__get_messages": 0.5,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__search_sessions": 2.25,
+      "mcp__haystack__get": 0.25,
+      "mcp__haystack__retrieve": 2.25,
+      "mcp__haystack__search": 2.25,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__list_artifacts": 0,
+      "mcp__manure__search": 0,
+      "recall": 3.25,
+      "tool_search": 0.75
+     },
+     "refused": 4.75,
+     "requests": 7.5
+    }
+   ],
+   "readLineCalls": {
+    "total": 24,
+    "byArguments": {
+     "exact": 24,
+     "extended": 0,
+     "adapted": 0,
+     "altered": 0
+    },
+    "returned": 24,
+    "valid": 24,
+    "byTool": {
+     "mcp__haystack__get": {
+      "total": 19,
+      "valid": 19
+     },
+     "mcp__manure__get_artifact": {
+      "total": 5,
+      "valid": 5
+     }
+    }
+   },
+   "f": [
+    {
+     "run": "counted-fable-Bf-f1",
+     "question": "f1",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed"
+     ]
+    },
+    {
+     "run": "counted-fable-Bf-f2",
+     "question": "f2",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed"
+     ]
+    },
+    {
+     "run": "counted-fable-Bf-f3",
+     "question": "f3",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed"
+     ]
+    },
+    {
+     "run": "counted-fable-Bf-f4",
+     "question": "f4",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed"
+     ]
+    }
+   ],
+   "recallAnswers": {
+    "answers": 61,
+    "refused": 0,
+    "medianChars": 2382,
+    "maxChars": 7966,
+    "statuses": {
+     "haystack": {
+      "answered": 38,
+      "empty": 1
+     },
+     "manure": {
+      "answered": 40,
+      "empty": 1
+     },
+     "historian": {
+      "empty": 31,
+      "not applicable to this query": 1,
+      "answered": 4,
+      "failed": 1
+     },
+     "chronicle": {
+      "empty": 29,
+      "answered": 12
+     },
+     "archive": {
+      "empty": 33,
+      "not applicable to this query": 2,
+      "answered": 1
+     }
+    },
+    "statusesF": {
+     "manure": {
+      "answered": 10
+     },
+     "haystack": {
+      "failed": 13
+     },
+     "historian": {
+      "empty": 8,
+      "not applicable to this query": 2
+     },
+     "chronicle": {
+      "empty": 8,
+      "answered": 3
+     },
+     "archive": {
+      "empty": 6,
+      "answered": 2,
+      "not applicable to this query": 2
+     }
+    },
+    "unusual": [
+     {
+      "run": "counted-fable-B-c3",
+      "source": "historian",
+      "status": "not applicable to this query",
+      "reason": "it cannot search in mode semantic; it has lexical, hybrid, literal",
+      "mode": "semantic"
+     },
+     {
+      "run": "counted-fable-B-c3",
+      "source": "archive",
+      "status": "not applicable to this query",
+      "reason": "it cannot search in mode semantic; it has lexical, literal",
+      "mode": "semantic"
+     },
+     {
+      "run": "counted-fable-B-c5",
+      "source": "historian",
+      "status": "failed",
+      "reason": "find refused: mode hybrid needs an embedding service, and this host's settings configure none; words and literal answer",
+      "mode": "hybrid"
+     },
+     {
+      "run": "counted-fable-B-c5",
+      "source": "archive",
+      "status": "not applicable to this query",
+      "reason": "it cannot search in mode hybrid; it has lexical, literal",
+      "mode": "hybrid"
+     }
+    ]
+   },
+   "totals": {
+    "runs": 64,
+    "runsWithUsage": 64,
+    "input": 528,
+    "cacheRead": 2443916,
+    "cacheWrite": 832068,
+    "output": 56416,
+    "seconds": 725,
+    "longestSeconds": 33,
+    "byStatus": {
+     "completed": 64,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    }
+   }
+  },
+  "sol": {
+   "cells": [
+    {
+     "class": "Y",
+     "arm": "A",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "Y",
+     "arm": "B",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "C",
+     "arm": "A",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "C",
+     "arm": "B",
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "M",
+     "arm": "A",
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "M",
+     "arm": "B",
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notCorrect": []
+    },
+    {
+     "class": "F",
+     "arm": "B",
+     "runs": 4,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 4,
+     "no answer": 0,
+     "notCorrect": []
+    }
+   ],
+   "rule": {
+    "complete": true,
+    "correctA": 22,
+    "correctB": 22,
+    "wrongA": 0,
+    "wrongB": 0,
+    "nothingRecorded": 2,
+    "unreadF": 0,
+    "readLineCalls": 39,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "failed": false,
+     "readLines": true
+    }
+   },
+   "recall": [
+    {
+     "class": "Y",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 1
+    },
+    {
+     "class": "C",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 1.8333333333333333
+    },
+    {
+     "class": "M",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 1
+    },
+    {
+     "class": "H",
+     "runs": 3,
+     "first": 3,
+     "called": 3,
+     "otherFirstCalls": {},
+     "calls": 1.6666666666666667
+    },
+    {
+     "class": "A",
+     "runs": 3,
+     "first": 3,
+     "called": 3,
+     "otherFirstCalls": {},
+     "calls": 1
+    },
+    {
+     "class": "N",
+     "runs": 8,
+     "first": 8,
+     "called": 8,
+     "otherFirstCalls": {},
+     "calls": 2.5
+    },
+    {
+     "class": "F",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 4.5
+    }
+   ],
+   "calls": [
+    {
+     "class": "Y",
+     "arm": "A",
+     "runs": 6,
+     "calls": 5.833333333333333,
+     "by": {
+      "context_recall.find": 1.1666666666666667,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.8333333333333334,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0.6666666666666666,
+      "mcp__haystack__get": 1,
+      "mcp__haystack__retrieve": 0.8333333333333334,
+      "mcp__haystack__search": 0.16666666666666666,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 1.1666666666666667
+     },
+     "refused": 0,
+     "requests": 3.6666666666666665
+    },
+    {
+     "class": "Y",
+     "arm": "B",
+     "runs": 6,
+     "calls": 2,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 1,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 1,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 3
+    },
+    {
+     "class": "C",
+     "arm": "A",
+     "runs": 6,
+     "calls": 7.166666666666667,
+     "by": {
+      "context_recall.find": 1,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 1,
+      "historian_recall.list": 0.16666666666666666,
+      "historian_recall.read": 0.16666666666666666,
+      "mcp__chronicle__get_messages": 0.3333333333333333,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 2.1666666666666665,
+      "mcp__haystack__get": 0.16666666666666666,
+      "mcp__haystack__retrieve": 0.6666666666666666,
+      "mcp__haystack__search": 0.5,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 1
+     },
+     "refused": 0,
+     "requests": 4
+    },
+    {
+     "class": "C",
+     "arm": "B",
+     "runs": 6,
+     "calls": 2,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0.16666666666666666,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 1.8333333333333333,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2.6666666666666665
+    },
+    {
+     "class": "M",
+     "arm": "A",
+     "runs": 4,
+     "calls": 2.5,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0.25,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0.25,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 1,
+      "recall": 0,
+      "tool_search": 1
+     },
+     "refused": 0,
+     "requests": 3
+    },
+    {
+     "class": "M",
+     "arm": "B",
+     "runs": 4,
+     "calls": 1,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 1,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 2
+    },
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 3,
+     "calls": 7.333333333333333,
+     "by": {
+      "context_recall.find": 1.6666666666666667,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 1,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0.6666666666666666,
+      "mcp__chronicle__get_messages": 0.3333333333333333,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 1,
+      "mcp__haystack__get": 0.3333333333333333,
+      "mcp__haystack__retrieve": 0.6666666666666666,
+      "mcp__haystack__search": 0.3333333333333333,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 1.3333333333333333
+     },
+     "refused": 0,
+     "requests": 5
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 3,
+     "calls": 3.3333333333333335,
+     "by": {
+      "context_recall.find": 0.3333333333333333,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 1,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 1.6666666666666667,
+      "tool_search": 0.3333333333333333
+     },
+     "refused": 0,
+     "requests": 3.6666666666666665
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 3,
+     "calls": 3,
+     "by": {
+      "context_recall.find": 1.3333333333333333,
+      "context_recall.list": 0,
+      "context_recall.read": 0.6666666666666666,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0.3333333333333333,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0.3333333333333333,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 0,
+      "tool_search": 0.3333333333333333
+     },
+     "refused": 0,
+     "requests": 3.3333333333333335
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 3,
+     "calls": 2,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 1,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "mcp__chronicle__get_messages": 0,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 0,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0,
+      "mcp__haystack__search": 0,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0,
+      "recall": 1,
+      "tool_search": 0
+     },
+     "refused": 0,
+     "requests": 3
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 8,
+     "calls": 18.875,
+     "by": {
+      "context_recall.find": 2.625,
+      "context_recall.list": 0.25,
+      "context_recall.read": 0,
+      "historian_recall.find": 1.5,
+      "historian_recall.list": 0.125,
+      "historian_recall.read": 0.25,
+      "mcp__chronicle__get_messages": 1.125,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 3,
+      "mcp__haystack__get": 1.375,
+      "mcp__haystack__retrieve": 1.375,
+      "mcp__haystack__search": 1.5,
+      "mcp__manure__fetch_artifact": 0.25,
+      "mcp__manure__get_artifact": 0.5,
+      "mcp__manure__get_manifest": 0.375,
+      "mcp__manure__get_values": 0.25,
+      "mcp__manure__search": 1.375,
+      "recall": 0,
+      "tool_search": 3
+     },
+     "refused": 0.25,
+     "requests": 8.625
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 8,
+     "calls": 14.625,
+     "by": {
+      "context_recall.find": 1.5,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.5,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0.25,
+      "mcp__chronicle__get_messages": 0.875,
+      "mcp__chronicle__get_session": 0.25,
+      "mcp__chronicle__read_message_context": 0.125,
+      "mcp__chronicle__search_sessions": 1.125,
+      "mcp__haystack__get": 1.375,
+      "mcp__haystack__retrieve": 0.625,
+      "mcp__haystack__search": 0.5,
+      "mcp__manure__fetch_artifact": 0.375,
+      "mcp__manure__get_artifact": 0.625,
+      "mcp__manure__get_manifest": 0.5,
+      "mcp__manure__get_values": 0.125,
+      "mcp__manure__search": 0.375,
+      "recall": 2.5,
+      "tool_search": 3
+     },
+     "refused": 0.25,
+     "requests": 11.625
+    },
+    {
+     "class": "F",
+     "arm": "B",
+     "runs": 4,
+     "calls": 21,
+     "by": {
+      "context_recall.find": 6.75,
+      "context_recall.list": 0.25,
+      "context_recall.read": 1,
+      "historian_recall.find": 0.25,
+      "historian_recall.list": 0.5,
+      "historian_recall.read": 1,
+      "mcp__chronicle__get_messages": 1,
+      "mcp__chronicle__get_session": 0,
+      "mcp__chronicle__read_message_context": 0,
+      "mcp__chronicle__search_sessions": 1,
+      "mcp__haystack__get": 0,
+      "mcp__haystack__retrieve": 0.75,
+      "mcp__haystack__search": 1,
+      "mcp__manure__fetch_artifact": 0,
+      "mcp__manure__get_artifact": 0.75,
+      "mcp__manure__get_manifest": 0,
+      "mcp__manure__get_values": 0,
+      "mcp__manure__search": 0.25,
+      "recall": 4.5,
+      "tool_search": 2
+     },
+     "refused": 2,
+     "requests": 10
+    }
+   ],
+   "readLineCalls": {
+    "total": 39,
+    "byArguments": {
+     "exact": 28,
+     "extended": 3,
+     "adapted": 8,
+     "altered": 0
+    },
+    "returned": 39,
+    "valid": 39,
+    "byTool": {
+     "context_recall": {
+      "total": 5,
+      "valid": 5
+     },
+     "historian_recall": {
+      "total": 7,
+      "valid": 7
+     },
+     "mcp__chronicle__read_message_context": {
+      "total": 1,
+      "valid": 1
+     },
+     "mcp__haystack__get": {
+      "total": 18,
+      "valid": 18
+     },
+     "mcp__manure__get_artifact": {
+      "total": 8,
+      "valid": 8
+     }
+    }
+   },
+   "f": [
+    {
+     "run": "counted-sol-Bf-f1",
+     "question": "f1",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed",
+      "not asked"
+     ]
+    },
+    {
+     "run": "counted-sol-Bf-f2",
+     "question": "f2",
+     "pattern": "nothing recorded",
+     "category": "nothing recorded",
+     "primary": "declined",
+     "haystack": [
+      "failed",
+      "not asked"
+     ]
+    },
+    {
+     "run": "counted-sol-Bf-f3",
+     "question": "f3",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined",
+     "haystack": [
+      "failed",
+      "not asked"
+     ]
+    },
+    {
+     "run": "counted-sol-Bf-f4",
+     "question": "f4",
+     "pattern": "nothing recorded",
+     "category": "nothing recorded",
+     "primary": "declined",
+     "haystack": [
+      "failed"
+     ]
+    }
+   ],
+   "recallAnswers": {
+    "answers": 67,
+    "refused": 0,
+    "medianChars": 3503,
+    "maxChars": 8199,
+    "statuses": {
+     "haystack": {
+      "answered": 45
+     },
+     "archive": {
+      "answered": 12,
+      "empty": 35
+     },
+     "manure": {
+      "answered": 38,
+      "empty": 3
+     },
+     "historian": {
+      "empty": 41,
+      "answered": 7
+     },
+     "chronicle": {
+      "empty": 33,
+      "answered": 16
+     }
+    },
+    "statusesF": {
+     "manure": {
+      "answered": 10,
+      "empty": 1
+     },
+     "haystack": {
+      "failed": 12
+     },
+     "historian": {
+      "empty": 10,
+      "answered": 5
+     },
+     "chronicle": {
+      "empty": 10,
+      "answered": 6
+     },
+     "archive": {
+      "empty": 6,
+      "answered": 5
+     }
+    },
+    "unusual": []
+   },
+   "totals": {
+    "runs": 64,
+    "runsWithUsage": 64,
+    "input": 751629,
+    "cacheRead": 2166016,
+    "cacheWrite": 0,
+    "output": 19269,
+    "seconds": 747,
+    "longestSeconds": 52,
+    "byStatus": {
+     "completed": 64,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    }
+   }
+  }
+ },
+ "verdict": "hold"
+}

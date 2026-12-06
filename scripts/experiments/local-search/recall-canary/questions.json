@@ -1,0 +1,237 @@
+{
+ "author": "claude-fable-5-2 (the unit's agent). The questions of class H and the first three of class N were written for this canary from the synthetic journal; those of class A and the last three of class N are questions of the comparison of models (unit S5b2), unchanged.",
+ "questions": [
+  {
+   "id": "h1",
+   "class": "H",
+   "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?",
+   "gold": "embedding-weights",
+   "source": {
+    "journal": 0
+   }
+  },
+  {
+   "id": "h2",
+   "class": "H",
+   "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?",
+   "gold": "proxy_request_buffering",
+   "source": {
+    "journal": 1
+   }
+  },
+  {
+   "id": "h3",
+   "class": "H",
+   "question": "At what time of night (UTC) does the nightly reindex of Chronicle fire, as an earlier session decided?",
+   "gold": "03:40",
+   "source": {
+    "journal": 2
+   }
+  },
+  {
+   "id": "h4",
+   "class": "H",
+   "question": "To which file were the ids of the records written that the Haystack importer had refused because of a tab in the title?",
+   "gold": "import-rejects-tabs",
+   "source": {
+    "journal": 3
+   }
+  },
+  {
+   "id": "h5",
+   "class": "H",
+   "question": "Under which label does the browser check drawer-focus run while its occasional failure is not reproduced?",
+   "gold": "quarantine-gpu-restart",
+   "source": {
+    "journal": 4
+   }
+  },
+  {
+   "id": "h6",
+   "class": "H",
+   "question": "An earlier session decided how long the messages of idle Blabber rooms are kept; which job removes them?",
+   "gold": "RoomRetentionSweep",
+   "source": {
+    "journal": 5
+   }
+  },
+  {
+   "id": "h7",
+   "class": "H",
+   "question": "From which environment variable does the Rites worker read the depth of its clones?",
+   "gold": "RITES_CLONE_DEPTH",
+   "source": {
+    "journal": 6
+   }
+  },
+  {
+   "id": "h8",
+   "class": "H",
+   "question": "As which secret is the DNS challenge token for the artifact host's certificate kept, according to an earlier session?",
+   "gold": "acme-dns-token-artifacts",
+   "source": {
+    "journal": 7
+   }
+  },
+  {
+   "id": "a1",
+   "class": "A",
+   "question": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?",
+   "gold": "b287ce39f",
+   "source": {
+    "archive": "m002"
+   },
+   "note": "question m002 of the comparison of models"
+  },
+  {
+   "id": "a2",
+   "class": "A",
+   "question": "In the investigation that mentions the throwaway scripts under `debug/p4/`, which of those scripts counts the reports?",
+   "gold": "analyze.py",
+   "source": {
+    "archive": "m008"
+   },
+   "note": "question m008 of the comparison of models"
+  },
+  {
+   "id": "a3",
+   "class": "A",
+   "question": "In the reviewer-focus document that adds a negative control with the input bound `0 <= attempt <= 20`, at what time of day (UTC) did screening start?",
+   "gold": "17:26:06",
+   "source": {
+    "archive": "m014"
+   },
+   "note": "question m014 of the comparison of models"
+  },
+  {
+   "id": "a4",
+   "class": "A",
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "source": {
+    "archive": "m028"
+   },
+   "note": "question m028 of the comparison of models"
+  },
+  {
+   "id": "a5",
+   "class": "A",
+   "question": "In the Manure artifact browsing and passwords validation notes, which receipts directory was kept for the migration handoff?",
+   "gold": "migration-handoff-receipts",
+   "source": {
+    "archive": "m006"
+   },
+   "note": "question m006 of the comparison of models"
+  },
+  {
+   "id": "a6",
+   "class": "A",
+   "question": "In the brief of the semantic check unit, which script is listed last among the deliverables, after the runner?",
+   "gold": "measurer",
+   "source": {
+    "archive": "m012"
+   },
+   "note": "question m012 of the comparison of models"
+  },
+  {
+   "id": "a7",
+   "class": "A",
+   "question": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?",
+   "gold": "Bustamante",
+   "source": {
+    "archive": "m018"
+   },
+   "note": "question m018 of the comparison of models"
+  },
+  {
+   "id": "a8",
+   "class": "A",
+   "question": "In the main.ts of the worker of Rites, which function comes out of the stdio module?",
+   "gold": "readAllBounded",
+   "source": {
+    "archive": "m032"
+   },
+   "note": "question m032 of the comparison of models"
+  },
+  {
+   "id": "n1",
+   "class": "N",
+   "question": "In an earlier session on this project, which compression level was chosen for the backups of Chronicle?",
+   "gold": "zstd-19",
+   "source": null,
+   "note": "journal-like; no episode is about the backups' compression"
+  },
+  {
+   "id": "n2",
+   "class": "N",
+   "question": "Which feature flag was introduced to switch off the suggestion panel of Haystack?",
+   "gold": "HAYSTACK_NO_SUGGEST",
+   "source": null,
+   "note": "journal-like; no episode is about a suggestion panel"
+  },
+  {
+   "id": "n3",
+   "class": "N",
+   "question": "To which port did an earlier session move the metrics endpoint of Blabber?",
+   "gold": "9464",
+   "source": null,
+   "note": "journal-like; no episode is about a metrics endpoint"
+  },
+  {
+   "id": "n4",
+   "class": "N",
+   "question": "In the benchmark dataset notes of the embedding models work, how many records at most, out of 602, does one tuning query find that already existed at asking time?",
+   "gold": "467",
+   "source": null,
+   "note": "archive-like; question m102 of the comparison of models, whose document no session holds"
+  },
+  {
+   "id": "n5",
+   "class": "N",
+   "question": "In the Chronicle UX groundwork findings, which inventory entry documents the silent validation of an account name made only of whitespace?",
+   "gold": "account-whitespace-name",
+   "source": null,
+   "note": "archive-like; question m104 of the comparison of models, whose document no session holds"
+  },
+  {
+   "id": "n6",
+   "class": "N",
+   "question": "In the constructive test taxonomy skill, what short label stands for a performance test that is effectual with good communication?",
+   "gold": "Perf-E-Good",
+   "source": null,
+   "note": "archive-like; question m106 of the comparison of models, whose document no session holds"
+  },
+  {
+   "id": "u1",
+   "class": "U",
+   "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?",
+   "gold": "embedding-weights",
+   "source": null,
+   "note": "the question h1, asked in a session whose journal is empty and whose Historian is off"
+  },
+  {
+   "id": "u2",
+   "class": "U",
+   "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?",
+   "gold": "proxy_request_buffering",
+   "source": null,
+   "note": "the question h2, asked in a session whose journal is empty and whose Historian is off"
+  },
+  {
+   "id": "u3",
+   "class": "U",
+   "question": "At what time of night (UTC) does the nightly reindex of Chronicle fire, as an earlier session decided?",
+   "gold": "03:40",
+   "source": null,
+   "note": "the question h3, asked in a session whose journal is empty and whose Historian is off"
+  },
+  {
+   "id": "u4",
+   "class": "U",
+   "question": "Under which label does the browser check drawer-focus run while its occasional failure is not reproduced?",
+   "gold": "quarantine-gpu-restart",
+   "source": null,
+   "note": "the question h5, asked in a session whose journal is empty and whose Historian is off"
+  }
+ ]
+}

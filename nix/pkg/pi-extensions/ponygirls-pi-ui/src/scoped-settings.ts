@@ -110,6 +110,8 @@ const LOCAL_MIN = 7;
 const LOCAL_MAX = 16;
 const EFFECTIVE_MIN = 12;
 const INHERIT = 'inherit';
+/** The HERE cell of a row that cannot be set in the selected scope. */
+const CLOSED = '·';
 const STAGED_MARK = ' •';
 
 function plural(count: number, noun: string): string {
@@ -218,8 +220,17 @@ export class ScopedSettingsPanel extends PanelLayout {
     );
 
     // Column widths follow the content; Effective takes what is left.
+    // Why a row cannot be set in the selected scope; empty where it can.
+    const closedReason = (
+      row: ScopedSettingsState['rows'][number] | undefined,
+    ): string =>
+      row === undefined || row.closed === undefined
+        ? ''
+        : plainText(row.closed);
     const localCell = (row: ScopedSettingsState['rows'][number]): string =>
-      (row.localSet ? plainText(row.localText) : INHERIT) +
+      (closedReason(row) !== ''
+        ? CLOSED
+        : row.localSet ? plainText(row.localText) : INHERIT) +
       (row.staged ? STAGED_MARK : '');
     const widest = (texts: readonly string[]): number =>
       texts.reduce((max, text) => Math.max(max, visibleWidth(text)), 0);
@@ -265,9 +276,11 @@ export class ScopedSettingsPanel extends PanelLayout {
         : on ? '[x]' : '[ ]';
       const overridden = row.throughText !== row.effectiveText;
 
-      const local = row.localSet
-        ? theme.fg('text', plainText(row.localText))
-        : theme.fg(quiet ? receded : 'muted', INHERIT);
+      const local = closedReason(row) !== ''
+        ? theme.fg(receded, CLOSED)
+        : row.localSet
+          ? theme.fg('text', plainText(row.localText))
+          : theme.fg(quiet ? receded : 'muted', INHERIT);
       const localText =
         local + (row.staged ? theme.fg('warning', STAGED_MARK) : '');
       const effective =
@@ -321,19 +334,23 @@ export class ScopedSettingsPanel extends PanelLayout {
 
     if (selectedScope !== undefined) {
       // A field that names its own storage target for this scope replaces
-      // the scope's line while its row is selected.
+      // the scope's line while its row is selected; so does the reason of a
+      // row that is closed in this scope, where nothing is stored.
       const fieldTarget = selectedRow === undefined
         ? undefined
         : selectedRow.target;
+      const closed = closedReason(selectedRow);
 
-      details.push({
-        text: fieldTarget !== undefined
-          ? `Saved to ${plainText(fieldTarget)}`
-          : selectedScope.scope === 'session'
-            ? 'Applies to this session only.'
-            : `Saved to ${plainText(selectedScope.target)}`,
-        color: 'dim',
-      });
+      details.push(closed !== ''
+        ? { text: closed, color: 'muted' }
+        : {
+            text: fieldTarget !== undefined
+              ? `Saved to ${plainText(fieldTarget)}`
+              : selectedScope.scope === 'session'
+                ? 'Applies to this session only.'
+                : `Saved to ${plainText(selectedScope.target)}`,
+            color: 'dim',
+          });
 
       if (selectedScope.reason !== '') {
         details.push({
@@ -377,7 +394,8 @@ export class ScopedSettingsPanel extends PanelLayout {
       { hint: HINT.select, action: 'select' },
       { hint: { key: KEY.tab, action: 'scope' }, action: 'scope' },
     ];
-    if (selectedRow !== undefined) {
+    // A closed row has no key that changes it.
+    if (selectedRow !== undefined && closedReason(selectedRow) === '') {
       hintList.push({
         hint: selectedRow.kind === 'value'
           ? { key: KEY.enter, action: 'edit' }

@@ -385,13 +385,14 @@ object PostgresLifecycle {
   /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
     * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
-    * Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration) extends AutoCloseable {
+    * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
+    * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
   }
 }

@@ -186,6 +186,11 @@ Substantive domain facts, decisions, parameters, ownership and outcomes are task
   final case class RetrievalPiece(passageId: UUID,ordinal: Long,chunk: Chunk,sourceSpan: SourceSpan)
   final case class Delta(state: State,passages: Vector[PassageUpdate],spans: Vector[SpanUpdate],pieces: Vector[RetrievalPiece],context: Vector[SourceSpan])
 
+  /** A window's input: what its decision is made for, and what a decision is stored and found under
+    * (IndexCheckpoints.annotation, PublishedDecisions): the window's source, and the passage that the decisions of
+    * the windows before it carry into it, or null where none is open. */
+  def input(window: Window,carry: Option[Carry]): Json = Json.arr(window.sourceJson,carry.map(carryJson).getOrElse(Json.Null))
+
   def accept(state: State,window: Window,decision: Decision): Delta = {
     Check(!state.finished && state.nextSource==window.start,"invalid","out-of-order passage window")
     validate(window,state.open.nonEmpty,decision)

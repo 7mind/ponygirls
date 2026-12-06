@@ -1,0 +1,52 @@
+kind prose; session files 13058 (24927.2 MB), newest first; targets 256, 1024, 2048 MB of text; deadline 55 min
+
+== 256.1 MB of text put (target 256 MB) ==
+1. documents 67033, chunks 176506; session files read 9359 (17194.9 MB, 0 lines that are no JSON object)
+   put: 107.3 s, 2.39 MB/s of text, 624 documents/s; listing, reading, parsing and hashing 125.1 s; since the start 232.4 s
+   index directory 274.7 MB (1.07 bytes a byte of text); peak resident memory 408.4 MB
+2. scope: everything
+   words, 30 queries of two or three words of one indexed chunk, first page of 10: ms median 4.2, p90 42.0, longest 60.6; matching chunks median 230, p90 8380, largest 18994; refused 0
+   literal, 30 substrings of 12 to 24 units of one indexed chunk: candidates alone ms median 8.5, p90 19.2, longest 23.4; with the candidates' texts read from the session files and searched until 10 are confirmed: ms median 363.7, p90 1752.9, longest 2204.4
+     candidate documents median 269, p90 4377, largest 8937; texts read median 151, p90 4377, largest 8937; confirmed median 2, p90 10, largest 10; not narrowed 0; ended by the budget of 5000 ms 0
+   words, the 10 pairs of the 5 most frequent words of the sample: ms median 231.1, p90 287.6, longest 287.6; matching chunks median 89083, p90 111031, largest 111031; refused 0
+
+the corpus ended before the next target
+
+== 496.9 MB of text put (the end) ==
+1. documents 126806, chunks 339543; session files read 13058 (24927.2 MB, 0 lines that are no JSON object)
+   put: 200.0 s, 2.48 MB/s of text, 634 documents/s; listing, reading, parsing and hashing 165.2 s; since the start 386.1 s
+   index directory 520.4 MB (1.05 bytes a byte of text); peak resident memory 455.9 MB
+2. scope: everything
+   words, 30 queries of two or three words of one indexed chunk, first page of 10: ms median 7.1, p90 40.8, longest 125.2; matching chunks median 94, p90 8701, largest 36564; refused 0
+   literal, 30 substrings of 12 to 24 units of one indexed chunk: candidates alone ms median 9.3, p90 24.5, longest 53.3; with the candidates' texts read from the session files and searched until 10 are confirmed: ms median 112.9, p90 2161.5, longest 4542.9
+     candidate documents median 109, p90 7235, largest 14886; texts read median 48, p90 2268, largest 14886; confirmed median 2, p90 10, largest 10; not narrowed 0; ended by the budget of 5000 ms 0
+   words, the 10 pairs of the 5 most frequent words of the sample: ms median 365.5, p90 441.1, longest 441.1; matching chunks median 133359, p90 171433, largest 171433; refused 0
+
+3. a new process on the index of 496.9 MB of text (directory 479.1 MB after it was closed), three times each:
+   a words query of an indexed chunk: process 99.2 ms, of which loading the engine 3.0, opening the index 1.5, the first answer 2.3; matches 2
+   a words query of an indexed chunk: process 101.1 ms, of which loading the engine 3.3, opening the index 1.9, the first answer 4.4; matches 94
+   a words query of an indexed chunk: process 93.5 ms, of which loading the engine 3.0, opening the index 1.6, the first answer 3.0; matches 5
+   the pair of the two most frequent words: process 539.9 ms, of which loading the engine 2.1, opening the index 1.5, the first answer 450.0; matches 171433
+   the pair of the two most frequent words: process 558.4 ms, of which loading the engine 3.0, opening the index 1.6, the first answer 460.1; matches 171433
+   the pair of the two most frequent words: process 554.2 ms, of which loading the engine 2.1, opening the index 1.5, the first answer 457.7; matches 171433
+   the candidates of a literal: process 103.9 ms, of which loading the engine 3.1, opening the index 1.6, the first answer 9.0; matches 48
+   the candidates of a literal: process 108.7 ms, of which loading the engine 2.2, opening the index 1.6, the first answer 11.5; matches 1
+   the candidates of a literal: process 103.5 ms, of which loading the engine 3.1, opening the index 1.5, the first answer 9.2; matches 2
+
+4. scope: the documents of one project directory (121 projects have documents in this index)
+   the project with the most documents: 21581 documents (17.0 % of the index)
+     queries of the whole index: words, 30 queries of two or three words of one indexed chunk, first page of 10: ms median 34.4, p90 64.6, longest 132.4; matching chunks median 11, p90 1374, largest 6687; refused 0
+     queries of the whole index: literal, 30 substrings of 12 to 24 units of one indexed chunk: candidates alone ms median 23.9, p90 38.1, longest 54.6; with the candidates' texts read from the session files and searched until 10 are confirmed: ms median 110.6, p90 1158.0, longest 1362.3
+     candidate documents median 44, p90 847, largest 2648; texts read median 35, p90 847, largest 2648; confirmed median 0, p90 2, largest 10; not narrowed 0; ended by the budget of 5000 ms 0
+     queries of the whole index: words, the 10 pairs of the 5 most frequent words of the sample: ms median 302.9, p90 363.4, longest 363.4; matching chunks median 25723, p90 32045, largest 32045; refused 0
+     queries of its own documents: words, 30 queries of two or three words of one indexed chunk, first page of 10: ms median 38.6, p90 179.3, longest 220.2; matching chunks median 124, p90 12582, largest 17611; refused 0
+     queries of its own documents: literal, 30 substrings of 12 to 24 units of one indexed chunk: candidates alone ms median 34.0, p90 43.9, longest 51.2; with the candidates' texts read from the session files and searched until 10 are confirmed: ms median 770.1, p90 1224.1, longest 1291.5
+     candidate documents median 387, p90 1148, largest 2005; texts read median 370, p90 1045, largest 1873; confirmed median 1, p90 5, largest 10; not narrowed 0; ended by the budget of 5000 ms 0
+     queries of its own documents: words, the 10 pairs of the 5 most frequent words of the sample: ms median 303.3, p90 380.8, longest 380.8; matching chunks median 25723, p90 32045, largest 32045; refused 0
+   the project of median size: 2 documents (0.0 % of the index)
+     queries of the whole index: words, 30 queries of two or three words of one indexed chunk, first page of 10: ms median 2.7, p90 29.3, longest 101.5; matching chunks median 0, p90 0, largest 0; refused 0
+     queries of the whole index: literal, 30 substrings of 12 to 24 units of one indexed chunk: candidates alone ms median 9.0, p90 24.0, longest 35.2; with the candidates' texts read from the session files and searched until 10 are confirmed: ms median 9.1, p90 24.0, longest 35.2
+     candidate documents median 0, p90 0, largest 0; texts read median 0, p90 0, largest 0; confirmed median 0, p90 0, largest 0; not narrowed 0; ended by the budget of 5000 ms 0
+     queries of the whole index: words, the 10 pairs of the 5 most frequent words of the sample: ms median 189.0, p90 250.0, longest 250.0; matching chunks median 0, p90 0, largest 0; refused 0
+
+the whole trial took 450.1 s; peak resident memory 455.9 MB

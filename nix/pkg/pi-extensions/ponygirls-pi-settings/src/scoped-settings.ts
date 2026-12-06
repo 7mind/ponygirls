@@ -101,6 +101,16 @@ export interface ScopedSettingFieldBase<T>
    * shows the scope's own target, as a field without this member does.
    */
   readonly targets?: Readonly<Partial<Record<ScopedSettingsScope, string>>>;
+
+  /**
+   * Why this field cannot be set in a scope: one sentence for the user. A
+   * scope left out, or with an empty text, is open, as a field without this
+   * member is everywhere. In a closed scope the controller stages nothing for
+   * the field and opens no editor for it; the row of the field carries the
+   * reason for the selected scope (`closed`). The field is still resolved
+   * and shown.
+   */
+  readonly closed?: Readonly<Partial<Record<ScopedSettingsScope, string>>>;
 }
 
 export interface ScopedSettingBooleanField<T>
@@ -239,6 +249,9 @@ export interface ScopedSettingsRow {
 
   /** The field's own storage target in the selected scope; absent where the scope's target applies. */
   readonly target?: string;
+
+  /** Why the field cannot be set in the selected scope; absent where it can. */
+  readonly closed?: string;
 }
 
 export interface ScopedSettingsScopeState {
@@ -747,6 +760,16 @@ export class ScopedSettingsController<V extends object>
     return '';
   }
 
+  /** Why `key` cannot be set in `scope`; empty where it can. */
+  private closedReason(
+    scope: ScopedSettingsScope,
+    key: ScopedSettingKey<V>,
+  ): string {
+    const closed = fieldAt(this.options.fields, key).closed;
+    const reason = closed === undefined ? undefined : closed[scope];
+    return reason === undefined ? '' : plainText(reason);
+  }
+
   private canStage(scope: ScopedSettingsScope): boolean {
     const reason = this.scopeReason(scope);
     if (reason === '') return true;
@@ -775,11 +798,14 @@ export class ScopedSettingsController<V extends object>
       global: this.snapshot.global,
     };
 
+    // A draft of a field that has closed since it was staged is kept and
+    // not previewed: its row shows what is saved, as a closed row does.
     layers[scope] = applyScopedSettingsChanges(
       this.options.fields,
       this.order,
       layers[scope],
-      this.pending(scope),
+      this.pending(scope).filter(change =>
+        this.closedReason(scope, change.key) === ''),
     );
 
     return {
@@ -824,6 +850,7 @@ export class ScopedSettingsController<V extends object>
       const target = field.targets === undefined
         ? undefined
         : field.targets[this.selectedScope];
+      const closed = this.closedReason(this.selectedScope, key);
 
       return Object.freeze({
         id: key,
@@ -843,6 +870,7 @@ export class ScopedSettingsController<V extends object>
         inactive: plainText(this.options.inactive(key, effective)),
         staged: this.drafts[this.selectedScope].has(key),
         ...(target === undefined ? {} : { target: plainText(target) }),
+        ...(closed === '' ? {} : { closed }),
       });
     });
 
@@ -907,6 +935,8 @@ export class ScopedSettingsController<V extends object>
     change: ScopedSettingLocal<V[K]>,
   ): void {
     if (!this.live || !this.canStage(scope)) return;
+    // The reason stands with the row; a closed field takes no draft.
+    if (this.closedReason(scope, key) !== '') return;
 
     const field = fieldAt(this.options.fields, key);
     const original = scopedSettingLocal(this.snapshot[scope], key);
@@ -1127,6 +1157,8 @@ export class ScopedSettingsController<V extends object>
 
     const key = this.currentKey();
     const field = fieldAt(this.options.fields, key);
+
+    if (this.closedReason(this.selectedScope, key) !== '') return null;
 
     if (field.kind !== 'value') {
       this.message = 'Use Space or Enter to toggle this boolean.';
