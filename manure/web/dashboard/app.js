@@ -3,11 +3,12 @@
  * passwords stay transient. No HTML injection; account surfaces belong to account.js.
  */
 import * as current from "./current-protocol.js";
-import { ID_RE, NEW_TAB_NOTE, LIST_ROUTES, routeAddress, parseAddress, domHelpers, errorLabel, bytes, expired, contentUrl, createConnection } from "./common.js";
+import { ID_RE, NEW_TAB_NOTE, LIST_ROUTES, MODELS_PREFIX, routeAddress, modelsFragment, workspaceAddress, domHelpers, errorLabel, bytes, expired, contentUrl, createConnection } from "./common.js";
 import { createOverlays } from "./overlays.js";
 import { createDetail } from "./detail.js";
 import { createUpload } from "./upload.js";
 import { createAccountClient, ACCOUNT_REQUEST_TIMEOUT_MS } from "./account-client.js";
+import { MODELS_REQUEST_TIMEOUT_MS } from "./models-client.js";
 import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion } from "./current-protocol.js";
 
 "use strict";
@@ -89,6 +90,9 @@ function expressionInput(input, list, change, compositionChange) {
   var SOON_MS = 48 * 3600 * 1000;
   var MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
   var ACCOUNT_PREFIX = "#account";
+  // The resource of the shared Models view, and the status of a server that has no such view.
+  var MODELS_PATH = "/api/models/v1";
+  var NO_SUCH_OPERATION = 404;
   var LIST_CACHE_ENTRIES = 8;
   var VIEWS = { catalogue: "dashboard-section", search: "dashboard-section", upload: "upload-section", cli: "cli-section", detail: "detail-section" };
   // The two presentations of an applied expression (LIST_ROUTES), the table and the cards: the navigation entry of each,
@@ -124,6 +128,10 @@ function expressionInput(input, list, change, compositionChange) {
   var view = null;
   // The navigation entry marked last (null: none, as before the first marking and on an account page).
   var markedNav = null;
+  // Whether the server has a Models view: null until it has answered for the signed-in identity (showModelsEntry).
+  var modelsView = null;
+  // Whether an account page, and whether the Models view, is shown in the place of the workspace view (markCovered).
+  var accountOpen = false, modelsOpen = false;
   // Where the catalogue was left (rows stay cached): restored on return, keyed by the applied query.
   var listPlace = null;
   var detailFromList = false;
@@ -248,9 +256,9 @@ function expressionInput(input, list, change, compositionChange) {
 
   // ── Routes ─────────────────────────────────────────────────────────────
   // #/artifacts?query=… (catalogue) · #/search?query=… (the same as cards) · #/artifact/<id>?query=… · #/upload · #/cli
-  // (common.js); #account… belongs to account.js.
+  // (common.js); #account… belongs to account.js, #models… to models.js on a server that has the Models view.
   function readRoute() {
-    var address = parseAddress(window.location.hash);
+    var address = workspaceAddress(window.location.hash, modelsView);
     var params = address.params;
     var parts = [];
     params.forEach(function (value,key) {
@@ -285,7 +293,9 @@ function expressionInput(input, list, change, compositionChange) {
   // a route as readRoute gives it). While the address is one of the workspace, the address is that route: it changes
   // before its hashchange is handled, and until then no generation tells that the route was left. Under an account
   // page the workspace keeps its route (handleRoute): an answer of the current generation was asked for it.
-  function routeIs(asked) { return window.location.hash.startsWith(ACCOUNT_PREFIX) || asked(readRoute()); }
+  function routeIs(asked) { return foreignRoute() || asked(readRoute()); }
+  // Whether the address is another module's, an account page's or the Models view's: the workspace keeps its route under it.
+  function foreignRoute() { return window.location.hash.startsWith(ACCOUNT_PREFIX) || modelsFragment(window.location.hash, modelsView); }
   // What loaded rows, a submission and a remembered list belong to: a presentation and an applied expression.
   function listKey(presentation, value) { return presentation + " " + JSON.stringify(value); }
   function appliedKey() { return listKey(listView, state); }
@@ -489,7 +499,7 @@ function expressionInput(input, list, change, compositionChange) {
   }
   function handleRoute(keepDraft) {
     if (!ctx.authenticated) { return; }
-    if (window.location.hash.startsWith(ACCOUNT_PREFIX)) { markNav(null); return; }
+    if (foreignRoute()) { markNav(null); return; }
     var route = readRoute();
     if (route.view === "upload" || route.view === "cli") {
       if (view !== route.view) {
@@ -588,12 +598,12 @@ function expressionInput(input, list, change, compositionChange) {
     $("login-section").replaceChildren();
   }
   function removeOutlet() {
-    var outlet = document.querySelector("[data-account-outlet]");
-    if (outlet !== null) { outlet.remove(); }
+    document.querySelectorAll("[data-account-outlet], [data-models-outlet]").forEach(function (outlet) { outlet.remove(); });
   }
   function clearAccount() {
-    // Removing the outlet tears the account area down (account.js observes it).
+    // Removing the outlets tears the account area and the Models view down (account.js and models.js observe them).
     removeOutlet();
+    modelsView = null; accountOpen = false; modelsOpen = false;
     upload.clearUploads();
     var hadAccount = ctx.authenticated;
     ctx.sessionEpoch++; invalidateNavigation(); ctx.authenticated = false;
@@ -612,6 +622,7 @@ function expressionInput(input, list, change, compositionChange) {
     setText("whoami-text", ""); setText("whoami-label", ""); setText("whoami-avatar", "");
     setCounter(""); clearNotice();
     $("users-menu-item").hidden = true;
+    $("models-menu-sep").hidden = true; $("models-menu-item").hidden = true;
     Object.keys(VIEWS).forEach(function (key) { $(VIEWS[key]).hidden = true; });
     $("main-nav").hidden = true;
     $("user-menu-anchor").hidden = true;
@@ -651,6 +662,7 @@ function expressionInput(input, list, change, compositionChange) {
       outlet.hidden = true;
       $("main").after(outlet);
       showUsersEntry(epoch, body.user_id);
+      showModelsEntry(epoch);
       updateControls(); handleRoute();
       if (capabilities === null) { checkHostingMode(); }
       return true;
@@ -669,6 +681,34 @@ function expressionInput(input, list, change, compositionChange) {
       if (epoch === ctx.sessionEpoch) { $("users-menu-item").hidden = !(profile.user.id === userId && profile.manage.users); }
     }, function () {
       if (epoch === ctx.sessionEpoch) { $("users-menu-item").hidden = true; }
+    });
+  }
+  // Whether the server has a Models view is asked once for a signed-in identity of the page, of the view's own resource,
+  // and never on a timer: only "no such operation" means that it has none. Any other outcome, a refusal, a request
+  // that failed and one that was not answered in time among them, offers the entry and the outlet, and the view then
+  // shows its own state. The question waits as long as a read of the view does (MODELS_REQUEST_TIMEOUT_MS, the view
+  // module's own deadline of a request) and is then given up: a page that stands on a models fragment is without
+  // content until the question is settled, so for that long at the most. The outlet follows the account's, a sibling
+  // of main under one parent for as long as the identity is signed in: models.js marks that parent while the view is
+  // open.
+  function showModelsEntry(epoch) {
+    var question = new window.AbortController();
+    var limit = window.setTimeout(function () {
+      question.abort(new window.DOMException("No answer within " + MODELS_REQUEST_TIMEOUT_MS + " ms", "TimeoutError"));
+    }, MODELS_REQUEST_TIMEOUT_MS);
+    fetch(MODELS_PATH, { headers: { Accept: "application/json" }, signal: question.signal }).then(function (response) { return response.status !== NO_SUCH_OPERATION; }, function () { return true; }).then(function (offered) {
+      window.clearTimeout(limit);
+      if (epoch !== ctx.sessionEpoch) { return; }
+      modelsView = offered;
+      if (offered) {
+        var outlet = element("div", null, null);
+        outlet.setAttribute("data-models-outlet", "routed");
+        outlet.hidden = true;
+        document.querySelector("[data-account-outlet]").after(outlet);
+        $("models-menu-sep").hidden = false; $("models-menu-item").hidden = false;
+      }
+      // A models fragment the page stands on was left alone until now: without the view it is read as every other.
+      else if (window.location.hash.startsWith(MODELS_PREFIX)) { handleRoute(); }
     });
   }
 
@@ -1273,8 +1313,11 @@ function expressionInput(input, list, change, compositionChange) {
   $("syntax-button").addEventListener("click", openSyntax);
   document.querySelectorAll("[data-open-syntax]").forEach(function (button) { button.addEventListener("click", openSyntax); });
   document.addEventListener("account:changed", function () { clearAccount(); checkSession(); });
-  // The account page replaces the workspace view: no view is current while it is shown.
-  document.addEventListener("account:route", function (event) { markNav(event.detail.section !== null || view === null ? null : navName(view)); });
+  // An account page and the Models view each replace the workspace view: no view is current while either is shown.
+  // Each module says when its page opens and closes, and the mark follows both: one page can close under the other.
+  function markCovered() { markNav(accountOpen || modelsOpen || view === null ? null : navName(view)); }
+  document.addEventListener("account:route", function (event) { accountOpen = event.detail.section !== null; markCovered(); });
+  document.addEventListener("models:route", function (event) { modelsOpen = event.detail.open; markCovered(); });
   window.addEventListener("hashchange", function () { handleRoute(); });
   connection.start();
   checkHostingMode();

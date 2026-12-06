@@ -28,7 +28,7 @@ export default function (pi) {
         if (status === "answered") store.resolve(ctx.cwd, q.id, q.revision, { status: "answered", answer: "Fixture answer" });
         if (status === "dismissed") store.resolve(ctx.cwd, q.id, q.revision, { status: "dismissed", note: null });
         const a = store.request(ctx.cwd, { request: `Fixture action ${index + 1}`, instructions: "Synthetic terminal acceptance only", context: "Nothing waits on it.",
-          sessionId, toolCallId: `fixture-action-${index}` });
+          marker: null, sessionId, toolCallId: `fixture-action-${index}` });
         if (status === "answered") store.resolve(ctx.cwd, a.id, a.revision, { status: "done", note: "Fixture note" });
         if (status === "dismissed") store.resolve(ctx.cwd, a.id, a.revision, { status: "dismissed", note: null });
       }

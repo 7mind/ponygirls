@@ -24,7 +24,7 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(f.metadata,auth)
     new Http(config,f.artifacts,new Catalogue(f.artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp))
+      new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = leg.resource.use(f => body(f,app(f))).unsafeRunSync()
   private val requestId = UUID.fromString("01234567-89ab-4def-8123-456789abcdef")
   private def post(path: String,host: String,body: io.circe.Json,headers: (String,String)*): Request[IO] =

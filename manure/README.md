@@ -459,7 +459,8 @@ server that is reached without a proxy in between.
 The dashboard uses the shared design system (`shared/ui-web`): a masthead with
 Artifacts / Search / Upload / CLI views (fragment routes `#/artifacts`, `#/search`,
 `#/artifact/<id>`, `#/upload`, `#/cli`), a System / Light / Dark theme menu and a user menu with the
-account pages, Access tokens and Sign out. The catalogue is a table in the document
+account pages, Access tokens, Models (the embedding model in use and how its calls went: `backend/README.md`, "The
+Models view") and Sign out. The catalogue is a table in the document
 (one page scroller; the view bar and the table header stick), stays a table down to
 tablet widths, and shows newest artifacts first. It loads batches of 25 as the page
 is scrolled; the counter says how many rows are loaded and the list ends with an
