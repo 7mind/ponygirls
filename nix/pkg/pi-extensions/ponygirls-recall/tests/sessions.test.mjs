@@ -248,7 +248,7 @@ test('a question that the tool ended at its own bound is the source\'s timeout, 
   assert.deepEqual(behindToo, { kind: 'timed-out', reason: 'the index is not built yet, or is being built again: this answer is not whole; the tool ended the search within its time before it gave a hit; ' +
     "at least 0 sessions match: 23 candidates were not compared with the text within the tool's time; 23 of these in sessions that are no hit, so sessions may be missing; " +
     'the index has not read 31 session files yet (512 bytes); this session is one of the sessions counted; a narrower question ends sooner: rarer words, scope project, or after and before' });
-  assert.equal(behindToo.reason.match(/ended/g).length, 2, 'the cut once, and the advice');
+  assert.equal(behindToo.reason.match(/ended the search|search was ended/g).length, 1, 'the cut is said once');
   assert.deepEqual([(await asked({}, changed(WHOLE, details => { details.cut = true; details.hits.length = 1; }))).result.status, (await asked({}, changed(WHOLE, details => { details.hits = []; details.sessions = 0; }))).result.status], ['answered', 'empty']);
   // An error that carries an answer in its details shows no hit of it.
   const withHits = await asked({}, { ...recorded(ENDED), details: recorded(WHOLE).details });
