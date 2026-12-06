@@ -493,3 +493,52 @@ What these numbers do not show:
   generated files only.
 - The longest delays of the host's event loop (38 to 109 ms, once in several hundred seconds) were not traced to
   a cause; the host's process read the catalogue while the worker wrote to it, and the host was loaded.
+
+## The tool (unit X3, measured)
+
+The questions of `session_recall` on an index of this host's real sessions
+(`scripts/experiments/session-index/recall-trial.mjs`, the extension at commit `81db3b07e`, which is the tool as
+corrected after the first review). The index was built once by the extension's worker with the default setting,
+in 1,556 s, in a private root under `$XDG_RUNTIME_DIR` that was removed at the end: 13,256 session files in 30
+projects; the largest project has 7,753 of them (15.3 GB of files). Every question went the tool's own way: a
+process of its own (`ask`), killed at the bound of 4,000 ms. Queries were built with a fixed seed from indexed
+passages (a chunk of a part, as the engine cuts it) and never printed. Run on 2026-12-06 at nice 10; load
+average 30 to 43. Times in ms: median / 90th percentile / longest.
+
+| Questions | n | ms | Ran into the bound | "At least" | Page cut | Hits; unreadable |
+|---|---:|---:|---:|---:|---:|---:|
+| `find` by 2 or 3 words of one passage, the largest project | 30 | 387 / 554 / 991 | 0 | 0 | 0 | 253; 0 |
+| the same, scope `all` | 30 | 477 / 595 / 784 | 0 | 0 | 0 | 258; 0 |
+| `find` by a literal of 12 to 24 characters, the largest project | 30 | 3,007 / 3,095 / 3,251 | 0 | 15 | 11 | 131; 0 |
+| the same, scope `all` | 30 | 3,029 / 3,105 / 3,187 | 0 | 17 | 11 | 123; 0 |
+| `find` the two most frequent words, pages 1 to 5, both scopes | 10 | 2,655 / 3,111 / 3,111 | 0 | 0 | 0 | 100; 0 |
+| `list`, pages 1 to 5, both scopes | 10 | 483 / 589 / 589 | 0 | | | |
+| `read` at a hit | 20 | 272 / 300 / 383 | 0 | | | 205 entries |
+
+- **No question ran into the bound, none failed and none was refused; no hit's text failed to read back.** Every
+  answer by words was whole: the count of sessions exact, the page full.
+- **Pages.** Each later page was asked with the view of the page before it. All 16 later pages were given: no
+  worker wrote to this index during the questions, so this shows the pages of an index at rest, not of one that
+  changes (the tests do that).
+- **`read` at a hit** showed the part of the hit, marked as the passage asked for, in 20 of 20 answers.
+- **A literal is where the bound decides.** After three quarters of the bound a question stops comparing
+  candidates: 37 of 60 literal questions left candidates uncompared; 32 of those were answered with "at least"
+  (candidates left in sessions that are no hit), the other 5 with an exact count, and 22 with a page that says it
+  was cut; 3 answers had no hit. No candidate was unreadable. Each candidate costs one line of a session
+  file read, parsed and redacted; a literal of this length has hundreds to thousands of candidates. So the median
+  of a literal is the 3 s at which comparing stops whenever more than half of the questions get there, as here;
+  in the run before the corrections fewer did (12 and 21 of 30) and the medians were 1,693 and 3,011 ms. The
+  queries are drawn anew from the files as they are, so the two runs did not ask the same.
+- **A question's fixed cost is about 0.3 s on this loaded host**: a question that starts its process, opens the
+  index and reads one row of the catalogue took 281 ms at the median of 10 (longest 385); one that reads the
+  catalogue's 13,256 rows, as every filter does, 392 ms (longest 438).
+- **What the corrections cost.** A question in a process of its own takes about 100 ms longer than one in a
+  thread: the same question that reads one row, asked 15 times each way in turn, took 242 ms at the median in a
+  process and 142 ms in a thread of the asking process. That buys a question that can be ended inside Git and
+  inside a statement of the engine. And a hit or a row of a list whose session has no name now reads its first
+  prompt back through the index (one more line read and compared a session). By words the medians are 387 and
+  477 ms where they were 277 and 385; `list` 483 where it was 348; `read` 272 where it was 172.
+- The two most frequent words: 2.7 s at the median for a full page with an exact count, close to the bound.
+
+Not shown: an idle host; a disk (the index was in memory-backed storage); questions while the worker writes;
+whether what is found is what was sought; pages beyond the fifth.
