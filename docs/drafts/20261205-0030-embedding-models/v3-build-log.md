@@ -315,18 +315,39 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
 - **The route**: the table above. The page asks `GET /api/models/v1` with the session's cookie and no
   `Authorization`; only 404 without a body's `Failure` means "no view" (an absent mount); a 404 with `not-found` is
   a path the plane does not have.
+- **A token and a query** (added after the review of group 1): a request with an `Authorization` header and a
+  query string is refused 400 `invalid`, before 403: the account boundary asks for the query first
+  (`S/Http.scala:41`, then the header at `:45`). The table's row of the query is of any caller, and its row of the
+  token of a request without a query. Neither refusal reads anything of the view.
+- **What the view's reads wait for** (added after the review of group 1; its finding 1 changed no code). Nothing
+  that maintenance or a publication holds: an answer's reads are on the requests' admission, the loop's writes and
+  its probe on the background admission, and neither takes the publication gate (slice 3, "Rule 1, by the
+  lines"). A start of another process, as every read of the archive's tables waits for it: a start alters tables
+  of the archive in its one transaction and holds them against readers until it ends; a search waits for that,
+  and of the view `rebuilding` and the probe do, which read such tables. A read of an answer waits at most its
+  deadline of 5 s and is then answered 503 with `Retry-After`; a probe that runs out leaves its minute without a
+  reading of the index. And a start waits for a running probe at most the probe's deadline of 5 s (for a
+  summary's read of the archive at most that read's 5 s).
 - **The answer's members that Chronicle fills** (`ModelsPlane`'s Scaladoc states every member): `embedding.manifest`,
   `source` and `identity` from the process's embedding identity (`declared`, or `verified`, `unverified`,
   `changed` of a reported one); `embedding.rebuilding`, present and true exactly while a session of the archive is
-  pending under the answering process's profile (`IndexProfiles.rebuilding`), read at each summary; `adopted` and
-  `earlier` from `ch_embedding_manifests`; `earlier[].embedded` and `.at` from `ch_model_adoptions` (the last
-  reading written under that adoption; absent for an adoption that no process of this release wrote under);
-  `annotation` (`model`, `revision`, `policy`: the configuration's `annotation.model`, `annotation.revision` and the
-  request policy's `identity`), always present; `index`, null until the answering process has written its first
-  minute under its adoption, and after a start that adopted. `history`: the four pairs `embedding/documents`,
-  `embedding/queries`, `annotation/annotation`, `annotation/mcp-test`; `inFlightMax` of a pair is at most its slots
-  (`indexing.embeddingRequests`, and `indexing.annotationSessions` for the two annotation purposes together, which
-  share one gate); Chronicle's queue has no bound, so `model-busy` never occurs.
+  pending under the answering process's profile (`IndexProfiles.rebuilding`) and the process's identity is not
+  held, decided at each summary (never beside `identity.state` `changed`: the correction C2, with its limit);
+  `adopted` and `earlier` from `ch_embedding_manifests`; `earlier[].embedded` and `.at` from `ch_model_adoptions`
+  (the last reading written under that adoption; absent for an adoption that no process of this release wrote
+  under); `annotation` (`model`, `revision`, `policy`: the configuration's `annotation.model`,
+  `annotation.revision` and the request policy's `identity`), always present; `index`, the next point. `history`:
+  the four pairs `embedding/documents`, `embedding/queries`, `annotation/annotation`, `annotation/mcp-test`;
+  `inFlightMax` of a pair is at most its slots (`indexing.embeddingRequests`, and `indexing.annotationSessions` for
+  the two annotation purposes together, which share one gate); Chronicle's queue has no bound, so `model-busy`
+  never occurs.
+- **`index`** (corrected after the review of group 1; this log said "null until the answering process has written
+  its first minute"): the last reading under the adoption the process is bound under (the ledger's adoption: the
+  manifest's id and the time it was adopted), where that reading's minute is among the last 60 of the answer's
+  time. So it is null only for an adoption with no fresh reading: after a start that adopted, until the process has
+  written its first minute, and where the last reading under the adoption is older than that hour. A restart under
+  the same adoption, and a second process under it, answer the last reading written under it before a minute of
+  their own: the reading is the adoption's, not the process's.
 - **The probe's function, and where its unit is decided**: `IndexProfiles.archive` and `IndexProfiles.Archive.index`
   (`S/IndexProfiles.scala:104-147`); its cases are `ModelMeasurementsTest`'s first two. The unit is pieces of
   published sessions (the owner's Q487): `sources` the pieces of the three classes, `embedded` those published under
@@ -337,7 +358,9 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
   the operator's read of "How far the change is" shows the end, and it returns when an owner retries a failed job
   (`ModelMeasurementsTest`, "the failed job retried").
 - **Tokens** (Q5 (a)): the tokens of an answer that Chronicle refused are in no sum; the call is under
-  `failed`/`model-output`. A response beyond its byte bound and an answer that is no JSON are `model-output` here.
+  `failed`/`model-output`, a reply of the MCP test's model that the run refuses for a tool call id of an earlier
+  round among them (the correction C5). A response beyond its byte bound and an answer that is no JSON are
+  `model-output` here.
 - **The two figures of the reading** (the coordinator's, on the team's database, 2026-12-06 10:35 UTC;
   `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/production-readings/`, `sql/57…`,
   `58…`, `58a…`, `58b…` and `out/` of the same names; 13,299 published sessions, 5,220,730 recorded pieces, 3,349
@@ -545,3 +568,13 @@ schedule the review names, a cancellation at once, was tried too (the case as it
 `C/c4-nosleep.log`): it passed that once, so it shows nothing either way.
 
 **Runs** (`C/c4-pass.log`, the case as committed): `ModelMarksTest` 7 cases, 0 failed.
+
+### C1 (finding 1): no code; the texts
+
+The classification narrows rule 1's words and changes no code. The section "What group 2 needs of group 1" above
+has, for group 2's texts: "What the view's reads wait for" (nothing that maintenance or a publication holds; a
+start of another process as every read of the archive's tables waits for it; a start waits for a running probe at
+most the probe's 5 s); "`index`", which is the last reading under the adoption and so null only for an adoption
+with no fresh reading (the sentence of this log that said otherwise is replaced there); and "A token and a
+query", refused 400 before 403. The same section's sentences on `embedding.rebuilding` and on the tokens say what
+C2 and C5 changed.
