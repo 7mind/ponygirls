@@ -162,10 +162,11 @@ export const fallsBack = (plan, mode, error) => !plan.modeExplicit && mode === D
 const versionCommand = () => [new p.Command_Version(),p.Result_Version,r=>({current:r.versions.current,supported:r.versions.supported})];
 // Whether a response with a gateway status (502, 503, 504) was produced by Manure rather than by a gateway in front of
 // it. Manure answers 503 only, as an error envelope for the request (its nil-id overload answer included) on the API
-// path, or as its `unavailable` body (or the overload envelope) on the account API; a gateway's error page, JSON or not,
-// is none of these.
+// path, as its `unavailable` body (or the overload envelope) on the account API, or as the nil-id envelope on the
+// paths of the Models view, whose requests carry no id; a gateway's error page, JSON or not, is none of these.
 const NIL_REQUEST_ID = '00000000-0000-0000-0000-000000000000';
 const API_PATH = '/api/current';
+const MODELS_API_PATH = '/api/models';
 const MANURE_GATEWAY_STATUS = 503;
 const under = (path, prefix) => path === prefix || path.startsWith(prefix + '/');
 function requestIdOf(init) {
@@ -189,6 +190,7 @@ export function answeredByManure(path, init, status, text) {
   if (status !== MANURE_GATEWAY_STATUS) { return false; }
   // The server's overload answer is the nil-id envelope on every path.
   if (under(path,ACCOUNT_API_PATH)) { return accountUnavailable(text) || errorEnvelopeFor(text,null); }
+  if (under(path,MODELS_API_PATH)) { return errorEnvelopeFor(text,null); }
   return under(path,API_PATH) && errorEnvelopeFor(text,requestIdOf(init));
 }
 // The liveness heartbeat: the unauthenticated Version command, which the server answers from memory (no session lookup,
