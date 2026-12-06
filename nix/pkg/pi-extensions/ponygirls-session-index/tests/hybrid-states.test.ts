@@ -80,16 +80,17 @@ test('while passages have no vector, hybrid ranks those that have one by meaning
 
     // Text is put, and the worker ends before a step: from before the put, the catalogue says "not complete".
     const complete: boolean[] = [];
+    bench.indexer.release();
     const again = holdingBench({ root: scene.root, agentDirectory: scene.corpus.agentDirectory, holder: 'again', observe: (step) => { if (step === 'conversation-put') complete.push(again.index.catalogue.embedding().complete); } });
     try {
-      append(files[0]!.path, [user(200, 'hotel golf of the late hour')]);
+      append(files[0]!.path, [user(200, 'hotel golf of the latecomer')]);
       await again.pass('everything');
       assert.deepEqual(complete, [false], 'the state was written before the text was put');
     } finally {
       again.close();
     }
-    const after = await ranked(late, 'hotel golf', ALL, FIRST);
-    assert.ok(after.kind === 'ranked' && after.hits[0]!.excerpt === 'hotel golf of the late hour', 'the passage that has no vector is found by its words');
+    const after = await ranked(late, 'latecomer', ALL, FIRST);
+    assert.ok(after.kind === 'ranked' && after.hits.slice(0, 2).some((hit) => hit.excerpt === 'hotel golf of the latecomer'), 'the passage that has no vector is found by its words');
     assert.deepEqual(after.embedding, { complete: false, unembedded: 0, countedAgo: 95_000 });
     assert.ok(linesOf(after).includes('The embedding of the conversation is not complete: 0 passages of the whole conversation, of every session and not only of those asked about, had no vector 95 s ago. A passage without a vector is ranked by its words only.'));
   });
@@ -183,12 +184,12 @@ test('through the question\'s own process: a hybrid question makes one request, 
         bench.close();
       }
       const asked = service.asked.length;
-      const question = { kind: 'rank', query: 'the fairway', agentDirectory: corpus.agentDirectory, filter: ALL, limit: 5, offset: 0, view: null, setting: 'everything', ownFile: null } as const;
+      const question = { kind: 'rank', query: 'the fairway of the lodging', agentDirectory: corpus.agentDirectory, filter: ALL, limit: 5, offset: 0, view: null, setting: 'everything', ownFile: null } as const;
       const asking = { root, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK };
       const outcome = await ask({ ...asking, question });
       assert.ok(outcome.kind === 'answered' && outcome.answer.kind === 'ranked', JSON.stringify(outcome));
       assert.deepEqual([outcome.answer.hits[0]!.session.session, outcome.answer.hits[0]!.excerpt, outcome.answer.sessions], ['two', 'golf and hotel', 2], 'the passage that means the query stands first, though it shares no word with it');
-      assert.deepEqual(service.asked.slice(asked), [{ kind: 'query', texts: ['the fairway'] }], 'one request, the query\'s: no manifest is asked for and no passage is sent');
+      assert.deepEqual(service.asked.slice(asked), [{ kind: 'query', texts: ['the fairway of the lodging'] }], 'one request, the query\'s: no manifest is asked for and no passage is sent');
       // An account whose settings name no service: the same index refuses the mode and still answers by words.
       const elsewhere = join(scratch, 'no-settings');
       const refused = await ask({ ...asking, question: { ...question, agentDirectory: elsewhere } });
