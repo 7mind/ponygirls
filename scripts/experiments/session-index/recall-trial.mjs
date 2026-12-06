@@ -9,7 +9,7 @@
  *   nice -n 10 node recall-trial.mjs --extensions "$bundle" --root "$root"             # asks, and removes the root
  *
  * The root is a directory under $XDG_RUNTIME_DIR (never elsewhere), mode 0700. The second step removes it when it
- * ends, on a failure and on a signal too. It prints counts and times: never a query, a name, a path or a text.
+ * ends, on a failure and on a signal too, unless it is run with --keep to be run again. It prints counts and times: never a query, a name, a path or a text.
  */
 import { chmodSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, loadavg } from 'node:os';
@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = 'usage: node recall-trial.mjs --extensions PI_EXTENSIONS_BUNDLE --root DIRECTORY_UNDER_XDG_RUNTIME_DIR [--build] [--deadline-minutes 50]';
+const USAGE = 'usage: node recall-trial.mjs --extensions PI_EXTENSIONS_BUNDLE --root DIRECTORY_UNDER_XDG_RUNTIME_DIR [--build] [--keep] [--deadline-minutes 50]';
 const SETTING = 'conversation-and-main-activity';
 const POLL_MILLISECONDS = 1_000;
 const sleep = (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
@@ -25,11 +25,12 @@ const load = () => loadavg().map((value) => value.toFixed(1)).join(' ');
 const seconds = (milliseconds) => (milliseconds / 1000).toFixed(1);
 
 function argumentsOf(argv) {
-  const options = { extensions: null, root: null, build: false, deadlineMinutes: 50 };
+  const options = { extensions: null, root: null, build: false, keep: false, deadlineMinutes: 50 };
   for (let at = 0; at < argv.length; at++) {
     if (argv[at] === '--extensions') options.extensions = argv[++at];
     else if (argv[at] === '--root') options.root = argv[++at];
     else if (argv[at] === '--build') options.build = true;
+    else if (argv[at] === '--keep') options.keep = true;
     else if (argv[at] === '--deadline-minutes') options.deadlineMinutes = Number(argv[++at]);
     else throw new Error(USAGE);
   }
@@ -81,7 +82,8 @@ if (options.build) {
 }
 
 // ------------------------------------------------------------------------------------------------ the questions
-process.on('exit', () => rmSync(scratch, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }));
+// With --keep the root stays for another run of this step; the last run is made without it.
+process.on('exit', () => { if (!options.keep) rmSync(scratch, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 }); });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
 
 const { openSessionIndex } = await moduleOf('session-index.ts');
@@ -92,6 +94,8 @@ const { linesOf } = await moduleOf('lines.ts');
 const { readEntry, bodyOf } = await moduleOf('parts.ts');
 const { activityWanted } = await moduleOf('setting.ts');
 const { closeSync, openSync } = await import('node:fs');
+// The engine's own cut of a text into chunks: a query by words is drawn from one chunk, as `words` matches within one.
+const { chunksOf } = await import(pathToFileURL(join(options.extensions, 'node_modules', '@ponygirls', 'pi-search', 'dist', 'chunks.js')).href);
 
 const SEED = 20261206;
 const QUERIES_A_GROUP = 30;
@@ -99,7 +103,6 @@ const SAMPLED_FILES = 400;
 const PARTS_A_FILE = 12;
 const WORD_UNITS = [3, 32];
 const LITERAL_UNITS = [12, 24];
-const CHUNK_UNITS = 1_500;
 const NEVER = new AbortController().signal;
 /** A deterministic stream of numbers (mulberry32). */
 function random(seed) {
@@ -125,7 +128,7 @@ const [largest] = [...bytesOf].sort((a, b) => b[1] - a[1])[0];
 const ofLargest = files.filter((file) => file.project === largest);
 console.log(`the index: ${files.length} session files, built ${index.built()}, unread files ${progress.unread.files}; projects ${bytesOf.size}; the largest project has ${ofLargest.length} session files and ${(bytesOf.get(largest) / 1e6).toFixed(0)} MB; bound ${QUESTION_BOUND_MILLISECONDS} ms; load ${load()}`);
 
-/** Indexed passages of some files, drawn with a seed: the beginning of a part, as long as one chunk at most. */
+/** Indexed passages of some files, drawn with a seed: each is one chunk of a part, as the engine cuts it. */
 function passagesOf(from, draw) {
   const passages = [];
   for (let picked = 0; picked < SAMPLED_FILES && from.length > 0; picked++) {
@@ -137,7 +140,10 @@ function passagesOf(from, draw) {
       for (const line of linesOf(descriptor, 0, Math.min(file.offset, 1 << 24))) {
         for (const part of readEntry(line.bytes, redaction).parts) {
           if (bodyOf(part.kind) === 'activity' && !activityWanted(SETTING, file.origin)) continue;
-          if (part.text.length >= 2 * LITERAL_UNITS[1]) ofFile.push(part.text.slice(0, CHUNK_UNITS));
+          if (part.text.length < 2 * LITERAL_UNITS[1]) continue;
+          const chunks = chunksOf(part.text);
+          const chunk = chunks[draw(chunks.length)];
+          if (chunk.length >= 2 * LITERAL_UNITS[1]) ofFile.push(part.text.slice(chunk.start, chunk.start + chunk.length));
         }
         if (ofFile.length >= 20 * PARTS_A_FILE) break;
       }
