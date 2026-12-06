@@ -269,8 +269,8 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
   wording as its reason.
 - **The bound.** A local source has 5 s (`LOCAL_SOURCE_BOUND_MS`); the tool starts a process for each question
   and ends it after 4 s (`QUESTION_BOUND_MILLISECONDS` of the session index). Measured in the fixture session of
-  the recording, on this repository's build host: a question that the tool ended came back after 4,002 ms, which
-  leaves 998 ms of the 5 s; an ordinary question took 212 to 291 ms and a refused one 214 to 236 ms, most of it
+  the recording, on this repository's build host: a question that the tool ended came back after 4,001 ms, which
+  leaves 999 ms of the 5 s; an ordinary question took 216 to 297 ms and a refused one 222 to 238 ms, most of it
   the start of the question's process (the durations are in the fixture, a case each). `recall`'s bound was not changed. Where a host is so loaded that the
   tool's answer of an ended question takes a second more, the source is `timed out` by `recall`'s own bound
   instead, with `recall`'s reason; the status is the same.
