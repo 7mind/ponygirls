@@ -434,6 +434,35 @@
             cd ..
             node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ directory: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
           '';
+          ponygirls-session-index = pkgs.runCommand "ponygirls-session-index-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 pkgs.git ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-session-index} ponygirls-session-index
+            # The project identity of the inbox and the Historian's redaction, at the places they have in the bundle.
+            mkdir -p ponygirls-inbox/src ponygirls-historian/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            for source in evidence model validation; do
+              cp ${./nix/pkg/pi-extensions/ponygirls-historian/src}/$source.ts ponygirls-historian/src/$source.ts
+            done
+            chmod -R u+w ponygirls-session-index
+            mkdir -p node_modules/@ponygirls ponygirls-session-index/node_modules
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-privacy node_modules/@ponygirls/chronicle-privacy
+            ln -s "$PI_SDK_ROOT/node_modules/@types" ponygirls-session-index/node_modules/@types
+            cd ponygirls-session-index
+            tsc -p tsconfig.json
+            mkdir -p "$out/node"
+            status=0
+            # NO_COLOR keeps ANSI sequences out of the JUnit XML. The gate rejects a failure, an error, a skip and a run
+            # without a test, which a bare node --test does not all do.
+            NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
+              --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-session-index.xml" \
+              tests/*.test.ts || status=$?
+            python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
+            test "$status" -eq 0
+          '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
