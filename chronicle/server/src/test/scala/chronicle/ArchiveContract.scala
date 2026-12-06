@@ -440,6 +440,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   // charges it, a job as a status read shows it), read once for one read of an index.
   protected def searchConfig: Config = config
   protected def searchCatalog: IndexProfileCatalog = catalog
+  protected def registeredSpace(profile: String): Option[String] = registry._2.get(profile).map(_._1)
   protected def reading(reader: String): MemoryReading = {
     val heads=sources.values.filter(readable(_,reader)).toList.map { h =>
       val selected=target(h.owner)

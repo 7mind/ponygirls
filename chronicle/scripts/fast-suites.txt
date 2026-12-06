@@ -32,6 +32,7 @@ chronicle.DummyPassageWorkerTest
 chronicle.DummyRebuildRetirementTest
 chronicle.DummyRunAuthorizationTest
 chronicle.EmbeddingSpaceJobDummyTest
+chronicle.EmbeddingSpaceSearchDummyTest
 chronicle.EmbeddingSpaceStartDummyTest
 chronicle.ExpressionHintContextTest
 chronicle.ExpressionHintsDummyTest

@@ -138,7 +138,7 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       assertEquals(List(first,second).map(receipt => job(store.db,receipt.jobId)._1),List("Complete","Complete"))
     }
   }
-  test("a start after the service's manifest changed adopts it and retargets the owners of its annotation identity: their targets move, the start tells the record of the retargeting, and until the job that it queued has run what is published stays, word search answers and semantic and hybrid search are refused as before; then their Activity reads and ingest are answered, a retry of the earlier profile's job is refused, the published session is queued under the adopted manifest's profile and the worker embeds it again, after which semantic search answers; a rebuild stays the owner's") {
+  test("a start after the service's manifest changed adopts it and retargets the owners of its annotation identity: their targets move, the start tells the record of the retargeting, and until the job that it queued has run what is published stays, word search answers and semantic and hybrid search are refused with the change's progress; then their Activity reads and ingest are answered, a retry of the earlier profile's job is refused, the published session is queued under the adopted manifest's profile and the worker embeds it again, after which semantic search answers; a rebuild stays the owner's") {
     scenario(identity) { (config,store,stub) =>
       withoutLedger(store.db)
       val earlier=manifest(config); stub.serve(earlier)
@@ -173,12 +173,12 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assertEquals(owners(),kept.map((_,epoch) => (next.profile,epoch+1)))
         // U7.R6: the start wrote nothing else. The session publishes the generation of the earlier profile that it
         // published, every stored vector is as it was, and word search answers; semantic and hybrid search are
-        // refused as they were before this unit for a publication of another embedding space.
+        // refused while the session is to be embedded again, with the progress for its owner (U7.R19, U7.R22).
         val queued=store.db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID]))).getOrElse(fail("no job under the adopted manifest's profile"))
         assertEquals((publication(),vectors(store.db)),published,"what is published stays")
         assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
         List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
-          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")),mode.toString)
+          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
         }
         assertEquals((server.claims.get,job(store.db,queued)),(0,("Queued",0,None,None)),"the job under the adopted manifest's profile has not run")
       }

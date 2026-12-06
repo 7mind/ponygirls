@@ -191,7 +191,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertEquals(new PostgresArchiveIndex(db,a,c).browse("a",archiveQuery,ArchiveExpression.parse(archiveQuery.expression),Nil).rows.find(_.head.id==first.sessionId).get.headJob.get.state,JobState.Complete)
   }}
   // PostgreSQL-only: profiles and spaces planted by SQL, read through search (slice F8).
-  test("Blackbox GoodCommunication: unknown same-dimension and incompatible published profiles are explicit availability failures") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
+  test("Blackbox GoodCommunication: a published profile that is not registered, or of a retired policy, is an explicit availability failure; one registered on another embedding space refuses nobody, and its session waits") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     val out=a.ingest("a",Fixtures.snapshot()); val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     assert(a.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=out.sessionId),List(1.0,0.0,0.0)))))
     val search=new PostgresSearch(db,a,c); val q=SearchQuery("archive",SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),20,0)
@@ -199,19 +199,29 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
       assertEquals(intercept[DomainError](search.search("a",q,Some(List(1.0,0.0,0.0)))).code,"unavailable")
       assertEquals(intercept[DomainError](search.searchLegacy("a",q,Some(List(1.0,0.0,0.0)))).code,"unavailable")
     }
+    /** U7.R19, U7.R20: the session is published under a registered profile of another embedding space and no job of it
+      * is under way, so it waits. No semantic read is refused for it, none holds a piece of it, and the progress
+      * read counts it. */
+    def waits(): Unit = {
+      assertEquals(search.search("a",q,Some(List(1.0,0.0,0.0))).total,0)
+      assertEquals(search.searchLegacy("a",q,Some(List(1.0,0.0,0.0))).total,0)
+      assertEquals(search.embeddingProgress("a"),EmbeddingProgress(0,0,1))
+    }
+    /** The rows that search serves of the session carry the profile of its generation, as a publication writes them. */
+    def served(x: java.sql.Connection,profile: String): Unit = { Sql.exec(x,"UPDATE ch_search_chunks SET profile=? WHERE session_id=?",profile,out.sessionId); () }
     db.transaction(x => Sql.exec(x,"UPDATE ch_generations SET profile='opaque-same-dimensions' WHERE session_id=?",out.sessionId)); rejected()
     assertEquals(intercept[DomainError](a.claim(Set("opaque-same-dimensions"),ClaimScope.Owner("a"),300)).code,"unavailable")
     val incompatible=c.copy(embedding=c.embedding.copy(revision="different-space-same-dimensions"))
-    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId) }
-    rejected()
+    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
+    waits()
     // The configured model on a v1 space (a transport hash prepended): no approval can bridge it any more.
     val v1=Json.arr((Vector(Json.fromString("embedding-space-v1"),Json.fromString("e"*64))++catalog.preferred.embedding.json.asArray.get.tail)*)
     db.transaction { x =>
       Sql.exec(x,"INSERT INTO ch_embedding_spaces VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",Wire.hash(v1.noSpaces),v1.noSpaces)
       Sql.exec(x,"INSERT INTO ch_index_profiles SELECT 'v1-space-profile',?,policy,descriptor FROM ch_index_profiles WHERE profile=? ON CONFLICT DO NOTHING",Wire.hash(v1.noSpaces),c.profile)
-      Sql.exec(x,"UPDATE ch_generations SET profile='v1-space-profile' WHERE session_id=?",out.sessionId)
+      Sql.exec(x,"UPDATE ch_generations SET profile='v1-space-profile' WHERE session_id=?",out.sessionId); served(x,"v1-space-profile")
     }
-    rejected()
+    waits()
     // A retired policy's registry row on the configured space is an inert label, not a readable profile.
     db.transaction { x =>
       Sql.exec(x,"INSERT INTO ch_index_profiles SELECT 'retired-policy-profile',embedding_space,'ContiguousPassagesV1',descriptor FROM ch_index_profiles WHERE profile=? ON CONFLICT DO NOTHING",c.profile)

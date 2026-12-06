@@ -134,6 +134,28 @@ class ArchiveSearchTest extends munit.FunSuite {
     assert(alone.page.rows.find(_.head.id==beyondWindow).exists(_.publishedView.nonEmpty))
     assertEquals(row(alone,beyondWindow),(Some(ContentView(1,None)),Nil))
   }}
+  // PostgreSQL-only: the evidence of a row, and the word lists' reach. That each mode is refused or answered during a
+  // change of the embedding space is EmbeddingSpaceSearchContract's.
+  test("specified: after a change of the embedding space a waiting session is a member of a text operand by its words alone: in Lexical by its text; in Semantic never; in Hybrid by a word of the operand, with the word's place as its evidence, and not without one; negated, Lexical is exact, Semantic holds for it whatever it says, and Hybrid holds exactly when it has none of the operand's words") { PostgresAdapter.database(Fixtures.config()) { first =>
+    val before=Fixture(first.config,first.db,first.postgres,first.archiveIndex)
+    val embedded=publish(before,"a",snapshot(List("a copper bridge"))); val waiting=publish(before,"a",snapshot(List("a copper kettle"))); val unworded=publish(before,"a",snapshot(List("an iron gate")))
+    // The start under another embedding space queues the three sessions; one is embedded again and the others fail.
+    val changed=first.under(EmbeddingSpaceCases.space(first.config,"space-2"))
+    val f=Fixture(changed.config,changed.db,changed.postgres,changed.archiveIndex)
+    Iterator.continually(f.archive.claim(Set(f.config.profile),ClaimScope.Owner("a"),300)).takeWhile(_.nonEmpty).flatten.foreach { taken =>
+      if(taken.sessionId==embedded) assert(f.archive.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=embedded),List(1.0,0.0,0.0)))))
+      else f.archive.fail(taken,"annotation-decision-unmatched",IndexingStage.Annotation)
+    }
+    assertEquals(changed.search.embeddingProgress("a"),EmbeddingProgress(1,0,2))
+    def found(expression: String): Set[UUID] = f.search(query(expression),"a").page.rows.map(_.head.id).toSet
+    val selected=List("mode:lexical copper","mode:semantic copper","copper","zinc","mode:lexical NOT copper","mode:semantic NOT copper","NOT copper","NOT zinc").map(expression => expression -> found(expression))
+    assertEquals(selected,List("mode:lexical copper" -> Set(embedded,waiting),"mode:semantic copper" -> Set(embedded),"copper" -> Set(embedded,waiting),"zinc" -> Set(embedded),
+      "mode:lexical NOT copper" -> Set(unworded),"mode:semantic NOT copper" -> Set(waiting,unworded),"NOT copper" -> Set(unworded),"NOT zinc" -> Set(waiting,unworded)))
+    // The waiting row of the Hybrid mode: matched in its published view, by the word's place alone.
+    val hybrid=f.search(query("copper"),"a"); val view=f.archive.session("a",waiting).view
+    assertEquals(hybrid.page.rows.find(_.head.id==waiting).map(_.matchedView),Some(Some(view)))
+    assertEquals(hybrid.evidence.find(_.sessionId==waiting).map(_.matches),Some(List(ArchiveSourceMatch(view,Span("m0",2,8),ArchiveMatchKind.Literal,"copper",None))))
+  }}
   /** `text` with every UUID replaced by a fixed one, the same for the same UUID, in the order of their first appearance. */
   private def withFixedIds(text: String): String = {
     val seen=scala.collection.mutable.LinkedHashMap.empty[String,String]

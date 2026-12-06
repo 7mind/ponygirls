@@ -60,6 +60,8 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
 trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   protected def searchConfig: Config
   protected def searchCatalog: IndexProfileCatalog
+  /** The embedding space of a registered profile (`ch_index_profiles`); none for a profile that is not registered. */
+  protected def registeredSpace(profile: String): Option[String]
   /** One reading of the archive for `reader`. */
   protected def reading(reader: String): MemoryReading
 
@@ -74,13 +76,29 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     requireIndexing(observed)
     result
   }
-  private def space: String = EmbeddingSpaceDescriptor.from(searchConfig.embedding).id
-  private def compatible(profile: String): Boolean = searchCatalog.profiles.exists(known => known.profile==profile && known.embedding.id==space)
-  /** What a semantic leg needs of the reader and of the corpus (IndexProfiles.semantic). */
+  /** The profile of the archive's process (IndexProfileCatalog.preferred), whose embedding space is the configured one. */
+  private def deployment: IndexProfile = searchCatalog.preferred
+  private def compatible(profile: String): Boolean = registeredSpace(profile).contains(deployment.embedding.id)
+  /** IndexProfiles.visible: whether a session that the index shows the reader has an owner whose target, or a
+    * publication whose profile, is not registered; and the three counts of [[embeddingProgress]]. */
+  private def visible(state: MemoryReading): (Boolean,EmbeddingProgress) = {
+    val shown=state.heads.filter(_.indexing)
+    val unknown=shown.exists(head => registeredSpace(head.target).isEmpty || head.indexed.exists(published => registeredSpace(published.profile).isEmpty))
+    val (embedded,others)=shown.filter(_.indexed.exists(published => registeredSpace(published.profile).nonEmpty)).partition(_.indexed.exists(published => compatible(published.profile)))
+    val (pending,waiting)=others.partition(head => head.target==deployment.profile && head.job.exists(job => job.state==JobState.Queued || job.state==JobState.Running))
+    (unknown,EmbeddingProgress(embedded.size,pending.size,waiting.size))
+  }
+  /** What a semantic leg needs of the reader and of what the index shows it (IndexProfiles.semantic). */
   private def semantic(state: MemoryReading): Unit = {
     Check(state.enabled,"unauthorized","owner disabled")
     if(state.indexing) Check(searchCatalog.knownProfiles(state.target),"unavailable","index profile has no verified descriptor")
-    Check(state.heads.filter(_.indexing).forall(head => compatible(head.target) && head.indexed.forall(published => compatible(published.profile))),"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    val (unknown,progress)=visible(state)
+    Check(!unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    Check(progress.pending==0,"unavailable",Application.embeddingChange(progress.embedded,progress.pending))
+  }
+  def embeddingProgress(reader: String): EmbeddingProgress = read(reader) { state =>
+    Check(state.enabled,"unauthorized","owner disabled")
+    visible(state)._2
   }
   private def queryVector(vector: Option[List[Double]]): List[Double] = {
     val values=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))

@@ -83,7 +83,7 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     * failure, no progress, and the place in the claim order. */
   private def queuedRow(since: Option[java.time.Instant],bulk: Option[Boolean]): QueueRow = QueueRow(JobState.Queued,0,0L,None,0L,since,bulk,None,0,None,0)
 
-  test("N30: a session published under the earlier target, rebuilt under another annotation identity, whose owner then switched back without backfill: its Complete job under the earlier target gets no job under the deployment's profile, and nothing of it can be claimed") { store { s =>
+  test("N30: a session published under the earlier target, rebuilt under another annotation identity, whose owner then switched back without backfill: its Complete job under the earlier target gets no job under the deployment's profile, nothing of it can be claimed, and the session waits and refuses nobody") { store { s =>
     val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
     val receipt=publishedSession(s,"a")
     // Rebuilt under another annotation identity. A start of that identity's process retargets nobody: no owner's target
@@ -113,6 +113,11 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     // Nothing of it can be claimed: no job of the session will ask the annotation model.
     assertEquals(changed.archive.claim(Set(next.profile),ClaimScope.AllOwners,300),None)
     assertEquals(changed.archive.session("a",receipt.sessionId).indexedRevision,Some(1),"the session stays published as it was")
+    // U7.R19, U7.R20: published under a profile of another embedding space, with no job under way, it waits; its
+    // owner's semantic and hybrid searches are answered, without it.
+    assertEquals(changed.search.embeddingProgress("a"),EmbeddingProgress(0,0,1))
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(changed.search.search("a",SearchQuery("",mode,SearchFilter(None,None,None,None,Nil),10,0),Some(List(1.0,0.0,0.0))).total,0,mode.toString))
+    assertEquals(changed.search.search("a",SearchQuery("",SearchMode.Lexical,SearchFilter(None,None,None,None,Nil),10,0),None).total,1)
   }}
 
   test("U7.R1: of the owners on profiles of another embedding space, those of the deployment's annotation identity are retargeted at the next epoch; one of another annotation identity keeps its target and its jobs, and so does one whose target is not registered") { store { s =>

@@ -69,7 +69,8 @@ object ArchiveRanking {
   *    an operand its nearest pieces fails `unavailable` and returns no partial page. `NOT` excludes what an operand
   *    retrieved. An expression with a
   *    text operand in a semantic mode needs each operand's vector (`unavailable` without one) and fails as
-  *    `SearchIndex.search` does for a reader that is no enabled user and for a profile of another embedding space.
+  *    `SearchIndex.search` does for a reader that is no enabled user, while a session of the reader is pending after
+  *    a change of the embedding model, and for a profile that is not registered.
   *  - '''The count and its scope.''' `total` counts every row the expression selects, not the page. `textScope` says
   *    what that is a count of: `ExactLexical` when no candidate window was consulted (the mode is `Lexical`, or there is
   *    no text operand), `BoundedCandidateSets` with `annChunkLimitPerOperand` when one was.
@@ -514,7 +515,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     if(parsed.mode!=SearchMode.Semantic && parsed.textOperands.nonEmpty)
       ArchiveSearchPolicy.configureLexical(c)
     if(bounded) {
-      IndexProfiles.semantic(c,reader,archive,EmbeddingSpaceDescriptor.from(config.embedding))
+      IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred)
       SemanticLeg.configure(c,budget)
     }
     val ranked=relevanceOrdered(query,parsed)
