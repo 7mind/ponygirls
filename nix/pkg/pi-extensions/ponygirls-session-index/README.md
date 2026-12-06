@@ -422,7 +422,9 @@ process; `find` against a plain scan of fixture files for every combination of m
 `read`, also after a pass that was stopped halfway; pages while the index changes, a worker's batch committed
 between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
 changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
-end with it; the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
+end with it (these tests wait until the question is inside Git or inside its read and then bring the bound
+themselves, through the clock that `ask` takes as `after`: how long a question's process takes to get there is the
+host's matter); the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
 real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
