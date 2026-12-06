@@ -26,9 +26,9 @@ import scala.concurrent.duration.*
   * session used here.
   *
   * PostgreSQL only: the statement is this store's. */
-final class SemanticLegCorpusTest extends munit.FunSuite {
+abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=5.minutes
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
   /** The vector of the first text operand and of the second. */
   private val first=List(1.0,0.0,0.0)
   private val second=List(0.6,0.8,0.0)
@@ -93,12 +93,21 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
     Sql.rows(c,s"$ctes $read ORDER BY operand,distance,id",sql.args.take(ctes.count(_=='?'))*)(r =>
       LegRow(r.getInt(1),r.getObject(2,classOf[UUID]),r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]),r.getDouble(5)))
   }
-  /** How each of the statement's legs reads the search rows in the plan of the transaction: node type and index. */
-  private def legScans(c: Connection,sql: ArchiveSql,legs: Int): List[List[(String,String)]] = {
+  /** The relation whose vector index a leg of the store's space scans, and that index
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9): of the form `piece` the search rows and
+    * the index over them of the space's dimensions; of the form `text` the space's vector table and its index, an
+    * entry of which is an owner's text. */
+  private def access(s: PostgresStore): (String,String) = PostgresAdapter.stored(s.db,s.config) match {
+    case StoredVector.Piece => ("ch_search_chunks",StoredVector.Piece.index(SearchPolicy.dimensions(s.config)))
+    case text: StoredVector.Text => (text.vectors,text.index)
+  }
+  /** How each of the statement's legs reads `relation`, the one of the leg's vector index ([[access]]), in the plan
+    * of the transaction: node type and index. */
+  private def legScans(c: Connection,sql: ArchiveSql,legs: Int,relation: String): List[List[(String,String)]] = {
     val plan=Wire.parse(Sql.one(c,"EXPLAIN (FORMAT JSON) "+sql.text,sql.args*)(_.getString(1)).get).asArray.get.head.hcursor.downField("Plan").focus.get
     (0 until legs).toList.map { index =>
       val leg=nodes(plan).find(node => text(node,"Subplan Name").contains(s"CTE a$index")).getOrElse(fail(plan.spaces2))
-      nodes(leg).filter(node => text(node,"Relation Name").contains("ch_search_chunks")).map(node => (text(node,"Node Type").getOrElse(""),text(node,"Index Name").getOrElse("")))
+      nodes(leg).filter(node => text(node,"Relation Name").contains(relation)).map(node => (text(node,"Node Type").getOrElse(""),text(node,"Index Name").getOrElse("")))
     }
   }
   /** Every row of the page statement, each column as its text. */
@@ -150,6 +159,9 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
     val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
     val source=Wire.encode(SourceIdentity.codecJson,base.source).noSpaces
     val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+    // On the form `text` a stale row has a text of its own: with the text of its session's published piece the two
+    // would be one entry of the space's index, at one place of the spiral.
+    val ofKind=form match { case SpaceForm.Piece => ""; case SpaceForm.Text => "||' of kind '||kind" }
     // Kinds: 0 the other owner's pieces, 1 the stale rows of the first `stale` of the reader's sessions, 2 the reader's
     // published pieces; `place` counts the rows in that order, from the first operand's vector outwards.
     Sql.exec(c,s"""CREATE TEMP TABLE leg_plan ON COMMIT DROP AS SELECT kind,n,place,md5('leg-plan-source-'||(kind=0)||n)::uuid AS sid,md5('leg-plan-generation-'||place)::uuid AS gid,md5('leg-plan-chunk-'||place)::uuid AS cid,
@@ -160,15 +172,16 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
     Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
       SELECT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('plan '||n)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM leg_plan WHERE kind<>1""",metadata,source)
     Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT gid,sid,1,?,'ContextAwareProblems',kind=1 FROM leg_plan ORDER BY place",s.config.profile)
-    Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-      SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text','needle thread '||n),to_tsvector('english','needle thread'),ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,0 FROM leg_plan ORDER BY place""",chunk)
+    Sql.exec(c,s"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+      SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text','needle thread '||n$ofKind),to_tsvector('english','needle thread'),ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,0 FROM leg_plan ORDER BY place""",chunk)
     Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM leg_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.place")
+    PostgresAdapter.settled(c,s.config)
     Sql.exec(c,"ANALYZE")
   }
 
   test("specified: a semantic leg reads the corpus once, not once for every candidate") { database { s =>
     plant(s)
-    val dimensions=SearchPolicy.dimensions(s.config)
+    val (relation,vectorIndex)=access(s)
     // A semantic search, a two-word search of the default mode (two legs, and the word part beside them) and a search
     // with a metadata restriction, whose argument the membership in the corpus carries.
     for(expression <- List("mode:semantic needle","needle thread","project:main mode:semantic needle"); generic <- List(false,true)) {
@@ -179,21 +192,36 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
         val label=s"$expression, ${if(generic) "generic" else "custom"} plan, leg a$index"
         def describe: String = s"$label\n${plan.spaces2}"
         val leg=nodes(plan).find(node => text(node,"Subplan Name").contains(s"CTE a$index")).getOrElse(fail(describe))
-        // The access path: the one scan of the search rows under the leg is the vector index's, in its order, below the
-        // leg's limit.
+        // The access path: the one scan of the relation of the vector index under the leg is that index's, in its
+        // order, below the leg's limit.
         val limit=nodes(leg).find(node => text(node,"Node Type").contains("Limit")).getOrElse(fail(describe))
-        val scans=nodes(limit).filter(node => text(node,"Relation Name").contains("ch_search_chunks"))
-        assertEquals(scans.map(node => (text(node,"Node Type"),text(node,"Index Name"))),List((Some("Index Scan"),Some(s"ch_search_hnsw_d$dimensions"))),describe)
+        val scans=nodes(limit).filter(node => text(node,"Relation Name").contains(relation))
+        assertEquals(scans.map(node => (text(node,"Node Type"),text(node,"Index Name"))),List((Some("Index Scan"),Some(vectorIndex))),describe)
         val scan=scans.head
         assert(text(scan,"Order By").exists(_.contains("<=>")),describe)
         // The candidates: the rows the index returned, those the leg kept and those its filter removed (the first
         // operand's vector has the other owner's rows and the stale ones nearest: its leg removes rows of sessions
-        // outside the corpus, more than there are stale rows).
-        val kept=number(scan,"Actual Rows"); val removed=number(scan,"Rows Removed by Filter")
+        // outside the corpus, more than there are stale rows); and `tested`, the node whose filter the leg's tests are.
+        // Of the form `piece` that is the scan of the vector index itself. Of the form `text` an entry of the index is
+        // an owner's text: the leg reads the entry's pieces by their references and each piece's search row by its
+        // key, once for each entry here, where every piece has a text of its own, and tests the piece there. That
+        // node runs once for each entry and reports its rows as a mean of its runs, so what the tests removed is
+        // the entries that the index returned less the rows that the leg kept.
+        val (tested,kept,removed)=PostgresAdapter.stored(s.db,s.config) match {
+          case StoredVector.Piece => (scan,number(scan,"Actual Rows"),number(scan,"Rows Removed by Filter"))
+          case _: StoredVector.Text =>
+            val pieces=nodes(limit).filter(node => text(node,"Relation Name").contains("ch_search_chunks")) match {
+              case List(lookup) if text(lookup,"Node Type").contains("Index Scan") && text(lookup,"Index Name").contains("ch_search_chunks_pkey") && text(lookup,"Index Cond").exists(_.startsWith("(id = ")) => lookup
+              case _ => fail(s"one lookup of a piece's search row by its key\n$describe")
+            }
+            val entries=number(scan,"Actual Rows")
+            assertEquals(number(pieces,"Actual Loops"),entries,describe)
+            (pieces,number(limit,"Actual Rows"),entries-number(limit,"Actual Rows"))
+        }
         val rows=legs.filter(_.operand==index)
         assert(kept>=50 && (index>0 || removed>stale) && rows.size==kept && rows.map(_.session).distinct.size>=50,s"kept $kept, removed $removed, ${rows.size} rows of ${rows.map(_.session).distinct.size} sessions\n$describe")
-        // The filter's sub-plans: everything below the scan.
-        val filter=children(scan).flatMap(nodes)
+        // The filter's sub-plans: everything below the node that tests.
+        val filter=children(tested).flatMap(nodes)
         def executions(relation: String): List[Long] = filter.filter(node => text(node,"Relation Name").contains(relation)).map(number(_,"Actual Loops"))
         val corpus=filter.filter(node => text(node,"Node Type").contains("CTE Scan") && text(node,"CTE Name").contains("corpus")).map(number(_,"Actual Loops"))
         println(s"SEMANTIC LEG $label: the index returned ${kept+removed} rows, $kept kept; scans of the CTE corpus under the leg's filter, loops of each: ${corpus.mkString(",")}; ch_sources: ${executions("ch_sources").mkString(",")}; ch_generations: ${executions("ch_generations").mkString(",")}")
@@ -311,7 +339,8 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
 
     val expressions=List("mode:semantic needle","needle","needle thread","needle OR thread","project:main needle","mode:semantic project:rare needle thread","NOT project:main needle",
       "user:b mode:semantic needle","tag:wordtag needle","project:main user:a needle thread")
-    val indexed=List(("Index Scan",s"ch_search_hnsw_d${SearchPolicy.dimensions(s.config)}"))
+    val (relation,vectorIndex)=access(s)
+    val indexed=List(("Index Scan",vectorIndex))
     /** The legs of `expression` for `reader` by the previous text, after they were found equal to the product's, and
       * the pages equal. Both texts read every leg through the vector index: rows that differed would differ by the
       * tests, not by what an approximate index reaches. */
@@ -321,7 +350,7 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
       val old=previous(sql,legs)
       IndexedRead.transaction(s.db) { c =>
         configure(c,parsed)
-        assertEquals((legScans(c,old,legs),legScans(c,sql,legs)),(List.fill(legs)(indexed),List.fill(legs)(indexed)),s"$reader: $expression")
+        assertEquals((legScans(c,old,legs,relation),legScans(c,sql,legs,relation)),(List.fill(legs)(indexed),List.fill(legs)(indexed)),s"$reader: $expression")
         val before=legRows(c,old,legs)
         assertEquals(legRows(c,sql,legs),before,s"$reader: $expression")
         assertEquals(pageRows(c,sql),pageRows(c,old),s"$reader: $expression")
@@ -367,3 +396,5 @@ final class SemanticLegCorpusTest extends munit.FunSuite {
     assertEquals((sessions(off(("a","user:b mode:semantic needle"))),sessions(off(("a","project:main needle")))),(Set.empty[UUID],Set(plain,again)))
   }}
 }
+class SemanticLegCorpusTest extends SemanticLegCorpusCases(SpaceForm.Piece)
+class SemanticLegCorpusTextTest extends SemanticLegCorpusCases(SpaceForm.Text)
