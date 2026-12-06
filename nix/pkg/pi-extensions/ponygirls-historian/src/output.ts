@@ -81,7 +81,8 @@ export function requestText(batch: Batch, h: Handles): string {
   if (h.episodes.size === 0) lines.push('(none)');
   for (const [id, r] of h.episodes) {
     lines.push(`${id} | ${r.kind} | ${r.status} | ${oneLine(r.title)}`);
-    for (const claim of r.claims) dump(`${CONTENT}${claimType(claim)}: `, claim.text, `${CONTENT}  `, lines);
+    // Under the type names that an answer uses: shown `observation:`, a model that continues the episode wrote `observation e3:`.
+    for (const claim of r.claims) dump(`${CONTENT}${claimType(claim).toUpperCase()}: `, claim.text, `${CONTENT}  `, lines);
   }
   lines.push('', 'COVERAGE GAPS');
   if (batch.gaps.length === 0) lines.push('(none)');
@@ -98,11 +99,25 @@ export function requestText(batch: Batch, h: Handles): string {
 
 /** The first half of a character at the end of a text: what a cut that counts UTF-16 units can leave. */
 const SPLIT_CHARACTER = /[\uD800-\uDBFF]$/;
+/** What the journal accepts as a title at a commit (`text` in model.ts), so that an answer is refused here, with its line. */
+const usableTitle = (title: string): boolean => title.trim() !== '' && title.length <= MAX_TITLE_CHARS && !title.includes('\0');
+/**
+ * The title that an update keeps when it gives none: the episode's. A stored title can be longer than the bound, because
+ * redaction at its commit lengthened it; only then is it cut, and the half of a character that the cut would leave goes
+ * with it. A title that the bound does not cut is kept as it is.
+ */
+function keptTitle(stored: string): string | undefined {
+  const kept = stored.length <= MAX_TITLE_CHARS ? stored : stored.slice(0, MAX_TITLE_CHARS).replace(SPLIT_CHARACTER, '');
+  return usableTitle(kept) ? kept : undefined;
+}
 const HEADER = /^(EPISODE|TITLE|KIND|STATUS)(?:\s*:\s*|\s+|$)(.*)$/u;
-const TYPES = CLAIM_TYPES.map(type => type.toUpperCase()).join('|');
+// The type of a claim is read in any case, each letter spelled out in both: under the flag `i` a pattern of the mode `u`
+// also matches letters that only fold to these (the long s for `s`), and the word would be none of the seven.
+const TYPES = CLAIM_TYPES.map(type => [...type].map(letter => `[${letter}${letter.toUpperCase()}]`).join('')).join('|');
 // Each pattern reads a line in time linear in its length. Between two ids there is a comma or blanks, as alternatives:
 // two optional runs of blanks side by side would make a long run cost its length squared. And "." matches every
 // character of a line, because every character that it does not match has ended the line: the rest of a line never fails.
+// Nothing else at the start of a line is read in any case: a field name and an id are written as they are shown.
 const CLAIM = new RegExp(String.raw`^(${TYPES})\s+(e\d+(?:(?:\s*,\s*|\s+)e\d+)*)\s*:\s*(.*)$`, 'u');
 const UNCITED = new RegExp(String.raw`^(?:${TYPES})\s*:`, 'u');
 interface Entry { readonly line: number; readonly episode: string; title?: string; kind?: EpisodeKind; status?: EpisodeStatus; readonly claims: Claim[] }
@@ -133,28 +148,27 @@ export function parseAnswer(answer: string, h: Handles): Proposal[] {
       const cited = [...new Set(claim[2].split(/[\s,]+/u).map(id => h.evidence.get(id) ?? refuse('invalid-evidence-reference', n)))];
       if (entry.claims.length === MAX_CLAIMS_PER_PROPOSAL) refuse('too-many-items', n);
       if (claim[3] === '' || claim[3].length > MAX_CLAIM_CHARS || claim[3].includes('\0')) refuse('invalid-text', n);
-      entry.claims.push({ ...sectionAndBasis(claim[1].toLowerCase() as ClaimType, cited), text: claim[3], evidence: cited.map(e => e.ref) });
+      const type = CLAIM_TYPES.find(candidate => candidate === claim[1].toLowerCase()) ?? refuse('unknown-line', n);
+      entry.claims.push({ ...sectionAndBasis(type, cited), text: claim[3], evidence: cited.map(e => e.ref) });
       return;
     }
     const [, name, value] = header!;
     if ((name === 'TITLE' ? entry.title : name === 'KIND' ? entry.kind : entry.status) !== undefined) refuse('duplicate-field', n);
     if (name === 'TITLE') {
-      if (value === '' || value.length > MAX_TITLE_CHARS || value.includes('\0')) refuse('invalid-text', n);
+      if (!usableTitle(value)) refuse('invalid-text', n);
       entry.title = value;
     } else if (name === 'KIND') entry.kind = EPISODE_KINDS.find(kind => kind === value) ?? refuse('invalid-choice', n);
     else entry.status = EPISODE_STATUSES.find(status => status === value) ?? refuse('invalid-choice', n);
   });
   if (!nothing && entries.length === 0) refuse('empty-answer', 1);
   return entries.map(entry => {
-    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated. A stored
-    // title can be longer than the bound, because redaction at its commit lengthened it: it is kept as far as the bound,
-    // without the half of a character that the bound would split.
+    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated.
     const existing = h.episodes.get(entry.episode);
-    const title = entry.title ?? existing?.title.slice(0, MAX_TITLE_CHARS) ?? refuse('missing-field', entry.line);
+    const title = entry.title ?? (existing === undefined ? undefined : keptTitle(existing.title)) ?? refuse('missing-field', entry.line);
     const kind = entry.kind ?? existing?.kind ?? refuse('missing-field', entry.line);
     const status = entry.status ?? refuse('missing-field', entry.line);
     if (entry.claims.length === 0) refuse('too-few-items', entry.line);
     return { episodeId: existing === undefined ? null : existing.episodeId, expectedRevision: existing === undefined ? 0 : existing.revision,
-      title: title.replace(SPLIT_CHARACTER, ''), kind, status, claims: entry.claims };
+      title, kind, status, claims: entry.claims };
   });
 }
