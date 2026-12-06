@@ -43,7 +43,7 @@ import {
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
 import { offeredModes, SearchMemory, type ToolSearchMode } from "./src/search.ts";
-import { parseForwardedSearches, parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
+import { parseForwardedSearches, parseSearchMark, withholdForwarded, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
 import { GLYPH, parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
@@ -904,14 +904,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       }
       // A result of another tool that says it forwards text of a search (its details name the part, with the search's
       // own details): the same rule for that block, and the rest of the result stays. A part that says it is a search's
-      // and whose membership cannot be read is withheld; one that names no block of the content takes the whole content
-      // with it, since the text may be anywhere in it.
+      // and whose membership cannot be read is withheld; one whose block cannot be found in the content takes the whole
+      // content with it.
       const stale = parseForwardedSearches(message.details).filter((part) => part.mark === null || !ofMembership(part.mark));
       if (stale.length === 0) return message;
       withheld++;
-      const blocks = new Set(stale.map((part) => part.block));
-      if ([...blocks].some((block) => block === null || block < 0 || block >= message.content.length)) return { ...message, content: [withheldText] };
-      return { ...message, content: message.content.map((part, index) => (blocks.has(index) ? withheldText : part)) };
+      return { ...message, content: withholdForwarded(message.content, stale) as typeof message.content };
     });
     // Notices are for the user and never reach a provider; batches do while the session is enabled, under their account.
     const kept = shown.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE

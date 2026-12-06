@@ -2,7 +2,7 @@
 import { Type, type Static } from 'typebox';
 import { defineTool, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
-import { ANSWER_MAX_CHARS, answerContent, answerOf, type ForwardedPart, type RecallAnswer } from './answer.ts';
+import { ANSWER_MAX_CHARS, answerContent, answerOf, guardedValues, type ForwardedPart, type RecallAnswer } from './answer.ts';
 import { recall, type RecallBounds, type RecallQuery, type RecallTimers, type ToolHost } from './call.ts';
 import { RECALL_MODES, RECALL_SCOPES, type ForwardedFrom, type RecallMode, type RecallSource, type SessionProject, type ToolOutcome } from './source.ts';
 import type { RecallStatistics } from './statistics.ts';
@@ -32,7 +32,10 @@ export interface RecallParts {
   readonly project: (cwd: string) => SessionProject;
 }
 
-/** The details of a result: the answer's values, and `forwarded` where a part of the content is text under another tool's guard. */
+/**
+ * The details of a result: the answer's values, and `forwarded` where a part of the content is text under another
+ * tool's guard; the hits of such a source then have no text here.
+ */
 export type RecallDetails = RecallAnswer & { readonly forwarded?: readonly ForwardedPart[] };
 
 /** What a nested call came to, as a source's adapter reads it. */
@@ -130,8 +133,9 @@ export function recallTool(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTool
       const answer: RecallAnswer = answerOf(results, ANSWER_MAX_CHARS);
       const guards = new Map(results.flatMap((result): [string, ForwardedFrom][] => 'forwarded' in result && result.forwarded !== undefined ? [[result.id, result.forwarded]] : []));
       const { blocks, forwarded } = answerContent(answer, guards);
-      // An answer without a guarded source is one block, and its details are the answer's values alone.
-      const details: RecallDetails = forwarded.length === 0 ? answer : { ...answer, forwarded };
+      // An answer without a guarded source is one block, and its details are the answer's values alone. With one, the
+      // details hold nothing of what that source found: a result's details are handed to a provider's adapter too.
+      const details: RecallDetails = forwarded.length === 0 ? answer : { ...guardedValues(answer, guards), forwarded };
       return { content: blocks.map(text => ({ type: 'text' as const, text })), details };
     },
   });
