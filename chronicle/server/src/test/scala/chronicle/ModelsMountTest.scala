@@ -31,7 +31,7 @@ object ModelsMountCases extends munit.Assertions {
     private val current=new AtomicReference(start)
     private val (arrived,go)=(new Semaphore(0),new Semaphore(0))
     val timing: ModelsTiming = ModelsTiming(IO(current.get),
-      wait => if(wait==ModelReadingsWriter.ProbeDeadline || wait==ModelReadingsWriter.StopDeadline) IO.sleep(wait) else IO.interruptible { arrived.release(); go.acquire() },ModelReadingsWriter.ProbeDeadline)
+      wait => if(wait==ModelReadingsWriter.ProbeDeadline || wait==ModelReadingsWriter.StopDeadline) IO.sleep(wait) else IO.interruptible { arrived.release(); go.acquire() },ModelReadingsWriter.ProbeDeadline,ModelsPlane.ReadDeadline)
     def now: Instant = current.get
     /** The minute the clock is in. */
     def minute: Long = current.get.getEpochSecond/60

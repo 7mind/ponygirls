@@ -7,12 +7,15 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The time of a serving process's Models view: `clock` names the minutes of the readings and gives the time of an
   * answer; `sleep` is how the loop that writes the readings waits; `probeDeadline` is how long the statement of the
-  * index's probe may run ([[ModelMeasurements]]). A process is wired with [[ModelsTiming.production]]. */
-final case class ModelsTiming(clock: IO[Instant],sleep: FiniteDuration => IO[Unit],probeDeadline: FiniteDuration)
+  * index's probe may run, and `readDeadline` a statement of an answer's reads of the ledger and of the archive
+  * ([[ModelMeasurements]]). A process is wired with [[ModelsTiming.production]]. */
+final case class ModelsTiming(clock: IO[Instant],sleep: FiniteDuration => IO[Unit],probeDeadline: FiniteDuration,readDeadline: FiniteDuration)
 object ModelsTiming {
-  /** The system's clock, real waits, and for the probe's statement the time the loop itself waits for a probe
-    * (`ModelReadingsWriter.ProbeDeadline`): a statement that the loop has given up is ended by PostgreSQL no later. */
-  val production: ModelsTiming = ModelsTiming(IO.realTimeInstant,IO.sleep,ModelReadingsWriter.ProbeDeadline)
+  /** The system's clock, real waits, for the probe's statement the time the loop itself waits for a probe
+    * (`ModelReadingsWriter.ProbeDeadline`: a statement that the loop has given up is ended by PostgreSQL no later),
+    * and for an answer's own reads the deadline the plane gives its reads of the readings
+    * (`ModelsPlane.ReadDeadline`). */
+  val production: ModelsTiming = ModelsTiming(IO.realTimeInstant,IO.sleep,ModelReadingsWriter.ProbeDeadline,ModelsPlane.ReadDeadline)
 }
 
 /** The dashboard's Models view of a serving process on a storage that keeps the models' readings

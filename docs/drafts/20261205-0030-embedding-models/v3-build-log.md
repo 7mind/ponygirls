@@ -224,7 +224,7 @@ admissions give.
 | an `Authorization` header, with or without a cookie; an `Origin` other than the configured one; a `Host` other than the configured origin's; more than one `Origin`, `Host` or cookie | 403 | `Failure` `forbidden` |
 | a query string | 400 | `Failure` `invalid` |
 | a live session, any other path or method under `/api/models/` | 404 | `Failure` `not-found` |
-| a live session, the store fails or a statement of the read runs out of its 5 s | 503 with `Retry-After: 5` | `Failure` `unavailable` |
+| a live session, the store fails or a statement of an answer's reads runs out of its 5 s (the readings, the ledger's history, `rebuilding`) | 503 with `Retry-After: 5` | `Failure` `unavailable` |
 | a live session, anything else fails the answer (a stored row that fails its read) | 500 | `Failure` `unavailable`, "request failed"; one fixed line in the log |
 | a session that ended while the readings were read | 401 | `Failure` `unauthorized`, in the place of whatever the plane answered |
 | a server whose mount is `Absent` | 404 | none: the answer to any path the server does not have |
@@ -242,7 +242,10 @@ served). S7: the answer of an absent mount was no 404. `StaticHttpTest`, for eac
 validator: line 117, a stale answer. The sixth case of `ModelsMountTest` passed: it holds the graph's recorder,
 which slice 2 wired.
 
-**Runs.** `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `TimingDefaultsTest` 8,
+**Runs.** Of the head as committed, `E/s4-final.log`: `ModelMeasurementsTest` 6, `ModelsMountTest` 6,
+`TimingDefaultsTest` 8, `StoreFailureHttpPostgresTest` 5, `StoreFailureHttpMemoryTest` 5, `BrowserWebSocketTest` 22,
+`EmbeddingSpaceStartPostgresTest` 27, `EmbeddingBlockTest` 15: 94 cases, 0 failed. Before the read deadline was
+added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `TimingDefaultsTest` 8,
 `ClaimOrderStartLineTest` 2, `ProviderBackoffConfigTest` 4, `WorkerFailureServeTest` 1: 50 cases, 0 failed.
 `E/s4-neighbours.log`: `EmbeddingSpaceSearchPostgresTest` 11, `MessageContextHttpTest` 8, `VersionedSearchTest` 1,
 `EmbeddingHoldTest` 4, `EmbeddingIdentityStartTest` 15, `ModelGraphTest` 1, `LiveMcpGraphTest` 2, `PoolWiringTest` 4,
@@ -280,6 +283,16 @@ which slice 2 wired.
   the log has the loop's line, the summary keeps the last reading, and the next minute has all four again).
 - S7's static part is `StaticHttpTest`'s; its absent mount is a case of `ModelsMountTest` on the production graph
   with the mount overridden.
+- **Added after slice 3's commit, with rule 1 in view**: the two reads of an answer that are no reads of the
+  readings, the ledger's history and `rebuilding`, end their statement at a deadline too
+  (`ModelMeasurements`' fourth parameter `readDeadline`; a process gives `ModelsPlane.ReadDeadline`, 5 s, through
+  `ModelsTiming`). `rebuilding` reads tables of the archive, which a start of another process holds against readers
+  while it migrates: without the bound a summary waited for the pool's own statement timeout (seen first,
+  `E/s4-deadline-failfirst.log`: "ended after 30005400177 nanoseconds" with the tables held; with the bound it fails
+  by the store after its deadline and the route answers 503 with `Retry-After`). The case of the deadlines in
+  `ModelMeasurementsTest` holds all four units (the probe, a read of the readings, `rebuilding`, the history) with
+  the tables held as a start holds them. No unit of the view takes the start lock; what remains is PostgreSQL's
+  own: a reader waits for a table that a migration holds, at most its deadline.
 
 **Not established in group 1.**
 - Nothing ran on a native executable (group 2's check E); that the shared classes need no entry in Chronicle's
@@ -291,6 +304,11 @@ which slice 2 wired.
 - Two serving processes at once (`serve` beside `serve-standby`): S5 runs them one after another, each under its
   own writer; the shared store's contract holds two writers of one minute.
 - An earlier release beside the three tables: read, not run.
+- `rebuilding`'s statement was not read on the team's database: the coordinator's reading was of the probe's
+  statement. It starts from the unfinished jobs of the deployment's profile and ends at the first pending session;
+  its cost with many unfinished jobs of which none is pending was reasoned, not measured.
+- A summary asked while another process's start migrates: the case holds the tables by `LOCK TABLE`, not by a
+  start beside.
 
 ## What group 2 needs of group 1
 
