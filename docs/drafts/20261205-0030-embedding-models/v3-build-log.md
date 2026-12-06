@@ -1292,7 +1292,7 @@ No case: texts, and a comment of the server. Each sentence was read again in the
 
 - **"Earlier models"** (finding 6). The text said that "–" stands for every adoption made before this release.
   `EmbeddingLedger.record` (`S/EmbeddingIdentity.scala:89-92`) writes an adoption only for a manifest that is
-  adopted: "a kept and an unverified manifest write nothing", and `bound` (`:98-99`) answers the saved adoption
+  adopted: "a kept and an unverified manifest write nothing", and `bound` (`:99-100`) answers the saved adoption
   that the start kept. `ServingModels.recording` (`S/ServingModels.scala:52-57`) writes under that adoption's key.
   So the adoption that is current when this release first starts under an unchanged manifest gets readings from
   then on and shows its count once it is replaced; "–" is for an adoption under which no reading of the index
@@ -1327,4 +1327,17 @@ No case: texts, and a comment of the server. Each sentence was read again in the
 **Not verified:** no run made a read wait for a permit or for a connection beyond its bound against the route; the
 answer is read from the code (the route's 503 was seen only for a statement that ran out of its 5 s). The stale
 connections of a restarted PostgreSQL were not made.
+
+### After R1 to R6: the captures, and one sentence that is not this unit's
+
+**The captures.** The sentence under the notice of a change is on two of the eight captures. All eight were taken
+again in one run (`C2/r5-capture.log`); `chronicle-models-change-1440.png` and `chronicle-models-hold-change-1440.png`
+differ from the files of 18:08 and were replaced, the other six are byte for byte the same (`cmp`) and were left;
+`shots/index.md` says so.
+
+**Seen and not changed.** `chronicle/docs/operations.md`, "The embedding identity (migration 037)", the paragraph
+"After a start that adopted another manifest" (`:1351`), says of an owner that keeps its earlier profile that its
+sessions published under another embedding space "are in no semantic or hybrid answer": the clause that R5 found
+false for the archive's Hybrid mode, in a text of the model-change unit. It is not this unit's sentence and was
+left; told to the coordinator.
 
