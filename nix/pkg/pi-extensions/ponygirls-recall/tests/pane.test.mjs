@@ -331,8 +331,12 @@ test('at 60 columns the Sources tab is a record a source and the Stats tab drops
   pane.handleInput(TAB);
   const stats = lines(pane, 60);
   assert.deepEqual(stats.slice(0, 4), ['── Recall   Sources   Stats  ───────────────────────────────', '  4 of 5 installed sources available',
-    '  SOURCE           CALLS  OK  FAILED  LAST', '  Title of steady      4   4       ·  ok']);
-  assert.ok(stats.includes('  hidden at this width: LATENCY, WHEN, N/A, EMPTY, TIMEOUT'));
+    '  SOURCE           CALLS  OK  FAILED  TIMEOUT  LAST', '  Title of steady      4   4       ·        ·  ok']);
+  assert.ok(stats.includes('  hidden at this width: LATENCY, WHEN, N/A, EMPTY'));
+  // Narrower still, the next column goes; below the narrowest table a source is a record of what is not zero.
+  assert.equal(lines(pane, 52)[2], '  SOURCE           CALLS  OK  FAILED  LAST');
+  assert.ok(lines(pane, 52).join(' ').replace(/\s+/g, ' ').includes('hidden at this width: LATENCY, WHEN, N/A, EMPTY, TIMEOUT'));
+  assert.deepEqual(lines(pane, 40).slice(2, 6), ['  Title of steady · ok\u00a04 · last\u00a0ok', '  Title of moody · failed\u00a01 · last\u00a0empty', '  Title of slow · ok\u00a04 · last\u00a0timeout', '  Title of plain · ok\u00a03 · last\u00a0n/a']);
   for (const width of [40, 60]) for (const tab of [TAB, TAB]) { pane.handleInput(tab); assert.ok(pane.render(width).every(line => line.length <= width), `${width}`); }
   // At 100 the table is whole and names nothing.
   pane.handleInput(TAB);
