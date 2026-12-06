@@ -62,11 +62,12 @@ export function corpusOf(scratch, main, subagent, entriesEach) {
   return { corpus, files };
 }
 
-/** The bytes of text of these files by other code than the index's: what each value of the setting indexes of them. */
+/** The bytes of text of these files by other code than the index's: what each value of the setting indexes of
+ *  them. A file with `upTo` is counted up to that many bytes, the others whole. */
 export function textOf(files) {
   const bytes = Object.fromEntries(SETTINGS.map(setting => [setting, 0]));
   for (const file of files) {
-    for (const part of countedParts(file.path, NO_REDACTION, WHOLE_FILE)) {
+    for (const part of countedParts(file.path, NO_REDACTION, file.upTo === undefined ? WHOLE_FILE : file.upTo)) {
       const size = Buffer.byteLength(part.text, 'utf8');
       for (const setting of SETTINGS) {
         if (CONVERSATION_KINDS.includes(part.kind) || (ACTIVITY_KINDS.includes(part.kind) && activityWanted(setting, file.origin))) bytes[setting] += size;
