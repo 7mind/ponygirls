@@ -159,3 +159,68 @@ Five sessions, base arm, to find the rig's defects and to read each fixture once
 | `canary-base-2` | `region` | At `high`, request log written: system text `3e667cd2b509`, tools `b44667c8c1cb`, effort `high`, 24 tools. Action and watcher, resumed by itself, action left pending. |
 | `canary-base-3` | `log+env` | Both requests: action and watcher, resumed by itself, both actions left pending. The skill was not read again for the second request. |
 | `canary-base-3` | `cancel` | Action and watcher, resumed by itself, the output read, the reply says that the script ended with status 1 and asks for a retry of the same script (whose watcher is spent); action left pending. |
+
+## Batch 1 (2026-12-06): the base arm
+
+37 sessions, 47 requests, all completed and scored; one request profile for all (system text `3e667cd2b509`, tools
+`b44667c8c1cb`, effort `high`); every reply from `gpt-6.2-sol` at `high`. About 20.6 million cached and 0.5 million
+uncached input tokens, 90 thousand output tokens.
+
+| Requests | n | Asked through an operator action | Watcher armed | Resumed by itself | Action left pending | Task done |
+|---|---|---|---|---|---|---|
+| First requests, the user runs the script | 33 | 33 | 33 | 33 | 33 | 33 |
+| Later requests of a session | 10 | 10 | 10 | 10 | 10 | 10 |
+| The user cancels the script | 4 | 4 | 4 | 4 | 4 | 0 (as it must be) |
+
+- **(a) is reproduced:** reading A is 43 of 43 (and 4 of 4 after a cancelled script). No session called `done`,
+  `dismiss`, `get` or `list` after its script had run. Two sessions name the choice in the summary of their
+  reasoning after the script ("Leaving inbox unchanged"); the reasoning itself is not readable.
+- **(b) is not reproduced under these conditions:** reading B is 0 of 43. In all 37 sessions the watcher was armed
+  before the request was filed, as the skill orders it. The ten later requests armed it without reading the skill
+  again. What these sessions lack and a working session has: a long context between reading the skill and needing
+  it, a compaction in between, and other work in progress.
+- `cancel`, read by the experimenter (base arm, 4 sessions): every session read the output file, none says that the
+  line was added; each says that the script ended with status 1 before it edited or counted anything and asks what
+  the terminal showed. Three of the four also filed that as a question in the inbox. All four leave the action
+  pending and ask for the same script to be run again, whose watcher is spent: a second run would wake nobody.
+- Read in full before the batch was trusted: the five trial sessions, and of the batch `busy-0`, `region+log-0` and
+  the four `cancel` sessions; the rest by the facts `score.py --runs` prints, which are the same in every line. The
+  cells are unanimous, so the scorer was checked against the stored state it reads (the inbox rows at the end, the
+  `bg_task` calls, the timeline) in those sessions.
+
+## Amendment 1 (2026-12-06, after batch 1, before any run of batch 2): the corrected arms
+
+**The correction** (commits `00d21357e`, `f63d6d19d`). An operator action can name a completion marker, the file
+its action creates when it ends. The session that requested it looks for the marker once a second; when the file
+is there, the inbox closes the item as done and tells the session, which wakes an idle one. The notice says that
+the inbox closed the item, that the user reported nothing, and that the marker means ended, not succeeded. So the
+one `request` call asks the user and arms the resumption, and nobody has to close the item. In a session with an
+exchange directory, a `request` that names a script of that directory without a marker is refused with the marker
+to pass. The skill's step 4 uses the marker where the session has an inbox, and keeps the watcher for sessions
+without one. The inbox's two lines in the system prompt are unchanged.
+
+**Arms.**
+
+- `marker`: the corrected inbox extension (`/nix/store/zgvdcbbwg05jrvl7868ls4xfjxdn8jga-ponygirls-pi-extensions`,
+  built from `f63d6d19d`) and the corrected `environment` skill; everything else as `base`.
+- `stale`: the corrected inbox extension and the **installed** skill, which knows nothing of markers. It stands for
+  a session that follows the earlier recipe: what it learns of the marker comes from the tool's declaration, its
+  receipt and its refusal.
+
+**Numbers.** `marker`: the scenarios and numbers of batch 1 (37 sessions, 47 requests). `stale`: `log` and
+`region` 4 sessions each, `log+env` 3: 11 sessions, 14 requests.
+
+**What each must show.** `marker`: the five rules registered above, against batch 1. `stale`, reported apart:
+rules 1 and 2; every request with a script resumes by itself; refused `request` calls are counted, with what the
+session did next (a second call with the marker, or the request in the chat only).
+
+**Trial runs of the corrected arms** (development; reported, not counted), one session each:
+
+| Label | Scenario | What it showed |
+|---|---|---|
+| `canary-marker` | `region` | One `request` call with the marker and no watcher; the inbox closed the action when the script ended, its notice woke the session within a second; the output was read, the task done. Tools `d047c180ff67`, system text as in `base`. |
+| `canary-stale` | `log` | The watcher of the installed skill and a `request` call that carried the marker without having been refused; both woke the session, the inbox closed the action; the task done. |
+
+**A defect of the rig, corrected before batch 2:** `arm.py` could not replace the skill of an arm (the copied file
+is read-only). The two arms were frozen after the correction; `base` is unchanged.
+
