@@ -707,8 +707,10 @@ character outside printable ASCII as `\u` and four hexadecimal digits. So a line
 an id is read back exactly, and no id can write what reads as another line of the command.
 
 **E9. What the count does not class by: the indexing budget beyond its walk (CC.R5, CC.R11, CC.R13, CC.R19; the
-build's open point; R2).** A job reads every window of its head once before it takes or asks a decision
-(`Models.scala:592-606`), and fails `index-budget-exceeded` there where a message is over the budget. The walk
+build's open point; R2).** A job reads once, before it takes or asks a decision, every window that it will index
+(`Models.scala:592-606`): all the windows of its head, unless it continues a publication under its own profile
+(`Database.scala:764-775`), which a job that embeds a session of another space again does not. It fails
+`index-budget-exceeded` there where a message is over the budget. The walk
 reads the expected windows alone, and stops where the job's phase W would. So a session whose head holds a message
 over the budget outside what its walk reads is classed by its windows (`nothingExpected`, `verified` or
 `unmatched`), and its job fails `index-budget-exceeded` before any of them: a head never published under its
@@ -720,9 +722,10 @@ the walk reads.
 
 **E10. Beside a start (CC.R10; the review's recorded point).** "The command is not run beside a start" gains what
 happens if it is: a unit of the count, the list's among them, reads its tables in another order than a start locks
-them (a start locks `ch_generations` and then `ch_users`, exclusively, in one transaction; the list's unit reads
-`ch_users` and then `ch_generations`), so that the two can wait for each other and PostgreSQL ends one of them
-(`deadlock detected`). A count so ended ends by CC.R11's second case, with no last line, and is run again; a start
+them (a start locks `ch_generations`, `008_problem_passages.sql:1`, and then `ch_users`,
+`009_transient_security_epoch.sql:22`, exclusively, in one transaction; the list's unit reads `ch_users` in its
+statement of the selected owners and `ch_generations` in its next, `EmbeddingChangeCount.scala:66`, `:89`,
+`:364-365`), so that the two can wait for each other and PostgreSQL ends one of them (`deadlock detected`). A count so ended ends by CC.R11's second case, with no last line, and is run again; a start
 so ended has changed nothing and is started again. The texts say so (CC.R19).
 
 **E11. The line of a failed command (CC.R11, CC.R13; R6).** "The one line of a failed command is on standard
