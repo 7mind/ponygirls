@@ -16,12 +16,31 @@ import java.util.UUID
   * Where a form is read (the specification's section 17, A1). Every transaction whose statements depend on the form
   * of a space reads it from the space's row, by the space's id, in that transaction ([[StoredVector.of]]); one that
   * reads that row anyway takes the form from the same read. The form of a registered space never changes, so the
-  * read is exact, and no value of it is kept in the process. */
+  * read is exact, and no value of it is kept in the process.
+  *
+  * Where in its transaction (the same section, A10). A start of another process locks tables exclusively at every
+  * start, in one transaction and in the order of its migrations, and keeps each to that transaction's end:
+  * ch_chunks first (migration 001), ch_generations (008) and the registry's ch_index_profiles (011) among those
+  * after it; the registry's ch_embedding_spaces at the first application of migration 042 alone. A transaction
+  * that holds one of them and then asks for one that the start locked earlier waits for the start while the start
+  * waits for it, and PostgreSQL ends one of the two. So a transaction that the release before the forms had asks
+  * for those tables in the order in which it asked for them in that release, on a space of either form. A read of
+  * a form by a profile or by a generation ([[StoredVector.ofProfile]], [[StoredVector.ofGeneration]]) names tables
+  * that such a transaction did not name at that point; where its next statement cannot be built without the form,
+  * the transaction first asks, by a statement of its own (`LOCK TABLE … IN ACCESS SHARE MODE`), for what that
+  * statement asked for first, and reads the form then: a publication's batch and its read of the parent's pieces
+  * (PostgresArchive), and the two units of a retirement of search rows (PassageStorage). */
 sealed trait StoredVector {
   /** The form's name in `ch_embedding_spaces.vector_form`. */
   def form: String
 }
 object StoredVector {
+  /** The names of the stored forms that this release serves, as the row of an embedding space names the form of the
+    * space's vectors in `ch_embedding_spaces.vector_form` (migration 042): those of [[Piece]] and of [[Text]]. A
+    * start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
+    * registered ([[PostgresLifecycle]]; the specification's section 17, A6); a release that serves a further form
+    * lists its name here. */
+  val forms: List[String] = List(Piece.form,Text.form)
   /** The form `piece`: a piece's vector is in its own rows, 4-byte floats in a column of pgvector's type `vector`,
     * of ch_chunks and of ch_search_chunks, searched through an index over the search rows' normalized 2-byte form,
     * one index for each number of dimensions. Its values are the column that holds the vector, the function that
@@ -118,13 +137,16 @@ object StoredVector {
       s"CREATE INDEX $piecesIndex $piecesIndexDefinition",
       s"CREATE TRIGGER $trigger AFTER DELETE ON $pieces FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('$space')")
     /** What the catalog has of the five objects, each looked for by its name in the schema where the caller's
-      * connection makes its relations (`current_schema()`): the vector table, the state of its index (`valid`,
-      * `invalid`, `missing`), the reference table, the state of its index, the trigger. A read of the catalog: it
-      * asks for no lock of the tables. */
+      * connection makes its relations (`current_schema()`): the vector table, the state of its index, the reference
+      * table, the state of its index, the trigger. An index is the space's own only on the space's own table: its
+      * state is `valid` or `invalid` for an index of the name on that table, `elsewhere` for an index of the name on
+      * another relation, and `missing` where the schema has no index of the name. A read of the catalog: it asks
+      * for no lock of the tables. */
     private def found(c: Connection): (Boolean,String,Boolean,String,Boolean) = {
       def relation(name: String): String = s"(SELECT r.oid FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='$name' AND n.nspname=current_schema())"
-      def state(name: String): String = s"coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=${relation(name)}),'missing')"
-      Sql.one(c,s"SELECT ${relation(vectors)} IS NOT NULL,${state(index)},${relation(pieces)} IS NOT NULL,${state(piecesIndex)},EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=${relation(pieces)} AND t.tgname='$trigger' AND NOT t.tgisinternal)")(r =>
+      def state(name: String,table: String): String =
+        s"coalesce((SELECT CASE WHEN i.indrelid IS DISTINCT FROM ${relation(table)} THEN 'elsewhere' WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=${relation(name)}),'missing')"
+      Sql.one(c,s"SELECT ${relation(vectors)} IS NOT NULL,${state(index,vectors)},${relation(pieces)} IS NOT NULL,${state(piecesIndex,pieces)},EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=${relation(pieces)} AND t.tgname='$trigger' AND NOT t.tgisinternal)")(r =>
         (r.getBoolean(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getBoolean(5))).get
     }
     /** The space's five objects for a start that has registered the space, in the start's transaction (SV.R21 as
@@ -134,23 +156,37 @@ object StoredVector {
       * the five are made in one transaction and a state with some of them is a hand's work or a concurrent build
       * that failed. An index that is missing or invalid while both tables and the trigger are there:
       * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
-      * space; a start that built it would do so over a filled table under its own statement timeout. A table or the
-      * trigger missing while another of the five is there: `internal`; a reference table given back empty would
-      * leave every vector of the space without a reference, and a missing trigger the erasure's queue without its
-      * rows. Before that: a second space of the form `text` whose id begins with the same digits would be named as
-      * this one is, and is refused, `internal`. */
+      * space; a start that built it would do so over a filled table under its own statement timeout. An index of
+      * the name on another relation is not the space's, whose own is then missing: refused alike, with the
+      * renaming of that index, which frees the name, before the build, which would find the name taken; and where
+      * the catalog has none of the five, with the renaming alone, since the start's own statement would find the
+      * name taken and the start after it makes the index with its table. The other relation's index is renamed and
+      * not dropped: it is that relation's, and where it is a constraint's PostgreSQL does not drop it without the
+      * constraint. A table or the trigger missing while another of the five is there: `internal`; a reference
+      * table given back empty would leave every vector of the space without a reference, and a missing trigger the
+      * erasure's queue without its rows. Before that: a second space of the form `text` whose id begins with the
+      * same digits would be named as this one is, and is refused, `internal`. */
     def establish(c: Connection): Unit = {
       Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
         throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
       }
       val (vectorTable,vectorIndex,referenceTable,referenceIndex,queueing)=found(c)
-      val indexes=List((index,vectorIndex,indexDefinition),(piecesIndex,referenceIndex,piecesIndexDefinition))
-      if(!vectorTable && !referenceTable && !queueing && indexes.forall(_._2=="missing")) definitions.foreach(Sql.exec(c,_))
+      val indexes=List((index,vectors,vectorIndex,indexDefinition),(piecesIndex,pieces,referenceIndex,piecesIndexDefinition))
+      val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+      // What frees a name that an index of another relation has: the new name is the operator's to choose.
+      def rename(name: String): String = s"free the name by renaming that index to a new name of the operator's choice, in psql as that relation's owner: ALTER INDEX $name RENAME TO <new name>;"
+      // Without its table an index of the space's own is not there: its state is `missing`, or `elsewhere`.
+      if(!vectorTable && !referenceTable && !queueing) {
+        indexes.foreach { (name,_,state,_) =>
+          Check(state!="elsewhere","migration-required",s"the name $name of an index of the embedding space $space, which has no table yet, is taken by an index of another relation; before starting this release, ${rename(name)}")
+        }
+        definitions.foreach(Sql.exec(c,_))
+      }
       else {
         Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
-        val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
-        indexes.foreach { (name,state,definition) =>
+        indexes.foreach { (name,table,state,definition) =>
           val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
+          Check(state!="elsewhere","migration-required",s"the name $name of an index of $table, the table of the embedding space $space, is taken by an index of another relation; before starting this release, ${rename(name)} then $psql $build;")
           Check(state!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
           Check(state=="valid","migration-required",s"index $name of the embedding space $space is missing; before starting this release, $psql $build;")
         }

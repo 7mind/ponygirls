@@ -14,8 +14,11 @@ object TextVectorInvariant {
   /** Whether the two tables of `text` are there. */
   def established(c: Connection,text: StoredVector.Text): Boolean =
     Sql.one(c,"SELECT to_regclass(?) IS NOT NULL AND to_regclass(?) IS NOT NULL",text.vectors,text.pieces)(_.getBoolean(1)).contains(true)
-  /** What breaks I1T, a line for each break with the kind of the break and the chunk's id; Nil where it holds. Of
-    * every registered space of the form `text` whose tables are there:
+  /** What breaks I1T, a line for each break with the kind of the break and the chunk's id; Nil where it holds. A
+    * registered space of the form `text` of which a table is missing is a break itself, a line with the space's id:
+    * its tables exist for as long as its row does, and without one of them its served pieces are without references
+    * or its references without vectors, which the points below could not read. Of every other registered space of
+    * the form `text`:
     *
     *  1. a chunk of the space has a reference exactly when it has a search row, or its generation is staged, or a
     *     source's published generation holds it;
@@ -26,7 +29,8 @@ object TextVectorInvariant {
     *  4. no vector row was updated: of the vector tables that a fixture watches ([[watch]]), since it began to. */
   def broken(c: Connection): List[String] = {
     val held=VectorRetentionFixtures.publishedPieces(c); val staged=VectorRetentionFixtures.stagedGenerations(c)
-    val rows=registered(c).filter(established(c,_)).flatMap { text =>
+    val (made,missing)=registered(c).partition(established(c,_))
+    val rows=missing.map(text => s"a registered space of the form text without its two tables: ${text.space}")++made.flatMap { text =>
       Sql.rows(c,s"""SELECT ch.id,ch.generation,p.embedding_space,ch.embedding IS NOT NULL,
           EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id),EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id AND s.embedding IS NOT NULL),
           r.chunk IS NOT NULL,coalesce(r.text_key=sha256(convert_to(ch.value->>'text','UTF8')),false),coalesce(r.owner=src.owner,false),v.owner IS NOT NULL

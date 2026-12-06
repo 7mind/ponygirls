@@ -135,6 +135,30 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertEquals(broken(f),Nil)
   }}
 
+  test("N14, SV.R18: an explicit rebuild's retirement deletes the chunks of the generation that the rebuild replaced, and each reference that goes with its chunk leaves its key in the queue under the space and the owner; the queue has no other row, the rebuilt generation keeps its pieces with their references, and no vector row is touched") { text { (f,space) =>
+    val session=f.first("a",steady(6)); drain(f.worker)
+    val replaced=f.published("a",session)
+    val all=(0 until 6).toList.map(ordinal => (ordinal,true,Some(finding(ordinal))))
+    val stored=vectors(f,space)
+    assertEquals((pieces(f,space,replaced),queue(f)),(all,Nil))
+    // The owner's rebuild: its job publishes a root, whose switch retires the generation that it replaces and queues
+    // the retirement of that generation's rows. The worker stops after the switch.
+    val plan=f.store.reindex.preview("a")
+    assertEquals(f.store.reindex("a",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true).queued,1L)
+    drain(f.switching)
+    val rebuilt=f.published("a",session)
+    assertNotEquals(rebuilt,replaced)
+    assertEquals(f.queued._1,List((replaced,true)),"the rebuild queued the retirement of the replaced generation's rows")
+    assertEquals((pieces(f,space,replaced),pieces(f,space,rebuilt),queue(f)),(all,all,Nil),"the switch deletes nothing")
+    // The maintenance's retirement runs the unit that deletes the chunks (PassageStorage.retireStep, payload).
+    f.retire()
+    assertEquals((f.chunks(replaced),pieces(f,space,rebuilt)),(Nil,all))
+    assertEquals(f.db.transaction(c => Sql.one(c,s"SELECT count(*) FROM ${space.pieces}")(_.getInt(1))),Some(6),"the references of the deleted chunks went with them")
+    assertEquals(queue(f).sorted,(0 until 6).toList.map(ordinal => (space.space,"a",finding(ordinal))).sorted)
+    assertEquals(vectors(f,space),stored)
+    assertEquals((f.queued,broken(f)),(f.nothingQueued,Nil))
+  }}
+
   test("N14, SV.R18: a staged generation whose pieces are written again leaves the keys of the references that go with the deleted chunks in the queue, and the pieces written again have their references") { text { (f,space) =>
     f.archive.ingest("a",request(steady(4),None,0))
     val claim=ArchiveStateFixtures.claim(f.store,"a")

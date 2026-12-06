@@ -44,8 +44,9 @@ object Main extends IOApp {
     case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
-    * text, code constants (table and index names, the operator's remedy) and database counts or sizes; any other detail
-    * can carry a value, so only its code is printed. */
+    * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
+    * the stored forms of the registered embedding spaces, which are a release's own words
+    * (PostgresLifecycle.requireKnownVectorForms); any other detail can carry a value, so only its code is printed. */
   private val known: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
