@@ -1,5 +1,5 @@
 // The answer of `recall`: text for a model, and the same as values.
-import { REASON_MAX_CHARS, beginning, type SourceResult } from './call.ts';
+import { REASON_MAX_CHARS, beginning, type ReadResult, type SourceResult } from './call.ts';
 import type { RecallHit, ToolCall } from './source.ts';
 
 /** The first line of every answer, in the words of the sources' own tools. */
@@ -113,4 +113,36 @@ export function answerOf(results: readonly SourceResult[], most: number): Recall
 /** The text of an answer: nothing in it that its values do not hold. */
 export function answerText(answer: RecallAnswer): string {
   return `${answer.notice}\n${unsearchedText(answer.silent)}${answer.groups.map(groupText).join('')}${silentText(answer.silent)}`;
+}
+
+/** What a read's `details` say: the source, the tool, what it came to and how many characters of the tool's text were left out. Nothing of the text. */
+export interface ReadAnswer {
+  readonly notice: string;
+  readonly read: { readonly id: string; readonly title: string; readonly tool: string; readonly status: ReadResult['status']; readonly leftOut: number };
+}
+const READ_STATUS_WORDS: Readonly<Record<Exclude<ReadResult['status'], 'read'>, string>> = { 'failed': 'failed', 'timed-out': 'timed out', 'unavailable': 'unavailable', 'not-installed': 'not installed' };
+
+/** The most of a text from its beginning, without parting a surrogate pair. */
+function upTo(text: string, most: number): string {
+  if (text.length <= most) return text;
+  const last = text.charCodeAt(most - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? most - 1 : most);
+}
+
+/**
+ * The answer of a read: the first line of every answer, one line that names the source and the tool that read, then
+ * the tool's text as it gave it, which is not laid out again. A text longer than `most` characters is cut there, and
+ * a last line says how many were left out and which tool gives the whole. A read that gave no text is its status
+ * and the reason in that one line.
+ */
+export function readAnswerOf(result: ReadResult, most: number): { readonly text: string; readonly details: ReadAnswer } {
+  const by = `${result.title} (${result.id}) with ${result.tool}`;
+  const details = (leftOut: number): ReadAnswer => ({ notice: RECALL_FIRST_LINE, read: { id: result.id, title: result.title, tool: result.tool, status: result.status, leftOut } });
+  if (result.status !== 'read') {
+    return { text: `${RECALL_FIRST_LINE}\nNot read by ${by}: ${READ_STATUS_WORDS[result.status]}; ${beginning(result.reason, REASON_MAX_CHARS)}\n`, details: details(0) };
+  }
+  const shown = upTo(result.text, most);
+  const leftOut = result.text.length - shown.length;
+  const cut = leftOut === 0 ? '' : `${shown.endsWith('\n') ? '' : '\n'}[recall left out the ${leftOut} characters that follow; ${result.tool}, called itself with these arguments, gives the whole]\n`;
+  return { text: `${RECALL_FIRST_LINE}\nRead by ${by}:\n${shown}${cut}`, details: details(leftOut) };
 }
