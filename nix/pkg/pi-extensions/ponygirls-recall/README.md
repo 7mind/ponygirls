@@ -205,12 +205,17 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
   are in sessions that are no hit (then the count is "at least"); that the session that asks is one of the
   sessions counted (`ownAmong`); a search that the tool ended before the page was full; an index that is not
   built, has not read session files (how many, how many bytes), has not indexed the activity of sessions, or is
-  removing what it holds of some. The hits of such an answer are shown: the tool gives them as hits. With no hit the source is
-  `empty` with the same note, so "empty" beside "the index has not read 31 session files yet" is not "nothing found".
+  removing what it holds of some. The clauses stand in one order, since the layout cuts a long note at its end:
+  first that the index is not built, which changes what every hit means; then that the search was ended; then
+  the count that is not exact with its candidates; then how far the index is; last that this session is counted.
+  The hits of such an answer are shown: the tool gives them as hits. With no hit the source is `empty` with the
+  same note, so "empty" beside "the index has not read 31 session files yet" is not "nothing found".
 - **A question that the tool ended at its own bound is the source's `timed out`**; a refusal and any other error
   are its failure, with the tool's reason. Neither has hits. An answer whose search the tool ended before it gave
-  a single hit of the page is `timed out` as well, with the tool's count in the reason (`4 sessions match, and none
-  is shown`): it is neither "nothing found" nor a group without a hit. An error result has no `details`: of its text the
+  a single hit of the page is `timed out` as well. Its reason is made of the same clauses as a note, in the same
+  order, with the count said also where it is exact (`the tool ended the search within its time before it gave a
+  hit; 4 sessions match; …`): it is neither "nothing found" nor a group without a hit. An error result has no
+  `details`: of its text the
   adapter reads whether it begins as the tool begins the answer of a question it ended (`Not answered: the
   question did not end within`), and otherwise hands the text on as the reason. This is the one place where a
   text of the tool decides anything; if the tool words it otherwise one day, such an answer is a failure with that

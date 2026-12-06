@@ -164,8 +164,8 @@ test('what the tool says of its own answer is the group\'s note, in its figures:
     '   this session is one of the sessions counted']);
   assert.deepEqual([recorded(WHOLE).details.ownAmong, (await noteOf(WHOLE, details => { details.ownAmong = false; })).partial, (await noteOf(WHOLE, details => { delete details.ownAmong; })).partial], [false, null, null]);
   assert.equal((await noteOf(WHOLE, details => { details.ownAmong = true; details.exact = false; details.unchecked = 1; details.undecided = 1; details.state.built = false; })).partial,
-    "at least 4 sessions match: 1 candidate was not compared with the text within the tool's time; 1 of these in sessions that are no hit, so sessions may be missing; this session is one of the sessions counted; " +
-    'the index is not built yet, or is being built again: this answer is not whole');
+    "the index is not built yet, or is being built again: this answer is not whole; at least 4 sessions match: 1 candidate was not compared with the text within the tool's time; " +
+    '1 of these in sessions that are no hit, so sessions may be missing; this session is one of the sessions counted');
   // The recorded answer of a session that found its own earlier call says so itself.
   assert.deepEqual([FIXTURE.own.outcome.details.ownAmong, SESSIONS.read(structuredClone(FIXTURE.own.outcome), FIXTURE.own.query).partial], [true, 'this session is one of the sessions counted']);
   // A count that is not exact is never given as the count.
@@ -185,11 +185,26 @@ test('what the tool says of its own answer is the group\'s note, in its figures:
   assert.deepEqual(twin.text.split('\n').slice(2, 4), [
     "## Session index (sessions): 1 of 1 hits, mode literal, searched the indexed Pi sessions of this session's project, subagents' sessions included",
     '   the text of 1 candidate could not be read back from its session file; all of these in sessions that are hits, so no session is missing']);
-  // Every state at once is one line within the layout's bound, what bears on the hits first.
-  const all = await answerFor(changed(WHOLE, details => { for (const [change] of states) change(details); }));
+  // Every state at once is one line within the layout's bound. What the bound cuts off is the note's end, so the
+  // clauses stand in the order of what they change: that the index is not built, which bears on every hit, then that
+  // the search was ended, then the count that is not exact, then how far the index is, last that this session is counted.
+  const everything = details => { for (const [change] of states) change(details); details.ownAmong = true; };
+  const uncut = SESSIONS.read(changed(WHOLE, everything), BEHIND_QUERY).partial;
+  assert.equal(uncut, "the index is not built yet, or is being built again: this answer is not whole; the search was ended within the tool's time before these hits were all of the page; " +
+    "at least 4 sessions match: 1 candidate was not compared with the text within the tool's time, the text of 2 candidates could not be read back from its session file; 3 of these in sessions that are no hit, so sessions may be missing; " +
+    'the index has not read 3180 session files yet (18800000000 bytes); the tool calls, results and thinking of 1 session are not indexed yet; what the index holds of 3 session files is being removed; this session is one of the sessions counted');
+  assert.ok(uncut.length > PARTIAL_MAX_CHARS);
+  const all = await answerFor(changed(WHOLE, everything));
   const note = all.text.split('\n')[3];
-  assert.ok(note.startsWith('   at least 4 sessions match: 1 candidate was not compared') && note.length <= 3 + PARTIAL_MAX_CHARS && note.endsWith('…'), note);
+  assert.ok(note.length <= 3 + PARTIAL_MAX_CHARS && note.endsWith('…'), note);
+  assert.ok(note.startsWith("   the index is not built yet, or is being built again: this answer is not whole; the search was ended within the tool's time before these hits were all of the page; at least 4 sessions match: "), note);
   assert.equal(all.result.hits.length, 4);
+  // Whatever else a note holds, and however long its figures are, its first 300 characters hold those two clauses.
+  const figures = details => { everything(details); details.unchecked = 9_007_199_254_740_991; details.unreadable = 9_007_199_254_740_991; details.undecided = 9_007_199_254_740_991; details.sessions = 9_007_199_254_740_991; };
+  const cutNote = (await answerFor(changed(WHOLE, figures))).answer.groups[0].partial;
+  assert.ok(cutNote.length === PARTIAL_MAX_CHARS && cutNote.startsWith("the index is not built yet, or is being built again: this answer is not whole; the search was ended within the tool's time before these hits were all of the page; "), cutNote);
+  const unbuilt = (await answerFor(changed(WHOLE, details => { figures(details); details.cut = false; }))).answer.groups[0].partial;
+  assert.ok(unbuilt.startsWith('the index is not built yet, or is being built again: this answer is not whole; at least 9007199254740991 sessions match: '), unbuilt);
 });
 
 test('a question that the tool ended at its own bound is the source\'s timeout, an error result its failure; neither shows a hit', async () => {
@@ -217,13 +232,23 @@ test('a question that the tool ended at its own bound is the source\'s timeout, 
   // A search that the tool ended before it gave a hit of the page: the tool's count is said, and the source is neither
   // empty nor shown as answered. With a hit, the same answer is the group with its note.
   const noHit = await answerFor(changed(WHOLE, details => { details.cut = true; details.hits = []; }));
-  assert.equal(noHit.text, `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): timed out; the tool ended the search within its time before it gave a hit: ` +
-    '4 sessions match, and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before\n');
-  const open = await answerFor(changed(WHOLE, details => { details.cut = true; details.hits = []; details.sessions = 1; details.exact = false; details.unchecked = 9; details.undecided = 9; }));
-  assert.deepEqual([open.result.status, open.result.reason], ['timed-out', 'the tool ended the search within its time before it gave a hit: at least 1 session matches, and none is shown. ' +
-    'A narrower question ends sooner: rarer words, scope project, or after and before']);
-  assert.equal((await asked({}, changed(WHOLE, details => { details.cut = true; details.hits = []; details.ownAmong = true; }))).result.reason,
-    'the tool ended the search within its time before it gave a hit: 4 sessions match (this session is one of the sessions counted), and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before');
+  assert.equal(noHit.text, `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): timed out; the tool ended the search within its time before it gave a hit; ` +
+    '4 sessions match; a narrower question ends sooner: rarer words, scope project, or after and before\n');
+  // The tool's answer to an exact text whose comparing its clock ended before the first hit: 23 candidates were not
+  // compared, all of them in sessions that are no hit. Its figures stand in the line of the source, as a note has them.
+  const literalCut = details => { details.cut = true; details.hits = []; details.sessions = 0; details.exact = false; details.unchecked = 23; details.unreadable = 2; details.undecided = 25; };
+  const open = await answerFor(changed(WHOLE, literalCut), { mode: 'literal' });
+  const figured = `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): timed out; the tool ended the search within its time before it gave a hit; ` +
+    "at least 0 sessions match: 23 candidates were not compared with the text within the tool's time, the text of 2 candidates could not be read back from its session file; 25 of these in sessions that are no hit, so sessions may be missing";
+  assert.ok(open.text.startsWith(figured) && open.text.endsWith('…\n') && open.text.split('\n').length === 5, open.text);
+  // Bounded as a reason is: what is cut off is the advice at its end.
+  assert.deepEqual([open.result.status, open.result.reason.length, 'hits' in open.result], ['timed-out', REASON_MAX_CHARS, false]);
+  // And how far the index is, in the same clauses and the same order as a note: the cut is said once.
+  const behindToo = SESSIONS.read(changed(WHOLE, details => { literalCut(details); details.unreadable = 0; details.undecided = 23; details.state.built = false; details.state.unread = { files: 31, bytes: 512 }; details.ownAmong = true; }), BEHIND_QUERY);
+  assert.deepEqual(behindToo, { kind: 'timed-out', reason: 'the index is not built yet, or is being built again: this answer is not whole; the tool ended the search within its time before it gave a hit; ' +
+    "at least 0 sessions match: 23 candidates were not compared with the text within the tool's time; 23 of these in sessions that are no hit, so sessions may be missing; " +
+    'the index has not read 31 session files yet (512 bytes); this session is one of the sessions counted; a narrower question ends sooner: rarer words, scope project, or after and before' });
+  assert.equal(behindToo.reason.match(/ended/g).length, 2, 'the cut once, and the advice');
   assert.deepEqual([(await asked({}, changed(WHOLE, details => { details.cut = true; details.hits.length = 1; }))).result.status, (await asked({}, changed(WHOLE, details => { details.hits = []; details.sessions = 0; }))).result.status], ['answered', 'empty']);
   // An error that carries an answer in its details shows no hit of it.
   const withHits = await asked({}, { ...recorded(ENDED), details: recorded(WHOLE).details });

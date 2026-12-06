@@ -121,26 +121,36 @@ const countText = (answer: Found): string => `${answer.exact ? '' : 'at least '}
 const OWN_AMONG = 'this session is one of the sessions counted';
 
 /**
- * What the tool says of its own answer that makes it less than whole, in its figures, as one note; null where the
- * answer is whole, and that the session that asks is among the sessions counted, which the count alone does not say.
- * First what bears on the hits and their count, then how far the index is. The candidates that were
- * not compared or could not be read back are said whether the count of sessions is exact or not: where all of them
- * are in sessions that are hits no session is missing, and further passages of those sessions are not known.
+ * What the tool says of its own answer that makes it less than whole, in its figures, as clauses in one order: first
+ * that the index is not built, which changes what every hit means; then that the search was ended; then the count
+ * with the candidates that were not compared or could not be read back; then how far the index is; last that the
+ * session that asks is among the sessions counted, which the count alone does not say. What a bound cuts off a long
+ * note is its end.
+ *
+ * `shown`: whether the answer has hits to show. Without one the count is said here, exact or not: there is no heading
+ * that has it. The candidates are said whether the count is exact or not: where all of them are in sessions that are
+ * hits no session is missing, and further passages of those sessions are not known.
  */
-function noteOf(answer: Found): string | null {
+function clausesOf(answer: Found, shown: boolean): string[] {
   const { state } = answer;
   const said: string[] = [];
+  if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
+  if (answer.cut) said.push(shown ? "the search was ended within the tool's time before these hits were all of the page" : 'the tool ended the search within its time before it gave a hit');
   const open = [...(answer.unchecked > 0 ? [`${many(answer.unchecked, 'candidate was', 'candidates were')} not compared with the text within the tool's time`] : []),
     ...(answer.unreadable > 0 ? [`the text of ${many(answer.unreadable, 'candidate', 'candidates')} could not be read back from its session file`] : [])];
   const missing = answer.undecided === 0 ? 'all of these in sessions that are hits, so no session is missing' : `${answer.undecided} of these in sessions that are no hit, so sessions may be missing`;
-  if (open.length > 0) said.push(`${answer.exact ? '' : `${countText(answer)}: `}${open.join(', ')}; ${missing}`);
-  else if (!answer.exact) said.push(countText(answer));
-  if (answer.ownAmong === true) said.push(OWN_AMONG);
-  if (answer.cut) said.push("the search was ended within the tool's time before these hits were all of the page");
-  if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
+  const counted = !answer.exact || !shown;
+  if (open.length > 0) said.push(`${counted ? `${countText(answer)}: ` : ''}${open.join(', ')}; ${missing}`);
+  else if (counted) said.push(countText(answer));
   if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
   if (state.activityMissing.files > 0) said.push(`the tool calls, results and thinking of ${many(state.activityMissing.files, 'session', 'sessions')} are not indexed yet`);
   if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);
+  if (answer.ownAmong === true) said.push(OWN_AMONG);
+  return said;
+}
+/** The note of an answer with hits, or of one that found nothing; null where the answer is whole. */
+function noteOf(answer: Found): string | null {
+  const said = clausesOf(answer, true);
   return said.length === 0 ? null : said.join('; ');
 }
 
@@ -155,9 +165,10 @@ function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
   }
   const answer = outcome.details;
   if (!Check(found, answer)) return { kind: 'unreadable' };
-  // The tool ended the search before it gave a hit of the page: what it counted is said, and nothing is shown as found or as not found.
+  // The tool ended the search before it gave a hit of the page: nothing is shown as found or as not found, and the
+  // reason is what the tool says of this answer, in the same clauses as a note has them.
   if (answer.cut && answer.hits.length === 0) {
-    return { kind: 'timed-out', reason: `the tool ended the search within its time before it gave a hit: ${countText(answer)}${answer.ownAmong === true ? ` (${OWN_AMONG})` : ''}, and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before` };
+    return { kind: 'timed-out', reason: [...clausesOf(answer, false), 'a narrower question ends sooner: rarer words, scope project, or after and before'].join('; ') };
   }
   // One hit a session: where the count is exact it is the count of the sessions that match.
   return { kind: 'hits', hits: answer.hits.map(each => hitOf(each, query.scope)), total: answer.exact ? answer.sessions : null, partial: noteOf(answer) };
