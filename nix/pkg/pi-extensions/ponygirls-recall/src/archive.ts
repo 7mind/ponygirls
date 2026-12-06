@@ -1,7 +1,7 @@
 // The context archive of the session's branch, through the tool `context_recall`.
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import { errorReason, type RecallHit, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { errorReason, wholeFrom, type RecallHit, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
 
 export const ARCHIVE_TOOL = 'context_recall';
 /** The bounds of the tool's `find`: its query in UTF-16 units, and the hits of one page. */
@@ -9,12 +9,13 @@ export const ARCHIVE_LONGEST_QUERY = 128;
 export const ARCHIVE_PAGE_HITS = 8;
 const LITERAL = 'literal';
 
-const place = { entryId: Type.String(), sha256: Type.String(), excerpt: Type.String(), readOffset: Type.Integer(), readLimit: Type.Integer() };
-const next = Type.Union([Type.Integer(), Type.Null()]);
+// What a read call is made of is held to what the tool's `read` takes: an answer with other coordinates is another form.
+const place = { entryId: Type.String({ minLength: 1 }), sha256: Type.String({ pattern: '^[0-9a-f]{64}$' }), excerpt: Type.String(), readOffset: wholeFrom(0), readLimit: wholeFrom(0) };
+const next = Type.Union([wholeFrom(0), Type.Null()]);
 /** The answer of a literal `find`: every occurrence, in the order of the branch, with no count of them. */
 const literalAnswer = Type.Object({ matches: Type.Array(Type.Object(place)), nextOffset: next });
 /** The answer of `find` by words: ranked passages, and the archives the word search could not reach. */
-const wordsAnswer = Type.Object({ hits: Type.Array(Type.Object({ ...place, score: Type.Number() })), total: Type.Integer(), unindexed: Type.Integer(), nextOffset: next });
+const wordsAnswer = Type.Object({ hits: Type.Array(Type.Object({ ...place, score: Type.Number() })), total: wholeFrom(0), unindexed: wholeFrom(0), nextOffset: next });
 type ArchivePlace = Static<typeof literalAnswer>['matches'][number];
 
 function hitOf(found: ArchivePlace): RecallHit {
