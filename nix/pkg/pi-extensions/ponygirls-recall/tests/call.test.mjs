@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CALL_BOUND_MS, DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, REASON_MAX_CHARS, REMOTE_SOURCE_BOUND_MS, UNREADABLE_BEGINNING_CHARS, recall } from '../src/call.ts';
 import { RECALL_MODES } from '../src/source.ts';
-import { SOURCES } from '../src/sources.ts';
+import { ARCHIVE } from '../src/archive.ts';
+import { HISTORIAN } from '../src/historian.ts';
 import { NEVER, Random, finished, hitsOf, manualTimers, plainQuery, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
 
 const answering = id => ({ answer: () => hitsOf(id, 2) });
@@ -68,7 +69,7 @@ test('a chosen mode or date is never dropped: over generated calls a source that
       abilities: { modes: Object.fromEntries(RECALL_MODES.map(mode => [mode, random.below(2) === 0 ? null : `own-${mode}`])), project: random.below(2) === 0,
         dates: random.below(2) === 0, longestQuery: random.below(3) === 0 ? 4 + random.below(30) : null },
     }));
-    const sources = [...generated, ...SOURCES];
+    const sources = [...generated, HISTORIAN, ARCHIVE];
     const host = scriptedHost(Object.fromEntries(sources.flatMap(source => source.tools.map(tool => [tool, { answer: () => '{"total":0,"hits":[]}' }]))));
     const query = plainQuery({ query: 'q'.repeat(1 + random.below(40)), mode: random.pick([null, ...RECALL_MODES]), after: random.pick(dates), before: random.pick(dates),
       scope: random.pick(['project', 'all']), limit: 1 + random.below(10) });
