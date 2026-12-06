@@ -1148,3 +1148,24 @@ release before, or the transaction first takes, by a statement of its own, the l
 first before. *Fails without it:* for each transaction of SV.R6, SV.R8 and SV.R16, on a `piece` space, a case over
 the statements it sends: no table that a start locks exclusively is first named earlier than in the release
 before.
+
+**A11. The shares of the rehearsal (A8; P8; section 12; the build plan's H2; found by the author of the
+rehearsal's tools, 2026-12-06).** A8 has the rehearsal time a leg "under the service's real predicate on the
+archive with a fiftieth of the sessions visible", and the stand-in of section 9 made its shares with a probe by
+session. The service has no such predicate: a reader may read a session by its owner (the reader's own, or an
+owner's with whom the reader shares a group: `Database.scala:298`, with the owner's indexing choice, `:301`), so
+of one owner's sessions a reader sees all or none, and the sample is of one owner. The shares are therefore made
+in two ways, each by a predicate that the service has, and are not mixed:
+
+- **One owner, as the team's archive is** (the layout that the figures put to the owner are of): every session;
+  half and a fiftieth by a `project` filter; a fiftieth by a session scope (79 named sessions, below the scope's
+  bound of 1,000: `SessionScope.scala:29`). These are the narrow filters of P8.
+- **Several owners**: the same sessions divided among three owners (a fiftieth, half, the rest), read by each
+  owner and by a reader who shares a group with all three: the shares by visibility itself. Here a text that two
+  owners hold is two vector rows and two index entries (SV.R28), so this layout's "every session" is not the
+  first layout's and no ratio is formed between the two. It is the case of a deployment with many owners, for
+  which the owner's answer Q480 keeps an index for each owner as a later unit; whether the rehearsal runs it is
+  the coordinator's to say when the tools' author has given its cost.
+
+A8's sentence reads accordingly: "… the rehearsal times a leg under predicates that the service has, at the
+shares of A11, …".
