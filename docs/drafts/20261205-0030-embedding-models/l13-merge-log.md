@@ -12,6 +12,9 @@ Chronicle's Models view (V3). The unit builds nothing. Its brief is
 |---|---|
 | `39919293e` | the merge: `git merge --no-ff e4c62f563`, parents `3f487515c` and `e4c62f563` |
 | `35118d2a5` | the one changed assertion: a pinned ledger gains the line's migration 41 (section 5) |
+| `13027d473` | this log as it stood before the two whole lanes; both lanes ran on that tree |
+
+The commit after `13027d473` changes this log alone.
 
 ## 1. How the merge was made
 
@@ -24,6 +27,13 @@ texts, the same merge was made once more without it (`git -c core.attributesFile
 --write-tree 3f487515c e4c62f563`, which writes objects and no reference and no checkout; its tree is
 `4b0b26371`). The merge of texts conflicts in eight files. The driver left three of them in conflict (section 2)
 and merged five (section 3). In every other file the two results are the same bytes.
+
+The whole tree of the merge was then compared with both sides, file by file, by their bytes. Of its 7,378 files,
+21 are neither side's bytes: the eight above and the thirteen of section 4, which are the 21 that Git reports as
+merged. Every other file is one side's as it is: 6,881 files are the line's bytes and 7,259 are `main`'s (most
+are both). Where the merge has the line's bytes and `main` has others (65 files), `main`'s are the bytes of a
+merge base, so `main` had not changed the file since; and the same the other way round (251 files). No path of
+either side is missing, and the merge has no path that neither side has.
 
 ## 2. The three conflicts as texts
 
@@ -144,8 +154,9 @@ text is refused, migration-required, before it asks for a table, and writes noth
   `EmbeddingLedger.saved(Connection)` only in their suites, in a transaction of a suite's pool.
 - **`PostgresLifecycle.adopted`** takes the adoption from what the start already has:
   `EmbeddingLedger.bound(c,identity)` at `PostgresLifecycle.scala:343`, on the connection of the start's first
-  transaction, directly after `EmbeddingLedger.record` (`:342`); it is handed on when the whole start has succeeded (`:412`) and answered from
-  memory (`:79`). `ChroniclePlugin.scala:14-21` gives the view that one lifecycle's `adopted`.
+  transaction, directly after `EmbeddingLedger.record` (`:342`); it is handed on when the whole start has
+  succeeded (`:412`) and answered from memory (`:79`). `ChroniclePlugin.scala:14-21` gives the view that one
+  lifecycle's `adopted`.
 - **The view's loop begins after the start**, on the process's pool: `Main.scala:171` (the start) and then
   `:207` (`s.models.recording`, around the listener); `ChroniclePlugin.scala:19` gives `ModelMeasurements` the
   graph's `Database`.
@@ -191,8 +202,9 @@ text is refused, migration-required, before it asks for a table, and writes noth
   reading is the ruling.
 - **The two are independent.** `041_model_readings.sql` names its three tables and the ledger of migrations;
   `035_shared_tokens.sql` names `ch_tokens`, `ponygirls_account_tokens` and that ledger;
-  `040_embedding_space_change.sql` names its two tables, `ch_jobs` and that ledger. The ledger is the only relation that two of them name, and each
-  inserts its own row there. No statement of one names a relation of another.
+  `040_embedding_space_change.sql` names its two tables, `ch_jobs` and that ledger. The ledger is the only
+  relation that two of them name, and each inserts its own row there. No statement of one names a relation of
+  another.
 - **Every migration of both sides is applied.** The 37 files of `chronicle/migrations` are the 37 that
   `PostgresLifecycle.scala` names, and the ledger of a new database has both sides' rows (section 5).
 - **`native-image.properties`** lists every resource that either side lists (section 2); `NativeResourcesTest`
@@ -223,7 +235,7 @@ text is refused, migration-required, before it asks for a table, and writes noth
 
 Section 5.
 
-### 7. The operations text: holds; no sentence was changed
+### 7. The operations text: no sentence was changed; four places are not true of the merged tree
 
 Read once through in the merged file: "The shared account tables" to "Tokens on the shared account tables
 (migration 035)" (`chronicle/docs/operations.md:481-816`, `main`'s part), "The embedding identity (migration 037)"
@@ -232,8 +244,8 @@ and "The Models view (migration 041)" (`:2531-2744`); and the line's paragraph o
 sides' sections are whole: the two sides wrote in different places (section 4).
 
 `main` changed no sentence of the operations text for its correction of what a start reads: the text never said
-on which connection the saved adoption is read. What the text says of a start's reads is true of the merged
-tree:
+on which connection the saved adoption is read. The sentences that say what a start reads, and when, are true of
+the merged tree:
 
 - `:1544`, "Before anything is built, a start with a reported block reads the manifest it adopted last from the
   database, then asks the server what it serves (one request, at most 10 seconds, no transaction open)": so
@@ -254,23 +266,26 @@ tree:
 - `:300`, "The server holds one connection pool": true again of a start, which on the line also opened a pool of
   its own for the read of the saved adoption.
 
-Two sentences of `main`'s own text are left as `main` has them. They are the same on `main`'s head, and the merge
-changes nothing of what they say:
+Four places of the operations text are not true of the merged tree, and **this unit changed none of them**. Its
+own reading found the first and the last of the table, and at first took the first for `main`'s own text, which
+it is not. Review 1 (`E/review-1.md`) found `:1590-1591` and `:683-688`, and the coordinator, reading the review,
+`:2370`. None of them says in which stage or on which connection a start reads.
 
-- `:810`, "A start that changes nothing sends no more statements than before (80 where it sent 94 with three
-  configured tokens, and 80 without any, as before)". The two numbers are the tokens' unit's own measurement
-  (`3dbdb8022`, of 2026-12-03, on a tree whose start ended at migration 035). `main`'s start has applied 036 to
-  040 since, and the merged one applies 041 with the gate's one read and the read of the adoption: the numbers
-  are of that measurement, on `main` as after the merge.
-- `:2528`, "Chronicle's storage on ClickHouse retargets nobody: it has no publications". `main`'s landing brought
-  that storage its publications (`chronicle/README.md`, "Storage on ClickHouse", slice A3) and kept the sentence.
-  The storage still retargets nobody (`ClickHouseStorage.scala:260`); the reason that the sentence gives is out
-  of date on `main` itself. The line's sentence after it, "It has no Models view either", is true.
+| Place | It says | Whose text | What makes it untrue |
+|---|---|---|---|
+| `:2528` | "Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of another embedding space as it is" | the campaign's (`e9f3ecfff`, unit U7), on `main` since an earlier landing | `main`'s landing: that storage has publications now (`chronicle/README.md`, "Storage on ClickHouse", slice A3). It still retargets nobody (`ClickHouseStorage.scala:260`), and the line's sentence after it, "It has no Models view either", is true. This is point 7's own case: a sentence of one side that the other's change makes false |
+| `:1590-1591` and `:2370` | "nothing warns before the start: the `embedding` block is read, and the embedding server is asked, by a start alone"; "Nothing warns before the start: the edit is in a file that only a start reads" | the campaign's (`e9f3ecfff`) | the line's own count (U7c), which reads the block and asks a reported block's server before a start (`:1663-1665`), as `reseed-claim-order` did before it: so on the line before the merge |
+| `:683-688` | "A start states no isolation level for its transactions", and what a default of repeatable read then does to the two moves | the storage-ports session's (`0eda37b70`, of 2026-12-04) | a start's first transaction sets READ COMMITTED itself (`PostgresLifecycle.scala:303`, since `136ad8894` of 2026-12-05; `:1555` of the same text says so): so on `main`'s head |
+| `:810` | "A start that changes nothing sends no more statements than before (80 where it sent 94 with three configured tokens, and 80 without any, as before)" | the storage-ports session's (`3dbdb8022`, of 2026-12-03) | the two numbers are that unit's measurement, on a tree whose start ended at migration 035. `main`'s start has applied 036 to 040 since, and the merged one applies 041 with the gate's one read and the read of the adoption |
+
+The coordinator's classification of review 1 (`E/classification-review-1.md`) says which of them are corrected on
+the line before the landing and which are left to the session whose text they are. Nothing of that is on this
+branch.
 
 ## 7. What was not changed, and why
 
 - The order of a start's migrations (point 4): each side's own.
-- The two sentences above.
+- The four places of the operations text above (point 7).
 - `main`'s case of a one-shot command's sessions names `migrate` and `reseed-claim-order` and not the count's
   command. No case was added: the unit builds nothing. The count's two connections were observed once with a
   line that was taken back (point 3).
@@ -291,6 +306,25 @@ UTC, 2026-12-06.
 | `05-ledger-pin-with-41.log`, 20:10 to 20:11 | `35118d2a5` | `SharedTokensMigrationTest` with the changed pin | 30 cases, none failed | 49.19 |
 | `06-probe-count-sessions.log`, 20:14 to 20:15 | `35118d2a5` with one line of `E/06-probe-count-sessions.diff`, taken back afterwards | `PoolWiringTest` with the count's command in the list of the one-shot commands | 6 cases, none failed | 51.51 |
 
+| `07-lane-backend.out` with `07-lane-backend.backend.log`, 20:21:21 to 20:31:20 | `13027d473`, clean | `chronicle/scripts/test.sh backend`, once, on the coordinator's word | PASS, 590 s: 16 groups, 273 suites, 3,150 cases, none failed, none ignored | 33.89 |
+| `08-lane-clickhouse.out` with `08-lane-clickhouse.clickhouse.log`, 20:32:05 to 20:56:47 | `13027d473`, clean | `chronicle/scripts/test.sh clickhouse`, once, on the coordinator's word | PASS, 1,475 s: 6 groups, 50 suites, 502 cases, no failure, error or skip | 52.83 |
+
+Before each lane three readings held: no whole lane of this user ran, no native build of this user ran, and the
+1-minute load was below 60 (`E/07-lane-backend.out.gate`, `E/08-lane-clickhouse.out.gate`; the first lane waited
+120 s for another unit's lane to end). `TMPDIR` was `/mnt/dev-data/pavel-legacy-rehearsal/l13t`. No case failed
+by a time bound, and nothing was run alone or again.
+
+Against the line's own backend lane before the merge (`3f487515c`: 265 suites, 2,970 cases, none failed;
+`.local/embedding-models-20261205/evidence/verify/landing13/line-lane-3f487515c.backend.log`) the merged lane has
+180 cases more, all of them `main`'s. Eight suites are new (`CredentialsDummyTest` 16, `CredentialsPostgresTest`
+13, `EmbeddingIdentityReadTest` 5, `OwnerMutationsDummyTest` 25, `OwnerMutationsPostgresTest` 21,
+`RawStoreDummyTest` 14, `RawStorePostgresTest` 14, `SharedTokensMigrationTest` 30: 138 cases), and twelve have
+more cases, 42 together (`AccessEpochsDummyTest` and `AccessEpochsPostgresTest` 13 for 8,
+`AccountHttpCharacterisationTest` 22 for 20, `AccountHttpTest` 19 for 15, `ArchiveLifecycleDummyTest` and
+`ArchiveLifecyclePostgresTest` 17 for 11, `DummyRunAuthorizationTest` 12 for 9, `JobOperationsHttpTest` 13 for 10,
+`PoolWiringTest` 6 for 4, `SharedSessionsMigrationTest` 15 for 12, `StaticTokenTest` 8 for 6,
+`TokenVisibilityTest` 5 for 4). No suite of the line's lane is missing, and none has fewer cases.
+
 Two starts of the unit's own that ran nothing: the first compile was ended with the shell that had started it
 (`00-compile-killed-with-its-shell.log`), and `test-fast.sh` was first called as a program, which it is not
 (`04a-test-fast-not-started-exit126.log`).
@@ -300,9 +334,10 @@ there is empty).
 
 ## 9. What was not verified
 
-- The two whole lanes, `chronicle/scripts/test.sh backend` and `test.sh clickhouse`: on the coordinator's word.
-  Until they have run, the ClickHouse legs of the contract suites have only compiled.
-- A native build, a Nix check and `scripts/verify`: the landing's verification.
+- A native build, a Nix check and `scripts/verify`: the landing's verification. With them the native check of the
+  Models view, `chronicle-models-e2e`.
+- `main` as it moved after `e4c62f563` (`d4a5b26e5` at 20:16 UTC, five files under `nix/`): by the coordinator's
+  word it is not merged here.
 - No case of the tree counts the sessions of the count's command: they are shown by its code and by the one
   observation of point 3.
 - "The interlock's" of the brief's list of suites was taken to be `PostgresAdapterInterlockTest`, the suite of the
