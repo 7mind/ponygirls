@@ -52,7 +52,7 @@ test('real Pi: one recall reaches the Historian and the context archive, and a t
   // What the model is told of the tool.
   const declared = f.declared.at(-1).find(tool => tool.name === RECALL_TOOL);
   assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: haystack ('));
-  assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
+  assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
   assert.deepEqual(f.errors, []);
 });
 

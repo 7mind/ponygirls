@@ -35,7 +35,8 @@ test('what is wrong with a call refuses it, and an unknown source id names the k
   const refused = [
     [{ query: 'q', sources: ['a', 'haystack', 'nowhere'] }, /^Error: Unknown source "haystack", "nowhere"; the sources are: a, b$/],
     [{ query: 'q', sources: [] }, /^Error: sources must name at least one of: a, b$/],
-    [{ query: '  \n' }, /^Error: query must hold something to look for$/],
+    // A query of nothing is no query: the call then has neither of the two things one call can ask for.
+    [{ query: '  \n' }, /^Error: recall takes either query, to search, or read, to read a hit: this call has neither$/],
     [{ query: 'q', scope: 'world' }, /^Error: scope must be one of: project, all$/],
     [{ query: 'q', mode: 'words' }, /^Error: mode must be one of: lexical, semantic, hybrid, literal$/],
     [{ query: 'q', limit: 0 }, /^Error: limit must be a whole number from 1 to 10$/],
@@ -77,8 +78,9 @@ test('the tool is declared to the model only, reads only, and names the tools a 
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive'] }), [ARCHIVE_TOOL]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive', 'nowhere'] }), [ARCHIVE_TOOL]);
   assert.equal(tool.parameters.additionalProperties, false);
-  assert.deepEqual(Object.keys(tool.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
-  assert.deepEqual(tool.parameters.required, ['query']);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
+  // Neither is required by the schema: a call has exactly one of query and read, which the tool holds it to.
+  assert.deepEqual(tool.parameters.required ?? [], []);
 });
 
 test('the texts a model reads name every source, every status and every mode that the code has', () => {
