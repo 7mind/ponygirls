@@ -83,8 +83,11 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }
   /** The plan by which a statement ran, as a search binds it (`generic` false: planned for the bound values) or as
     * PostgreSQL keeps it for a prepared statement once it plans for no value (SearchManyMatchesTest.ran). */
-  private def ran(store: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean): String = store.db.transaction { c =>
+  private def ran(store: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean): String = ranWith(store,sql,args,generic)
+  /** [[ran]] after the settings `settings` of the transaction. */
+  private def ranWith(store: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean,settings: String*): String = store.db.transaction { c =>
     SemanticLeg.configure(c,SemanticLegBudget.production)
+    settings.foreach(Sql.exec(c,_))
     if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,args*)(_.getString(1)).get else {
       val parts=sql.split("\\?",-1)
       assertEquals(parts.size-1,args.size,"one bound value a parameter")
@@ -337,6 +340,31 @@ final class TextVectorSearchTest extends munit.FunSuite {
       val relation=RankedSearches.nodes(plan).find(_.hcursor.get[String]("Subplan Name").toOption.contains("CTE a0")).get
       val sets=below(relation).filter(node => node.hcursor.get[String]("CTE Name").toOption.contains("corpus"))
       assertEquals(sets.map(_.hcursor.get[Double]("Actual Loops").toOption),List(Some(1.0)),s"generic $generic\n$plan")
+    }
+  }}
+
+  test("SV.R11: the exact pass of a leg and a scope's ranking, in a space of the form text, take their order from no vector index: every visible piece's distance is computed and the pieces are sorted, for Search in both modes, under a scope, and for an Archive operand, planned for the bound values and as a generic plan, also where the planner is told that a sort costs everything") { text { (store,space) =>
+    // The index's order of entries is approximate, and a scan of it ends at its budget: a pass that took its order
+    // from it would be the first pass again. The stored type is the index's own, so the order of the distance alone
+    // is one that the index could give; the statement computes the distance behind a fence, and sorts.
+    publish(store,"c","hidden",spread("hidden",300,0.01,1.0))
+    val session=publish(store,"a","main",spread("main",600,0.02,1.1))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    val stored=Some(PostgresAdapter.stored(store.db,store.config))
+    def indexScans(plan: String): List[String] = RankedSearches.nodes(plan).flatMap(_.hcursor.get[String]("Index Name").toOption).filter(_==space.index)
+    /** The statement's plan, as the planner chooses it and where it is told to avoid a sort at any cost. */
+    def plans(sql: String,args: List[Sql.Param],generic: Boolean): List[String] = List(ran(store,sql,args,generic),ranWith(store,sql,args,generic,"SET LOCAL enable_sort = off"))
+    val scope=Some(List(session).map(_.toString).mkString("{",",","}"))
+    for(generic <- List(false,true)) {
+      for(q <- List(semantic,SearchQuery("needle",SearchMode.Hybrid,none,100,0)); within <- List(None,scope)) {
+        val built=store.search.statement("a",q,Some(east),stored,LegPass.Exact,within)
+        plans(built.sql+" SELECT count(*) FROM ann",built.args,generic).foreach(plan => assertEquals(indexScans(plan),Nil,s"$q, scope $within, generic $generic\n$plan"))
+        // The exact pass has every visible piece of the reader, to the window's bound.
+        assertEquals(store.db.transaction { c => SemanticLeg.configure(c,SemanticLegBudget.production); Sql.one(c,built.sql+" SELECT count(*) FROM ann",built.args*)(_.getInt(1)) },Some(600),s"$q, scope $within")
+      }
+      val query=ArchiveQuery("project:main mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+      val archive=store.archiveIndex.statement("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,east)),None,stored,Map(0 -> LegPass.Exact))
+      plans(archive.text,archive.args,generic).foreach(plan => assertEquals(indexScans(plan),Nil,s"an Archive operand, generic $generic\n$plan"))
     }
   }}
 

@@ -120,6 +120,20 @@ object StoredVector {
       * (SV.R11): the reference of the piece whose chunk's id is the SQL expression `chunk`, and by its owner and
       * its key the owner's vector of the text. A piece without a reference joins nothing. */
     def referred(chunk: String): String = s" JOIN $pieces referred ON referred.chunk=$chunk JOIN $vectors v ON v.owner=referred.owner AND v.text_key=referred.text_key"
+    /** The exact ranking of a set of pieces by their stored vectors (SV.R11): the exact pass of a leg, and a
+      * scope's ranking. `rows` is the set, a FROM clause with its conditions in which the pieces' search rows are
+      * `ch` and their vectors are reached by [[referred]] (`v`); `columns` are what the statement reads of each
+      * piece. The relation that this gives, named `ch`, has those columns and `distance`, the nearest `limit` of the
+      * set by the distance and then by `ties` (columns of `ch`).
+      *
+      * The distance is computed for every row of the set, behind `OFFSET 0`, and the rows are sorted outside it. The
+      * stored type is the type of the space's vector index, so the order of the distance alone is one that the index
+      * could give a statement that asked for it of the vector table, with the ties sorted inside each distance; but
+      * the index's order of entries is approximate, and a scan of it ends at its budget, so a pass that took its
+      * order there would not be exact. No path through the index crosses the fence. The query's vector is the
+      * statement's parameter here, before those of `rows`. */
+    def exact(columns: String,rows: String,ties: String,limit: Int): String =
+      s"(SELECT $columns,${distance("v.embedding")} AS distance FROM $rows OFFSET 0) ch ORDER BY ch.distance,$ties LIMIT $limit"
     /** What the vector index and the references' index are built on and of: the start's statements and the
       * operator's builds that a refused start names take them from here. */
     private val indexDefinition = s"ON $vectors USING hnsw (embedding halfvec_cosine_ops)"

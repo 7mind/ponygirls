@@ -560,8 +560,8 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
           (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
             List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++ids++List(queryVector))
         case (text: StoredVector.Text,LegPass.Exact) =>
-          (s"SELECT ${fields("v.embedding")} FROM ${visibleChunks(fs,text.referred("ch.id"))}$in ORDER BY ${text.distance("v.embedding")},${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}",
-            acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids++List(queryVector))
+          (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",s"${visibleChunks(fs,text.referred("ch.id"))}$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
+            List[Sql.Param](queryVector)++acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids)
       }
       // The stored vector of a candidate `best` of the lexical leg, and the join that reaches it: the candidate's
       // search row, of the configured dimensions; or, where a search row holds none, its reference.

@@ -313,6 +313,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * is built ([[compile]]); None for a statement without such an operand. */
   private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],stored: Option[StoredVector]): ArchiveSql =
     compile(reader,query,parsed,vectors,position,false,stored)
+  /** [[statement]] with the semantic operands of `passes` (by index) evaluated as a second execution evaluates them. */
+  private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],stored: Option[StoredVector],passes: Map[Int,LegPass]): ArchiveSql =
+    compile(reader,query,parsed,vectors,position,false,stored,passes)
   /** The positive text operands (indexes) whose matching fragments the page query holds (`e$i`). */
   private def literalCandidates(parsed: ParsedArchiveExpression): List[Int] =
     if(parsed.mode!=SearchMode.Lexical) Nil
@@ -425,7 +428,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.distance("v.embedding")} AS distance FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)}",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case (text: StoredVector.Text,LegPass.Exact) =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.distance("v.embedding")} AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published${text.referred("ch.id")} WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.distance FROM ${text.exact("ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal",s"corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published${text.referred("ch.id")} WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text})",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
         }
       }
