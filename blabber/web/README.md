@@ -488,9 +488,12 @@ violation of its content security policy. The view draws its plots in an animati
 back: such a case runs the clock for a frame first. **Where the page meets a real server's answers** is the
 integration driver's scenario `models-view` (`blabber/integration/README.md`, part C), which runs alone as the check
 of the mounting (`blabber/integration/run.sh models-view`): the packaged executable with the scripted embedding
-endpoint behind the rendered proxy, the page waiting in real time for one minute boundary of the server's own loop. It
-is run by hand and on the landing tree of a change of the mounting, not by a flake check. What the server answers and
-to whom is `PostgresModelsMountSuite`'s (`blabber/README.md`, "Tests").
+endpoint behind the rendered proxy. After its setup (the server ready, the page open) one bound of 90 s is around all
+it checks: one round of its own calls (the view's reading of the current minute, three posts, one search by meaning)
+that lies wholly within one minute of the clock, or the scenario fails; then, once the server's loop has written that
+minute at its boundary, the point of exactly that minute in the view, with exactly the round's one call of the
+queries' client more than before the round. It is run by hand and on the landing tree of a change of the mounting, not
+by a flake check. What the server answers and to whom is `PostgresModelsMountSuite`'s (`blabber/README.md`, "Tests").
 
 A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
 the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside its row's
