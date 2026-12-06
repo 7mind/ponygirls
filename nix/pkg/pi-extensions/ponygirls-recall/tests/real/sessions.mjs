@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { SESSIONS, SESSIONS_TOOL } from '../../src/sessions.ts';
 import { BEHIND_QUERY, SESSIONS_CASES, verifyBehind, verifySessions } from '../sessions-cases.mjs';
-import { LONG, SAID, TOLD, overwrite, switchOn, toolResult, writeFixtureSessions, writeSession } from '../sessions-files.mjs';
+import { LONG, SAID, TOLD, TWIN, TWIN_SAID, TWIN_TOLD, overwrite, switchOn, toolResult, writeFixtureSessions, writeSession } from '../sessions-files.mjs';
 import { FIXTURES, checkoutIdentity, finish, piSession, scratch, until } from './support.mjs';
 
 /** Where the extension is loaded from, as a fixture names it: the source of this checkout. */
@@ -23,7 +23,7 @@ const indexed = (session, files) => until(`the index has read ${files} session f
 });
 
 try {
-  // The session that asks, with seven session files of the fixture in its agent directory. Its own file is kept
+  // The session that asks, with the nine session files of the fixture in its agent directory. Its own file is kept
   // outside that directory, so that the index holds the fixture and nothing else.
   let paths;
   const session = await piSession({ extensions: ['ponygirls-session-index'], prepare: (agentDir, cwd) => {
@@ -32,9 +32,10 @@ try {
   } });
   const files = Object.keys(paths).length;
   await indexed(session, files);
-  // A line of the long session changes in place, where the worker does not look again: what the index holds of it
+  // A line of each of two long sessions changes in place, where the worker does not look again: what the index holds of it
   // can no longer be read back.
   overwrite(paths[LONG], TOLD, SAID);
+  overwrite(paths[TWIN], TWIN_TOLD, TWIN_SAID);
 
   // A `git` that never answers, for the one case of a question that does not end: a question asks Git for the
   // project of the working directory, in a process of its own that the tool ends at its bound.
@@ -54,7 +55,8 @@ try {
     const { outcome, ms } = answered;
     const reading = SESSIONS.read(outcome, query);
     const reads = [];
-    if (reading.kind === 'hits') for (const hit of reading.hits) reads.push({ call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
+    // A hit without a read line has no read to record.
+    if (reading.kind === 'hits') for (const hit of reading.hits) reads.push(hit.read === null ? null : { call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
     cases.push({ name, query, call: plan.call, outcome, ms, reads });
   }
   verifySessions(cases);

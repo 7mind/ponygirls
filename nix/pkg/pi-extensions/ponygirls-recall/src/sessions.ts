@@ -65,50 +65,71 @@ const found = Type.Object({
 type Found = Static<typeof found>;
 
 /**
- * The longest id of a session that a read line names, in UTF-16 units. An id is what a session file's first line
- * says, of any length; pi's own are 36. A hit of a session with a longer one is shown without a read line, which
- * its line says: the arguments of a read call are not cut, and one of that length would take the hits' room.
+ * The longest id of a session that a read line names, as the JSON text it has there, in UTF-16 units. An id is what
+ * a session file's first line says, of any length (pi's own have 36), and the arguments of a read call are not cut.
+ * Where seven sources answer, a group has about 1,600 characters: a longer id would take a group's room, and with it
+ * the hits after it. A hit of a session with a longer id is shown without a read line, and says so.
  */
-export const SESSIONS_LONGEST_ID = 128;
-/** The most of a session's name, or of the beginning of its first prompt, that a hit's line repeats, in UTF-16 units. */
+export const SESSIONS_LONGEST_ID_JSON = 1_024;
+/**
+ * The most of a session's name, of the beginning of its first prompt, of an id, of a start and of a project that a
+ * hit's line repeats, in UTF-16 units. A text is cut at its end; a project at its beginning, since the end of a path
+ * tells projects apart.
+ */
 const NAME_MAX_CHARS = 60;
-const cut = (value: string): string => value.length <= NAME_MAX_CHARS ? value : `${value.slice(0, NAME_MAX_CHARS - 1)}…`;
+const quoted = (value: string): string => JSON.stringify(value.length <= NAME_MAX_CHARS ? value : `${value.slice(0, NAME_MAX_CHARS - 1)}…`);
+const quotedEnd = (value: string): string => JSON.stringify(value.length <= NAME_MAX_CHARS ? value : `…${value.slice(1 - NAME_MAX_CHARS)}`);
+// Every text of a session's file stands in a hit's line as a quoted text, so that it cannot read as more than it is.
+// An id and a start stand as they are where they are of the form that pi writes.
+const PLAIN_ID = /^[A-Za-z0-9._-]{1,60}$/;
+const PLAIN_START = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const idText = (id: string): string => PLAIN_ID.test(id) ? id : quoted(id);
 const many = (n: number, one: string, more: string): string => `${n} ${n === 1 ? one : more}`;
 
 /**
  * One line of a hit. What marks it comes first, so that a long name or project cannot push it out of the line; of
  * those two the one that tells the sessions of this answer apart comes first: the project where every project was
- * searched, the name where all are of one project.
+ * searched, the name where all are of one project. A text of the session's file is a quoted text there.
+ *
+ * A hit whose passage the tool can no longer read from the session file has no read line: a read at its place would
+ * show what stands there now, which is not what matched.
  */
 function hitOf(each: Static<typeof hit>, scope: SourceQuery['scope']): RecallHit {
   const of = each.session;
-  const readable = of.session.length <= SESSIONS_LONGEST_ID;
-  const marks = [...(of.own ? ['this session'] : []), ...(readable ? [] : [`no read line: its id has ${of.session.length} characters`]),
-    ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${cut(of.governing)}`}`] : [])];
+  const gone = each.kind === null || each.excerpt === null;
+  const fits = JSON.stringify(of.session).length <= SESSIONS_LONGEST_ID_JSON;
+  const marks = [...(of.own ? ['this session'] : []),
+    ...(gone ? ['no read line: its text can no longer be read from the session file'] : fits ? [] : [`no read line: its id has ${of.session.length} characters`]),
+    ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${idText(of.governing)}`}`] : [])];
   const where = each.body === 'conversation' ? 'in the conversation' : 'in the activity only';
-  const matched = each.kind === null ? `matches ${where}, and its text can no longer be read from the session file` : `${KINDS[each.kind]} ${where}`;
-  const called = of.name !== null ? `; named ${JSON.stringify(cut(of.name))}` : of.prompt !== null ? `; beginning ${JSON.stringify(cut(of.prompt))}` : '';
-  const project = `; project ${of.project === null ? 'none' : of.project}`;
+  const matched = each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`;
+  const called = of.name !== null ? `; named ${quoted(of.name)}` : of.prompt !== null ? `; beginning ${quoted(of.prompt)}` : '';
+  const project = `; project ${of.project === null ? 'none' : quotedEnd(of.project)}`;
+  const started = of.started === null ? 'at an unknown time' : PLAIN_START.test(of.started) ? of.started : quoted(of.started);
   return {
-    what: `session ${readable ? of.session : cut(of.session)}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${of.started === null ? 'at an unknown time' : of.started}${scope === 'all' ? `${project}${called}` : `${called}${project}`}`,
-    excerpt: each.excerpt,
-    read: readable ? { tool: SESSIONS_TOOL, args: { action: 'read', session: of.session, place: each.place } } : null,
+    what: `session ${idText(of.session)}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${started}${scope === 'all' ? `${project}${called}` : `${called}${project}`}`,
+    excerpt: gone ? null : each.excerpt,
+    read: gone || !fits ? null : { tool: SESSIONS_TOOL, args: { action: 'read', session: of.session, place: each.place } },
   };
 }
 
+/** How many sessions the tool says match: the count, or that it is a least count. */
+const countText = (answer: Found): string => `${answer.exact ? '' : 'at least '}${many(answer.sessions, 'session matches', 'sessions match')}`;
+
 /**
  * What the tool says of its own answer that makes it less than whole, in its figures, as one note; null where the
- * answer is whole. First what bears on the hits and their count, then how far the index is.
+ * answer is whole. First what bears on the hits and their count, then how far the index is. The candidates that were
+ * not compared or could not be read back are said whether the count of sessions is exact or not: where all of them
+ * are in sessions that are hits no session is missing, and further passages of those sessions are not known.
  */
 function noteOf(answer: Found): string | null {
   const { state } = answer;
   const said: string[] = [];
-  if (!answer.exact) {
-    const why = [...(answer.unchecked > 0 ? [`${many(answer.unchecked, 'candidate was', 'candidates were')} not compared with the text within the tool's time`] : []),
-      ...(answer.unreadable > 0 ? [`the text of ${many(answer.unreadable, 'candidate', 'candidates')} could not be read back from its session file`] : [])];
-    said.push(`at least ${many(answer.sessions, 'session matches', 'sessions match')}${why.length === 0 ? '' : `: ${why.join(', ')}`}` +
-      (answer.undecided === 0 ? '' : `; ${answer.undecided} of these in sessions that are no hit, so sessions may be missing`));
-  }
+  const open = [...(answer.unchecked > 0 ? [`${many(answer.unchecked, 'candidate was', 'candidates were')} not compared with the text within the tool's time`] : []),
+    ...(answer.unreadable > 0 ? [`the text of ${many(answer.unreadable, 'candidate', 'candidates')} could not be read back from its session file`] : [])];
+  const missing = answer.undecided === 0 ? 'all of these in sessions that are hits, so no session is missing' : `${answer.undecided} of these in sessions that are no hit, so sessions may be missing`;
+  if (open.length > 0) said.push(`${answer.exact ? '' : `${countText(answer)}: `}${open.join(', ')}; ${missing}`);
+  else if (!answer.exact) said.push(countText(answer));
   if (answer.cut) said.push("the search was ended within the tool's time before these hits were all of the page");
   if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
   if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
@@ -128,6 +149,10 @@ function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
   }
   const answer = outcome.details;
   if (!Check(found, answer)) return { kind: 'unreadable' };
+  // The tool ended the search before it gave a hit of the page: what it counted is said, and nothing is shown as found or as not found.
+  if (answer.cut && answer.hits.length === 0) {
+    return { kind: 'timed-out', reason: `the tool ended the search within its time before it gave a hit: ${countText(answer)}, and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before` };
+  }
   // One hit a session: where the count is exact it is the count of the sessions that match.
   return { kind: 'hits', hits: answer.hits.map(each => hitOf(each, query.scope)), total: answer.exact ? answer.sessions : null, partial: noteOf(answer) };
 }
@@ -149,7 +174,7 @@ function plan(query: SourceQuery): SourcePlan {
 export const SESSIONS: RecallSource = {
   id: 'sessions',
   title: 'Session index',
-  holds: 'the Pi sessions of this host, from a local index of their files: what was said in them, their tool calls and results; one hit a session',
+  holds: 'the Pi sessions of this host, from a local index of their files: what was said in them, and the tool calls, results and thinking that the index is set to hold; one hit a session',
   place: 'local',
   tools: [SESSIONS_TOOL],
   offered: 'the session index offers it while it is switched on for this session, and withdraws it while it is switched off',

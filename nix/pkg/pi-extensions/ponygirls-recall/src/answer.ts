@@ -47,11 +47,11 @@ function modeText(mode: string, chosen: boolean): string {
 function shown(hit: RecallHit): ShownHit {
   return { what: beginning(hit.what, HIT_LABEL_MAX_CHARS), excerpt: hit.excerpt === null ? null : beginning(hit.excerpt, EXCERPT_MAX_CHARS), read: hit.read };
 }
-/** The two characters that end a line and that JSON leaves as they are inside a string: written as their escapes, which are the same JSON. */
-const LINE_ENDS_OF_JSON = /[\u2028\u2029]/g;
+/** The three characters that end a line and that JSON leaves as they are inside a string: written as their escapes, which are the same JSON. */
+const LINE_ENDS_OF_JSON = /[\u0085\u2028\u2029]/g;
 /** The arguments of a read call as JSON in one line: a line break in a value is an escape. */
 function argumentsText(args: ToolCall['args']): string {
-  return JSON.stringify(args).replace(LINE_ENDS_OF_JSON, end => `\\u${end.charCodeAt(0).toString(16)}`);
+  return JSON.stringify(args).replace(LINE_ENDS_OF_JSON, end => `\\u${end.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 function hitText(hit: ShownHit, position: number): string {
   return `${position}. ${hit.what}\n${hit.excerpt === null ? '' : `   ${hit.excerpt}\n`}${hit.read === null ? '' : `   read: ${hit.read.tool} ${argumentsText(hit.read.args)}\n`}`;

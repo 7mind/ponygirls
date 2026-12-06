@@ -3,7 +3,7 @@
 // when an answer no longer reads as expected, and by the check, which reads the recorded answers.
 import assert from 'node:assert/strict';
 import { SESSIONS, SESSIONS_LONGEST_QUERY, SESSIONS_LONGEST_WORD_BYTES, SESSIONS_TOOL } from '../src/sessions.ts';
-import { DRAIN, LEDGER, LIGHTHOUSE, LOGS, PALETTE, ROLLOUT, ROLLOUT_NAME } from './sessions-files.mjs';
+import { DRAIN, LEDGER, LIGHTHOUSE, LOGS, LONG, LONG_ID, PALETTE, ROLLOUT, ROLLOUT_NAME, TWIN } from './sessions-files.mjs';
 
 /** The project of the asking session as recall names it: the tool takes none of it, and asks Git itself. */
 export const ASKING_PROJECT = { directory: '/fixture/project', repository: { kind: 'named', name: 'project', root: '/fixture/project' } };
@@ -30,6 +30,9 @@ export const SESSIONS_CASES = [
   { name: 'literal, in the activity only', query: query('status kestrel-gateway', 'literal') },
   { name: 'literal, counted at least, with a hit', query: query('harbour light', 'literal') },
   { name: 'literal, counted at least, without a hit', query: query('harbour light was told', 'literal') },
+  { name: 'literal, an exact count beside a candidate that cannot be read', query: query('beacon lamp', 'literal') },
+  { name: 'words, a passage that can no longer be read', query: query('harbour light told', 'words') },
+  { name: 'words, a session whose id has 129 characters', query: query('lantern room swept', 'words') },
   { name: 'words, the longest query', query: query(wordsOf(SESSIONS_LONGEST_QUERY), 'words') },
   { name: 'words, the longest word', query: query('k'.repeat(SESSIONS_LONGEST_WORD_BYTES), 'words') },
   { name: 'words, the longest word in lower case', query: query('Ⱥ'.repeat(85), 'words') },
@@ -84,12 +87,14 @@ export function verifySessions(cases) {
     assert.equal(recorded.reads.length, reading.hits.length, `${name}: one read a hit`);
     reading.hits.forEach((hit, index) => {
       const read = recorded.reads[index];
+      // A hit without a read line has no read to record.
+      if (hit.read === null) { assert.equal(read, null, `${name}: hit ${index + 1} has no read call`); return; }
       assert.deepEqual(read.call, hit.read, `${name}: the read call of hit ${index + 1}`);
       assert.deepEqual([read.call.tool, Object.keys(read.call.args), read.call.args.action], [SESSIONS_TOOL, ['action', 'session', 'place'], 'read']);
       assert.equal(read.outcome.isError, false, `${name}: the read of hit ${index + 1} was answered: ${read.outcome.text}`);
       // The read gives that session, and marks the passage of the hit: the part that holds the excerpt.
       const shown = read.outcome.details;
-      assert.deepEqual([shown.kind, shown.session.session, shown.passageGone], ['read', sessionOf(hit), false], `${name}: hit ${index + 1}`);
+      assert.deepEqual([shown.kind, shown.session.session, shown.passageGone], ['read', hit.read.args.session, false], `${name}: hit ${index + 1}`);
       const marked = shown.entries.flatMap(entry => entry.parts).filter(part => part.asked);
       assert.equal(marked.length, 1, `${name}: one part is marked as the passage asked for`);
       assert.ok(hit.excerpt !== null && oneLine(marked[0].text).includes(oneLine(hit.excerpt)), `${name}: the marked part holds the excerpt of hit ${index + 1}`);
@@ -108,18 +113,18 @@ export function verifySessions(cases) {
   assert.deepEqual(sessionsOf(project).slice(0, 3).sort(), [DRAIN, LOGS, ROLLOUT].sort());
   assert.equal(sessionsOf(project)[3], LEDGER, 'what matches in the activity only stands last');
   const rollout = project.hits.find(hit => sessionOf(hit) === ROLLOUT);
-  assert.match(rollout.what, new RegExp(`^session ${ROLLOUT}: (user|assistant) text in the conversation; started 2026-11-20T10:00:00\\.000Z; named "${ROLLOUT_NAME}"; project /\\S+/project$`));
+  assert.match(rollout.what, new RegExp(`^session ${ROLLOUT}: (user|assistant) text in the conversation; started 2026-11-20T10:00:00\\.000Z; named "${ROLLOUT_NAME}"; project "\\S*/project"$`));
   assert.match(rollout.excerpt, /kestrel gateway/);
   assert.deepEqual(rollout.read, { tool: SESSIONS_TOOL, args: { action: 'read', session: ROLLOUT, place: rollout.read.args.place } });
   assert.match(rollout.read.args.place, /^\d+:\d+:\d+:\d+$/, "a hit's place names the file, the entry, the part and where in it the passage is");
   const logs = project.hits.find(hit => sessionOf(hit) === LOGS);
-  assert.match(logs.what, new RegExp(`^session ${LOGS} \\(a subagent's session of session ${ROLLOUT}\\): user text in the conversation; started 2026-11-20T11:00:00\\.000Z; beginning "Check the logs of the kestrel gateway after the rollout\\."; project /\\S+/project$`));
+  assert.match(logs.what, new RegExp(`^session ${LOGS} \\(a subagent's session of session ${ROLLOUT}\\): user text in the conversation; started 2026-11-20T11:00:00\\.000Z; beginning "Check the logs of the kestrel gateway after the rollout\\."; project "\\S*/project"$`));
   const ledger = project.hits.find(hit => sessionOf(hit) === LEDGER);
   assert.match(ledger.what, new RegExp(`^session ${LEDGER}: a tool (call|result) in the activity only; started 2026-11-25T12:00:00\\.000Z; named "Harbour ledger rebuild"; project `));
   // The other project is reached by the scope all alone; a limit cuts the hits and not the count.
   const every = hits('words, every project');
   assert.deepEqual([sessionsOf(every).slice().sort(), every.total], [[DRAIN, LEDGER, LOGS, PALETTE, ROLLOUT].sort(), 5]);
-  assert.match(every.hits.find(hit => sessionOf(hit) === PALETTE).what, /; project \/\S+\/other-project; beginning "The dashboards take the palette of the kestrel gateway\."$/);
+  assert.match(every.hits.find(hit => sessionOf(hit) === PALETTE).what, /; project "\S*\/other-project"; beginning "The dashboards take the palette of the kestrel gateway\."$/);
   const one = hits('words, one hit asked for');
   assert.deepEqual([one.hits.length, one.total], [1, 4]);
   assert.deepEqual(hits('words, no hit'), { kind: 'hits', hits: [], total: 0, partial: null });
@@ -142,6 +147,20 @@ export function verifySessions(cases) {
   assert.equal(least.partial, 'at least 1 session matches: the text of 1 candidate could not be read back from its session file; 1 of these in sessions that are no hit, so sessions may be missing');
   assert.deepEqual(hits('literal, counted at least, without a hit'), { kind: 'hits', hits: [], total: null,
     partial: 'at least 0 sessions match: the text of 1 candidate could not be read back from its session file; 1 of these in sessions that are no hit, so sessions may be missing' });
+  // Candidates that could not be read back are said also where the count is exact: all of them are in the session that is the hit.
+  const twin = hits('literal, an exact count beside a candidate that cannot be read');
+  assert.deepEqual([sessionsOf(twin), twin.total, twin.partial], [[TWIN], 1, 'the text of 1 candidate could not be read back from its session file; all of these in sessions that are hits, so no session is missing']);
+  assert.equal(twin.hits[0].excerpt, 'The beacon lamp was lit at dusk.');
+  // A passage that the index holds and the file no longer does: the hit is shown, without an excerpt and without a read line.
+  const stale = hits('words, a passage that can no longer be read');
+  assert.deepEqual([sessionsOf(stale), stale.total, stale.hits[0].excerpt, stale.hits[0].read], [[LONG], 1, null, null]);
+  assert.match(stale.hits[0].what, new RegExp(`^session ${LONG} \\(no read line: its text can no longer be read from the session file\\): matches in the conversation; started 2026-12-04T09:00:00\\.000Z; beginning `));
+  // An id of 129 characters is read like any other: the read line names it whole, and the tool gave that session's passage.
+  const long = hits('words, a session whose id has 129 characters');
+  assert.equal(LONG_ID.length, 129);
+  assert.deepEqual([long.hits.length, long.total, long.hits[0].read], [1, 1, { tool: SESSIONS_TOOL, args: { action: 'read', session: LONG_ID, place: long.hits[0].read.args.place } }]);
+  assert.ok(long.hits[0].what.startsWith(`session "${LONG_ID.slice(0, 59)}…": user text in the conversation; `), long.hits[0].what);
+  assert.equal(byName(cases, 'words, a session whose id has 129 characters').reads[0].outcome.details.session.session, LONG_ID);
   // At its bounds a query is answered, and one unit beyond each the tool refuses, in its words.
   assert.equal(hits('words, the longest query').hits.length, 4);
   assert.deepEqual(hits('words, the longest word').hits, []);
