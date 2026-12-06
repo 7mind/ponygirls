@@ -19,14 +19,17 @@ names: no instruction file of the repository, no conversation.
 | S6a `unit-s6a-search-settings.md` | The engine's embedding service as a Home Manager option of Pi, and the engine's reader of it | The option's members; a file that is absent, well formed or faulty | A host that believes it configured a service and did not; a wrong configuration taken for none; a credential in the store | Deterministic checks and one reviewing model, two rounds at most |
 | S5a `unit-s5a-semantic-check.md` | A retrieval check on a public corpus of real tool output: does the ranking by meaning put the answering passage on the first page for a question in other words | The corpus and questions it fixes; the engine as landed | A wrong decision on embedding archived output; its figures are read by the owner | No gate. The protocol is committed before the first ranking; three controls; the coordinator reads the protocol, the controls and the results |
 | E1 `unit-e1-engine-follow-ups.md` | Two follow-ups of the engine: a word ranking by any word of a query, used by the hybrid's word leg; a read transaction for a consumer | Any query the engine accepts; several connections to one index | A hybrid search that silently has one leg; a changed meaning of the word search that two extensions use | Deterministic check and one reviewing model, two rounds at most |
+| S5b1 `unit-s5b1-archive-hybrid.md` | A hybrid mode of `context_recall` `find` behind a switch that is off: the first half of the experiment's second stage (owner, Q476) | With the switch off: everything the extension does today. With it on: any branch and query; a service that is absent, slow, failing or changed | An extension that is on by default in every session: any change with the switch off; a session stalled or broken by a background request; text sent that was not verified | Deterministic checks and two reviewing models with separate questions, two rounds at most; merged into main only after its trial (campaign rule on merging) |
 | S4 `unit-s4-archive-find.md` | `context_recall`: `find` through the index, and a word mode | Every branch and request the tool accepts today; sessions with and without a file; an index that is empty, partial, lost or failing | An extension that is on by default in every session: a model silently missing archived evidence, or a broken session; nobody reads the code line by line | Deterministic check and two reviewing models with separate questions (the equality with the scan; what happens to a session when the index fails), two rounds at most |
 
 S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. Landed since: S1
 (`ac10c5280`), S2b1 (`cfb0b212a`), S2a (`c69ef43e6`), S6b (`e398f46fe`), S4 (`bce3ccfc6`), S2b2 (`207c358bb`), S2c
 (`6841767b3`), S6a (`7e4f06a8a`), S3 (`0844f2a0c`), S5a (`99afc1e1f`: the retrieval check, whose rule yields
-*undecided*; the owner decides what follows, inbox Q476). Still to be briefed: S3b the Historian's search by
-meaning (after E1); S5b the comparison of agents, only if the owner asks for it; a status pane, after a mockup
-the owner confirms.
+*undecided*; the owner decides what follows, inbox Q476). The owner answered Q476 with "do both 2 and 3": the hybrid's word leg is
+corrected and the retrieval check run again on new held-out questions (E1, then S5a2), and the second stage is
+built (S5b1 the archive's hybrid mode behind a switch that is off, then S5b2 the comparison of models). Still to
+be briefed: S5a2; S5b2; S3b the Historian's search by meaning (after E1); a status pane, after a mockup the owner
+confirms.
 
 Known limits of what has landed, each to be removed before the unit named with it:
 
@@ -79,6 +82,11 @@ Known limits of what has landed, each to be removed before the unit named with i
 | A unit does not push, and does not touch the main checkout or another worktree | Convention of this campaign; a push was not requested |
 
 ## 4. Agreed beforehand
+
+- **Merging** (a convention of the coordinator, adopted on 2026-12-06 after unit S3 went live two minutes before
+  its trial on real journals finished): a unit that changes what runs on a host is merged into `main` only after
+  everything that must precede its deployment is done: reviews, the checks on the merged tree and any trial on
+  real data. `main` is published and the host redeployed from it by the workspace's regular sync within the hour.
 
 - **Who is trusted** (for every unit from S2c on, and for reviews of them): the code that calls a unit's
   interface and the dependencies passed into it are this repository's own and keep to their types; processes of
