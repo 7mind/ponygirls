@@ -305,8 +305,10 @@ selected tab. Without the member nothing changes for any pane.
 How it was checked: the tests `tests/hybrid-panes.test.mjs` of the context archive and
 `tests/recall-meaning-pane.test.mjs` of the Historian, and the tests of a closed row in the two shared packages.
 The real panes were then driven in a fixture account at 100 and 60 columns by `evidence.sh` beside this note
-(`evidence-page.py` builds the page). The captures of the code at commit 953daa752 are the Manure artifact
-`9c08b6266eef73ba338297a741e925e4` (public, no expiry; tags `evidence`, `series=search-settings-panels` and
-`supersedes=1daf0d5ad124e0d49cd3f7471a7b35c7`). The page lists the differences between the real panes and the
-mockup. Its pictures were not looked at by the author, who cannot view images here; the text of each pane was read.
+(`evidence-page.py` builds the page). The captures of the code at commit f64b2fcf4, after the corrections of the
+review, are the Manure artifact `7a8ff80784b39ab905498870d7cef405` (public, no expiry; tags `evidence`,
+`series=search-settings-panels`, `supersedes=1daf0d5ad124e0d49cd3f7471a7b35c7` and
+`supersedes=9c08b6266eef73ba338297a741e925e4`, the captures of before the review). The page lists the differences
+between the real panes and the mockup. Its pictures were not looked at by the author, who cannot view images here;
+the text of each pane was read.
 
