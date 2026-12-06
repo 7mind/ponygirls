@@ -412,6 +412,8 @@
             EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
             # The settings files that the evaluation of programs.pi.search.embedding produced, for the engine's reader.
             PI_SEARCH_SETTINGS_FILES = "${self.checks.${system}.pi-search-hm-eval}";
+            # The package as it was before a document could name a group, built from its sources at 3ff457ff8 as the tests keep them.
+            PI_SEARCH_LANDED = "${pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/tests/landed-3ff457ff8/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; }}";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
