@@ -33,6 +33,8 @@ function stateOf(index: SessionIndex, setting: Setting): IndexState {
 
 const instant = (text: string | null): Instant | null => text === null ? null : stampOf(text);
 const VIEW_CHARACTERS = 16;
+/** A key that no document has. */
+const NO_KEY = '';
 
 /** A name for the session files that the pages up to one gave: the files, whatever their order. A page after the
  *  first is asked with the name that the page before it gave, and is given where the files that stand before it
@@ -63,14 +65,18 @@ function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
   });
 }
 
-/** `width` UTF-16 units of `text` around `at`, in one line, with a mark where it was cut. */
-function excerptAt(text: string, at: number, width: number): string {
-  let from = Math.max(0, Math.min(at - Math.floor(width / 3), text.length - width));
+/** `width` UTF-16 units of `text` from `lead` units before `at`, with a mark where it was cut. `asWritten`: the
+ *  white space is kept, as an exact text needs it; otherwise each run of it is one space, and the excerpt one line. */
+function excerptAt(text: string, at: number, width: number, lead: number, asWritten: boolean): string {
+  let from = Math.max(0, Math.min(at - lead, text.length - width));
   let to = Math.min(text.length, from + width);
   if (LOW_SURROGATE.test(text.slice(from, from + 1))) from += 1;
   if (HIGH_SURROGATE.test(text.slice(to - 1, to))) to -= 1;
-  return `${from > 0 ? ELLIPSIS : ''}${text.slice(from, to).replace(WHITE_SPACE, ' ')}${to < text.length ? ELLIPSIS : ''}`;
+  const piece = text.slice(from, to);
+  return `${from > 0 ? ELLIPSIS : ''}${asWritten ? piece : piece.replace(WHITE_SPACE, ' ')}${to < text.length ? ELLIPSIS : ''}`;
 }
+/** How far before its passage an excerpt begins. */
+const EXCERPT_LEAD = Math.floor(EXCERPT_CHARACTERS / 3);
 
 /** The beginning of the first user text of a session file, for a session without a name: found in the file and
  *  given only where it reads back as the text that was indexed under its key. A file that was replaced, or whose
@@ -85,7 +91,7 @@ function firstPrompt(index: SessionIndex, file: SessionFile, redaction: Redactio
       const part = readEntry(line.bytes, redaction).parts.find((candidate) => candidate.kind === 'user');
       if (part === undefined) continue;
       const read = index.read(keyOf({ file: file.id, offset: line.offset, place: part.place }));
-      return read === null ? null : excerptAt(read.text.trim(), 0, PROMPT_CHARACTERS);
+      return read === null ? null : excerptAt(read.text.trim(), 0, PROMPT_CHARACTERS, 0, false);
     }
     return null;
   } finally {
@@ -322,14 +328,22 @@ function refusalOf(error: SearchRefusal): string {
  *  Everything is read from one state of each index: what the worker writes meanwhile is not seen. */
 export function find(asking: Asking, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
   const { index } = asking;
-  return index.conversation.read(() => index.activity.read(() => findIn(asking, question, budget)));
+  // The order of a question's reads, the same in `list` and `read`: how far the index is, then the session
+  // files, then the indices. The worker registers a file, puts its parts into an index and only then notes in
+  // the catalogue that it read so far. So what the first read says was read is in what the later reads find;
+  // where the worker goes on meanwhile, the question may find more than it says is there, never less.
+  const state = stateOf(index, question.setting);
+  const eligible = sessionsOf(index, question.filter);
+  return index.conversation.read(() => index.activity.read(() => {
+    // A read transaction reads the state that its first statement finds: both are begun here, before anything is searched.
+    for (const body of [index.conversation, index.activity]) body.digestOf(NO_KEY);
+    return findIn(asking, question, budget, eligible, state);
+  }));
 }
 
-function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
+function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, budget: Budget, eligible: readonly SessionFile[], state: IndexState): Found | Refused {
   const { index } = asking;
-  const eligible = sessionsOf(index, question.filter);
   const files = new Map(eligible.map((file) => [groupOf(file.id), file]));
-  const state = stateOf(index, question.setting);
   try {
     const search = question.mode === 'words' ? wordSearch(index, question.query, files) : literalSearch(index, question.query, files);
     const wanted = question.offset + question.limit;
@@ -339,7 +353,11 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
       const read = index.read(passage.key);
       if (read === null) return { session: shown(asking, passage.file), body, place: passage.key, kind: null, excerpt: null, more };
       const at = passage.at(read);
-      return { session: shown(asking, passage.file), body, place: [passage.key, at].join(SEPARATOR), kind: read.kind, excerpt: excerptAt(read.text, at, EXCERPT_CHARACTERS), more };
+      // An exact text is shown as it is written, white space too, and whole where the excerpt is long enough for it.
+      const excerpt = question.mode === 'literal'
+        ? excerptAt(read.text, at, EXCERPT_CHARACTERS, Math.min(EXCERPT_LEAD, Math.max(0, EXCERPT_CHARACTERS - question.query.length)), true)
+        : excerptAt(read.text, at, EXCERPT_CHARACTERS, EXCERPT_LEAD, false);
+      return { session: shown(asking, passage.file), body, place: [passage.key, at].join(SEPARATOR), kind: read.kind, excerpt, more };
     };
     /** The files that stand before the page, and whether the budget ended the search before they were all known. */
     const paged = (before: readonly number[], cut: boolean): { readonly stale: Refused | null; readonly view: string } => {
@@ -423,11 +441,13 @@ const byLastEntryDescending = (a: SessionFile, b: SessionFile): number => {
 
 export function list(asking: Asking, question: Extract<Question, { kind: 'list' }>): Listed | Refused {
   const { index } = asking;
+  // How far the index is before the session files, as in `find`.
+  const state = stateOf(index, question.setting);
   const files = sessionsOf(index, question.filter).sort(byLastEntryDescending);
   const page = files.slice(question.offset, question.offset + question.limit);
   const before = files.slice(0, question.offset).map((file) => file.id);
   return staleView(question, before) ?? {
-    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, view: viewOf([...before, ...page.map((file) => file.id)]), state: stateOf(index, question.setting),
+    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, view: viewOf([...before, ...page.map((file) => file.id)]), state,
   };
 }
 
@@ -488,7 +508,7 @@ interface Anchor { readonly part: number; readonly at: number }
 /** An entry as it is shown within `bytes` of text: its parts in their order, each cut at its bound, as many as the
  *  bound of parts and the bytes allow. The part that the place names is taken first, around its passage, so it is
  *  there whatever stands before it; then the parts after it, then those before it. Null for an entry without a part. */
-function entryShown(file: SessionFile, line: Line, redaction: Redaction, anchor: Anchor | null, bytes: number): { entry: EntryShown; bytes: number } | null {
+function entryShown(file: SessionFile, line: Line, redaction: Redaction, entryAsked: boolean, anchor: Anchor | null, bytes: number): { entry: EntryShown; bytes: number } | null {
   const read = readEntry(line.bytes, redaction);
   if (read.parts.length === 0) return null;
   const asked = anchor === null ? -1 : read.parts.findIndex((part) => part.place === anchor.part);
@@ -508,7 +528,7 @@ function entryShown(file: SessionFile, line: Line, redaction: Redaction, anchor:
   }
   const parts = [...taken].sort(([a], [b]) => a - b).map(([, part]) => part);
   return {
-    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: anchor !== null },
+    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: entryAsked },
     bytes: bytes - left,
   };
 }
@@ -523,7 +543,12 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
   const state = stateOf(index, question.setting);
   let file: SessionFile | undefined;
   let offset = 0;
+  /** The part of a hit and where in it the passage is; null where the place names an entry only. */
   let anchor: Anchor | null = null;
+  /** The place names an entry that the question asked for, and it is marked as such. */
+  let entryAsked = false;
+  /** The place is a hit's, and the passage of that hit is no longer in the file as it was indexed: nothing is marked. */
+  let passageGone = false;
   let direction: Direction = question.direction;
   if (question.place !== null) {
     const match = PLACE.exec(question.place);
@@ -532,7 +557,13 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
     const named = index.catalogue.file(Number(match[1]));
     file = named !== null && named.session === question.session ? named : undefined;
     offset = Number(match[2]);
-    anchor = { part: match[3] === undefined ? -1 : Number(match[3]), at: match[4] === undefined ? 0 : Number(match[4]) };
+    if (match[3] !== undefined) {
+      // A place that names a part is a key of the index: the part is the passage of a hit only where the key
+      // still reads back, which is where its text in the file is the text that was indexed.
+      if (index.read(keyOf({ file: Number(match[1]), offset, place: Number(match[3]) })) === null) passageGone = true;
+      else anchor = { part: Number(match[3]), at: match[4] === undefined ? 0 : Number(match[4]) };
+    }
+    entryAsked = !passageGone;
   } else {
     file = index.catalogue.files().filter((candidate) => candidate.session === question.session).sort(byLastEntryDescending)[0];
     if (direction === 'around') direction = 'after';
@@ -546,7 +577,7 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
     const status = fstatSync(descriptor, { bigint: true });
     if (String(status.dev) !== held.device || String(status.ino) !== held.inode) return { kind: 'refused', reason: 'the session\'s file was replaced since it was indexed; the index reads it again' };
     const size = Number(status.size);
-    if (offset > size || (offset > 0 && byteAt(descriptor, offset - 1) !== LINE_FEED)) return { kind: 'refused', reason: 'no entry of the session begins at this place' };
+    if (offset > size || (offset > 0 && byteAt(descriptor, offset - 1) !== LINE_FEED)) return { kind: 'refused', reason: passageGone ? 'the passage of that hit is no longer in the session file as it was indexed, and no entry begins at its place now' : 'no entry of the session begins at this place' };
 
     /** The entries of one way, in the order they are met, until the next would pass the bound; and where that next one is. */
     const way = (lines: Iterable<Line>, anchored: boolean): { entries: EntryShown[]; consumed: number | null; next: number | null } => {
@@ -554,11 +585,11 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
       let bytes = 0;
       let consumed: number | null = null;
       for (const line of lines) {
-        const asked = anchored && line.offset === offset ? anchor : null;
-        const whole = entryShown(held, line, redaction, asked, Number.MAX_SAFE_INTEGER);
+        const asked = anchored && entryAsked && line.offset === offset;
+        const whole = entryShown(held, line, redaction, asked, asked ? anchor : null, Number.MAX_SAFE_INTEGER);
         if (whole !== null) {
           if (entries.length > 0 && bytes + whole.bytes > READ_BYTES_EACH_WAY) return { entries, consumed, next: line.offset };
-          const fitted = whole.bytes > READ_BYTES_EACH_WAY ? entryShown(held, line, redaction, asked, READ_BYTES_EACH_WAY) : whole;
+          const fitted = whole.bytes > READ_BYTES_EACH_WAY ? entryShown(held, line, redaction, asked, asked ? anchor : null, READ_BYTES_EACH_WAY) : whole;
           if (fitted !== null) { entries.push(fitted.entry); bytes += fitted.bytes; }
         }
         consumed = line.offset;
@@ -571,7 +602,7 @@ export function read(asking: Asking, question: Extract<Question, { kind: 'read' 
     const earlier = before === null ? (offset === 0 ? null : offset) : before.consumed === null ? (offset === 0 ? null : offset) : before.consumed === 0 ? null : before.consumed;
     const later = after === null ? (offset >= size || lineFeedBefore(descriptor, size) < offset ? null : offset) : after.next;
     const place = (at: number | null): string | null => at === null ? null : [held.id, at].join(SEPARATOR);
-    return { kind: 'read', session: shown(asking, held), entries: [...(before === null ? [] : [...before.entries].reverse()), ...(after === null ? [] : after.entries)], earlier: place(earlier), later: place(later), state };
+    return { kind: 'read', session: shown(asking, held), passageGone, entries: [...(before === null ? [] : [...before.entries].reverse()), ...(after === null ? [] : after.entries)], earlier: place(earlier), later: place(later), state };
   } finally {
     closeSync(descriptor);
   }

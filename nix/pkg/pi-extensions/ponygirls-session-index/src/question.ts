@@ -82,6 +82,7 @@ export interface Hit {
   readonly place: string;
   /** Null where the passage's text can no longer be read from the session file. */
   readonly kind: PartKind | null;
+  /** By words in one line, each run of white space one space; by an exact text as written, white space too. */
   readonly excerpt: string | null;
   /** How many more parts of the session match, in each index; null where that is not known: the bound left no
    *  time to count, or a candidate of the session could not be read back. */
@@ -116,6 +117,9 @@ export interface EntryShown { readonly place: string; readonly timestamp: string
 export interface ReadOut {
   readonly kind: 'read';
   readonly session: SessionShown;
+  /** The place was a hit's, and the passage of that hit is no longer in the session file as it was indexed: the
+   *  entries are the session's text at that place as it is now, and none of them is marked. */
+  readonly passageGone: boolean;
   readonly entries: readonly EntryShown[];
   /** What `read` takes with `direction` `before` and `after` to go on; null at that end of the session. */
   readonly earlier: string | null;
