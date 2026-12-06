@@ -267,11 +267,6 @@ export function heldRevisions(index: SearchIndex, latest: readonly Revision[]): 
   return index.read(() => new Set(latest.filter(revision => holdsRevision(index, revision))));
 }
 
-/** Whether the index holds documents of an episode of `latest` that are not all of its latest revision: what a later bringing up to date replaces. */
-export function holdsSuperseded(index: SearchIndex, latest: readonly Revision[]): boolean {
-  return index.read(() => latest.some(revision => !holdsRevision(index, revision) && searchedTexts(revision).some(({ key }) => index.digestOf(key) !== null)));
-}
-
 /** The documents among `keys` that the index finds for a word query: all of them, read in the engine's largest pages. */
 function namedByWords(index: SearchIndex, query: string, keys: ReadonlySet<string>): ReadonlySet<string> {
   const named = new Set<string>();

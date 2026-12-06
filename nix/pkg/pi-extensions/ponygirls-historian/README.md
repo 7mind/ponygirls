@@ -41,10 +41,10 @@ session, so it reaches the provider of the session's model, which need not be th
 worker's.
 
 Searching by meaning is a third. On a host whose settings name an embedding service
-(`programs.pi.search.embedding`), a `find` of the mode `hybrid` sends the titles and
-claims of the latest revisions of the project's journal, and the model's queries, to
-that service, also while capture is off. It sends no evidence text and nothing of an
-earlier revision, and no other action or mode sends anything.
+(`programs.pi.search.embedding`), a `find` of the mode `hybrid` sends titles and
+claims of the project's journal, each handed over while its revision was the
+episode's latest, and the model's queries, to that service, also while capture is
+off. It sends no evidence text, and no other action or mode sends anything.
 
 Controls mirror `/context-archive`:
 
@@ -369,9 +369,11 @@ own fields; a field of another action and a `null` are arguments left out.
 ```
 
 `find` with `mode: "hybrid"` ranks the titles and claims of the latest revisions by
-the engine's join of two rankings: one by the words of the query (any of them, not
-every one) and one by meaning, from the vectors of an embedding service. It is for a
-question in other words than the journal's. **It can miss**: on real tool output a
+the engine's join of two rankings: one of the passages that hold every word of the
+query, and one by meaning, from the vectors of an embedding service. For a question
+written as a sentence, which no passage holds word for word, it is the ranking by
+meaning; for a few words that one title or claim holds it is close to `words`,
+which stays the mode to use when the words are known. **It can miss**: on real tool output a
 ranking by meaning put the answering document on the first page of ten for 46 of
 100 questions asked in other words, and for 15 of the 24 whose document was prose
 (`docs/drafts/20261205-1815-local-search-engine/semantic-check-results.md`); it was
@@ -390,11 +392,17 @@ with this mode.
   line of the index ends with `Search by meaning: no embedding service (…)` and the
   reader's reason. There is no setting, command or pane for the mode.
 - **What is sent, and where.** To the service the settings name, and nowhere else:
-  the titles and claims of the latest revisions of this project's journal, a claim
-  longer than a chunk of the index in its chunks, and the queries of the mode. A
-  text is taken from the journal at the moment the engine asks for it, by the key
-  and the digest of its document, and is given only while the journal has that
-  revision as the episode's latest. No evidence text, no earlier revision.
+  titles and claims of this project's journal, a claim longer than a chunk of the
+  index in its chunks, and the queries of the mode. No evidence text. A text is
+  handed to the engine only while the journal has its revision as the episode's
+  latest: it is taken from the journal when the engine asks for it, by the key and
+  the digest of its document. The engine keeps the one text it was handed last and
+  sends it again only for a document that the index still holds under the same
+  digest. So a request can carry a text of a revision that the journal has moved on
+  from only until the index is brought up to date with the revision that replaced
+  it, and only that one text; its vector belongs to the replaced document and goes
+  with it. No passage of a superseded revision is returned: the journal is read
+  again after the ranking.
 - **Embedding happens inside a `find` of this mode and nowhere else.** Such a call
   brings the text index up to date as every `find` does (the same bound), then gives
   the engine steps, then asks for the page. A step makes at most one request to the
@@ -405,11 +413,7 @@ with this mode.
   the engine has nothing left to embed, or while the engine waits after a failed
   request. The first call of a session opens the engine's semantic half; its graph
   over the stored vectors is built again by the steps of each session, while the
-  vectors themselves stay in the index's directory. No step begins while the index
-  holds a document of a revision that the journal, read just before the step, no
-  longer has as latest: the engine keeps the text it was given last for its next
-  request, so what the journal moved on from is embedded no further and waits for
-  the next call's bringing up to date. No handler of the extension, no
+  vectors themselves stay in the index's directory. No handler of the extension, no
   timer, no other action and no other mode opens that half or starts a step: a
   session that never asks in this mode pays nothing but the reading of the settings
   file. Two calls of one session run one after the other.
@@ -488,7 +492,9 @@ one that its group or others can enter.
   put, another finds held, and none keeps a memory of its own of what the index
   holds. A document of the index never goes back to an earlier revision: an episode
   that the index holds under a later revision than the call read from the journal is
-  left as it is, and that call reads the episode from the journal. One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
+  left as it is, and that call reads the episode from the journal and counts it in
+  `unindexed` (the tool as it first landed wrote the earlier revision over the later
+  one and counted 0; the hits are the same). One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
   looks at no further episode once it has spent 100 ms on this
   (`INDEXING_BUDGET_MILLISECONDS`, read before each episode from a clock that is
   passed in), the newest episodes first.

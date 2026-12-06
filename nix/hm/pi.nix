@@ -629,8 +629,9 @@ in
         that no Authorization is sent. The file holds the path only. The texts
         that are embedded are sent to operationUrl. With it set, the Historian's
         tool historian_recall has the mode hybrid of find, which sends there the
-        titles and claims of the latest revisions of a project's journal and the
-        model's queries, and nothing else of a journal. The file is checked when
+        model's queries and titles and claims of a project's journal, each handed
+        over while its revision was the episode's latest, and nothing else of a
+        journal. The file is checked when
         the profile is built: the engine reads it and its client checks the
         configuration, without opening the credential file and without a
         request. A configuration the engine refuses (the shape of an address,
