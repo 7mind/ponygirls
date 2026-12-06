@@ -19,7 +19,8 @@ import { WHOLE_FILE, countedParts, isConversation } from './support.ts';
 
 // --------------------------------------------------------------------------------------------- scripted vectors
 
-export const DIMENSIONS = 64;
+/** Wide enough that two texts seldom share a component by chance: what they mean decides their score. */
+export const DIMENSIONS = 256;
 /** A vector has this many components that are not zero, each of `COMPONENT`: its length is exactly 1, the 2-byte
  *  floats of the store hold it exactly, and every score is a multiple of 1/16 that no rounding touches. So the
  *  oracle's order is the engine's, ties too. */
