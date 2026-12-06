@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { answerOf, answerText } from '../src/answer.ts';
@@ -15,8 +15,9 @@ import { HAYSTACK, HAYSTACK_RETRIEVE } from '../src/haystack.ts';
 import { MANURE, MANURE_SEARCH } from '../src/manure.ts';
 import { SOURCES } from '../src/sources.ts';
 import { RECALL_TOOL } from '../src/tool.ts';
+import { sessionProject } from '../index.ts';
 import { ANSWER_MAX_CHARS } from '../src/answer.ts';
-import { NEVER, Random, SESSION_PROJECT, finished, manualTimers, plainQuery, realSession, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
+import { NEVER, Random, finished, manualTimers, plainQuery, realSession, scratch, scriptedHost } from './fixtures.mjs';
 import { BLABBER_CASES, CHRONICLE_CASES, HAYSTACK_CASES, MANURE_CASES, verifyBlabber, verifyChronicle, verifyHaystack, verifyManure } from './remote-cases.mjs';
 
 const REMOTE = [HAYSTACK, CHRONICLE, MANURE, BLABBER];
@@ -287,5 +288,20 @@ test('real Pi: a session without their servers has the four remote sources not i
   const bare = await realSession(t, { extensions: ['ponygirls-recall'] });
   const [none] = await bare.turn([{ id: 'none', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
   assert.deepEqual(none.details.silent.map(source => [source.id, source.status]), [['blabber', 'not-installed']]);
-  assert.equal(SESSION_PROJECT.repository.kind, 'named');
+});
+
+test("the project of a session: the repository's name and its main checkout from any worktree, the directory itself outside a repository, unknown where it is gone", t => {
+  const directory = realpathSync(scratch(t, 'project'));
+  const main = join(directory, 'kestrel'), worktree = join(directory, 'kestrel-worktree'), plain = join(directory, 'plain');
+  mkdirSync(join(main, 'nested'), { recursive: true }); mkdirSync(plain);
+  const git = (...args) => execFileSync('git', ['-C', main, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args], { stdio: 'ignore' });
+  git('init', '--quiet'); git('commit', '--quiet', '--allow-empty', '-m', 'first'); git('worktree', 'add', '--quiet', worktree);
+  const named = { kind: 'named', name: 'kestrel', root: main };
+  assert.deepEqual(sessionProject(main), { directory: main, repository: named });
+  assert.deepEqual(sessionProject(join(main, 'nested')), { directory: join(main, 'nested'), repository: named }, 'a subdirectory');
+  assert.deepEqual(sessionProject(worktree), { directory: worktree, repository: named }, 'a linked worktree is the same project, and its root is the main checkout');
+  assert.deepEqual(sessionProject(plain), { directory: plain, repository: { kind: 'named', name: 'plain', root: plain } });
+  const gone = sessionProject(join(directory, 'gone'));
+  assert.deepEqual([gone.directory, gone.repository.kind], [join(directory, 'gone'), 'unknown']);
+  assert.ok(gone.repository.reason.length > 0);
 });

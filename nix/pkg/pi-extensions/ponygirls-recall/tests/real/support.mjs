@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { outcomeOf } from '../../src/tool.ts';
 import { realSession } from '../fixtures.mjs';
@@ -128,10 +128,13 @@ export async function embeddingStub(route, vectorOf) {
   return `http://127.0.0.1:${server.address().port}${route}`;
 }
 
-/** The commit of the checkout and whether it has changes that are not committed: what a fixture says it was made at. */
+/**
+ * The commit of the checkout and whether it has changes that are not committed: what a fixture says it was made at.
+ * The fixture files themselves do not count: a run rewrites them one after another.
+ */
 export function checkoutIdentity() {
   const git = args => execFileSync('git', ['-C', REPOSITORY, ...args], { encoding: 'utf8' }).trim();
-  return { commit: git(['rev-parse', 'HEAD']), dirty: git(['status', '--porcelain']) !== '' };
+  return { commit: git(['rev-parse', 'HEAD']), dirty: git(['status', '--porcelain', '--', '.', `:(exclude)${relative(REPOSITORY, FIXTURES)}`]) !== '' };
 }
 
 /**
