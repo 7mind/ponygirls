@@ -108,12 +108,12 @@ total. The filter is one comparison a match and no list of keys, so it costs wha
 costs, or less (Limits, below).
 
 `removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
-call removes whole documents, in the order they were put, until those removed had 256 chunks together
+call removes whole documents, in the order they were put, until those removed had 32 chunks together
 (`REMOVE_GROUP_CHUNKS`; a document without a chunk counts as one) or none is left, in one write transaction, and
-returns `{ removed, left }`: the documents it removed and the documents of the group still there. `left` above 0:
-call again. Another connection reads the state before a call or after it. The bound is there for the write lock
-(Limits). A name that is no group's removes nothing. Inside `transaction` the call is part of the caller's
-transaction, bound and all.
+returns `{ removed, more }`: how many documents it removed, and whether documents of the group are left. `more`:
+call again. Another connection reads the state before a call or after it, and a call that fails removes nothing.
+The bound is there for the write lock (Limits). A name that is no group's removes nothing. Inside `transaction`
+the call is part of the caller's transaction, bound and all.
 
 The vectors, the graph and the search by meaning are not narrowed to groups: `Vectors.counts`, `Vectors.exact`,
 `VectorGraph.nearest`, `nearestHeld`, `semantic` and `hybrid` refuse a scope of groups (`scope-of-groups`) and never
