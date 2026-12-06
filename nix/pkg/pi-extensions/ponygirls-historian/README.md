@@ -665,11 +665,20 @@ per-session admission totals in the selected journal (`Attempts`); its details l
 the latest ten attempt receipts. Receipts retain attempt/batch
 identity, a context digest, provider/model/effort, objective version, audit times,
 monotonic duration, safe outcome/category, and available numeric response/usage
-metrics. They do not retain arbitrary rejected response/error bodies or duplicate
-raw evidence. Receipt metadata remains for the journal's lifetime; the display, not
-retention, is bounded. Schema-1/2 journals upgrade to schema 3 without inventing
-historical attempt counts or upload eligibility. A persisted journal UUID and durable
-summary outbox preserve source identities and exact pending request bytes.
+metrics. They do not retain rejected response/error bodies or duplicate raw evidence.
+Receipt metadata remains for the journal's lifetime. Schema-1/2 journals upgrade to
+schema 3 without inventing historical attempt counts or upload eligibility. A persisted
+journal UUID and durable summary outbox preserve source identities and exact pending request bytes.
+
+The `d` (Details) view of `/historian status` also lists the ten most recent JSON or proposal
+validation failures in the project journal, across sessions, newest completion first.
+Each entry names the first failing rule and its schema path, for example
+`invalid-evidence-reference at $.proposals[0].claims[1].evidence[0]`. Only known field
+names and array positions are kept, not generated values, unknown keys, provider
+error text, or the failed response. When the tail fills, older rule/path pairs are
+removed without deleting their attempt receipts. Successes do not evict these details;
+older receipts recorded without them cannot be reconstructed. The tail stays local to
+the SQLite journal and is not included in the Markdown, worker context, or Chronicle uploads.
 
 - Counts are controller **admissions**, not wire requests; prerequisite failures
   can submit nothing, and SDK/provider retries can occur within one admission.

@@ -124,3 +124,56 @@ checks you ran; the two texts a model reads with a service configured (the descr
 parameter text); the named numbers with a reason each; each existing test line you changed, with its reason;
 where the brief left behaviour open, with the option you took; gaps of the engine, if any; what you did not
 verify.
+
+## Rulings after the second review round (the coordinator, 2026-12-06)
+
+The review ended at its limit: one reviewer approved, the other held four findings. There is no further round
+(the campaign's rule); these rulings of the coordinator amend what is above, and the coordinator reads the result.
+
+1. **The guard before a step goes** (`holdsSuperseded`, added after the first round for "no earlier revision").
+   It causes two of the four findings: with it a find embeds nothing while the bringing up to date lags behind
+   one older episode, and a recorded failure of a document request is passed over when no step runs. Without it
+   every call reaches a step, whose report names the engine's wait, so the refusal with the reason holds for
+   every call until a request succeeds. Tests: the reviewer's two cases (a repeated find inside the wait whose
+   bringing up to date leaves an older episode behind is refused with the reason and sends no query; with a
+   healthy service and an older episode left behind, the texts the index holds are embedded and found).
+2. **"No earlier revision" is narrowed to what holds by construction.** A text is handed to the engine only while
+   the journal has its revision as latest (`text`). The engine keeps the one text it was handed last and sends it
+   again only for a document that the index still holds under the same digest. So a request can carry a text of
+   a revision that the journal has moved on from only until the index is brought up to date with the revision
+   that replaced it, and only that one text. Its vector belongs to the replaced document and goes with it, and
+   no passage of a superseded revision is returned: the journal is read again after the ranking. The README and
+   test 5 say this and no more; the tests show the three halves (nothing of a superseded revision is handed
+   over; the kept text is not sent once the index holds the later revision; no superseded passage is returned).
+3. **A document of the index never goes back to an earlier revision** (the first round's correction) stays. With
+   it one answer of the old modes differs from the landed one, which the coordinator accepts: a session that read
+   an earlier revision and finds the index holding a later one searches its revision without the index and counts
+   the episode in `unindexed`, where the landed code wrote the earlier revision over the later one and counted 0.
+   The hits are the same and the count is true to its meaning. Test 8 holds otherwise.
+4. Recorded and not required: a queued call looks at its own cancellation only when its turn comes; the tool's
+   hints do not say that mode `hybrid` asks a service.
+
+**The engine under the unit changed** (main 48080097f): the word leg of `hybrid` is the search for every word
+again, since a ranking by any word measured worse (`semantic-check-2-results.md`). For a question written as a
+sentence the mode is the ranking by meaning; for a few words that one title or claim holds it is close to mode
+`words`, which stays the mode to use when the words are known. The texts a model reads promise no more.
+
+## The trial on this host's journals, before the unit lands
+
+`scripts/experiments/local-search/journal-replay.mjs` gains a part for mode `hybrid`, run only when the addresses
+of the embedding service and the path of its key file are given on the command line. Numbers only; the index in a
+private directory made with `mkdtemp` under `$XDG_RUNTIME_DIR`, mode 0700, removed at the end; nothing copied.
+For each project journal the script already reads:
+
+- **Old modes**: the existing comparison of `words` and `literal` with the scan (every answer equal).
+- **Filling**: finds of mode `hybrid` with one fixed query until `pending` and `unindexed` are 0, at most 200
+  calls: the calls, the seconds, the longest call.
+- **What meaning adds on this content**, a proxy and reported as one: for each episode with a title and a claim,
+  the query is its title; counted is whether the first page of ten holds a claim of that episode (the title's own
+  passage does not count), through `hybrid` and through `words`; and as the level of chance, whether it holds a
+  claim of the next episode of the journal. The time of a query (median, longest).
+- **Nothing lost for known words**: for up to 50 claims a journal (seeded), the query is the claim's first eight
+  words; counted is whether that claim is on the first page, through `words` and through `hybrid`.
+
+The unit lands when the old modes are equal everywhere, every filling ends at 0 within its bound and no call
+fails. If `hybrid` is at the level of chance on the proxy, the coordinator asks the owner before landing.

@@ -16,7 +16,7 @@ import { ConfigurationFence, type ConfigurationObservation } from './configurati
 import { acquireSessionLock, JournalStore, LockHeld, type JournalReader } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
-import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
+import { MAX_RESPONSE_FAILURES, WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
 import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
 import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
@@ -306,7 +306,7 @@ export class HistorianController {
               if (!finalized) {
                 const failure = error instanceof WorkerFailure ? error : new WorkerFailure('runtime-error', { responseChars: null, usage: null });
                 reported = failure;
-                try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics }); }
+                try { finish({ outcome: failure.code === 'cancelled' ? 'cancelled' : 'failed', failure: failure.code, ...failure.metrics, validation: failure.validation }); }
                 catch (storageError) {
                   this.failures++; this.receiptFault = storageError instanceof Error ? storageError.message : String(storageError);
                   this.fault(storageError, true); return;
@@ -519,9 +519,12 @@ export class HistorianController {
     const s = this.store.attemptSummary(this.owner);
     const recent = this.store.attempts(this.owner, 10).map(a =>
       `  ${a.id}: ${a.outcome}${a.failure === null ? '' : ` (${a.failure})`}; ${a.provider}/${a.model} (${a.thinking}); ${a.startedAt}; ${a.durationMs === null ? 'duration unknown' : `${Math.round(a.durationMs)} ms`}; batch ${a.batchId}`);
+    const failures = this.store.recentResponseFailures().map(a =>
+      `  ${a.endedAt} ${a.id}: ${a.failure} — ${a.validation.rule} at ${a.validation.path}; ${a.provider}/${a.model} (${a.thinking})`);
     return `Attempt totals: ${s.total}; validated: ${s.validated}; failed: ${s.failed}; recovered: ${s.recovered}; cancelled: ${s.cancelled}; interrupted: ${s.interrupted}; running: ${s.running}\n` +
       'This session, since diagnostics began. Admissions, not wire requests (SDK retries may occur). Validated is not published; interrupted means outcome unknown. Recovery means a later validated response for the same batch.\n' +
-      (recent.length === 0 ? '' : `Latest attempts (maximum 10):\n${recent.join('\n')}\n`);
+      (recent.length === 0 ? '' : `Latest attempts (maximum 10):\n${recent.join('\n')}\n`) +
+      (failures.length === 0 ? '' : `Recent response validation failures (project; latest ${MAX_RESPONSE_FAILURES}):\n${failures.join('\n')}\n`);
   }
   status(): string {
     let config: ScopedConfiguration;
