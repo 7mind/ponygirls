@@ -17,7 +17,9 @@ const index = openSearchIndex({ directory: '/path/to/session.jsonl.search' });  
 index.put({ key: 'entry-17', digest: sha256OfText, text });
 index.literalCandidates('Drawer 123', { kind: 'all' });             // { kind: 'narrowed', keys } or { kind: 'unnarrowed' }
 index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }: every word
+index.wordKeys('HTTPServer restart', { kind: 'all' });              // the keys that all pages of words name
 index.anyWords('why does the server restart', { kind: 'all' }, { limit: 10, offset: 0 });   // any of the words
+index.digests();                                                    // key to digest, of every document
 index.read(() => [index.counts(), index.digestOf('entry-17')]);     // several reads of one state, no write lock
 index.close();
 ```
@@ -26,7 +28,10 @@ index.close();
 
 **Documents.** `put` indexes `text` under `key`. The same key with the digest held does nothing, whatever the text
 is; another digest replaces the document's entries. The engine never computes a digest. `digestOf`, `remove` (whether
-a document was removed) and `counts` (documents and chunks) read and change the same store. A text is any JavaScript
+a document was removed) and `counts` (documents and chunks) read and change the same store. `digests()` is the
+digest under every key the index holds, as a map: what `digestOf` says of each, read in one statement. Its cost is
+one row a document, so a consumer that wants the digests of most of its documents asks it once and not `digestOf`
+for each. A text is any JavaScript
 string. A key and a digest are well-formed strings without U+0000 of at most 1,024 UTF-16 units
 (`MAX_NAME_UNITS`); another one is refused (`name-not-storable`), because SQLite would store an unpaired surrogate as
 U+FFFD and so two keys as one. Such a key in a scope, in `digestOf` or in `remove` names no document.
@@ -73,6 +78,13 @@ a query without a word character (`no-word`); a query word above the limit (`wor
 whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole number from 0
 (`offset-out-of-range`); an offset above 0 that is not below the total (`offset-beyond-total`). So an empty page has
 one meaning: no chunk in scope matches. Within the bound every query is answered, however many runs it has.
+
+**`wordKeys(query, scope)`** is the set of the keys of the documents in scope of which some chunk matches as
+`words` says: the keys that the pages of `words(query, scope, …)` name, all pages together, each once. It ranks
+nothing and reads them in one statement, so its cost is one row a matching chunk, and under a scope of keys also
+the reading of that scope. It is for a consumer that wants every document holding the words and orders them itself; reading
+the pages of `words` to the end costs a count and a sorted statement over all matches for every hundred of them.
+It refuses a query as `words` does (`query-too-long`, `no-word`, `word-too-long`); no match is the empty set.
 
 **`anyWords(query, scope, page)`** ranks the chunks in scope that hold at least one of the words the query asks
 for. No search of this package uses it: it was the word leg of `hybrid` for a few hours and was taken out of it
@@ -144,9 +156,9 @@ transaction; `transaction(body)` makes the calls of `body` one transaction that 
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
 with SQLite's error.
 
-**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `counts`,
-`literalCandidates`, `words`, `anyWords`, and the synchronous reading calls of the vectors and the graph) read one
-state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
+**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `digests`,
+`counts`, `literalCandidates`, `words`, `wordKeys`, `anyWords`, and the synchronous reading calls of the vectors
+and the graph) read one state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
 transaction ends when `body` returns, so `body` is synchronous.** A body that returns a promise is not accepted by
 the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`): what is refused then is
 what the language awaits, an object or a function with a callable `then`, also where the type does not know it
