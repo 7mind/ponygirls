@@ -7,7 +7,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { journalDirectory, journalIn } from '../../ponygirls-historian/tests/recall-fixtures.mjs';
-import { productionHistory, usage } from '../../ponygirls-context-archive/tests/fixtures.mjs';
+import { assistant, usage } from '../../ponygirls-context-archive/tests/fixtures.mjs';
 
 /** A directory under the user's runtime directory that is removed when the test ends. */
 export function scratch(t, name) {
@@ -123,10 +123,11 @@ export const EXTENSION_NAMES = ['ponygirls-historian', 'ponygirls-context-archiv
 /**
  * A real Pi session in a project of its own, with the Historian, the context archive and recall loaded as pi loads
  * them, and a model that answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session
- * exists; `history(manager)` fills the session before pi opens it. `nested` lists every tool call a `tool_call`
- * handler of another extension saw: its tool, its id and its parent's id.
+ * exists; `history(manager)` fills the session before pi opens it. `seen` lists every tool call that the `tool_call`
+ * handler of another extension saw: its tool, its id, its parent's id and its input; `onToolCall` is what that
+ * handler answers.
  */
-export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, contextWindow = 80000 } = {}) {
+export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, onToolCall = () => undefined }) {
   const directory = scratch(t, 'session');
   const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -136,13 +137,16 @@ export async function realSession(t, { prepare = () => null, history = () => nul
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd, agentDir, settingsManager: settings,
     additionalExtensionPaths: extensions.map(name => join(EXTENSIONS, name)),
-    extensionFactories: [pi => pi.on('tool_call', event => { seen.push({ tool: event.toolName, id: event.toolCallId, parent: event.parentToolCallId, input: structuredClone(event.input) }); })],
+    extensionFactories: [pi => pi.on('tool_call', event => {
+      seen.push({ tool: event.toolName, id: event.toolCallId, parent: event.parentToolCallId, input: structuredClone(event.input) });
+      return onToolCall(event);
+    })],
     noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
   const replies = [], declared = [];
   let clock = 0;
-  const scripted = { id: 'scripted', name: 'Scripted', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 1000 };
+  const scripted = { id: 'scripted', name: 'Scripted', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: ARCHIVING_CONTEXT_WINDOW, maxTokens: 1000 };
   const answering = next => (model, context, options) => {
     const stream = createAssistantMessageEventStream();
     const content = next(context);
@@ -180,9 +184,32 @@ export async function realSession(t, { prepare = () => null, history = () => nul
     await session.prompt('Continue.');
     return calls.map(call => result(call.id));
   };
-  return { directory, agentDir, cwd, session, manager, replies, declared, errors, seen, result, turn, prepared, ids };
+  return { directory, agentDir, cwd, session, manager, loader, replies, declared, errors, seen, result, turn, prepared, ids };
 }
 
 /** A journal of the project `cwd` under `agentDir`, written as a session of the project writes it. */
 export const journalOf = (t, agentDir, cwd) => journalIn(t, journalDirectory(agentDir, cwd), resolveProject(cwd));
-export { productionHistory };
+
+/** The context window of the scripted model: small enough that `archivableHistory` is archived at the first boundary. */
+const ARCHIVING_CONTEXT_WINDOW = 80000;
+export const ARCHIVED_NOTES = 12;
+const FILLER = 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ';
+/** Note `index` of the archived output: one line of plain words, so that an excerpt of it is the text itself. */
+export const archivedNote = index => `KESTREL-${String(index).padStart(2, '0')} the gateway was restarted for the rollout of build ${1000 + index}`;
+/**
+ * A session's history whose one old tool result the context archive moves out at the first completed boundary: twelve
+ * notes in plain words, far apart, and then recent turns that stay. Returns the entry ids of the call and its result.
+ */
+export function archivableHistory(manager) {
+  manager.appendMessage({ role: 'user', content: 'Look at the rollout log.', timestamp: 1 });
+  const input = manager.appendMessage(assistant([{ type: 'toolCall', id: 'old-call', name: 'bash', arguments: { command: 'cat rollout.log' } }]));
+  const text = Array.from({ length: ARCHIVED_NOTES }, (_unused, index) => `${archivedNote(index)} ${FILLER.repeat(220)}`).join('');
+  const output = manager.appendMessage({ role: 'toolResult', toolCallId: 'old-call', toolName: 'bash', content: [{ type: 'text', text }], isError: false, timestamp: 2 });
+  for (let turn = 0; turn < 7; turn++) manager.appendMessage(assistant([{ type: 'text', text: `Recent working state ${turn}\n${'t'.repeat(12000)}` }], { timestamp: 3 + turn }));
+  return { input, output };
+}
+/** Runs one turn without a tool call, at whose boundary the context archive archives what is due. */
+export async function archive(f) {
+  f.replies.push('Archived.');
+  await f.session.prompt('Continue.');
+}
