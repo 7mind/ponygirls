@@ -24,7 +24,7 @@ final class ModelGraphTest extends munit.FunSuite {
       val owner=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
       val other=Identity(UserInfo("b","b",List(Scope.Read)),false,"synthetic")
       for {
-        _ <- graph.http.post(ModelCallContext(owner.user.id,ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,io.circe.Json.obj())
+        _ <- graph.http.post(ModelFixtures.unmarked,ModelCallContext(owner.user.id,ModelWorkload.McpTest),config.annotation.endpoint,config.annotation.credentialFile,1,65536,io.circe.Json.obj())
         usage <- graph.usage.read(owner)
         foreign <- graph.usage.read(other)
         _ <- IO {

@@ -177,7 +177,7 @@ class ProblemPassageHttpTest extends ProblemPassageContract {
       admission <- ModelAdmission.make(config.indexing)
       answer=(decision: Decision) => {
         val app: HttpApp[IO]=cats.data.Kleisli(_ => IO(Response[IO](Status.Ok).withEntity(envelope(json(decision).noSpaces,"stop").noSpaces)))
-        new OpenAIProblemPassageAnnotator(new ModelHttp(Client.fromHttpApp(app),telemetry,admission),switched).annotate("a",value,None).attempt
+        new OpenAIProblemPassageAnnotator(new ModelHttp(Client.fromHttpApp(app),telemetry,admission,ModelFixtures.marks),switched).annotate("a",value,None).attempt
       }
       boundary <- answer(Decision(Vector(part.copy(end=Point(1,0)))))
       inside <- answer(Decision(Vector(part.copy(end=Point(0,2)))))

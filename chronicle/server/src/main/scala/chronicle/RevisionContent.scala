@@ -104,12 +104,12 @@ final case class MessageFetch(budgetBytes: Long,large: LargeDecodes)
 trait LargeDecodes {
   def apply[A](decode: => A): A
 }
-/** A stored revision's messages read by position, each read a short transaction of its own (ingest-limits spec §5.2.2): the
+/** A stored revision's messages read by position, each read run as `reads` runs one (ingest-limits spec §5.2.2): the
   * stored text sizes of the next `sizeBatch` positions first (PostgreSQL detoasts, the JVM receives integers; kept for the
   * following reads), then the values of consecutive messages up to `runBytes` of text in one fetch, a longer message alone,
   * so the driver holds at most one run; a large message is admitted first, then read. Fewer rows than the count (a
-  * purge) end the claim. */
-private[chronicle] final class StoredMessages(db: Database,content: RevisionContent,val count: Int) extends ClaimedMessages {
+  * purge) end the claim. Under a claim each read is a short transaction of its own ([[StoredMessages.transactions]]). */
+private[chronicle] final class StoredMessages(reads: StoredMessages.Reads,content: RevisionContent,val count: Int) extends ClaimedMessages {
   def reader(fetch: MessageFetch): ProblemPassages.SourceMessages = new ProblemPassages.SourceMessages {
     private var sizes=Vector.empty[Long]
     private var sizesFrom=0
@@ -125,18 +125,19 @@ private[chronicle] final class StoredMessages(db: Database,content: RevisionCont
     }
     def read(from: Int): Vector[Message] = {
       Check(from>=0 && from<count,"internal","stored message read outside the revision")
-      // A large message waits for its admission with no transaction open (the wait can last a whole large ingest); its
-      // value is read in a transaction of its own once admitted.
-      def admitted: Vector[Message] = fetch.large(db.transaction { c => keyed(c); values(c,from,1) })
-      if(sizedAt(from)) { if(large(from)) admitted else db.transaction { c => keyed(c); run(c,from) } }
-      else db.transaction { c =>
+      // A large message waits for its admission with no read open (under a claim: no transaction; the wait can last a
+      // whole large ingest); its value is read in a read of its own once admitted.
+      def admitted: Vector[Message] = fetch.large(reads { c => keyed(c); values(c,from,1) })
+      if(sizedAt(from)) { if(large(from)) admitted else reads { c => keyed(c); run(c,from) } }
+      else reads { c =>
         keyed(c)
         sizes=sized(c,from,fetch); sizesFrom=from
         Option.unless(large(from))(run(c,from))
       }.getOrElse(admitted)
     }
   }
-  /** A read's transaction reads an epoch's rows in key order (`RevisionContent.keyOrdered`). */
+  /** A read reads an epoch's rows in key order (`RevisionContent.keyOrdered`): a setting of the planner for the rest of
+    * the read's transaction, which `reads` therefore bounds. */
   private[chronicle] def keyed(c: Connection): Unit = content match { case _: RevisionContent.Epoch => RevisionContent.keyOrdered(c); case _: RevisionContent.Legacy => () }
   private[chronicle] def sizesQuery(from: Int,limit: Int): ReadSources.Query = {
     val stored=content.messages
@@ -171,6 +172,18 @@ private[chronicle] final class StoredMessages(db: Database,content: RevisionCont
   }
 }
 object StoredMessages {
+  /** How one read of a revision's messages runs: `read` is given a connection, on which it sets the planner for the
+    * rest of that connection's transaction ([[StoredMessages.keyed]]) and sends its one or two statements. What
+    * `apply` must give: a connection whose transaction sees the revision's rows, and an end of the read after which
+    * the planner's settings are no longer in force for any statement that is not a read's. */
+  trait Reads {
+    def apply[A](read: Connection => A): A
+  }
+  /** Each read a transaction of its own on `db`, which ends with the read: how a claim reads, between whose reads
+    * the claim holds no connection and no snapshot. */
+  def transactions(db: Database): Reads = new Reads {
+    def apply[A](read: Connection => A): A = db.transaction(read)
+  }
   /** Positions whose sizes one read fetches. */
   val sizeBatch = 64
   /** Text bytes of consecutive messages fetched together: a window's source is at most 128 KiB of JSON. */

@@ -482,7 +482,7 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     if(second) s.db.transaction { c =>
       assertEquals(Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) SELECT ?,embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?",beside,later.profile),1)
       assertEquals(Sql.exec(c,"UPDATE ch_jobs SET profile=? WHERE id=?",beside,moved.jobId),1)
-      assert(PublishedDecisions.verified(c,later,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1)))
+      assert(PublishedDecisions.verified(PublishedDecisions.asking(c),later.sessionId,later.profile,PublishedDecisions.noCandidates,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1)))
     }
     assert(!s.db.transaction(PublishedDecisions.secondSpace(_,later.profile)))
     val keys=x.indices.map(window => IndexCheckpoints.annotation(later,window,x(window))).toList
@@ -550,7 +550,7 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals((s.job(later.jobId).state,s.run(later.jobId)),(JobState.Complete,run))
     assertEquals(references(s.db,later.jobId,run),x.indices.toList.zip(lookups).collect { case (window,Some(found)) => ("Annotation",window,0)->found }.toMap)
     val taken=lane.claim(later.jobId)
-    if(second) assert(s.db.transaction(c => PublishedDecisions.verified(c,taken,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1))),"the decision under the second profile is one that the rule verifies, and it was not taken")
+    if(second) assert(s.db.transaction(c => PublishedDecisions.verified(PublishedDecisions.asking(c),taken.sessionId,taken.profile,PublishedDecisions.noCandidates,PublishedDecisions.Stored(moved.jobId,moved.runId,1,under.inputHash),x(1))),"the decision under the second profile is one that the rule verifies, and it was not taken")
     def passes(window: Int): Option[Boolean] = { val key=IndexCheckpoints.annotation(taken,window,x(window)); s.db.transaction(c => Sql.one(c,releaseCheck,key.inputHash,key.contentHash.get,later.jobId,run,"Annotation",window,0)(_.getBoolean(1))) }
     assertEquals(x.indices.toList.map(passes),List(Some(true),None,Some(true),None))
     assertEquals(EmbeddingSpaceJobCases.summaries(s,"a",later.sessionId),List("goal s0","goal s64","goal s128","goal s192"))

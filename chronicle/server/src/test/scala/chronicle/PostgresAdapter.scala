@@ -86,7 +86,8 @@ object PostgresAdapter extends StoreAdapter {
   /** Empties a started database of what earlier cases and suites left, so that no suite depends on the one before it:
     * sources, epochs, uploads, ingest receipts, rebuild requests, sharing groups, sessions, tokens, mutation receipts and
     * collector reports, with every table that references one of them (CASCADE: revisions, jobs and their checkpoints and
-    * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
+    * annotation ledger, generations and what they publish, members and invitations); the stored readings of the models
+    * (migration 041's three tables); the owners' indexing choices; and
     * every owner target, set to `config`'s profile at epoch 0; and every registered profile and embedding space but
     * `config`'s own, with the records of a retargeting, and every user that `config` does not declare
     * ([[unregistered]]). What a start writes alike for every case stays: the users of `config`, its profile and its
@@ -95,7 +96,7 @@ object PostgresAdapter extends StoreAdapter {
     * [[database]] only, which has refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
-    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress CASCADE")
+    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
