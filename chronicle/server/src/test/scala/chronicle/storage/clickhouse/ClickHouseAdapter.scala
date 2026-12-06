@@ -514,12 +514,12 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def retarget(owner: String, profile: String): Unit = storage.writing(view => view.put(TargetRow.row(owner -> OwnerTarget(profile, target(view, owner).epoch + 1))))
   // A change of the embedding space (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R27): it
   // is not built on this store, so its start retargets nobody, and the contracts of a change have no leg here.
-  def under(declared: Config): ContractStore = later("a process of another embedding space", "A3-3")
-  def register(declared: Config): Unit = later("a second registered embedding space", "A3-3")
-  def run(job: UUID): UUID = later("the runs that a run continues", "A3-3")
-  def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3-3")
-  def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3-3")
-  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("the runs that a run continues", "A3-3")
+  def under(declared: Config): ContractStore = later("a process of another embedding space", "A3-4")
+  def register(declared: Config): Unit = later("a second registered embedding space", "A3-4")
+  def run(job: UUID): UUID = later("the runs that a run continues", "A3-4")
+  def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3-4")
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3-4")
+  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("the runs that a run continues", "A3-4")
   // Publications (slice A3): what a case arranges and reads of the generations, through the storage's own rows.
   private def generationOf(view: ReadView, id: UUID): StoredGeneration =
     Users.rest(view, GenRow.kind, view.range(GenRow.kind.page()(None, Users.PageRows))).map(GenRow.value).find(_.id == id).getOrElse(throw new NoSuchElementException(s"no generation $id"))
