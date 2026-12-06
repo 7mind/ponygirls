@@ -2,7 +2,7 @@
 // priority, carries out a change of the setting, and ends when it is told to, when its host is gone, and when it fails.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { constants, getPriority } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,6 +62,12 @@ test('a started worker indexes in a process of its own at the lowest priority, f
       const lease = opened.catalogue.lease();
       assert.ok(lease !== null && lease.pid === worker.pid);
       assert.equal(getPriority(worker.pid), WORKER_PRIORITY);
+      // On Linux a priority is a thread's: the runtime's own threads, the collector's among them, are lowered too.
+      if (existsSync(`/proc/${worker.pid}/task`)) {
+        const threads = readdirSync(`/proc/${worker.pid}/task`);
+        assert.ok(threads.length > 1);
+        for (const thread of threads) assert.equal(getPriority(Number(thread)), WORKER_PRIORITY, 'every thread of the worker');
+      }
       assert.equal(opened.catalogue.files().every((file) => file.project === scratch), true, 'the project is the one Git and the directories give');
 
       worker.setSetting('everything');

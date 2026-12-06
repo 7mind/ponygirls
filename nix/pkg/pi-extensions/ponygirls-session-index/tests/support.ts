@@ -168,6 +168,7 @@ export interface BenchOptions {
   readonly limits?: Limits;
   readonly resolveProject?: (directory: string) => string;
   readonly observe?: (step: Step) => void;
+  readonly breathe?: () => Promise<void>;
 }
 
 /** Opens the index under `root` with a worker of its own on it. The worker has not taken the lease yet. */
@@ -180,7 +181,7 @@ export function bench(options: BenchOptions): Bench {
     clock: options.clock ?? new ManualClock(1_000_000),
     resolveProject: options.resolveProject ?? OWN_DIRECTORY,
     observe: (step) => { steps.push(step); options.observe?.(step); },
-    breathe: () => Promise.resolve(),
+    breathe: options.breathe ?? (() => Promise.resolve()),
   };
   const indexerOptions: IndexerOptions = { agentDirectory: options.agentDirectory, holder: options.holder ?? 'worker-one', pid: process.pid, times: options.times ?? TIMES, limits: options.limits ?? LIMITS };
   const indexer = new Indexer(ports, indexerOptions);
