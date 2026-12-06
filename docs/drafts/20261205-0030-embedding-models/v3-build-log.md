@@ -453,12 +453,19 @@ changes can have the state of the one moment and the notice of the next. Both ar
   database: `McpTestRuns` over `OpenAIMcpTestModel` and a recorder): the same run, with the recorder's numbers; and
   a run whose rounds each ask for four searches under ids of their own, which ends `mcp-call-limit` at its
   thirty-second reply: every one of its 32 calls is completed, with its tokens.
+- `T/ModelMarksTest.scala`, "a run's check of its caller comes before its refusal of a reply, as it did": the
+  caller's authority changes while the model gives its second answer, under the id of the first. The run ends
+  `AuthorizationLost` with `authorization-changed` and an erased trace, as it did before the correction, and the
+  recorder has one completed call and one failed under `model-output`, with the tokens of the first reply.
 
 **Failed first.** `C/c5-failfirst.log` (the first case alone added to the tree of C2's commit): `ModelsMountTest`,
 1 failed of 8, at the history: obtained `(2, {}, 22, 14, 2)` for `(1, {"model-output":1}, 11, 7, 1)`; the run's own
 end, `Failed` and `model-output`, had passed. `C/c5-unit-failfirst.log` (the change in place but for the telling of
 the refusal, `McpTestModel.scala:177` without its `flatTap`): `ModelMarksTest`, 1 failed of 7:
 `"annotation/mcp-test/completed" -> 2`, `input_tokens -> 22`, `output_tokens -> 14` and no `failed/model-output`.
+`C/c5-order-failfirst.log` (the third case, with the refusal raised inside the call in the place of being told,
+`McpTestModel.scala:177` by hand): `ModelMarksTest`, 1 failed of 8, `the run checks its caller once the model has
+answered`: the refusal had reached the run before its check of its caller, and the run had ended `Failed`.
 
 **The change.**
 - `S/McpTestModel.scala:160-162`, `McpToolModelCodec.fresh(reply, used)`: the round's check of the ids, as it was
@@ -496,7 +503,8 @@ before); `ModelFixtures.unmarked` has the mark `refused`; `ProviderStub.chatRepl
 
 **Runs** (`C/c5-pass.log`): `ModelsMountTest` 8, `ModelMarksTest` 7, `McpTestModelTest` 9, `McpTestRunsTest` 23,
 `McpTestLimitsTest` 11, `BrowserWebSocketTest` 22, `LiveMcpGraphTest` 2, `McpSearchGuidanceTest` 10, `ModelHttpTest`
-6, `InProcessModelAccountingTest` 8, `LoopbackModelAccountingTest` 6: 112 cases, 0 failed.
+6, `InProcessModelAccountingTest` 8, `LoopbackModelAccountingTest` 6: 112 cases, 0 failed. With the third case,
+added last (`C/c5-order.log`): `ModelMarksTest` 8, `McpTestRunsTest` 23, `McpTestLimitsTest` 11: 42 cases, 0 failed.
 
 ### C3 (finding 3): S1 holds all four pairs
 

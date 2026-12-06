@@ -167,6 +167,45 @@ final class ModelMarksTest extends munit.FunSuite {
       "annotation/mcp-test/wait" -> rounds,"annotation/mcp-test/request" -> rounds,"annotation/mcp-test/total" -> rounds,"annotation/all/ended_max" -> rounds))
   }
 
+  test("a run's check of its caller comes before its refusal of a reply, as it did: a run whose caller's authority changed while the model answered with a tool call id of an earlier round ends as one that lost its authority, its trace erased, and that reply's call is a failed call `model-output` all the same") {
+    val held=recorder
+    (for {
+      authorization <- McpTestFixtures.authorization
+      clock <- McpTestFixtures.clock
+      tools <- McpTestFixtures.tools((access,_,_,admission) => access.fresh *> IO { admission.consume(1L); Json.obj() })
+      begun <- Deferred[IO,Unit]
+      checking <- Deferred[IO,Unit]
+      checked <- Deferred[IO,Unit]
+      // The model answers its first round when the case lets it. Its second answer, under the id of the first, comes
+      // when the caller's authority has changed; the run's next check of its caller is held where it has read that.
+      app: HttpApp[IO]=cats.data.Kleisli(_.as[String].flatMap { body =>
+        val second=Wire.parse(body).hcursor.get[Vector[Json]]("messages").toOption.get.exists(_.hcursor.get[String]("role").toOption.contains("assistant"))
+        (if(second) authorization.revision(2L) *> authorization.nextVerifyWait(checking,checked) else begun.get)
+          .as(Response[IO](Status.Ok).withEntity(McpTestFixtures.toolReply(List(("call-1","search",Json.obj())),None).mapObject(_.add("usage",tokens)).noSpaces))
+      })
+      ended <- McpTestRuns.resource(tools,new OpenAIMcpTestModel(http(app,ModelMarks.of(held)),config.annotation),authorization,clock,McpTestFixtures.encoding,IO(UUID.randomUUID())).use { runner =>
+        runner.connection(UUID.randomUUID()).use { connection =>
+          for {
+            catalog <- runner.catalog(McpTestFixtures.identity)
+            id <- IO(UUID.randomUUID())
+            _ <- runner.start(McpTestFixtures.identity,connection,catalog.instanceId,id,"synthetic request")
+            _ <- begun.complete(())
+            // The authority is as it was before the held check goes on, so that the case can read the run: the check
+            // fails by what it read.
+            _ <- checking.get.timeoutTo(scala.concurrent.duration.DurationInt(10).seconds,IO.raiseError(new AssertionError("the run checks its caller once the model has answered"))) *> authorization.revision(1L) *> checked.complete(())
+            ended <- McpTestFixtures.settled(runner,McpTestFixtures.identity,catalog.instanceId,id)
+          } yield ended
+        }
+      }
+    } yield {
+      assertEquals((ended.state,ended.failure.map(_.code),ended.events),(McpRunState.AuthorizationLost,Some("authorization-changed"),Nil))
+      assertEquals(drained(held),Map(
+        "annotation/mcp-test/completed" -> 1L,"annotation/mcp-test/input_tokens" -> 11L,"annotation/mcp-test/output_tokens" -> 7L,"annotation/mcp-test/usage_calls" -> 1L,
+        "annotation/mcp-test/failed/model-output" -> 1L,"annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,
+        "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
+    }).unsafeRunSync()
+  }
+
   test("a call whose caller cancels it is a cancelled call, and one that waits for the slot of its purpose is not in flight: the most in flight is the purpose's slots") {
     val held=recorder
     (for {
