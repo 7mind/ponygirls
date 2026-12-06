@@ -40,14 +40,18 @@ export function switchOn(agentDir) {
   writeFileSync(join(agentDir, 'session-index.json'), JSON.stringify({ version: 2, enabled: true }));
 }
 
-// The sessions of the fixture. Five hold the words kestrel and gateway side by side: three of the asking session's
+// The sessions of the fixture, nine. Five hold the words kestrel and gateway side by side: three of the asking session's
 // project in what was said (one of them a subagent's), one of that project in a tool call and its result only, one
 // of another project. Two more are for an exact text: one holds "the harbour light", and one long one held it in a
 // line that a test changes after the index has read it.
 export const ROLLOUT = 'kestrel-rollout', DRAIN = 'gateway-drain', LOGS = 'kestrel-logs', LEDGER = 'harbour-ledger', PALETTE = 'kestrel-palette', LIGHTHOUSE = 'lighthouse', LONG = 'long-watch';
+/** A session with two passages of one exact text, of which a test changes the second in place; and one whose id has 129 characters, which the tool takes like any other. */
+export const TWIN = 'twin-lamps', LONG_ID = `lantern-${'i'.repeat(121)}`;
 export const ROLLOUT_NAME = 'Kestrel gateway rollout';
 /** The text of the long session that is changed in place, and what it becomes. */
 export const TOLD = 'the harbour light was told of', SAID = 'the harbour light was said of';
+/** The same of the session with two passages. */
+export const TWIN_TOLD = 'the beacon lamp was told of', TWIN_SAID = 'the beacon lamp was said of';
 const filler = from => Array.from({ length: 40 }, (_unused, index) => toolResult(`filler ${'lorem ipsum dolor '.repeat(12)}${from + index}`));
 /** Writes the fixture's sessions for a session that asks from `cwd`; `elsewhere` is the directory of another project. Returns the path of each by its id. */
 export function writeFixtureSessions(agentDir, cwd, elsewhere) {
@@ -61,6 +65,8 @@ export function writeFixtureSessions(agentDir, cwd, elsewhere) {
     { id: DRAIN, cwd, started: '2026-12-02T09:00:00.000Z', parts: [user('Drain the pool behind the kestrel gateway before midnight.'), assistant('Drained.')] },
     { id: LIGHTHOUSE, cwd, started: '2026-12-03T09:00:00.000Z', parts: [user('The keeper lit the harbour light at dusk.')] },
     { id: LONG, cwd, started: '2026-12-04T09:00:00.000Z', parts: [...filler(0), user(`In the log ${TOLD}.`), ...filler(40)] },
+    { id: TWIN, cwd, started: '2026-12-05T09:00:00.000Z', parts: [user('The beacon lamp was lit at dusk.'), ...filler(80), user(`In the log ${TWIN_TOLD}.`), ...filler(120)] },
+    { id: LONG_ID, cwd, started: '2026-12-06T09:00:00.000Z', parts: [user('The lantern room was swept before dusk.')] },
   ];
   return Object.fromEntries(sessions.map(session => [session.id, writeSession(agentDir, session)]));
 }

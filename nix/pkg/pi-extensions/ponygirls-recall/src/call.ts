@@ -66,9 +66,11 @@ type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-
 export type SourceResult = { readonly id: string; readonly title: string } & ((Asked & AskedOutcome) | UnaskedOutcome);
 export type SourceStatus = SourceResult['status'];
 
+/** White space, and U+0085, the one line end of the Unicode Standard that the language does not count as white space. */
+const WHITE_SPACE = /[\s\u0085]+/g;
 /** The beginning of a text, in one line, without parting a surrogate pair. */
 export function beginning(text: string, most: number): string {
-  const line = text.replace(/\s+/g, ' ').trim();
+  const line = text.replace(WHITE_SPACE, ' ').trim();
   if (line.length <= most) return line;
   let end = most - 1;
   const before = line.codePointAt(end - 1);
