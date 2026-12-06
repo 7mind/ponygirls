@@ -31,7 +31,10 @@ journal. It does not receive other roots' raw histories. Redaction is best
 effort, not universal secret detection. Do not enable for data that may not be
 sent to the selected provider. A changed model, in any scope or as the managed
 default, is used from the next attempt. Thinking is explicit:
-`off|minimal|low|medium|high|xhigh`.
+`off|minimal|low|medium|high|xhigh`. The level is passed to the provider as Pi
+passes it for any request: `off` sends no reasoning setting, so a model that
+reasons by default with its provider keeps doing so, and a provider may refuse
+a level that the model does not have.
 
 Reading is a second disclosure, and it does not depend on capture. While Historian
 is on, and also while it is off in a project whose journal has an episode, the
@@ -676,14 +679,14 @@ Receipt metadata remains for the journal's lifetime. Schema-1/2 journals upgrade
 schema 3 without inventing historical attempt counts or upload eligibility. A persisted
 journal UUID and durable summary outbox preserve source identities and exact pending request bytes.
 
-The `d` (Details) view of `/historian status` also lists the ten most recent JSON or proposal
-validation failures in the project journal, across sessions, newest completion first.
-Each entry names the first failing rule and its schema path, for example
-`invalid-evidence-reference at $.proposals[0].claims[1].evidence[0]`. Only known field
-names and array positions are kept, not generated values, unknown keys, provider
-error text, or the failed response. When the tail fills, older rule/path pairs are
-removed without deleting their attempt receipts. Successes do not evict these details;
-older receipts recorded without them cannot be reconstructed. The tail stays local to
+The `d` (Details) view of `/historian status` also lists the ten most recent answers that
+the contract refused, in the project journal, across sessions, newest completion first.
+Each entry names the first rule that the answer broke and the line of the answer, for example
+`invalid-evidence-reference at line 7`. Only the rule and the number of the line are kept,
+not the line, provider error text, or the failed response. When the tail fills, older
+rule/line pairs are removed without deleting their attempt receipts. Successes do not evict
+these details; older receipts recorded without them cannot be reconstructed, and receipts of
+objective v2 keep the path into its JSON that they were recorded with. The tail stays local to
 the SQLite journal and is not included in the Markdown, worker context, or Chronicle uploads.
 
 - Counts are controller **admissions**, not wire requests; prerequisite failures
@@ -696,16 +699,8 @@ the SQLite journal and is not included in the Markdown, worker context, or Chron
   elapsed duration and usage remain unknown. Cancellation/deadline is not drain.
 - Usage is SDK-reported telemetry, not an independent measurement of actual usage.
 
-Objective v2 requires exactly a `{ "proposals": [...] }` envelope, exact nested
-fields, valid references and bounded proposals. There is no JSON repair/salvage.
-The qualified `openai-codex/gpt-6.1-sol` / `openai-codex-responses` binding requests
-strict `text.format` JSON schema over **SSE**. Other configured bindings explicitly
-use prompt-only JSON with the same local validator. A schema/provider rejection
-never removes the schema or switches model/transport as a fallback. Actual endpoint
-probes establish acceptance, schema-conditioned output and invalid-schema rejection,
-not decoding internals or universal semantic correctness. Claim-level citation
-instructions require literal sources and matching action results; structural
-validation still cannot prove entailment.
+The answer is read as [the contract with the model](#the-contract-with-the-model) says. A
+provider rejection never switches model or transport as a fallback.
 
 The worker sets no output limit of its own. A response is sized as for every other Pi request: by the model's own
 maximum, within what the context window leaves after the input. A batch whose estimated input leaves less than 8,192
@@ -717,6 +712,72 @@ is not bounded by characters. A request that takes longer than 600 seconds is ca
 
 The pinned Codex adapter does **not** send an output limit on the wire. For it the
 600-second deadline and the answer's character bound are the operative safeguards.
+
+## The contract with the model
+
+Objective v3 keeps the model's part small: it reads plain text, writes plain text, and the
+journal's bookkeeping is done in code. Every model gets the same request.
+
+**What the model reads.** The recent episodes come first, each as a line
+`E1 | kind | status | title` with its claims indented under it; then the coverage gaps; then
+the batch, each event as a line `e1 | time | actor` with the recorded message indented under
+it. A string of the record is written as it is, so a command or a pattern can be copied
+character for character without unescaping. Only lines that Historian writes begin at the left
+margin: after every line end that recorded content holds, whatever character makes it, the
+indentation follows. The journal's identities (episode ids, revision numbers, evidence refs and
+digests, native session and entry ids) are not shown.
+
+**What the model writes.** One item on a line:
+
+```text
+EPISODE: E2
+OBSERVATION e3: ./check --fixture F-22 returned 57 rows, the expected count.
+STATUS: succeeded
+EPISODE: new
+TITLE: Export of the Lark index times out
+KIND: investigation
+PROCEDURE e7, e8: Ran ./lark-export --chunk 62 --sample "lilac".
+HYPOTHESIS e8: The chunk size may be the cause; not verified.
+STATUS: ongoing
+```
+
+An entry is an `EPISODE` line (`new`, or the id of an episode of the request) and the lines up
+to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `OBSERVATION`,
+`OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
+colon and a statement of one line. `STATUS` is required. `TITLE` and `KIND` are required for a
+new episode; an update that omits them keeps the episode's. An answer without entries is the
+word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters in a title and
+8,000 in a statement.
+
+**What code derives.**
+- The episode's identity and the revision that an update expects: those of the episode that
+  the request showed under that id. A journal that another session moved meanwhile still
+  refuses the commit, and the batch is tried again with the current journal.
+- The evidence refs, from the ids of the request.
+- Section and basis of a claim. `HYPOTHESIS` is (learning, hypothesis) and `DECISION` is
+  (decision, decision). Any other type is its section, with basis `observed` when the claim
+  cites at least one event that a tool returned (a tool result, or a shell command of the
+  user) and `reported` otherwise. The model is not asked to tell observed from reported: the
+  events that it cites decide.
+
+**What is refused.** Nothing is repaired or skipped. An answer with a line outside this form,
+an unknown id, a claim without evidence, a missing or repeated field or an entry without claims
+is refused whole as `invalid-proposals`, and the batch is tried again. The status names the rule:
+`empty-answer`, `unknown-line`, `outside-entry` (a field or a claim before the first `EPISODE`
+line), `missing-field`, `duplicate-field`, `missing-evidence`, `invalid-evidence-reference`,
+`too-few-items` (an entry without claims), `too-many-items`, `invalid-text`, `invalid-choice`
+(an unknown episode id, kind or status) and `duplicate-episode`. Citation instructions require
+literal sources and matching action results; this validation still cannot prove that the cited
+events entail the statement.
+
+**Why not JSON, and why no schema is enforced.** A JSON answer needs every double quote and
+backslash of a quoted command escaped, inside three levels of brackets. Measured on 6 December
+2026 with synthetic batches in the shape of Pi sessions: asked for JSON in the prompt alone,
+weaker models broke its syntax; with the same JSON enforced by the provider (Token Factory,
+constrained decoding), a model that wrote an unescaped quote closed the string there, the
+grammar closed the rest, and the claim was cut without any error, in 15 of 51 answers that
+validated. In lines there is nothing to escape, and an answer outside the contract is always a
+visible failure.
 
 A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit` or
 `context-capacity` on a batch of more than one event did not fit: the next attempt follows at once with at most half
@@ -737,7 +798,8 @@ settings do not resume, and a restart of the session does.
 
 - Native session/entry identities and raw digests bind evidence. Copies are not
   new execution. Claims require citations; valid citations do not prove entailment.
-- Observations, reports, hypotheses and decisions remain distinct. Revisions
+- Observations, reports, hypotheses and decisions remain distinct; which of the first two a
+  claim is follows from the events that it cites, not from the model's word. Revisions
   preserve corrections; a successful command is not a verified postcondition.
 - The worker has no tools, filesystem reader, MCP, delegation, project instructions
   or discovered extensions. It receives only bounded evidence and published context.
