@@ -11,8 +11,9 @@ with a status for every source that gave none.
   scores have no common scale.
 - **The sources' own tools stay as they are**: registered, declared and answering as before. `recall` has no
   further page and no reading of its own; a hit names the call of the source's tool that reads it.
-- **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool
-  and handles no event, has no command, no pane, no setting and keeps nothing on disk.
+- **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool,
+  the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
+  no event, has no setting and keeps nothing on disk.
 
 This is the first unit of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`, section 5): the
 core and the two local sources. The remote services, reading a hit through `recall` itself and a pane are later
@@ -161,7 +162,40 @@ that the tool's `read` takes. An answer in another form, or in another mode than
 
 For a later pane the extension counts, in memory, for each source: how many calls of `recall` came to which
 status, how many hits the source returned, and the time, status and duration of the last. No query, no reason
-and no result is kept. They live as long as the extension instance and are shown nowhere yet.
+and no result is kept. They live as long as the extension instance; the pane `/recall` shows them.
+
+## The pane `/recall`
+
+`/recall` opens a read-only pane with two tabs; given again, it closes the pane. Tab and Shift+Tab switch (a
+click on a tab too), `?` opens the legend, Esc goes back from the legend and closes the pane, `q` closes it.
+Nothing in the pane is selected and no key changes anything: it has no test and no setting, because a pane
+cannot run a tool (the design note `docs/drafts/20261206-1300-recall-and-session-index-panes.md` says what Pi
+gives a pane).
+
+- **Sources**: what `recall` would search now. A row a source of the extension's list, in its order: the tool it
+  calls, that tool's exposure as Pi reports it (a dot where no tool of the name is registered), and NOW:
+  `available`, `inactive` (registered, direct and not active), `hidden` (withdrawn by its extension),
+  `not installed` (not registered), or `unavailable` for a tool that no tool can call for another reason. Whether
+  a source is available is decided by the code that a call uses, when the pane is drawn, so a row is what the
+  next call would find. Under the table every source that would not be called says why, in the words of the
+  tool's answer. The right of the title counts them: `4 of 6 installed sources available`.
+- **Stats**: what the calls of this session came to for each source, from the statistics above: CALLS (the calls
+  that asked it: OK + EMPTY + FAILED + TIMEOUT), N/A (it could not apply the mode, the dates or the query), LAST
+  with WHEN and LATENCY. A call at which the source was unavailable or not installed is in no counter; LAST
+  names it. A zero is a dim dot, and LAST is `never` before the first call.
+- **Width**: a table drops whole columns that do not fit (EXPOSURE; then LATENCY, WHEN, N/A, EMPTY, TIMEOUT) and
+  names them on a line `hidden at this width: …`. Below the narrowest table each source is a wrapped record.
+- **The legend** says what the words mean, when each source's extension offers its tool, and the bounds of a
+  call.
+
+The pane is drawn from what is read at that moment; it does not redraw by itself when a call ends, only at the
+next key. While a pane is open, and only then, the extension listens for the end of its session and the start
+of another, to close it. A reading that fails when the command is given is one error notification; one that
+fails while the pane is open is said in the pane.
+
+Outside the terminal interface (print and RPC mode) the command gives the same facts as one notification of
+plain text, as `/context-archive` and `/historian` give their status. The `/pony` overview lists the pane as
+`Recall`, with how many sources are available and how many calls the session has made.
 
 ## Tests
 
@@ -175,3 +209,6 @@ and no result is kept. They live as long as the extension instance and are shown
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
 - `session.test.mjs`: real Pi with the three real extensions and a scripted model.
+- `pane.test.mjs`: the pane on a scripted pi: each state of a row; generated sets of tools judged by the pane and
+  by a call; every column after calls with each outcome; every key; faults; what is released; and real Pi for the
+  two real sources.

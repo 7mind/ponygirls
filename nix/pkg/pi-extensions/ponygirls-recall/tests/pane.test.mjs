@@ -79,7 +79,7 @@ function harness(sources, tools) {
   const ctx = { mode: 'tui', hasUI: true, ui };
   const tool = registered[0];
   const h = {
-    timers, statistics, used, registered, commands, handlers, notices, panes, bus, failure, ctx, tools,
+    timers, statistics, used, registered, commands, handlers, notices, panes, bus, failure, ctx, tools, sources, pi: scripted,
     /** One call of the tool, as pi makes it: a nested call goes to the scripted tool of its name. */
     call: params => tool.execute('call', params, undefined, undefined, { executeTool: async (name, args, options) => {
       const outcome = await tools[name].answer(args, options.signal);
@@ -302,8 +302,9 @@ test('nothing of a query, a hit or a reason is in what the pane holds, draws or 
   }
   await h.command({ ...h.ctx, mode: 'rpc', hasUI: false });
   const [entry] = collectPonyEntries(h.bus);
-  const everything = [...drawn, h.notices.at(-1).message, JSON.stringify(entry.summary(h.ctx)), inspect(pane, { depth: 8, showHidden: true }),
-    inspect(recallPaneModel(h.registered[0] === undefined ? [] : [], { registered: [], active: new Set() }, [], 0), { depth: 8 }), JSON.stringify(h.statistics.snapshot())].join('\n');
+  // What the pane holds is its options and what it reads at a drawing: the model of this session.
+  const model = recallPaneModel(h.sources, toolsNow(h.pi), h.statistics.snapshot(), h.timers.now());
+  const everything = [...drawn, h.notices.at(-1).message, JSON.stringify(entry.summary(h.ctx)), inspect(pane, { depth: 8, showHidden: true }), inspect(model, { depth: 8 })].join('\n');
   for (const marker of [QUERY, SECRET_REASON, 'excerpt', 'hit 1', 'steady hit', 'gateway']) assert.equal(everything.includes(marker), false, marker);
   assert.ok(everything.includes('Title of steady') && everything.includes('timeout'), 'the text that was searched is the pane\'s');
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
