@@ -107,14 +107,22 @@ function harness(sources, tools) {
   return h;
 }
 const lines = (pane, width = 160) => pane.render(width).map(line => line.trimEnd());
-/** The rows of the table that a pane draws, each as its cells: a cell ends where two blanks follow. */
+/**
+ * The rows of the table that a pane draws, each as its cells: a cell ends where two blanks follow. A source of several
+ * tools has a line a tool, which has the tool and its exposure only: they are joined into the row's cells.
+ */
 function table(pane, width = 160) {
   const drawn = lines(pane, width);
   const header = drawn.findIndex(line => line.startsWith('  SOURCE'));
   assert.notEqual(header, -1, drawn.join('\n'));
   const cells = line => line.trim().split(/ {2,}/);
   const rows = [];
-  for (const line of drawn.slice(header + 1)) { if (!/^ {2}\S/.test(line) || line.includes(': ') || line.startsWith('  No ') || line.startsWith('  hidden at')) break; rows.push(cells(line)); }
+  for (const line of drawn.slice(header + 1)) {
+    if (!line.startsWith('  ') || line.includes(': ') || line.startsWith('  No ') || line.startsWith('  hidden at')) break;
+    if (/^ {2}\S/.test(line)) { rows.push(cells(line)); continue; }
+    const [tool, exposure] = cells(line), row = rows.at(-1);
+    row[1] = `${row[1]}, ${tool}`; row[2] = `${row[2]}, ${exposure}`;
+  }
   return { columns: cells(drawn[header]), rows };
 }
 const direct = answer => ({ exposure: 'direct', active: true, answer });
@@ -164,21 +172,30 @@ test('a row says each state of its tool for exactly that state, with the reason 
   }
 });
 
-test('a tool of an MCP server that is not registered is said in the call\'s own words, whatever they are, and a source of two tools names the one that is turned down', async () => {
+test('a tool of an MCP server that is not registered: the answer of a call and the row say what that can mean, both in the words of the one decision; a source of two tools names the one that is turned down', async () => {
   const remote = scriptedSource('docs', { tools: ['mcp__docs__search'], place: 'remote', plan: query => ({ kind: 'call', call: { tool: 'mcp__docs__search', args: { ...query } }, searched: 'the docs' }) });
   const pair = scriptedSource('pair', { tools: ['pair_find', 'pair_read'], plan: query => ({ kind: 'call', call: { tool: 'pair_find', args: { ...query } }, searched: 'the pair' }) });
   const tools = { pair_find: direct(emptyAnswer), pair_read: { exposure: 'hidden', active: false, answer: emptyAnswer } };
   const h = harness([remote, pair], tools);
   const { pane, showing } = h.open();
-  const results = await recall([remote, pair], plainQuery(), scriptedHost(tools), manualTimers(), DEFAULT_BOUNDS, NEVER);
-  assert.deepEqual(results.map(result => result.status), ['not-installed', 'unavailable']);
+  const ABSENT = 'its tool mcp__docs__search is not registered in this session: no MCP server docs is configured, or it has not connected in this session (/mcp shows which)';
+  const WITHDRAWN = 'its tool pair_read is withdrawn: pair offers it while it is switched on';
+  // The one decision, which the call and the pane both ask.
+  assert.equal(presence(remote, { registered: [], active: new Set() }).reason, ABSENT);
+  // The call of this session: its answer, as the model reads it and as its details hold it.
+  const answer = await h.call({ query: QUERY });
+  assert.deepEqual(answer.details.silent.map(source => [source.id, source.status, source.reason]), [['docs', 'not-installed', ABSENT], ['pair', 'unavailable', WITHDRAWN]]);
+  assert.ok(answer.content[0].text.includes(ABSENT), answer.content[0].text);
+  // The pane of the same session: the row, and the same words under the table and as text.
   assert.deepEqual(table(pane).rows, [['Title of docs', 'mcp__docs__search', '·', 'not installed'], ['Title of pair', 'pair_find, pair_read', 'direct, hidden', 'hidden']]);
-  const drawn = lines(pane);
-  // Whatever the length of the call's words, they are there whole: a long reason wraps.
-  for (const result of results) assert.ok(drawn.join(' ').replace(/\s+/g, ' ').includes(` ${result.title}: ${result.reason}`), result.reason);
-  assert.equal(results[1].reason, 'its tool pair_read is withdrawn: pair offers it while it is switched on');
-  // The words are the call's: a call that words the absence otherwise is followed, not restated.
-  assert.equal(presence(remote, { registered: [], active: new Set() }).reason, results[0].reason);
+  for (const width of [60, 100, 160]) {
+    const drawn = lines(pane, width).join(' ').replace(/\s+/g, ' ');
+    for (const [title, reason] of [['Title of docs', ABSENT], ['Title of pair', WITHDRAWN]]) assert.ok(drawn.includes(` ${title}: ${reason}`), `${width}: ${reason}`);
+  }
+  await h.command({ ...h.ctx, mode: 'rpc' });
+  assert.ok(h.notices.at(-1).message.includes(`- Title of docs (docs): not installed; tool mcp__docs__search (not registered); ${ABSENT}`), h.notices.at(-1).message);
+  // A tool that is not an MCP server's has no such words.
+  assert.equal(presence(scriptedSource('one'), { registered: [], active: new Set() }).reason, 'its tool one_tool is not registered in this session');
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
 });
 
@@ -309,64 +326,128 @@ test('nothing of a query, a hit or a reason is in what the pane holds, draws or 
     if (key !== null) pane.handleInput(key);
     for (const width of [40, 60, 100, 160]) drawn.push(...pane.render(width));
   }
-  await h.command({ ...h.ctx, mode: 'rpc', hasUI: false });
+  await h.command({ ...h.ctx, mode: 'rpc' });
+  await h.command({ ...h.ctx, mode: 'print', hasUI: false });
   const [entry] = collectPonyEntries(h.bus);
   // What the pane holds is its options and what it reads at a drawing: the model of this session.
   const model = recallPaneModel(h.sources, toolsNow(h.pi), h.statistics.snapshot(), h.timers.now());
-  const everything = [...drawn, h.notices.at(-1).message, JSON.stringify(entry.summary(h.ctx)), inspect(pane, { depth: 8, showHidden: true }), inspect(model, { depth: 8 })].join('\n');
+  const everything = [...drawn, h.notices.at(-1).message, ...h.written, JSON.stringify(entry.summary(h.ctx)), inspect(pane, { depth: 8, showHidden: true }), inspect(model, { depth: 8 })].join('\n');
   for (const marker of [QUERY, SECRET_REASON, 'excerpt', 'hit 1', 'steady hit', 'gateway']) assert.equal(everything.includes(marker), false, marker);
-  assert.ok(everything.includes('Title of steady') && everything.includes('timeout'), 'the text that was searched is the pane\'s');
+  assert.ok(everything.includes('Title of steady') && everything.includes('timeout') && h.written.length === 1, 'the text that was searched is the pane\'s');
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
   // The same where the failure is the last thing a source did, so that what is kept of a last call is searched too.
   const broken = harness([scriptedSource('broken')], { broken_tool: direct(async () => ({ error: `${SECRET_REASON} about ${QUERY}` })) });
   assert.ok((await broken.call({ query: QUERY })).content[0].text.includes(SECRET_REASON), 'the answer of the call has the reason');
   const after = broken.open();
   after.pane.handleInput(TAB);
-  await broken.command({ ...broken.ctx, mode: 'rpc', hasUI: false });
-  const kept = [...after.pane.render(100), broken.notices.at(-1).message, JSON.stringify(collectPonyEntries(broken.bus)[0].summary(broken.ctx)), inspect(after.pane, { depth: 8, showHidden: true }),
+  await broken.command({ ...broken.ctx, mode: 'rpc' });
+  await broken.command({ ...broken.ctx, mode: 'print', hasUI: false });
+  const kept = [...after.pane.render(100), broken.notices.at(-1).message, ...broken.written, JSON.stringify(collectPonyEntries(broken.bus)[0].summary(broken.ctx)), inspect(after.pane, { depth: 8, showHidden: true }),
     inspect(recallPaneModel(broken.sources, toolsNow(broken.pi), broken.statistics.snapshot(), broken.timers.now()), { depth: 8 })].join('\n');
   for (const marker of [QUERY, SECRET_REASON]) assert.equal(kept.includes(marker), false, marker);
   assert.ok(kept.includes('failed'), 'the last call is the failed one');
   after.pane.handleInput(ESCAPE); await ended(after.showing, 'the command ends');
 });
 
-test('at 60 columns the Sources tab is a record a source and the Stats tab drops whole columns and names them', async () => {
-  // A name as long as an MCP tool's makes the table of the Sources tab wider than 60 columns. It is not an MCP tool's,
-  // so that the words for one, which are the call's and are tried where the states are, do not decide the wrapping here.
-  const long = 'long_chronicle__search_sessions';
-  const remote = scriptedSource('docs', { tools: [long], plan: query => ({ kind: 'call', call: { tool: long, args: { ...query } }, searched: 'the docs' }) });
-  const narrow = harness([remote, scriptedSource('one')], { one_tool: direct(emptyAnswer) });
-  const sources = narrow.open().pane;
-  assert.deepEqual(lines(sources, 60), ['── Recall   Sources   Stats  ───────────────────────────────', '  1 of 1 installed source available',
-    `  Title of docs · ${long} ·`, '    not\u00a0installed', '  Title of one · one_tool · available',
-    `  Title of docs: its tool ${long}`, '    is not registered in this session',
+/**
+ * The extension's own sources as a usual session has them: the Historian's tool withdrawn, the archive's direct, no MCP
+ * server. The scripted tool of the archive does not answer in the archive's form, so a call of it fails: a count in a
+ * column that every layout keeps.
+ */
+const usualSession = () => harness(SOURCES, { [HISTORIAN_TOOL]: { exposure: 'hidden', active: false, answer: emptyAnswer }, [ARCHIVE_TOOL]: direct(emptyAnswer) });
+const HIDDEN_WHEN_NARROW = '  hidden at this width: LATENCY, WHEN, N/A, EMPTY, TIMEOUT';
+
+test('the extension\'s own sources at 60 columns: the Sources tab is a record a source, the Stats tab keeps SOURCE, CALLS, OK, FAILED and LAST and names the five it hides', async () => {
+  const h = usualSession();
+  const { pane, showing } = h.open();
+  const sources = lines(pane, 60);
+  assert.deepEqual(sources.slice(0, 2), ['── Recall   Sources   Stats  ───────────────────────────────', '  1 of 2 installed sources available']);
+  assert.equal(sources.some(line => line.startsWith('  SOURCE')), false, 'no table');
+  // A record a source of the list, whatever the list holds: the title, its tools, its state.
+  const records = sources.slice(2).join(' ').replace(/[ \n]+/g, ' ');
+  for (const source of SOURCES) {
+    // The state is one word of a record: it is not parted where the record wraps.
+    const now = source.id === 'archive' ? 'available' : source.id === 'historian' ? 'hidden' : 'not\u00a0installed';
+    assert.ok(records.includes(`${source.title} · ${source.tools.join(', ')} · ${now}`), `${source.title}: ${records}`);
+  }
+  assert.ok(sources.includes('  Historian · historian_recall · hidden') && sources.includes('  Context archive · context_recall · available'));
+  assert.equal(sources.some(line => line.includes('hidden at this width')), false, 'a record names no column');
+  pane.handleInput(TAB);
+  assert.deepEqual(lines(pane, 60), ['── Recall   Sources   Stats  ───────────────────────────────', '  1 of 2 installed sources available',
+    '  SOURCE           CALLS  OK  FAILED  LAST', ...SOURCES.map(source => `  ${source.title.padEnd(15)}      ·   ·       ·  never`),
+    '  No call of recall has run in this session yet.', HIDDEN_WHEN_NARROW,
     '────────────────────────────────────────────────────────────', 'tab next tab  ↑↓ scroll  PgUp/PgDn page  ? legend  esc close']);
-  // A little wider, the table stands without the column it can give up, and names it; at 100 it is whole.
-  assert.deepEqual(lines(sources, 70).slice(1, 4), ['  SOURCE         TOOL                             NOW', `  Title of docs  ${long}  not installed`, '  Title of one   one_tool                         available']);
-  assert.ok(lines(sources, 70).includes('  hidden at this width: EXPOSURE'));
-  assert.deepEqual(lines(sources, 100).slice(0, 3), ['── Recall   Sources   Stats  ────────────────────────────────── 1 of 1 installed source available ──',
-    '  SOURCE         TOOL                             EXPOSURE  NOW', `  Title of docs  ${long}  ·         not installed`]);
+  // After a call the same columns, with what the call came to.
+  await h.call({ query: QUERY });
+  const after = lines(pane, 60);
+  assert.equal(after[2], '  SOURCE           CALLS  OK  FAILED  LAST');
+  assert.ok(after.includes('  Historian            ·   ·       ·  unavailable') && after.includes('  Context archive      1   ·       1  failed'), after.join('\n'));
+  assert.ok(after.includes(HIDDEN_WHEN_NARROW));
+  // The narrow layouts are the pane's below 80 columns, and not what a short list happens to leave room for.
+  for (const width of [60, 70, 79]) {
+    assert.equal(lines(pane, width).filter(line => line.startsWith('  SOURCE')).join(), '  SOURCE           CALLS  OK  FAILED  LAST', `${width}`);
+    pane.handleInput(TAB);
+    assert.equal(lines(pane, width).some(line => line.startsWith('  SOURCE')), false, `${width}`);
+    pane.handleInput(TAB);
+  }
+  for (const width of [40, 60, 79]) for (const tab of [TAB, TAB]) { pane.handleInput(tab); assert.ok(pane.render(width).every(line => line.length <= width), `${width}`); }
+  pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
+});
+
+test('the extension\'s own sources at 100 columns: both tabs are whole tables, a source of two tools with a line a tool, and nothing is named as hidden', async () => {
+  const h = usualSession();
+  const { pane, showing } = h.open();
+  const toolWidth = Math.max(...SOURCES.flatMap(source => source.tools.map(tool => tool.length)));
+  const sources = lines(pane, 100);
+  assert.equal(sources[0], '── Recall   Sources   Stats  ───────────────────────────────── 1 of 2 installed sources available ──');
+  assert.equal(sources[1], `  SOURCE           ${'TOOL'.padEnd(toolWidth)}  EXPOSURE  NOW`);
+  // A line a tool: the first has the source and its state, each has the tool's own exposure.
+  assert.deepEqual(sources.slice(2, 2 + SOURCES.reduce((sum, source) => sum + source.tools.length, 0)), SOURCES.flatMap(source => source.tools.map((tool, index) => {
+    const [exposure, now] = source.id === 'archive' ? ['direct', 'available'] : source.id === 'historian' ? ['hidden', 'hidden'] : ['·', 'not installed'];
+    return index === 0 ? `  ${source.title.padEnd(15)}  ${tool.padEnd(toolWidth)}  ${exposure.padEnd(8)}  ${now}` : `  ${''.padEnd(15)}  ${tool.padEnd(toolWidth)}  ${exposure}`.trimEnd();
+  })));
+  assert.deepEqual(table(pane, 100).rows.map(row => row[0]), SOURCES.map(source => source.title));
+  await h.call({ query: QUERY });
+  pane.handleInput(TAB);
+  const stats = lines(pane, 100);
+  assert.equal(stats[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST           WHEN      LATENCY');
+  assert.deepEqual(table(pane, 100).rows.filter(row => ['Historian', 'Context archive'].includes(row[0])), [
+    ['Historian', '·', '·', '·', '·', '·', '·', 'unavailable', 'just now', '·'], ['Context archive', '1', '·', '·', '1', '·', '·', 'failed', 'just now', '0.0 s']]);
+  for (const tab of [TAB, TAB]) { pane.handleInput(tab); assert.equal(lines(pane, 100).some(line => line.includes('hidden at this width')), false); }
+  pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
+});
+
+test('from 80 columns a table gives up the columns that do not fit and names them; below the narrowest table a source is a record', async () => {
+  // A tool's name so long that the whole Sources table is wider than 80 columns.
+  const long = 'a_tool_whose_name_is_longer_than_any_of_today';
+  const remote = scriptedSource('docs', { tools: [long], plan: query => ({ kind: 'call', call: { tool: long, args: { ...query } }, searched: 'the docs' }) });
+  const wide = harness([remote, scriptedSource('one')], { one_tool: direct(emptyAnswer) });
+  const sources = wide.open().pane;
+  assert.deepEqual(lines(sources, 80).slice(1, 4), [`  SOURCE         ${'TOOL'.padEnd(long.length)}  NOW`, `  Title of docs  ${long}  not installed`, `  Title of one   ${'one_tool'.padEnd(long.length)}  available`]);
+  assert.ok(lines(sources, 80).includes('  hidden at this width: EXPOSURE'));
+  assert.equal(lines(sources, 100)[1], `  SOURCE         ${'TOOL'.padEnd(long.length)}  EXPOSURE  NOW`);
   assert.equal(lines(sources, 100).some(line => line.includes('hidden at this width')), false);
+  // Narrow, the record keeps a state whole where it wraps.
+  assert.deepEqual(lines(sources, 60).slice(2, 6), ['  Title of docs ·', `    ${long} ·`, '    not\u00a0installed', '  Title of one · one_tool · available']);
 
   const h = await sessionOfCalls();
   const { pane, showing } = h.open();
   pane.handleInput(TAB);
-  const stats = lines(pane, 60);
-  assert.deepEqual(stats.slice(0, 4), ['── Recall   Sources   Stats  ───────────────────────────────', '  4 of 5 installed sources available',
-    '  SOURCE           CALLS  OK  FAILED  TIMEOUT  LAST', '  Title of steady      4   4       ·        ·  ok']);
-  assert.ok(stats.includes('  hidden at this width: LATENCY, WHEN, N/A, EMPTY'));
-  // Narrower still, the next column goes; below the narrowest table a source is a record of what is not zero.
-  assert.equal(lines(pane, 52)[2], '  SOURCE           CALLS  OK  FAILED  LAST');
-  assert.ok(lines(pane, 52).join(' ').replace(/\s+/g, ' ').includes('hidden at this width: LATENCY, WHEN, N/A, EMPTY, TIMEOUT'));
+  // At 80 the Stats table gives up only what does not fit, first to last of LATENCY, WHEN, N/A, EMPTY, TIMEOUT.
+  assert.equal(lines(pane, 80)[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST');
+  assert.ok(lines(pane, 80).includes('  hidden at this width: LATENCY, WHEN'));
+  assert.equal(lines(pane, 90)[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST           WHEN');
+  assert.ok(lines(pane, 90).includes('  hidden at this width: LATENCY'));
+  assert.deepEqual(lines(pane, 60).slice(2, 4), ['  SOURCE           CALLS  OK  FAILED  LAST', '  Title of steady      4   4       ·  ok']);
+  assert.ok(lines(pane, 60).includes(HIDDEN_WHEN_NARROW));
+  // Below the narrowest table a source is a record of what is not zero.
   assert.deepEqual(lines(pane, 40).slice(2, 6), ['  Title of steady · ok\u00a04 · last\u00a0ok', '  Title of moody · failed\u00a01 · last\u00a0empty', '  Title of slow · ok\u00a04 · last\u00a0timeout', '  Title of plain · ok\u00a03 · last\u00a0n/a']);
-  for (const width of [40, 60]) for (const tab of [TAB, TAB]) { pane.handleInput(tab); assert.ok(pane.render(width).every(line => line.length <= width), `${width}`); }
-  // At 100 the table is whole and names nothing.
-  assert.equal(lines(pane, 100).some(line => line.includes('hidden at this width')), false);
   assert.equal(lines(pane, 100)[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST           WHEN      LATENCY');
+  assert.equal(lines(pane, 100).some(line => line.includes('hidden at this width')), false);
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
 });
 
-test('the legend says when each source is offered and the bounds of a call, and has no test', () => {
+test('the legend says every word of NOW that a row can show, when each source is offered and the bounds of a call, and has no test', () => {
   const h = harness([scriptedSource('one'), scriptedSource('two')], {});
   const { pane } = h.open();
   pane.handleInput(LEGEND);
@@ -374,6 +455,9 @@ test('the legend says when each source is offered and the bounds of a call, and 
   assert.ok(lines(pane)[0].startsWith('── Recall · Sources · legend ──'));
   for (const sentence of ['Title of one: one offers it while it is switched on.', 'Title of two: two offers it while it is switched on.',
     'A local source has 5 s, a remote one 15 s, a call 20 s in all.', 'This pane shows and does not search: a pane cannot run a tool.']) assert.ok(text.includes(sentence), sentence);
+  // Every state a row can have is a word of the legend, with what sets it apart from the others.
+  for (const state of TOOL_STATES) assert.ok(text.includes(`${state.now}: `), state.now);
+  assert.ok(text.includes('unavailable: the tool is registered, neither withdrawn nor inactive, and still no tool can call it (one declared to the model only).'));
   assert.equal(lines(pane).at(-1), '↑↓ scroll  PgUp/PgDn page  esc back');
   // Esc goes back to the tab; a second one closes.
   pane.handleInput(ESCAPE);
@@ -421,8 +505,11 @@ test('a fault while the pane opens or draws stays in the notification or in the 
   h.failure.getAllTools = new Error('the registry is broken');
   await ended(h.command(), 'the command ends');
   assert.deepEqual([h.notices, h.panes.length, h.subscriptions()], [[{ message: 'Recall: the registry is broken', level: 'error' }], 0, []]);
+  await ended(h.command({ ...h.ctx, mode: 'rpc' }), 'the command ends');
+  assert.deepEqual([h.notices.length, h.notices.at(-1)], [2, { message: 'Recall: the registry is broken', level: 'error' }]);
+  // In a print run pi drops notifications: the failure is on the process output.
   await ended(h.command({ ...h.ctx, mode: 'print', hasUI: false }), 'the command ends');
-  assert.deepEqual(h.notices.at(-1), { message: 'Recall: the registry is broken', level: 'error' });
+  assert.deepEqual([h.notices.length, h.written], [2, ['Recall: the registry is broken\n']]);
   // They cannot be read while the pane is open: the pane says so, takes its keys and closes.
   h.failure.getAllTools = null;
   const { pane, showing, record } = h.open();
@@ -483,14 +570,15 @@ test('what the pane holds is released when it closes, when its session ends and 
   assert.deepEqual(h.notices, []);
 });
 
-test('outside the terminal interface the command says the same facts as one notification and opens nothing', async () => {
+test('outside the terminal interface the command says the same facts as text and opens nothing: one notification to a client, the process output where nobody is notified', async () => {
   const h = await sessionOfCalls();
   h.timers.time += 125_000;
-  for (const context of [{ ...h.ctx, mode: 'rpc', hasUI: true }, { ...h.ctx, mode: 'print', hasUI: false }, { ...h.ctx, mode: 'tui', hasUI: false }]) {
-    h.notices.length = 0;
+  for (const context of [{ ...h.ctx, mode: 'rpc', hasUI: true }, { ...h.ctx, mode: 'print', hasUI: false }, { ...h.ctx, mode: 'json', hasUI: false }, { ...h.ctx, mode: 'tui', hasUI: false }]) {
+    h.notices.length = 0; h.written.length = 0;
     await ended(h.command(context), 'the command ends');
-    assert.deepEqual([h.notices.length, h.notices[0].level, h.panes.length, h.subscriptions()], [1, 'info', 0, []]);
-    assert.equal(h.notices[0].message, [
+    assert.deepEqual([h.notices.length, h.written.length, h.panes.length, h.subscriptions()], context.hasUI ? [1, 0, 0, []] : [0, 1, 0, []], context.mode);
+    if (context.hasUI) assert.equal(h.notices[0].level, 'info');
+    assert.equal(context.hasUI ? `${h.notices[0].message}\n` : h.written[0], `${[
       'Recall: 4 of 5 installed sources available', '', 'Sources:',
       '- Title of steady (steady): available; tool steady_tool (direct)', '- Title of moody (moody): available; tool moody_tool (direct)', '- Title of slow (slow): available; tool slow_tool (direct)',
       '- Title of plain (plain): available; tool plain_tool (direct)',
@@ -503,7 +591,7 @@ test('outside the terminal interface the command says the same facts as one noti
       '- Title of plain (plain): 3 calls (3 ok, 0 empty, 0 failed, 0 timeout), 1 not applicable; last: n/a, 2m ago',
       '- Title of hidden (hidden): 0 calls (0 ok, 0 empty, 0 failed, 0 timeout), 0 not applicable; last: unavailable, 2m ago',
       '- Title of absent (absent): 0 calls (0 ok, 0 empty, 0 failed, 0 timeout), 0 not applicable; last: not installed, 2m ago',
-    ].join('\n'));
+    ].join('\n')}\n`, context.mode);
   }
   assert.equal(recallText(recallPaneModel([], { registered: [], active: new Set() }, [], 0)), 'Recall: no source installed\n\nSources:\n\nCalls of recall in this session, a source:');
 });
