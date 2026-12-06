@@ -184,6 +184,10 @@ object SearchPolicy {
     * matching pieces before it reads the session's later ones (owner decision Q89): [[LexicalRanking]]. It changes
     * no answer, only what a search reads; 64 is the fastest of the values measured on production (2026-12-06). */
   val rankedWindow = 64
+  /** The rows a session that the first step of the statement through the index of a list's place must have found,
+    * and more, for its second step to be made (owner decision Q103). Named here for the cases that state the gate;
+    * no statement has it yet. */
+  val rankedDensity = 8
   /** Exactly equal scores are ordered by these columns of the candidates (ascending; a chunk of an earlier release has no
     * ordinal and comes after the ordered ones): a chunk's place in its session, not its id, which a publication assigns
     * anew (ingest-limits spec §5.6.2 "Ranking"). */
@@ -351,8 +355,8 @@ private[chronicle] object ProducerSessionRows {
   * `place` is no part of the rule either: no answer depends on it. It says whether a search takes the forms of the
   * statement for many matches that read the lists through the index of a list's place ([[PlaceForms]]). The
   * product does; a suite withholds them, to hold their answers to those of the statement that does not. */
-final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent) {
-  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1,"config","invalid lexical ranking")
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity) {
+  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0,"config","invalid lexical ranking")
 }
 /** Whether a search whose text takes the statement for many matches is sent the forms of that statement that read
   * the lists through the index of a list's place ([[Ranked.Placed]]; [[Database.placeIndex]], migration 041).

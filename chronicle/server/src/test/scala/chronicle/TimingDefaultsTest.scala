@@ -42,6 +42,9 @@ class TimingDefaultsTest extends munit.FunSuite {
   test("the service sends a search for a text of many matches the statements that read the word lists through the index of a list's place, gives a lexical search with a text at least 64 MB of working memory, and builds that index at a start on at most 1 GiB of lists") {
     assertEquals((wired[LexicalRanking].place,LexicalRanking.production.place,SearchPolicy.minimumListWorkMemory,Database.startupPlaceIndexBytes),(PlaceForms.Sent,PlaceForms.Sent,"64MB",1024L*1024*1024))
   }
+  test("the service makes the second step through the index of a list's place for a text whose first step found more than 8 rows a session of the corpus") {
+    assertEquals((wired[LexicalRanking].dense,LexicalRanking.production.dense,SearchPolicy.rankedDensity),(8,8,8))
+  }
   test("the worker starts no try of a failure record that the PostgreSQL runtime would refuse for its deadline") {
     assert(Worker.Leases.production.minimumTry>=ponygirls.runtime.BlockingJdbcDatabase.minimumTry)
   }
