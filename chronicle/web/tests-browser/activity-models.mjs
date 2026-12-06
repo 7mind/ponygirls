@@ -145,6 +145,34 @@ try {
     await context.close();
   });
 
+  await rig.run('a summary that carries a hold and a change together, as one made while a hold begins or ends can: the section shows the alert of the hold above the parts and the notice of the change in the index, the card of the model the index was built with, and nothing breaks', async () => {
+    const { context, page } = await scene(rig, { route: '/activity/models', configure: fixture => {
+      // The mockup page of a change, whose service now reports another model than the bound one (an earlier model of the page).
+      const answers = mock(CHANGE), embedding = answers.summary.embedding;
+      embedding.identity = { state: 'changed', since: '2026-12-05T13:58:00Z', reported: embedding.earlier[1].manifest };
+      fixture.models = answers;
+    } });
+    const hold = outlet(page).locator('[data-notice="hold"]'), change = outlet(page).locator('[data-notice="change"]');
+    await hold.waitFor(); await change.waitFor();
+    assert.deepEqual([await hold.getAttribute('role'), await hold.locator('.notice-title').innerText()], ['alert', 'The embedding service reports another model than this index was built with']);
+    assert.deepEqual(await hold.locator('dl.models-compare dt').allInnerTexts(), ['Reported now', 'Index built with']);
+    assert.deepEqual(await hold.locator('.models-notice-body > p:not(.notice-title)').allInnerTexts(), [
+      'Nothing is embedded, and semantic and hybrid search are paused, until the server is restarted. Word search continues.',
+      'A restart takes the reported model into use and embeds all 5,812,443 pieces again. If the change of the service was not intended, put the earlier model back: the index then continues as it is.']);
+    // The alert stands above the parts; the notice of the change in the part Index, with its progress and its sentence.
+    assert.equal(await page.evaluate(selector => { const found = document.querySelector(selector), alert = found.querySelector('[data-notice="hold"]'), notice = found.querySelector('[data-notice="change"]'); return alert.parentElement === found.querySelector('.models') && alert.nextElementSibling.matches('section.models-part') && notice.closest('.models-index') !== null; }, OUTLET), true);
+    assert.equal(await change.locator('.notice-title').innerText(), 'The embedding model changed: every piece is being embedded again');
+    assert.equal(await change.locator('.models-progress-line > span').first().innerText(), '1,801,857 of 5,812,443 pieces embedded again · 31 %');
+    assert.equal(await change.locator('.models-notice-body > p').last().innerText(), CHANGE_SENTENCE);
+    const card = outlet(page).locator('[data-role="embedding"]');
+    assert.deepEqual([await card.getAttribute('data-state'), await card.locator('.card-head .chip').innerText(), await card.locator('.model-name').innerText()], ['other', 'Service reports another model', 'EmbeddingGemma 2']);
+    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 failed', 'of 5,812,443 pieces']);
+    await drawn(page);
+    assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
+    await usageTable(region(page, 'Models')).waitFor();
+    await context.close();
+  });
+
   await rig.run('a server without the view: while it has not answered the page\'s question the section keeps the view\'s place; its 404 without a Failure takes the outlet away and leaves today\'s section, and nothing more is asked of the plane', async () => {
     const { context, page, fixture } = await scene(rig, { route: '/activity', configure: fixture => { fixture.modelsQuestion = 'held'; } });
     await fixture.waitUntil(() => fixture.modelsRequests.length === 1, 'the page did not ask whether the server has the Models view');
