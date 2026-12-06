@@ -32,6 +32,8 @@ function readCases(source, cases, expected) {
     if (reading.kind !== 'hits') { assert.deepEqual(recorded.reads, [], name); continue; }
     assert.equal(recorded.reads.length, reading.hits.length, `${name}: one read a hit`);
     reading.hits.forEach((hit, index) => {
+      // A hit that no call of the session can read has no read recorded.
+      if (hit.read === null) { assert.equal(recorded.reads[index], null, `${name}: hit ${index + 1} has no read call`); return; }
       assert.deepEqual(recorded.reads[index].call, hit.read, `${name}: the read call of hit ${index + 1}`);
       assert.equal(recorded.reads[index].outcome.isError, false, `${name}: the read of hit ${index + 1} was answered: ${recorded.reads[index].outcome.text}`);
     });
@@ -225,6 +227,47 @@ export const BLABBER_CASES = [
   { name: 'lexical, a colon', query: query('room:recall-elsewhere mode:semantic sender:alice kestrel', 'lexical') },
   { name: 'a refused query', query: query('k'.repeat(BLABBER_LONGEST_QUERY + 1), 'lexical') },
 ];
+const messagesOf = reading => reading.hits.map(hit => /^message #(\d+) of room ([a-z0-9-]+)/.exec(hit.what).slice(1, 3).reverse().join(' #'));
 export function verifyBlabber(cases) {
-  readCases(BLABBER, cases, BLABBER_CASES);
+  const readings = readCases(BLABBER, cases, BLABBER_CASES);
+  const plan = name => byName(cases, name).call;
+  assert.deepEqual(plan('its own default'), { tool: BLABBER_TOOL, args: { action: 'search', query: 'kestrel gateway', limit: 3 } }, 'no mode: the tool takes its own default');
+  assert.deepEqual(plan('semantic').args, { action: 'search', query: 'restarting the kestrel gateway', mode: 'semantic', limit: 3 });
+  assert.deepEqual(plan('lexical, scope all').args, { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: 10 }, 'the scope changes nothing: the tool knows no project');
+
+  assert.equal(hitsOf(readings, 'its own default').mode, 'hybrid', 'the mode the tool says it answered in: its default where the server has an embedding service');
+  const lexical = hitsOf(readings, 'lexical');
+  assert.deepEqual([lexical.mode, lexical.total, lexical.partial], ['lexical', 3, null], 'a search by words counts its matches');
+  assert.deepEqual(messagesOf(lexical).sort(), ['recall-elsewhere #1', 'recall-fixture #1', 'recall-fixture #3']);
+  const here = lexical.hits.find(hit => hit.what.startsWith('message #1 of room recall-fixture '));
+  assert.match(here.what, /^message #1 of room recall-fixture \(this session's room\): alice\/deploys → room, \d{4}-\d\d-\d\dT\d\d:\d\dZ$/);
+  assert.equal(here.excerpt, 'The kestrel gateway restart is done node by node, never the whole pool.');
+  assert.deepEqual(here.read, { tool: BLABBER_TOOL, args: { action: 'read', before: 2, limit: 1 } });
+  // A message of another room has no read call: the tool reads the room its session is attached to, and no other.
+  const there = lexical.hits.find(hit => hit.what.startsWith('message #1 of room recall-elsewhere'));
+  assert.match(there.what, /^message #1 of room recall-elsewhere, which only a session attached to that room can read whole: alice\/palette → room, /);
+  assert.deepEqual([there.excerpt, there.read], ['The dashboards take the palette of the kestrel gateway.', null]);
+  for (const name of ['semantic', 'hybrid']) {
+    const ranked = hitsOf(readings, name);
+    assert.deepEqual([ranked.mode, ranked.total, ranked.partial], [name, null, null], `${name}: a ranking counts candidates, not matches`);
+    assert.ok(ranked.hits.length >= 1, name);
+  }
+  assert.deepEqual(hitsOf(readings, 'lexical, no hit'), { kind: 'hits', hits: [], total: 0, partial: null, mode: 'lexical' });
+  // The dialect of the search by words: a quoted phrase, and a leading minus that leaves a message out.
+  assert.deepEqual(messagesOf(hitsOf(readings, 'lexical, a quoted phrase and a minus')).sort(), ['recall-elsewhere #1', 'recall-fixture #1']);
+  // A colon is no operator of the tool: `room:`, `mode:` and `sender:` are the web dashboard's, and here words to find.
+  assert.deepEqual([hitsOf(readings, 'lexical, a colon').hits, hitsOf(readings, 'lexical, a colon').mode], [[], 'lexical']);
+  const refused = readings.get('a refused query');
+  assert.deepEqual(refused, { kind: 'failed', reason: 'blabber search: the query exceeds 2048 characters (UTF-16 units); shorten it' });
+  // Each read call returned the message of its hit: the one line of text under the header of that number.
+  for (const recorded of cases) {
+    const reading = readings.get(recorded.name);
+    recorded.reads.forEach((read, index) => {
+      if (read === null) return;
+      const lines = read.outcome.text.split('\n');
+      const header = lines.findIndex(line => new RegExp(`^\\[blabber [a-z2-7]{6}\\] #${read.call.args.before - 1} `).test(line));
+      assert.ok(header >= 0, `${recorded.name}: the read shows message #${read.call.args.before - 1}: ${read.outcome.text}`);
+      assert.equal(lines[header + 1].slice('mmmmmm| '.length), reading.hits[index].excerpt, `${recorded.name}: with the text of hit ${index + 1}`);
+    });
+  }
 }

@@ -188,7 +188,7 @@ export async function recordCases(source, cases, session) {
     const reading = source.read(outcome, query);
     const reads = [];
     if (reading.kind === 'hits') {
-      for (const hit of reading.hits) reads.push({ call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
+      for (const hit of reading.hits) reads.push(hit.read === null ? null : { call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
     }
     recorded.push({ name, query, call: plan.call, outcome, reads });
   }
