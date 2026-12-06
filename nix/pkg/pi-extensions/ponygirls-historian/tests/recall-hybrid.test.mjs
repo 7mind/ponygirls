@@ -307,9 +307,13 @@ test('a request that is out when the session ends is aborted; what it answers af
 });
 
 test('two calls of one session run one after the other, each with its own steps and its own answer', async t => {
-  const { journal, service, tool } = fixture(t);
+  const { journal, service, semantic, tool } = fixture(t);
   const { gateway, disk } = subjects(journal);
   const [first, second] = await Promise.all([tool.details(hybrid('reboot web daemon', {})), tool.details(hybrid('storage of the build machine', {}))]);
   assert.deepEqual([first.hits[0].episodeId, second.hits[0].episodeId], [gateway.episodeId, disk.episodeId]);
   assert.deepEqual(service.requests, ['current', 'documents', 'query', 'query']);
+  // An engine that throws when it is closed does not fail the end of a session.
+  semantic.failure = name => name === 'close' ? new Error('SYNTHETIC_FAILURE at the closing') : null;
+  tool.hybrid.close();
+  assert.equal(semantic.calls.close, 1);
 });

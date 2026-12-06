@@ -381,7 +381,8 @@ with this mode.
 - **When it exists.** When the host's settings for the search engine name an
   embedding service: `search-defaults.json` in Pi's agent directory, which Home
   Manager writes from `programs.pi.search.embedding`. The extension reads the file
-  once when a session starts, with the engine's reader, and makes no request then.
+  once a session, with the engine's reader, after the Historian of the session has
+  started (nothing of the Historian waits for it), and makes no request then.
   With a service, the tool's description gains two sentences and the text of `mode`
   the word `hybrid`. Without the file the tool is as it is described above, and
   `mode: "hybrid"` is refused with the reason that no embedding service is
