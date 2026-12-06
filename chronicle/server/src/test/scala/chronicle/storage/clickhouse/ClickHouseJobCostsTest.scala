@@ -70,6 +70,9 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     assertEquals(claim.jobId, receipt.jobId)
     cost("renew", unit, blocks = 1, rows = 4)(assert(storage.renew(claim, 300)))
     cost("authorizeModelDispatch", reads)(storage.authorizeModelDispatch(claim))
+    // What a job reads of its source's publication, once, before its first window: a unit that only reads, of its
+    // two statements while the source has published nothing (a published generation: ClickHousePublicationCostsTest).
+    cost("publishedContent, nothing published", reads)(assertEquals(storage.publishedContent(claim), None))
     val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
     // A decision is read by windowDecision, which sends what windowWork sends for the same key, statement for
     // statement: whether a second embedding space of the claim's annotation identity is registered it asks of the
@@ -94,6 +97,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     cost("acceptAnnotation, a window's decision accepted", staged ++ recording, blocks = 1, rows = 3)(storage.acceptAnnotation(claim, next, 2, 0, decision))
     cost("checkpoint, a run's accepted work read", reads ++ valueRead)(assertEquals(storage.checkpoint(claim, next), Some(decision)))
     cost("windowWork, the run's own work", reads ++ valueRead)(assertEquals(storage.windowWork(claim, part), Some(WindowWork.Accepted(vectors))))
+    cost("windowDecision, the run's own decision", reads ++ valueRead)(assertEquals(storage.windowDecision(claim, next, true), WindowDecision.Accepted(decision)))
     // A window's kept parts: the first of a job also marks the job, which is written with them.
     val third = annotation(claim, 2)
     assertEquals(storage.reserveAnnotation(claim, third, false), AnnotationReservation.Reserved(1))
@@ -127,6 +131,12 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Reused(decision)))
     }
     cost("windowWork, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Accepted(decision))))
+    // The read of a decision takes the first run's decision of window 0 by the same statements and the same one row.
+    val decided = annotation(claim, 0)
+    cost("windowDecision, another run's decision taken by reference", reads ++ List("key of ch.ckpt") ++ valueRead ++ reads ++ List("key of ch.ckpt", "block", "read-back"), blocks = 1, rows = 1) {
+      assertEquals(storage.windowDecision(claim, decided, true), WindowDecision.Reused(decision))
+    }
+    cost("windowDecision, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowDecision(claim, decided, false), WindowDecision.Accepted(decision)))
   }}
 
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>

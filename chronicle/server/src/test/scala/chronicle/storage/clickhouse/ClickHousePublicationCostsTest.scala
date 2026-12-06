@@ -119,6 +119,13 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     cost("passageSpans, a page", viewed ++ List("statement: a passage by its id", floor, "statement: spans of a passage", floor, "opening read"))(assertEquals(storage.passageSpans("a", session, passage, 0, 100, None).total, 1L))
     cost("readSession of the default view, a generation published", reads ++ List("key of ch.gen", "key of ch.rev", "statement: chunks", floor, "opening read"))(assertEquals(storage.readSession("a", session, None).chunks.size, 12))
     cost("publicationParent, a root without a cut published", List("opening read", "key of ch.src", "key of ch.gen"))(assertEquals(storage.publicationParent(claim), None))
+    // What a job reads of its source's publication where the published generation is of the claim's own revision:
+    // the generation's row by its key, and no revision's extent. The Complete job is queued again under another run,
+    // as an owner's retry leaves it (slice A5): no port of this storage gives a published revision's job a claim yet.
+    val complete = jobOf(storage, claim.jobId)
+    storage.writing(JobRows.put(_, complete.copy(state = JobState.Queued, run = UUID.randomUUID(), fence = complete.fence + 1, attempts = 0, retryEpoch = complete.retryEpoch + 1)))
+    val again = owned(storage).getOrElse(fail("the job is claimed again"))
+    cost("publishedContent, the published generation of the claim's revision", reads ++ List("key of ch.gen"))(assertEquals(storage.publishedContent(again).map(_.revision), Some(again.revision)))
     println(s"chronicle-clickhouse cost: $statements statements in all")
   }}
 
@@ -130,10 +137,25 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     def worker(archive: SessionArchive): Worker = ModelFixtures.worker(archive, new Scripted, new Vectors, config, new WorkerLog().logger)
     def drain(archive: SessionArchive): Unit = while (worker(archive).once.unsafeRunSync()) {}
     def units(name: String): List[(List[String], Long)] = seam.units.asScala.toList.filter(_._1 == name).map(of => of._2 -> of._3)
-    val first = storage.ingest("a", request(long(150))); drain(storage)
+    // What a job reads of its source's publication, once in each run of a worker: the statements of each read, in the
+    // order of the runs (a unit that only reads has no name: the worker's archive records it).
+    val content = new java.util.concurrent.ConcurrentLinkedQueue[List[String]]
+    val observed = new ForwardingArchive(storage) {
+      override def publishedContent(claim: Claim): Option[PublishedContent] = { var answer = Option.empty[PublishedContent]; content.add(sent(wire) { answer = storage.publishedContent(claim) }); answer }
+    }
+    val first = storage.ingest("a", request(long(150))); drain(observed)
     val source = store(storage).headSnapshot("a", first.sessionId).source
+    val decided = (units(Units.WindowDecision), units(Units.WindowWork))
     seam.units.clear()
-    storage.ingest("a", request(long(260), Some(source), 1)); drain(storage)
+    storage.ingest("a", request(long(260), Some(source), 1)); drain(observed)
+    // The first revision's job read that nothing is published, in the two statements of a unit that only reads; the
+    // appended revision's job reads the published generation's row by its key and the extents of the two revisions
+    // by one statement of the storage's own, which the engine's floor follows: five. No block either time.
+    assertEquals(content.asScala.toList, List(reads, reads ++ List("key of ch.gen", "statement: extents of revisions", floor)))
+    println(s"chronicle-clickhouse cost: publishedContent in a worker's run: ${content.asScala.toList.map(of => s"${of.size}: ${of.mkString(", ")}").mkString("; ")}")
+    // Neither run took a decision of another run (the version's windows begin at its parent's cut, with other inputs):
+    // every read of a decision, and of an embedding part, was a unit that only reads, and no unit of either name was made.
+    assertEquals((decided, units(Units.WindowDecision), units(Units.WindowWork)), ((Nil, Nil), Nil, Nil))
     val switch = units(Units.PublishSwitch)
     assertEquals(switch.map(_._1), List(reads ++ List("range of ch.lver", "statement: open segments", floor, "range of ch.ltag", "statement: runs of pieces", floor, "block", "read-back")))
     // A part of a version's pieces reads the tags of the parent's pieces that its own replace, then the staged counts it changes.
