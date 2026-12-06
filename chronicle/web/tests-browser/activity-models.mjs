@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'vite';
-import { advanceClock, advanceClockUntil } from './fixture.mjs';
+import { advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
 import { Goal50Fixture } from './goal50-fixture.mjs';
 import { DESKTOP, PHONE, startRig, scene, region, sections, tab, button, horizontalOverflow, quiesce } from './activity-scenes.mjs';
 
@@ -191,6 +191,20 @@ try {
     assert.equal(await page.evaluate(selector => document.querySelector(selector) === window.modelsOutlet, OUTLET), true);
     assert.equal(await modelName(page, 'embedding').innerText(), 'EmbeddingGemma 2');
     assert.equal(await region(page, 'Model usage').count(), 0);
+    await context.close();
+  });
+
+  await rig.run('the page asks its question once for a signed-in user: when its socket is connected again the section and the view come again and the view reads again, and the question is not asked a second time', async () => {
+    const { context, page, fixture } = await scene(rig, { route: '/activity/models', configure: fixture => { fixture.models = mock(STEADY); } });
+    await modelName(page, 'embedding').getByText('EmbeddingGemma 2', { exact: true }).waitFor(); await drawn(page);
+    // The question and the view's two reads (at this address the view may read before the page has asked).
+    assert.deepEqual([...fixture.modelsRequests].sort(), ['history/24h', 'summary', 'summary']);
+    fixture.restart();
+    // The page shows nothing of the signed-in user until it knows again who that is.
+    await outlet(page).waitFor({ state: 'detached' });
+    await advanceClockUntil(page, async () => await modelName(page, 'embedding').count() > 0, retryBudgetMillis(connectionConfig), 'the section did not come again after the reconnection');
+    await drawn(page);
+    assert.deepEqual([...fixture.modelsRequests].sort(), ['history/24h', 'history/24h', 'summary', 'summary', 'summary'], 'the view read again; the page did not ask again');
     await context.close();
   });
 

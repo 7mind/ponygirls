@@ -511,6 +511,15 @@ since goes through `E2/gated.sh` or `E2/one-scenario.sh`, which start nothing at
   were the node made another element, the module's leaving would empty it, and the case's headings of today's
   section would be missing.
 
+**Asked once, also across a reconnection** (found while the native check was designed: the shared scenario ends by
+moving the page's clock two hours, which this dashboard's connection takes for a stalled timer and answers with a new
+socket). After a reconnection the page reads again who is signed in, and for that moment knows no user; the hook as
+first written asked again when the user was known again, so a page asked once a connection, not once a user. The
+seventh case of `activity-models.mjs` (`E2/s5-once-failfirst.log`: four requests for the summary where three are
+expected, "the view read again; the page did not ask again") holds that the answer stands for as long as the page
+shows that user; `useModelsView` keeps it and asks again only a question that was cut short. Then
+`activity-models.mjs` alone: 7 cases, 0 failed (`E2/s5-models-run3.log`).
+
 **Screenshots** for the coordinator, by `W/ui-capture/capture.mjs <dir> '^activity-models'` (four scenarios, the
 scripted server answering the plane from the mockup pages' data), in
 `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group2/shots/` with the run's

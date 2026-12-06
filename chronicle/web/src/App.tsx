@@ -86,17 +86,20 @@ function useAccountAdmin(userId: string | null): boolean {
  * Whether Activity's section Models shows the shared Models view. The page asks the server once for a signed-in user
  * (models-view.ts), and gives the question the view module's own deadline of a request. Until the server has said that it
  * has no such view the section shows it: the view then says itself what it could read, also of a server that never answered.
+ * An answer stands for as long as the page shows that user: the socket's reconnection, after which the page reads who is
+ * signed in again, asks nothing; a question that a reconnection cut short is asked again.
  */
 function useModelsView(userId: string | null): boolean {
   const [answer, setAnswer] = useState<{ userId: string; view: boolean } | null>(null);
+  const answered = answer !== null && answer.userId === userId;
   useEffect(() => {
-    if (userId === null) return;
+    if (userId === null || answered) return;
     let current = true;
     const question = askModelsView(window, MODELS_REQUEST_TIMEOUT_MS);
     void question.answer.then(view => { if (current) setAnswer({ userId, view }); });
     return () => { current = false; question.cancel(); };
-  }, [userId]);
-  return answer === null || answer.userId !== userId || answer.view;
+  }, [userId, answered]);
+  return !answered || answer.view;
 }
 function UserMenu({ user, admin }: { user: UserInfo; admin: boolean }) {
   return <Anchored className="user-menu" buttonClassName="user-button" buttonState={undefined} ariaLabel={user.login} describedBy={undefined} panel="menu" panelClassName="menu" panelLabel={undefined}
