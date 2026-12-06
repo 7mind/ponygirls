@@ -942,9 +942,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
 
   test("specified: the statement for many matches tests no row from the window on of a session that its first step finished") { database { (store,searches) =>
     val s=probed(store)
-    // Meant to catch a second step that tests a row before it knows the row's session unfinished (a join with the
-    // corpus in place of the unfinished sessions: 10 probes from the window on), and a count of the pieces that is
-    // made although the own rows decide (11 probes for it).
+    // Meant to catch a second step that tests a row before it knows the row's session unfinished (10 probes from
+    // the window on), and a count of the pieces that is made although the own rows decide (11 probes for it).
     for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
       val index=searches.index(LexicalRanking(s.own-1,2,-1,3))
       assertEquals(work(ran(store,many(index,"a",q),generic)),(Map("whole" -> 0L,"head" -> s.probedBelow.toLong,"picked" -> s.probedBeyond.toLong),0L),s"${q.mode}, generic plan $generic")
@@ -956,6 +955,24 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val index=searches.index(LexicalRanking(s.own-1,2,-1,RankedSearches.wide))
     assertEquals(work(ran(store,many(index,"a",lexical(word)),false)),(Map("whole" -> 0L,"head" -> (s.matching-s.own).toLong,"picked" -> 0L),0L))
     assertEquals(pieces(index.search("a",lexical(word),None)),s.byTwo)
+  }}
+
+  test("specified: after its one read of the lists the statement for many matches joins nothing, and asks a hashed set whether a session is unfinished") { database { (store,searches) =>
+    val s=probed(store)
+    // Meant to catch a step that joins the matching rows with the corpus or with the unfinished sessions, and a
+    // membership that the planner may make a join. The planner knows no word's frequency and estimates a few rows
+    // where millions match: a join's method would be chosen by that estimate, and nothing here is to depend on it.
+    // In each of the ways the pieces are counted, and with every piece ranked.
+    val steps=Set("whole","many","head","unfinished","picked")
+    val member="""ANY \(\(*[\w.]+ = \((hashed )?SubPlan""".r
+    for(ranked <- List(0,s.own,s.pieces,s.matching); window <- List(3,RankedSearches.wide); q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"$ranked ranked whole, window $window, ${q.mode}, generic plan $generic"
+      val nodes=RankedSearches.placed(ran(store,many(searches.index(LexicalRanking(ranked,2,-1,window)),"a",q),generic)).collect { case (relation,node) if steps(relation) => node }
+      assertEquals(nodes.flatMap(_.hcursor.get[String]("Node Type").toOption).filter(kind => kind.contains("Join") || kind.contains("Nested Loop")),Nil,clue)
+      // The second step's two sources ask for the session, the pick for the place: each of a hashed set.
+      val asked=nodes.flatMap(_.hcursor.get[String]("Filter").toOption).flatMap(member.findAllMatchIn)
+      assertEquals(asked.map(_.group(1)),List.fill(3)("hashed "),clue)
+    }
   }}
 
   test("specified: with two steps the lists of the pieces that neither step picks are not ranked") { database { (store,searches) =>
