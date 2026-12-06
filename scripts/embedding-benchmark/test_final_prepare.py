@@ -3,6 +3,7 @@ test_final_run.py). Run: python3 -m unittest discover -s scripts/embedding-bench
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -191,6 +192,15 @@ class Fabricated(unittest.TestCase):
         store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query"}])
         store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 1})
         store.write_json(os.path.join(self.data, "transcripts", "record.json"), {"queries": 4})
+        # The chosen run's own records: its arguments name its corpus, and the builder's record beside the corpus
+        # names the table the corpus was built from, part by part.
+        self.table_of("train", b"the part of the table that the chosen run trained on")
+        os.makedirs(os.path.join(self.student, "train", "corpus"))
+        os.makedirs(os.path.join(self.student, "train", "LK-s1"))
+        store.write_json(os.path.join(self.student, "train", "corpus", "manifest.json"), {
+            "inputs": {"fq": os.path.join(self.student, "train", "fq"), "fq_files_sha256": {"part-0000.parquet": hashlib.sha256(b"the part of the table that the chosen run trained on").hexdigest()}},
+            "fq": {"input_queries": 1}})
+        store.write_json(os.path.join(self.student, "train", "LK-s1", "args.json"), {"corpus": os.path.join(self.student, "train", "corpus", "corpus.parquet")})
         # The unit's tuning run: the benchmark's model by a link, a model of its own by a directory.
         os.makedirs(os.path.join(self.student, "runs", "tuning", "vectors", "LK-s1", "chronicle"))
         os.symlink(os.path.join(tuning, "vectors", "eg2"), os.path.join(self.student, "runs", "tuning", "vectors", "eg2"))
@@ -219,6 +229,12 @@ class Fabricated(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def table_of(self, train, part):
+        """A part of the table of training directory `train` (the builder reads the table's parts)."""
+        os.makedirs(os.path.join(self.student, train, "fq"), exist_ok=True)
+        with open(os.path.join(self.student, train, "fq", "part-0000.parquet"), "wb") as handle:
+            handle.write(part)
 
     def lay_out(self, campaign_session="camp-sub", train="train"):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -255,6 +271,32 @@ class QueriesOnDisk(Fabricated):
         self.assertIn(os.path.join(self.student, "nowhere", "fq"), self.refused(train="nowhere"))
         self.assertFalse(os.path.exists(os.path.join(self.student, "runs", "final", "queries", "record.json")))
 
+    def test_another_valid_training_table_than_the_chosen_run_s_is_a_refusal_that_names_both(self):
+        # The reviewer's check, finding 2: a second, valid, counted table under another --train was accepted, and
+        # the call that equals a query the real training wrote became a scored query of the later cohort.
+        self.table_of("train-2", b"a part of another table")
+        store.write_lines(os.path.join(self.student, "train-2", "fq", "queries.jsonl"), [{"id": "v", "text": "A query that another training wrote"}])
+        store.write_json(os.path.join(self.student, "train-2", "fq", "record.json"), {"queries": 1})
+        message = self.refused(train="train-2")
+        self.assertIn(os.path.join(self.student, "train-2", "fq"), message)
+        self.assertIn(os.path.join(self.student, "train", "fq"), message)
+        self.assertIn("the chosen run train/LK-s1 trained on", message)
+        self.assertFalse(os.path.exists(os.path.join(self.student, "runs", "final", "queries", "record.json")))
+        # The choice's table is laid out, and its written query is known.
+        self.assertEqual(self.lay_out()["counts"]["left_out"]["later: " + final_prepare.EQUALS_TRAINING], 1)
+
+    def test_a_part_of_the_chosen_run_s_table_that_changed_or_another_count_is_a_refusal(self):
+        self.table_of("train", b"another part")
+        self.assertIn("is not as the builder read it", self.refused())
+        self.table_of("train", b"the part of the table that the chosen run trained on")
+        with open(os.path.join(self.student, "train", "fq", "part-0001.parquet"), "wb") as handle:
+            handle.write(b"a part the builder did not read")
+        self.assertIn("holds other parts than the builder read", self.refused())
+        os.remove(os.path.join(self.student, "train", "fq", "part-0001.parquet"))
+        store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query"}, {"id": "x", "text": "one more"}])
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 2})
+        self.assertIn("the builder read 1", self.refused())
+
     def test_an_empty_exclusion_table_is_refused_unless_its_record_says_that_none_was_written(self):
         path = os.path.join(self.student, "train", "fq", "queries.jsonl")
         store.write_lines(path, [])
@@ -262,6 +304,8 @@ class QueriesOnDisk(Fabricated):
         self.assertIn(path, message)
         self.assertIn("0", message)
         store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 0})
+        built = os.path.join(self.student, "train", "corpus", "manifest.json")
+        store.write_json(built, dict(store.read_json(built), fq={"input_queries": 0}))
         out = self.lay_out()
         # No written training query is known then: the call that equals one is a query of the later cohort.
         self.assertEqual(out["counts"]["queries"]["later"], {"chronicle": 1, "haystack": 2})
