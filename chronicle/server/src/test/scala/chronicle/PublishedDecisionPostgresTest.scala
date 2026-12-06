@@ -236,6 +236,9 @@ final class PublishedDecisionPostgresTest extends PublishedDecisionContract(Post
       IndexCheckpoints.content(s.config.profile,x)->"content hash of the input under the earlier profile",
       IndexCheckpoints.content(changed.config.profile,x)->"content hash of the input under the destination's profile",
       IndexCheckpoints.hash(value("published"))->"output hash of the decision that is taken")
-    SentStatements.same(SentStatements.byRole(sent,roles),SentStatements.pinned(java.nio.file.Path.of("server/src/test/pinned/embedding-change/window-decision-unpublished.json")))
+    // The lookup by content hash binds one content hash for each registered profile of the annotation identity, in
+    // the order in which PostgreSQL returns the registry's rows to a statement without an ORDER BY: the two are
+    // compared as the elements they are, not in that order (SentStatements.unordered).
+    SentStatements.same(SentStatements.unordered(SentStatements.byRole(sent,roles)),SentStatements.unordered(SentStatements.pinned(java.nio.file.Path.of("server/src/test/pinned/embedding-change/window-decision-unpublished.json"))))
   }}
 }

@@ -121,6 +121,16 @@ private[chronicle] object SentStatements extends munit.Assertions {
     val texts=json.get[Vector[String]]("statements").fold(error => fail(s"$file: $error"),identity)
     json.get[List[(Int,List[String])]]("sent").fold(error => fail(s"$file: $error"),identity).map((text,bound) => texts(text) -> bound)
   }
+  /** `list` with the elements of each array literal among its parameters in the order of their texts, for a list
+    * that binds an array whose elements the code takes in the order in which PostgreSQL returned rows to a statement
+    * without an ORDER BY. That order is the heap's, which a fixture's reset by DELETE and an autovacuum move from
+    * one run to the next: it is no property of the code, and a comparison that held it failed once in a dozen runs
+    * of an unchanged tree. A case that pins such a list compares both the sent and the pinned list so; the pinned
+    * file stays as it was written. An element is a role between angle brackets ([[byRole]]). */
+  def unordered(list: List[(String,List[String])]): List[(String,List[String])] = list.map((sql,bound) => sql -> bound.map {
+    case array if array.startsWith("text:{<") && array.endsWith(">}") => array.stripPrefix("text:{").stripSuffix("}").split(",(?=<)").sorted.mkString("text:{",",","}")
+    case other => other
+  })
   /** Fails unless `sent` is `pinned`, statement for statement in its order: at the first that differs, with both. */
   def same(sent: List[(String,List[String])],pinned: List[(String,List[String])])(using munit.Location): Unit = {
     sent.zip(pinned).zipWithIndex.find { case ((now,before),_) => now!=before }.foreach { case ((now,before),at) =>
