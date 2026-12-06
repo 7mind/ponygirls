@@ -839,7 +839,7 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
   the suite passed (`20261206T161917Z-s10-pin-again.log`), as it had in every run since S0.
 - **Why.** `PublishedDecisions.byContent` (U7's code, unchanged by this unit) reads the registered profiles of the
   claim's annotation identity by a statement without an ORDER BY (`PublishedDecisions.scala:243-244`) and binds a
-  content hash for each in the order of the rows (`:251`). That order is the heap's. The fixtures reset the
+  content hash for each in the order of the rows (`:252`). That order is the heap's. The fixtures reset the
   registry by DELETE (`PostgresAdapter.scala:126`), so where a row lands depends on what earlier cases left in the
   page and on when an autovacuum cleaned it. The order is no property of the code, and the statement's answer
   does not depend on it (`= ANY(…)`); the pin held it by accident.
@@ -897,14 +897,19 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
 | `20261206T162224Z-s10-count-u7.log` | count, ids and U7's twelve suites at `4b5fc1923` | 14 suites, 186 cases, none failed |
 | `20261206T162445Z-s10-fast.log` | `chronicle/scripts/test-fast.sh` at `4b5fc1923` | 86 suites, 1,010 cases, none failed; status 0 |
 | `20261206T162839Z-end-jvm-unknown.log`, `20261206T162851Z-end-jvm-pending.log` | the JVM's command for the end's comparison | status 0 each |
+| `20261206T163221Z-mut-N15-unjudged.log` | a mutation of this unit's own for CC.N15, which 10.3 names none for: `Main` does not judge the candidates before it reads its configuration (`mutations-s10.py`; made and put back byte for byte) | `EmbeddingChangeCountTest`: 20 cases, 1 failed, CC.N15, as it must |
+| `20261206T165027Z-lane-backend.log` (the runner's line), `20261206T165027Z-lane-backend.part.log` (the part's whole log) | **the whole lane, once, on the coordinator's word of 16:49 UTC: `chronicle/scripts/test.sh backend` at `42d8ac906`, the tree clean**, `main` merged at `b96d03b19` (no merge of landing 12, as the word says). Started 16:50:27 UTC at a 1-minute load of 50.98, after 90 s of waiting for the load to fall below 60; no other checkout's `test-postgres.sh` was running. Ended 16:58:38 UTC at 59.46 | **`backend PASS 486s`: 260 suites, 2,920 cases, none failed, none ignored; status 0** |
 
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S10, but for the whole lane (`chronicle/scripts/test.sh backend`, once), which waits
-  for the coordinator's word. The native executable needs no second build (its store path is unchanged), and the
-  end's native run is made.
-- `main` is merged at `b96d03b19`. Landings 12 and 13 and the correction of the start's read of the saved
-  adoption were not there; if they land before this unit does, the merge is made again and the command's calls
-  follow what the correction left.
-- Then the unit's report, and this unit's `/tmp` cluster is stopped and removed (`/tmp/u7c-pg.PgZn5Z`:
-  `cluster.sh stop`). The scratch cluster of the measurement is removed already.
+- **The build has ended.** S0 to S10 are committed and run; the whole lane passed once on `42d8ac906`
+  (`chronicle/scripts/test.sh backend`: 260 suites, 2,920 cases, none failed). What follows `42d8ac906` is this
+  log alone.
+- `main` is merged at `b96d03b19`. Landing 12 (on `main` since, at `82c22c325`), landing 13 and the correction of
+  the start's read of the saved adoption are not in this branch: the coordinator merges `main` once more before
+  the unit's landing, and the command's calls then follow what that correction left.
+- No cluster of this unit runs: the scratch cluster of the measurement was removed at 15:53 UTC, the `/tmp`
+  cluster of the suites at the build's end. The native executable of the head is the one built at S9 (the store
+  path is unchanged).
+- Next: the review by a second model family, and the independent run of the mutations X1 to X31 (the edits that
+  made each by hand are in the evidence directory's `mutations-s4.py` to `mutations-s8.py`).
