@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
+import { journalAnswer } from './journal-answer.ts';
 
 export default function (pi: ExtensionAPI): void {
   pi.registerProvider('historian-fixture', {
@@ -12,10 +13,7 @@ export default function (pi: ExtensionAPI): void {
         const user = context.messages.find(message => message.role === 'user');
         if (user === undefined || user.role !== 'user') throw new Error('Missing synthetic journal input');
         const body = typeof user.content === 'string' ? user.content : user.content.map(block => block.type === 'text' ? block.text : '').join('');
-        const payload = JSON.parse(body) as { evidence: Array<{ ref: string; text: string }> };
-        const selected = payload.evidence.find(evidence => evidence.text.includes('UI_EXPERIMENT'));
-        text = JSON.stringify({ proposals: selected === undefined ? [] : [{ episodeId: null, expectedRevision: 0, title: 'UI experiment', kind: 'experiment', status: 'ongoing',
-          claims: [{ section: 'objective', basis: 'reported', text: 'Synthetic UI evidence', evidence: [selected.ref] }] }] });
+        text = journalAnswer(body, 'UI_EXPERIMENT', 'UI experiment', 'Synthetic UI evidence');
       }
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {

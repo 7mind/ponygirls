@@ -27,6 +27,8 @@ function content(value: unknown, gaps: string[]): unknown {
     gaps.push(`Unsupported content block: ${String(block.type)}`); return [];
   });
 }
+/** Whether the event is what a tool returned. Its text is the JSON of the message with the role first, also when it was cut. */
+export function isToolOutput(evidence: Evidence): boolean { return /^\{"role":"(?:toolResult|bashExecution)"[,}]/u.test(evidence.text); }
 export function evidenceFromEntry(nativeSessionId: string, actor: string, raw: unknown): Evidence | null {
   const entry = object(raw);
   if (entry.type !== 'message' && entry.type !== 'custom_message') return null;
