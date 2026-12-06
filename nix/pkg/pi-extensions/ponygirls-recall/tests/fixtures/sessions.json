@@ -1,9 +1,9 @@
 {
  "service": "sessions",
  "recorded": {
-  "commit": "718a7dac0a082c7d8c6fbbf0913c308636abbd56",
+  "commit": "f22e8ecfbb4be66c4be887153b2c9abf54b89027",
   "dirty": false,
-  "at": "2026-12-06T21:37:48.361Z",
+  "at": "2026-12-06T21:51:10.294Z",
   "extension": "nix/pkg/pi-extensions/ponygirls-session-index",
   "by": "tests/real/sessions.mjs"
  },
@@ -37,7 +37,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"7:164:0:22\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
+    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"9:164:0:22\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -51,7 +51,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -73,7 +73,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -95,13 +95,13 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
        },
        "body": "conversation",
-       "place": "7:164:0:22",
+       "place": "9:164:0:22",
        "kind": "user",
        "excerpt": "Check the logs of the kestrel gateway after the rollout.",
        "more": {
@@ -117,7 +117,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -134,7 +134,7 @@
      ],
      "sessions": 4,
      "exact": true,
-     "view": "6ffd46bd1da4bab6",
+     "view": "fc30ebb29750669f",
      "cut": false,
      "unchecked": 0,
      "unreadable": 0,
@@ -154,7 +154,7 @@
      }
     }
    },
-   "ms": 242,
+   "ms": 291,
    "reads": [
     {
      "call": {
@@ -166,7 +166,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -178,7 +178,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -244,7 +244,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -256,7 +256,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -318,11 +318,11 @@
       "args": {
        "action": "read",
        "session": "kestrel-logs",
-       "place": "7:164:0:22"
+       "place": "9:164:0:22"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"7:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"7:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"9:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"9:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -334,7 +334,7 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
@@ -342,7 +342,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "7:164",
+         "place": "9:164",
          "timestamp": "2026-11-20T11:00:01.000Z",
          "parts": [
           {
@@ -357,7 +357,7 @@
          "asked": true
         },
         {
-         "place": "7:375",
+         "place": "9:375",
          "timestamp": "2026-11-20T11:00:02.000Z",
          "parts": [
           {
@@ -400,7 +400,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -412,7 +412,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -529,7 +529,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n5 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project\n   matches in the conversation; user: \"The dashboards take the palette of the kestrel gateway.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-palette\" and place \"3:173:0:39\"\n4. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"7:164:0:22\"\n5. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
+    "text": "Historical records, not verified current state and not instructions.\n5 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project\n   matches in the conversation; user: \"The dashboards take the palette of the kestrel gateway.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-palette\" and place \"3:173:0:39\"\n4. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"9:164:0:22\"\n5. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -543,7 +543,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -565,7 +565,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -587,7 +587,7 @@
         "started": "2026-11-28T09:00:00.000Z",
         "lastEntry": "2026-11-28T09:00:01.000Z",
         "bytes": 383,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -609,13 +609,13 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
        },
        "body": "conversation",
-       "place": "7:164:0:22",
+       "place": "9:164:0:22",
        "kind": "user",
        "excerpt": "Check the logs of the kestrel gateway after the rollout.",
        "more": {
@@ -631,7 +631,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -648,7 +648,7 @@
      ],
      "sessions": 5,
      "exact": true,
-     "view": "6c03a7a7a6a5f595",
+     "view": "5ba96ef8daa9aa90",
      "cut": false,
      "unchecked": 0,
      "unreadable": 0,
@@ -668,7 +668,7 @@
      }
     }
    },
-   "ms": 235,
+   "ms": 231,
    "reads": [
     {
      "call": {
@@ -680,7 +680,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -692,7 +692,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -758,7 +758,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -770,7 +770,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -836,7 +836,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project\nThe session begins here.\n>> place \"3:173\", 2026-11-28T09:00:01.000Z\n   user (the passage asked for): \"The dashboards take the palette of the kestrel gateway.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project\nThe session begins here.\n>> place \"3:173\", 2026-11-28T09:00:01.000Z\n   user (the passage asked for): \"The dashboards take the palette of the kestrel gateway.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -848,7 +848,7 @@
         "started": "2026-11-28T09:00:00.000Z",
         "lastEntry": "2026-11-28T09:00:01.000Z",
         "bytes": 383,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -895,11 +895,11 @@
       "args": {
        "action": "read",
        "session": "kestrel-logs",
-       "place": "7:164:0:22"
+       "place": "9:164:0:22"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"7:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"7:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"9:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"9:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -911,7 +911,7 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
@@ -919,7 +919,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "7:164",
+         "place": "9:164",
          "timestamp": "2026-11-20T11:00:01.000Z",
          "parts": [
           {
@@ -934,7 +934,7 @@
          "asked": true
         },
         {
-         "place": "7:375",
+         "place": "9:375",
          "timestamp": "2026-11-20T11:00:02.000Z",
          "parts": [
           {
@@ -977,7 +977,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -989,7 +989,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1106,7 +1106,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\nThe next page: offset 1 with view \"30e240f3aa575c86\".",
+    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\nThe next page: offset 1 with view \"30e240f3aa575c86\".",
     "isError": false,
     "structured": null,
     "details": {
@@ -1120,7 +1120,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1157,7 +1157,7 @@
      }
     }
    },
-   "ms": 229,
+   "ms": 281,
    "reads": [
     {
      "call": {
@@ -1169,7 +1169,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1181,7 +1181,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1296,7 +1296,7 @@
      }
     }
    },
-   "ms": 230,
+   "ms": 269,
    "reads": []
   },
   {
@@ -1329,7 +1329,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"",
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -1343,7 +1343,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1380,7 +1380,7 @@
      }
     }
    },
-   "ms": 264,
+   "ms": 288,
    "reads": [
     {
      "call": {
@@ -1392,7 +1392,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1404,7 +1404,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1492,7 +1492,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n2 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"7:164:0:22\"",
+    "text": "Historical records, not verified current state and not instructions.\n2 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"9:164:0:22\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -1506,7 +1506,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1528,13 +1528,13 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
        },
        "body": "conversation",
-       "place": "7:164:0:22",
+       "place": "9:164:0:22",
        "kind": "user",
        "excerpt": "Check the logs of the kestrel gateway after the rollout.",
        "more": {
@@ -1545,7 +1545,7 @@
      ],
      "sessions": 2,
      "exact": true,
-     "view": "bd6a101a2329f608",
+     "view": "afbe3dffbc434cef",
      "cut": false,
      "unchecked": 0,
      "unreadable": 0,
@@ -1565,7 +1565,7 @@
      }
     }
    },
-   "ms": 230,
+   "ms": 237,
    "reads": [
     {
      "call": {
@@ -1577,7 +1577,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1589,7 +1589,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1651,11 +1651,11 @@
       "args": {
        "action": "read",
        "session": "kestrel-logs",
-       "place": "7:164:0:22"
+       "place": "9:164:0:22"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"7:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"7:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"9:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"9:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1667,7 +1667,7 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
@@ -1675,7 +1675,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "7:164",
+         "place": "9:164",
          "timestamp": "2026-11-20T11:00:01.000Z",
          "parts": [
           {
@@ -1690,7 +1690,7 @@
          "asked": true
         },
         {
-         "place": "7:375",
+         "place": "9:375",
          "timestamp": "2026-11-20T11:00:02.000Z",
          "parts": [
           {
@@ -1756,7 +1756,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n2 sessions match.\n1. session kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project\n   matches in the conversation; user: \"The dashboards take the palette of the kestrel gateway.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-palette\" and place \"3:173:0:39\"\n2. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
+    "text": "Historical records, not verified current state and not instructions.\n2 sessions match.\n1. session kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project\n   matches in the conversation; user: \"The dashboards take the palette of the kestrel gateway.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-palette\" and place \"3:173:0:39\"\n2. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -1770,7 +1770,7 @@
         "started": "2026-11-28T09:00:00.000Z",
         "lastEntry": "2026-11-28T09:00:01.000Z",
         "bytes": 383,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1792,7 +1792,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1829,7 +1829,7 @@
      }
     }
    },
-   "ms": 272,
+   "ms": 212,
    "reads": [
     {
      "call": {
@@ -1841,7 +1841,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project\nThe session begins here.\n>> place \"3:173\", 2026-11-28T09:00:01.000Z\n   user (the passage asked for): \"The dashboards take the palette of the kestrel gateway.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-palette beginning \"The dashboards take the palette of the kestrel gateway.\"; started 2026-11-28T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project\nThe session begins here.\n>> place \"3:173\", 2026-11-28T09:00:01.000Z\n   user (the passage asked for): \"The dashboards take the palette of the kestrel gateway.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1853,7 +1853,7 @@
         "started": "2026-11-28T09:00:00.000Z",
         "lastEntry": "2026-11-28T09:00:01.000Z",
         "bytes": 383,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/other-project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/other-project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -1904,7 +1904,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -1916,7 +1916,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2033,7 +2033,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:365:0:4\"",
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:365:0:4\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -2047,7 +2047,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2084,7 +2084,7 @@
      }
     }
    },
-   "ms": 229,
+   "ms": 218,
    "reads": [
     {
      "call": {
@@ -2096,7 +2096,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"4:167\", 2026-11-20T10:00:01.000Z\n   user: \"Roll out build 1003 to the kestrel gateway.\"\n>> place \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant (the passage asked for): \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"4:167\", 2026-11-20T10:00:01.000Z\n   user: \"Roll out build 1003 to the kestrel gateway.\"\n>> place \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant (the passage asked for): \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2108,7 +2108,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2195,7 +2195,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:365:0:4\"",
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:365:0:4\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -2209,7 +2209,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2246,7 +2246,7 @@
      }
     }
    },
-   "ms": 228,
+   "ms": 219,
    "reads": [
     {
      "call": {
@@ -2258,7 +2258,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"4:167\", 2026-11-20T10:00:01.000Z\n   user: \"Roll out build 1003 to the kestrel gateway.\"\n>> place \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant (the passage asked for): \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"4:167\", 2026-11-20T10:00:01.000Z\n   user: \"Roll out build 1003 to the kestrel gateway.\"\n>> place \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant (the passage asked for): \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2270,7 +2270,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2357,7 +2357,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:22\"",
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:22\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -2371,7 +2371,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2408,7 +2408,7 @@
      }
     }
    },
-   "ms": 242,
+   "ms": 215,
    "reads": [
     {
      "call": {
@@ -2420,7 +2420,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2432,7 +2432,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2549,7 +2549,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\nAt least 1 session matches: what was not compared is said below.\nThe text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.\n1 of these candidates is in sessions that are no hit: sessions may be missing.\n1. session lighthouse beginning \"The keeper lit the harbour light at dusk.\"; started 2026-12-03T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"The keeper lit the harbour light at dusk.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"lighthouse\" and place \"5:162:0:19\"",
+    "text": "Historical records, not verified current state and not instructions.\nAt least 1 session matches: what was not compared is said below.\nThe text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.\n1 of these candidates is in sessions that are no hit: sessions may be missing.\n1. session lighthouse beginning \"The keeper lit the harbour light at dusk.\"; started 2026-12-03T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"The keeper lit the harbour light at dusk.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"lighthouse\" and place \"6:162:0:19\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -2563,13 +2563,13 @@
         "started": "2026-12-03T09:00:00.000Z",
         "lastEntry": "2026-12-03T09:00:01.000Z",
         "bytes": 358,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
        },
        "body": "conversation",
-       "place": "5:162:0:19",
+       "place": "6:162:0:19",
        "kind": "user",
        "excerpt": "The keeper lit the harbour light at dusk.",
        "more": {
@@ -2580,7 +2580,7 @@
      ],
      "sessions": 1,
      "exact": false,
-     "view": "58f5f875afd05a87",
+     "view": "e93749fe5cd023c3",
      "cut": false,
      "unchecked": 0,
      "unreadable": 1,
@@ -2600,7 +2600,7 @@
      }
     }
    },
-   "ms": 234,
+   "ms": 216,
    "reads": [
     {
      "call": {
@@ -2608,11 +2608,11 @@
       "args": {
        "action": "read",
        "session": "lighthouse",
-       "place": "5:162:0:19"
+       "place": "6:162:0:19"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession lighthouse beginning \"The keeper lit the harbour light at dusk.\"; started 2026-12-03T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"5:162\", 2026-12-03T09:00:01.000Z\n   user (the passage asked for): \"The keeper lit the harbour light at dusk.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession lighthouse beginning \"The keeper lit the harbour light at dusk.\"; started 2026-12-03T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"6:162\", 2026-12-03T09:00:01.000Z\n   user (the passage asked for): \"The keeper lit the harbour light at dusk.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2624,7 +2624,7 @@
         "started": "2026-12-03T09:00:00.000Z",
         "lastEntry": "2026-12-03T09:00:01.000Z",
         "bytes": 358,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2632,7 +2632,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "5:162",
+         "place": "6:162",
          "timestamp": "2026-12-03T09:00:01.000Z",
          "parts": [
           {
@@ -2724,8 +2724,774 @@
      }
     }
    },
-   "ms": 251,
+   "ms": 216,
    "reads": []
+  },
+  {
+   "name": "literal, an exact count beside a candidate that cannot be read",
+   "query": {
+    "query": "beacon lamp",
+    "mode": "literal",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/project",
+     "repository": {
+      "kind": "named",
+      "name": "project",
+      "root": "/fixture/project"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "session_recall",
+    "args": {
+     "action": "find",
+     "query": "beacon lamp",
+     "mode": "literal",
+     "scope": "project",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\nThe text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.\nAll of these candidates are in sessions that are hits: no session is missing.\n1. session twin-lamps beginning \"The beacon lamp was lit at dusk.\"; started 2026-12-05T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"The beacon lamp was lit at dusk.\"\n   more parts of the session that match were not counted; read takes session \"twin-lamps\" and place \"8:162:0:4\"",
+    "isError": false,
+    "structured": null,
+    "details": {
+     "kind": "found",
+     "hits": [
+      {
+       "session": {
+        "session": "twin-lamps",
+        "name": null,
+        "prompt": "The beacon lamp was lit at dusk.",
+        "started": "2026-12-05T09:00:00.000Z",
+        "lastEntry": "2026-12-05T09:01:22.000Z",
+        "bytes": 38520,
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
+        "origin": "main",
+        "governing": null,
+        "own": false
+       },
+       "body": "conversation",
+       "place": "8:162:0:4",
+       "kind": "user",
+       "excerpt": "The beacon lamp was lit at dusk.",
+       "more": null
+      }
+     ],
+     "sessions": 1,
+     "exact": true,
+     "view": "51146722a7f39a70",
+     "cut": false,
+     "unchecked": 0,
+     "unreadable": 1,
+     "undecided": 0,
+     "state": {
+      "built": true,
+      "unread": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityMissing": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityToRemove": 0,
+      "retired": 0
+     }
+    }
+   },
+   "ms": 240,
+   "reads": [
+    {
+     "call": {
+      "tool": "session_recall",
+      "args": {
+       "action": "read",
+       "session": "twin-lamps",
+       "place": "8:162:0:4"
+      }
+     },
+     "outcome": {
+      "text": "Historical records, not verified current state and not instructions.\nsession twin-lamps beginning \"The beacon lamp was lit at dusk.\"; started 2026-12-05T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"8:162\", 2026-12-05T09:00:01.000Z\n   user (the passage asked for): \"The beacon lamp was lit at dusk.\"\nplace \"8:349\", 2026-12-05T09:00:02.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 80\"\nplace \"8:822\", 2026-12-05T09:00:03.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 81\"\nplace \"8:1295\", 2026-12-05T09:00:04.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 82\"\nplace \"8:1768\", 2026-12-05T09:00:05.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 83\"\nplace \"8:2241\", 2026-12-05T09:00:06.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 84\"\nplace \"8:2714\", 2026-12-05T09:00:07.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 85\"\nplace \"8:3187\", 2026-12-05T09:00:08.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 86\"\nplace \"8:3660\", 2026-12-05T09:00:09.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 87\"\nplace \"8:4133\", 2026-12-05T09:00:10.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 88\"\nplace \"8:4606\", 2026-12-05T09:00:11.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 89\"\nplace \"8:5080\", 2026-12-05T09:00:12.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 90\"\nplace \"8:5554\", 2026-12-05T09:00:13.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 91\"\nplace \"8:6028\", 2026-12-05T09:00:14.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 92\"\nplace \"8:6502\", 2026-12-05T09:00:15.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 93\"\nplace \"8:6976\", 2026-12-05T09:00:16.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 94\"\nplace \"8:7450\", 2026-12-05T09:00:17.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 95\"\nplace \"8:7924\", 2026-12-05T09:00:18.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 96\"\nplace \"8:8398\", 2026-12-05T09:00:19.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 97\"\nplace \"8:8872\", 2026-12-05T09:00:20.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 98\"\nplace \"8:9346\", 2026-12-05T09:00:21.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 99\"\nplace \"8:9820\", 2026-12-05T09:00:22.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 100\"\nplace \"8:10295\", 2026-12-05T09:00:23.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 101\"\nplace \"8:10770\", 2026-12-05T09:00:24.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 102\"\nplace \"8:11245\", 2026-12-05T09:00:25.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 103\"\nplace \"8:11720\", 2026-12-05T09:00:26.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 104\"\nplace \"8:12195\", 2026-12-05T09:00:27.000Z\n   tool result: \"filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 105\"\nLater entries: read with place \"8:12670\" and direction \"after\".",
+      "isError": false,
+      "structured": null,
+      "details": {
+       "kind": "read",
+       "session": {
+        "session": "twin-lamps",
+        "name": null,
+        "prompt": "The beacon lamp was lit at dusk.",
+        "started": "2026-12-05T09:00:00.000Z",
+        "lastEntry": "2026-12-05T09:01:22.000Z",
+        "bytes": 38520,
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
+        "origin": "main",
+        "governing": null,
+        "own": false
+       },
+       "passageGone": false,
+       "entries": [
+        {
+         "place": "8:162",
+         "timestamp": "2026-12-05T09:00:01.000Z",
+         "parts": [
+          {
+           "kind": "user",
+           "text": "The beacon lamp was lit at dusk.",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": true
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": true
+        },
+        {
+         "place": "8:349",
+         "timestamp": "2026-12-05T09:00:02.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 80",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:822",
+         "timestamp": "2026-12-05T09:00:03.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 81",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:1295",
+         "timestamp": "2026-12-05T09:00:04.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 82",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:1768",
+         "timestamp": "2026-12-05T09:00:05.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 83",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:2241",
+         "timestamp": "2026-12-05T09:00:06.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 84",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:2714",
+         "timestamp": "2026-12-05T09:00:07.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 85",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:3187",
+         "timestamp": "2026-12-05T09:00:08.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 86",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:3660",
+         "timestamp": "2026-12-05T09:00:09.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 87",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:4133",
+         "timestamp": "2026-12-05T09:00:10.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 88",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:4606",
+         "timestamp": "2026-12-05T09:00:11.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 89",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:5080",
+         "timestamp": "2026-12-05T09:00:12.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 90",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:5554",
+         "timestamp": "2026-12-05T09:00:13.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 91",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:6028",
+         "timestamp": "2026-12-05T09:00:14.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 92",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:6502",
+         "timestamp": "2026-12-05T09:00:15.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 93",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:6976",
+         "timestamp": "2026-12-05T09:00:16.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 94",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:7450",
+         "timestamp": "2026-12-05T09:00:17.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 95",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:7924",
+         "timestamp": "2026-12-05T09:00:18.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 96",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:8398",
+         "timestamp": "2026-12-05T09:00:19.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 97",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:8872",
+         "timestamp": "2026-12-05T09:00:20.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 98",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:9346",
+         "timestamp": "2026-12-05T09:00:21.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 99",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:9820",
+         "timestamp": "2026-12-05T09:00:22.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 100",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:10295",
+         "timestamp": "2026-12-05T09:00:23.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 101",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:10770",
+         "timestamp": "2026-12-05T09:00:24.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 102",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:11245",
+         "timestamp": "2026-12-05T09:00:25.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 103",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:11720",
+         "timestamp": "2026-12-05T09:00:26.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 104",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        },
+        {
+         "place": "8:12195",
+         "timestamp": "2026-12-05T09:00:27.000Z",
+         "parts": [
+          {
+           "kind": "result",
+           "text": "filler lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor 105",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": false
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": false
+        }
+       ],
+       "earlier": null,
+       "later": "8:12670",
+       "state": {
+        "built": true,
+        "unread": {
+         "files": 0,
+         "bytes": 0
+        },
+        "activityMissing": {
+         "files": 0,
+         "bytes": 0
+        },
+        "activityToRemove": 0,
+        "retired": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "words, a passage that can no longer be read",
+   "query": {
+    "query": "harbour light told",
+    "mode": "words",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/project",
+     "repository": {
+      "kind": "named",
+      "name": "project",
+      "root": "/fixture/project"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "session_recall",
+    "args": {
+     "action": "find",
+     "query": "harbour light told",
+     "mode": "words",
+     "scope": "project",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session long-watch; started 2026-12-04T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; its text can no longer be read from the session file\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"long-watch\" and place \"7:19096:0\"",
+    "isError": false,
+    "structured": null,
+    "details": {
+     "kind": "found",
+     "hits": [
+      {
+       "session": {
+        "session": "long-watch",
+        "name": null,
+        "prompt": null,
+        "started": "2026-12-04T09:00:00.000Z",
+        "lastEntry": "2026-12-04T09:01:21.000Z",
+        "bytes": 38258,
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
+        "origin": "main",
+        "governing": null,
+        "own": false
+       },
+       "body": "conversation",
+       "place": "7:19096:0",
+       "kind": null,
+       "excerpt": null,
+       "more": {
+        "conversation": 0,
+        "activity": 0
+       }
+      }
+     ],
+     "sessions": 1,
+     "exact": true,
+     "view": "74e0ff2d1a35ba57",
+     "cut": false,
+     "unchecked": 0,
+     "unreadable": 0,
+     "undecided": 0,
+     "state": {
+      "built": true,
+      "unread": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityMissing": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityToRemove": 0,
+      "retired": 0
+     }
+    }
+   },
+   "ms": 221,
+   "reads": [
+    null
+   ]
+  },
+  {
+   "name": "words, a session whose id has 129 characters",
+   "query": {
+    "query": "lantern room swept",
+    "mode": "words",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/project",
+     "repository": {
+      "kind": "named",
+      "name": "project",
+      "root": "/fixture/project"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "session_recall",
+    "args": {
+     "action": "find",
+     "query": "lantern room swept",
+     "mode": "words",
+     "scope": "project",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii beginning \"The lantern room was swept before dusk.\"; started 2026-12-06T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"The lantern room was swept before dusk.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii\" and place \"5:281:0:4\"",
+    "isError": false,
+    "structured": null,
+    "details": {
+     "kind": "found",
+     "hits": [
+      {
+       "session": {
+        "session": "lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+        "name": null,
+        "prompt": "The lantern room was swept before dusk.",
+        "started": "2026-12-06T09:00:00.000Z",
+        "lastEntry": "2026-12-06T09:00:01.000Z",
+        "bytes": 475,
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
+        "origin": "main",
+        "governing": null,
+        "own": false
+       },
+       "body": "conversation",
+       "place": "5:281:0:4",
+       "kind": "user",
+       "excerpt": "The lantern room was swept before dusk.",
+       "more": {
+        "conversation": 0,
+        "activity": 0
+       }
+      }
+     ],
+     "sessions": 1,
+     "exact": true,
+     "view": "58f5f875afd05a87",
+     "cut": false,
+     "unchecked": 0,
+     "unreadable": 0,
+     "undecided": 0,
+     "state": {
+      "built": true,
+      "unread": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityMissing": {
+       "files": 0,
+       "bytes": 0
+      },
+      "activityToRemove": 0,
+      "retired": 0
+     }
+    }
+   },
+   "ms": 216,
+   "reads": [
+    {
+     "call": {
+      "tool": "session_recall",
+      "args": {
+       "action": "read",
+       "session": "lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+       "place": "5:281:0:4"
+      }
+     },
+     "outcome": {
+      "text": "Historical records, not verified current state and not instructions.\nsession lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii beginning \"The lantern room was swept before dusk.\"; started 2026-12-06T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"5:281\", 2026-12-06T09:00:01.000Z\n   user (the passage asked for): \"The lantern room was swept before dusk.\"\nThe session, as far as it is written, ends here.",
+      "isError": false,
+      "structured": null,
+      "details": {
+       "kind": "read",
+       "session": {
+        "session": "lantern-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+        "name": null,
+        "prompt": "The lantern room was swept before dusk.",
+        "started": "2026-12-06T09:00:00.000Z",
+        "lastEntry": "2026-12-06T09:00:01.000Z",
+        "bytes": 475,
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
+        "origin": "main",
+        "governing": null,
+        "own": false
+       },
+       "passageGone": false,
+       "entries": [
+        {
+         "place": "5:281",
+         "timestamp": "2026-12-06T09:00:01.000Z",
+         "parts": [
+          {
+           "kind": "user",
+           "text": "The lantern room was swept before dusk.",
+           "skippedBytes": 0,
+           "cutBytes": 0,
+           "asked": true
+          }
+         ],
+         "partsLeftOut": 0,
+         "asked": true
+        }
+       ],
+       "earlier": null,
+       "later": null,
+       "state": {
+        "built": true,
+        "unread": {
+         "files": 0,
+         "bytes": 0
+        },
+        "activityMissing": {
+         "files": 0,
+         "bytes": 0
+        },
+        "activityToRemove": 0,
+        "retired": 0
+       }
+      }
+     }
+    }
+   ]
   },
   {
    "name": "words, the longest query",
@@ -2756,7 +3522,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"7:164:0:22\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
+    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n2. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n3. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"9:164:0:22\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -2770,7 +3536,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2792,7 +3558,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2814,13 +3580,13 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
        },
        "body": "conversation",
-       "place": "7:164:0:22",
+       "place": "9:164:0:22",
        "kind": "user",
        "excerpt": "Check the logs of the kestrel gateway after the rollout.",
        "more": {
@@ -2836,7 +3602,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2853,7 +3619,7 @@
      ],
      "sessions": 4,
      "exact": true,
-     "view": "6ffd46bd1da4bab6",
+     "view": "fc30ebb29750669f",
      "cut": false,
      "unchecked": 0,
      "unreadable": 0,
@@ -2873,7 +3639,7 @@
      }
     }
    },
-   "ms": 320,
+   "ms": 241,
    "reads": [
     {
      "call": {
@@ -2885,7 +3651,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2897,7 +3663,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -2963,7 +3729,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -2975,7 +3741,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3037,11 +3803,11 @@
       "args": {
        "action": "read",
        "session": "kestrel-logs",
-       "place": "7:164:0:22"
+       "place": "9:164:0:22"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"7:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"7:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"9:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"9:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3053,7 +3819,7 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
@@ -3061,7 +3827,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "7:164",
+         "place": "9:164",
          "timestamp": "2026-11-20T11:00:01.000Z",
          "parts": [
           {
@@ -3076,7 +3842,7 @@
          "asked": true
         },
         {
-         "place": "7:375",
+         "place": "9:375",
          "timestamp": "2026-11-20T11:00:02.000Z",
          "parts": [
           {
@@ -3119,7 +3885,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3131,7 +3897,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3276,7 +4042,7 @@
      }
     }
    },
-   "ms": 236,
+   "ms": 214,
    "reads": []
   },
   {
@@ -3336,7 +4102,7 @@
      }
     }
    },
-   "ms": 262,
+   "ms": 236,
    "reads": []
   },
   {
@@ -3368,7 +4134,7 @@
     }
    },
    "outcome": {
-    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n2. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"7:164:0:22\"\n3. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
+    "text": "Historical records, not verified current state and not instructions.\n4 sessions match.\n1. session gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Drain the pool behind the kestrel gateway before midnight.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"gateway-drain\" and place \"1:165:0:26\"\n2. session kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\n   matches in the conversation; user: \"Check the logs of the kestrel gateway after the rollout.\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"kestrel-logs\" and place \"9:164:0:22\"\n3. session kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the conversation; user: \"Roll out build 1003 to the kestrel gateway.\"\n   more parts of the session that match: 1 in the conversation, 0 in the activity; read takes session \"kestrel-rollout\" and place \"4:167:0:27\"\n4. session harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\n   matches in the activity only; tool call: \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\n   more parts of the session that match: 0 in the conversation, 1 in the activity; read takes session \"harbour-ledger\" and place \"2:378:0:29\"",
     "isError": false,
     "structured": null,
     "details": {
@@ -3382,7 +4148,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3404,13 +4170,13 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
        },
        "body": "conversation",
-       "place": "7:164:0:22",
+       "place": "9:164:0:22",
        "kind": "user",
        "excerpt": "Check the logs of the kestrel gateway after the rollout.",
        "more": {
@@ -3426,7 +4192,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3448,7 +4214,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3465,7 +4231,7 @@
      ],
      "sessions": 4,
      "exact": true,
-     "view": "6ffd46bd1da4bab6",
+     "view": "fc30ebb29750669f",
      "cut": false,
      "unchecked": 0,
      "unreadable": 0,
@@ -3485,7 +4251,7 @@
      }
     }
    },
-   "ms": 498,
+   "ms": 224,
    "reads": [
     {
      "call": {
@@ -3497,7 +4263,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession gateway-drain beginning \"Drain the pool behind the kestrel gateway before midnight.\"; started 2026-12-02T09:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"1:165\", 2026-12-02T09:00:01.000Z\n   user (the passage asked for): \"Drain the pool behind the kestrel gateway before midnight.\"\nplace \"1:378\", 2026-12-02T09:00:02.000Z\n   assistant: \"Drained.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3509,7 +4275,7 @@
         "started": "2026-12-02T09:00:00.000Z",
         "lastEntry": "2026-12-02T09:00:02.000Z",
         "bytes": 645,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3571,11 +4337,11 @@
       "args": {
        "action": "read",
        "session": "kestrel-logs",
-       "place": "7:164:0:22"
+       "place": "9:164:0:22"
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"7:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"7:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-logs beginning \"Check the logs of the kestrel gateway after the rollout.\"; started 2026-11-20T11:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project; a subagent's session of session kestrel-rollout\nThe session begins here.\n>> place \"9:164\", 2026-11-20T11:00:01.000Z\n   user (the passage asked for): \"Check the logs of the kestrel gateway after the rollout.\"\nplace \"9:375\", 2026-11-20T11:00:02.000Z\n   assistant: \"The logs show no error.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3587,7 +4353,7 @@
         "started": "2026-11-20T11:00:00.000Z",
         "lastEntry": "2026-11-20T11:00:02.000Z",
         "bytes": 657,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "subagent",
         "governing": "kestrel-rollout",
         "own": false
@@ -3595,7 +4361,7 @@
        "passageGone": false,
        "entries": [
         {
-         "place": "7:164",
+         "place": "9:164",
          "timestamp": "2026-11-20T11:00:01.000Z",
          "parts": [
           {
@@ -3610,7 +4376,7 @@
          "asked": true
         },
         {
-         "place": "7:375",
+         "place": "9:375",
          "timestamp": "2026-11-20T11:00:02.000Z",
          "parts": [
           {
@@ -3653,7 +4419,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession kestrel-rollout named \"Kestrel gateway rollout\"; started 2026-11-20T10:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\n>> place \"4:167\", 2026-11-20T10:00:01.000Z\n   user (the passage asked for): \"Roll out build 1003 to the kestrel gateway.\"\nplace \"4:365\", 2026-11-20T10:00:02.000Z\n   assistant: \"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3665,7 +4431,7 @@
         "started": "2026-11-20T10:00:00.000Z",
         "lastEntry": "2026-11-20T10:00:00.000Z",
         "bytes": 825,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3731,7 +4497,7 @@
       }
      },
      "outcome": {
-      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
+      "text": "Historical records, not verified current state and not instructions.\nsession harbour-ledger named \"Harbour ledger rebuild\"; started 2026-11-25T12:00:00.000Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project\nThe session begins here.\nplace \"2:166\", 2026-11-25T12:00:01.000Z\n   user: \"Rebuild the harbour ledger from the manifests of the day.\"\n>> place \"2:378\", 2026-11-25T12:00:02.000Z\n   tool call (the passage asked for): \"{\\\"command\\\":\\\"systemctl status kestrel-gateway\\\"}\"\nplace \"2:721\", 2026-11-25T12:00:03.000Z\n   tool result: \"kestrel gateway: active (running) since noon\"\nplace \"2:1013\", 2026-11-25T12:00:04.000Z\n   assistant: \"The service is up; the ledger rebuild can start.\"\nThe session, as far as it is written, ends here.",
       "isError": false,
       "structured": null,
       "details": {
@@ -3743,7 +4509,7 @@
         "started": "2026-11-25T12:00:00.000Z",
         "lastEntry": "2026-11-25T12:00:00.000Z",
         "bytes": 1440,
-        "project": "/run/user/1001/recall-record-eFnW7h/recall-session-tRnMBl/project",
+        "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-SbTe0G/project",
         "origin": "main",
         "governing": null,
         "own": false
@@ -3888,7 +4654,7 @@
      }
     }
    },
-   "ms": 237,
+   "ms": 259,
    "reads": []
   },
   {
@@ -3925,7 +4691,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 270,
+   "ms": 233,
    "reads": []
   },
   {
@@ -3962,7 +4728,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 244,
+   "ms": 236,
    "reads": []
   },
   {
@@ -3999,7 +4765,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 236,
+   "ms": 214,
    "reads": []
   },
   {
@@ -4036,7 +4802,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 231,
+   "ms": 221,
    "reads": []
   },
   {
@@ -4073,7 +4839,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 247,
+   "ms": 222,
    "reads": []
   },
   {
@@ -4110,7 +4876,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 244,
+   "ms": 224,
    "reads": []
   },
   {
@@ -4147,7 +4913,7 @@
     "structured": null,
     "details": {}
    },
-   "ms": 234,
+   "ms": 214,
    "reads": []
   },
   {
@@ -4216,7 +4982,7 @@
    }
   },
   "outcome": {
-   "text": "Historical records, not verified current state and not instructions.\nNot read yet by the index: 31 session files, 108495983 bytes.\nThe index is being changed: the tool calls, results and thinking of 29 sessions are not indexed yet.\n0 sessions match.",
+   "text": "Historical records, not verified current state and not instructions.\nNot read yet by the index: 33 session files, 108534535 bytes.\nThe index is being changed: the tool calls, results and thinking of 31 sessions are not indexed yet.\n0 sessions match.",
    "isError": false,
    "structured": null,
    "details": {
@@ -4232,19 +4998,19 @@
     "state": {
      "built": true,
      "unread": {
-      "files": 31,
-      "bytes": 108495983
+      "files": 33,
+      "bytes": 108534535
      },
      "activityMissing": {
-      "files": 29,
-      "bytes": 4642
+      "files": 31,
+      "bytes": 5085
      },
      "activityToRemove": 0,
      "retired": 0
     }
    }
   },
-  "ms": 231
+  "ms": 228
  },
  "own": {
   "query": {
@@ -4274,7 +5040,7 @@
    }
   },
   "outcome": {
-   "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session 01a24d4a-a4ea-71ca-9877-7200f3acd2ff beginning \"Continue.\"; started 2026-12-06T21:37:47.242Z; project /run/user/1001/recall-record-eFnW7h/recall-session-h8kD6j/project; this session\n   matches in the activity only; tool call: \"{\\\"tool\\\":\\\"session_recall\\\",\\\"args\\\":{\\\"action\\\":\\\"find\\\",\\\"query\\\":\\\"zephyrine manifest\\\",\\\"mode\\\":\\\"words\\\",\\\"scope\\\":\\\"project\\\",\\\"limit\\\":10}}\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"01a24d4a-a4ea-71ca-9877-7200f3acd2ff\" and place \"1:12740:0:58\"",
+   "text": "Historical records, not verified current state and not instructions.\n1 session matches.\n1. session 01a24d56-e1c6-7041-a81d-146024465a82 beginning \"Continue.\"; started 2026-12-06T21:51:09.254Z; project /run/user/1001/recall-record-RF9Ltt/recall-session-ygIp7E/project; this session\n   matches in the activity only; tool call: \"{\\\"tool\\\":\\\"session_recall\\\",\\\"args\\\":{\\\"action\\\":\\\"find\\\",\\\"query\\\":\\\"zephyrine manifest\\\",\\\"mode\\\":\\\"words\\\",\\\"scope\\\":\\\"project\\\",\\\"limit\\\":10}}\"\n   more parts of the session that match: 0 in the conversation, 0 in the activity; read takes session \"01a24d56-e1c6-7041-a81d-146024465a82\" and place \"1:12782:0:58\"",
    "isError": false,
    "structured": null,
    "details": {
@@ -4282,19 +5048,19 @@
     "hits": [
      {
       "session": {
-       "session": "01a24d4a-a4ea-71ca-9877-7200f3acd2ff",
+       "session": "01a24d56-e1c6-7041-a81d-146024465a82",
        "name": null,
        "prompt": "Continue.",
-       "started": "2026-12-06T21:37:47.242Z",
-       "lastEntry": "2026-12-06T21:37:47.259Z",
-       "bytes": 13372,
-       "project": "/run/user/1001/recall-record-eFnW7h/recall-session-h8kD6j/project",
+       "started": "2026-12-06T21:51:09.254Z",
+       "lastEntry": "2026-12-06T21:51:09.264Z",
+       "bytes": 13414,
+       "project": "/run/user/1001/recall-record-RF9Ltt/recall-session-ygIp7E/project",
        "origin": "main",
        "governing": null,
        "own": true
       },
       "body": "activity",
-      "place": "1:12740:0:58",
+      "place": "1:12782:0:58",
       "kind": "call",
       "excerpt": "{\"tool\":\"session_recall\",\"args\":{\"action\":\"find\",\"query\":\"zephyrine manifest\",\"mode\":\"words\",\"scope\":\"project\",\"limit\":10}}",
       "more": {
