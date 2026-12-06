@@ -12,8 +12,9 @@ import ponygirls.runtime.StartFailure.{stage,unstage}
 import scala.concurrent.duration.*
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
-  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. */
-final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration)
+  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. `models`: the
+  * dashboard's Models view as the graph's storage has it, whose loop `Main` holds from the start to the listener's end. */
+final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
 object Main extends IOApp {
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
@@ -183,14 +184,16 @@ object Main extends IOApp {
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
-    _ <- stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
+    // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the
+    // worker and the listener, and writes its last minute while the pool is open.
+    _ <- stage("models",s.models.recording(line => IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(s"chronicle $line")))).surround(stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
       IO(unobserved.settle(None)) *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
         IO(startLines.foreach(line => s.logger.info(s"chronicle start $line"))) *>
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.
         IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimOrder.startLine(config)))) *>
         IO(ProviderBackoff.startLine(config).foreach(line => s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(line)))) *>
         stage("serve",background(workersEnabled,s.worker.run))
-    },Some(config.listenPort))
+    },Some(config.listenPort))))
     never <- IO.never[Nothing]
   } yield never })
 }

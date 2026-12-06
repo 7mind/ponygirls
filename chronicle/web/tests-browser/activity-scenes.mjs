@@ -70,9 +70,12 @@ export const activityQueries = (fixture, Type) => fixture.calls.filter(call => c
 export const jobQueries = fixture => fixture.calls.filter(call => call.operation instanceof api.Operation_ActivityClaimOrderJobs).map(call => jobQuery(call.operation.query));
 /** Lets the page run its queued tasks (renders, effects, socket sends) without advancing the paused clock. */
 export async function quiesce(page) { await page.evaluate(rounds => new Promise(resolve => { const channel = new MessageChannel(); let left = rounds; channel.port1.onmessage = () => { if (--left === 0) resolve(); else channel.port2.postMessage(0); }; channel.port2.postMessage(0); }), QUIESCE_TASKS); }
+// The region a tab opens where it is not named as the tab: on a server without the Models view (the fixture's default) the tab
+// Models opens the live table's own section, Model usage.
+const REGION_OF_TAB = { Models: 'Model usage' };
 /** Opens a section by its sub-navigation tab and waits for its region (and first rows for a list). */
 export async function open(page, name) {
-  await tab(page, name).click(); await region(page, name).waitFor();
+  await tab(page, name).click(); await region(page, REGION_OF_TAB[name] ?? name).waitFor();
   const kind = Object.keys(LISTS).find(key => LISTS[key].region === name);
   if (kind !== undefined) await idle(page, kind);
 }

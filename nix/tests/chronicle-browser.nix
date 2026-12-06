@@ -17,6 +17,13 @@ in buildNpmPackage {
     root = ../../shared/account-web;
     fileset = lib.fileset.unions [ ../../shared/account-web/account.js ../../shared/account-web/account-client.js ../../shared/account-web/account.css ];
   };
+  # The shared Models view: the three files the dashboard serves and takes its one constant from, and the data of the
+  # view's mockup pages for Chronicle, which activity-models.mjs gives its fixture as the plane's answers.
+  MODELS_WEB_ROOT = lib.fileset.toSource {
+    root = ../../shared/models-web;
+    fileset = lib.fileset.unions [ ../../shared/models-web/models.js ../../shared/models-web/models-client.js ../../shared/models-web/models.css
+      ../../shared/models-web/dev/mock/chronicle-models.json ../../shared/models-web/dev/mock/chronicle-models-change.json ];
+  };
   UI_WEB_ROOT = callPackage ../pkg/ui-web.nix { };
   buildPhase = ''
     runHook preBuild

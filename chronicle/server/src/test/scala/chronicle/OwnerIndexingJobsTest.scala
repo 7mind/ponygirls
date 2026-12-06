@@ -218,7 +218,7 @@ class OwnerIndexingJobsTest extends munit.FunSuite {
   private def modelWorker(archive: SessionArchive,config: Config,catalog: IndexProfileCatalog,admission: ModelAdmission,handler: String => IO[Json]): IO[Worker] =
     ModelTelemetry.make(new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO])).map { telemetry =>
       val client=Client.fromHttpApp[IO](cats.data.Kleisli(request => handler(request.uri.path.renderString).map(json => Response[IO](Status.Ok).withEntity(json.noSpaces))))
-      val http=new ModelHttp(client,telemetry,admission)
+      val http=new ModelHttp(client,telemetry,admission,ModelFixtures.marks)
       new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,catalog,admission,logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots)
     }
 

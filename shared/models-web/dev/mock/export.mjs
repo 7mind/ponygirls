@@ -86,6 +86,23 @@ const DIFFERENT_ON_PURPOSE = [
   {
     name: 'data-rows', what: 'the mockups draw 8 of the 168 rows of the open "Data" table; the module has them all, and the first 8 are compared',
     apply(items) { const open = items.findIndex(item => item.kind === 'data' && item.open); return open >= 0 && /^Data\s*168 rows/.test(items[open + 1].text) && items.some(item => item.kind === 'td') ? 1 : 0; }
+  },
+  {
+    name: 'pieces', what: 'Chronicle\'s index counts the pieces of its published sessions, and its page calls one a "piece" (the owner\'s decision): the mockups\' "passage" is that dashboard\'s word for a problem passage of a session, which is another thing',
+    apply(items, page) {
+      if (page.app !== 'chronicle') return 0;
+      let count = 0;
+      for (const item of items) for (const member of ['text', 'label']) {
+        if (typeof item[member] !== 'string' || !/passage/i.test(item[member])) continue;
+        item[member] = item[member].replace(/Passage/g, 'Piece').replace(/passage/g, 'piece'); count++;
+      }
+      return count;
+    }
+  },
+  {
+    name: 'change-sentence', what: 'what a model change means for search in Chronicle, as its server decides it: a reader is refused a search for a text by its meaning while a session that the reader can read waits to be embedded again, and that refusal waits for no session that is counted as failed; the mockups\' "return when everything you can see is embedded again" was written before that was decided',
+    apply: items => text(items, 'paragraph', 'Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected.',
+      'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.')
   }
 ];
 
@@ -132,9 +149,10 @@ async function expectations(buildPath, { data, pages }) {
       const all = page.selection !== null && page.selection.purpose === 'all';
       for (const item of items) if (item.kind === 'tile-note') item.all = all;
       const purposeful = [];
-      // What the differences are worked out from: each chart's largest value, and the average the answer gives the tile "Tokens".
+      // What the differences are worked out from: the page's dashboard, each chart's largest value (by the mockups' own
+      // text alternative of the chart), and the average the answer gives the tile "Tokens".
       const drawn = page.selection !== null && page.selection.role === 'annotation' ? page.history[page.selection.range].calls.find(entry => entry.role === 'annotation' && entry.purpose === page.selection.purpose) : null;
-      const known = { largest: largestValues(page.name, data), tokensPerCall: drawn === null ? null : Math.round((drawn.range.inputTokens + drawn.range.outputTokens) / drawn.range.usageCalls) };
+      const known = { app: page.app, largest: largestValues(page.name, data), tokensPerCall: drawn === null ? null : Math.round((drawn.range.inputTokens + drawn.range.outputTokens) / drawn.range.usageCalls) };
       for (const difference of DIFFERENT_ON_PURPOSE) { const count = difference.apply(items, known); if (count > 0) purposeful.push({ name: difference.name, what: difference.what, items: count }); }
       for (const item of items) delete item.all;
       writeFileSync(join(HERE, `${page.name}.expected.json`), `${JSON.stringify({ page: page.name, viewport: VIEWPORT, purposeful, items, distances })}\n`);
