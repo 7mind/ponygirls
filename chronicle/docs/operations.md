@@ -2368,10 +2368,12 @@ retargeting's own statement and with a job's own read of a published decision, o
 Six values of a declared `embedding` block are the identity: `model`, `revision`, `dimensions`, `sendDimensions`,
 `queryPrefix` and `documentPrefix`. An edit of any of them, a new revision text for the same weights included, is
 another embedding space: the next start adopts it, retargets the owners of the deployment's annotation identity and
-queues jobs that embed published sessions again, with every precondition above. That start gives no warning: the
-count, taken with the edited file before it, says what it would do ("The count before a change" above, its second
-order). Restoring the value before any session was replaced costs nothing ("A change during a change, and a return"
-below). The block's other values (`endpoint`, `credentialFile`,
+queues jobs that embed published sessions again, with every precondition above. That start gives no warning. The
+count, taken with the edited file before it, says in its first line whether that start retargets anybody ("The count
+before a change" above): `counted=pending`, and what follows is what that start and its jobs do; `counted=new-space`,
+and that start retargets nobody, what follows being counted for a space that the database does not hold yet.
+Restoring the value before any session was replaced costs nothing ("A change during a change, and a return" below).
+The block's other values (`endpoint`, `credentialFile`,
 `timeoutSeconds`, `maxResponseBytes`) are no part of the identity: a change of the endpoint alone changes no
 embedding space and embeds nothing again, whatever model answers there.
 
