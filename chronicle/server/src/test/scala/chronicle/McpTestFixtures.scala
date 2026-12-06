@@ -72,7 +72,7 @@ object McpTestFixtures {
   final class BehavioralModel(val requests: Ref[IO,Vector[Json]],respond: Json => IO[Json]) extends McpTestModel {
     val metadata: McpRunModel = McpToolModelCodec.metadata(config)
     def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config,messages,tools)
-    def complete(owner: String,request: Json,tools: List[McpRunToolDefinition]): IO[McpModelReply] = requests.update(_ :+ request) *> respond(request).map(McpToolModelCodec.reply(_,tools))
+    def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply] = requests.update(_ :+ request) *> respond(request).map(McpToolModelCodec.reply(_,tools))
   }
   def model(respond: Json => IO[Json]): IO[BehavioralModel] = Ref.of[IO,Vector[Json]](Vector.empty).map(new BehavioralModel(_,respond))
 

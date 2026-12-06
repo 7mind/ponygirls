@@ -75,7 +75,11 @@ final case class McpRunModel(model: String,revision: String,maximumOutputTokens:
 trait McpTestModel {
   def metadata: McpRunModel
   def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Json
-  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition]): IO[McpModelReply]
+  /** The model's reply to `request`, one round of a run. `used`: the ids of the tool calls of the run's earlier
+    * rounds. A reply that uses one of them again is given as every other: it is the run that refuses it, once it has
+    * checked its caller ([[McpToolModelCodec.fresh]]), and `used` is here for a model that counts its calls, which
+    * counts the call of such a reply as a failed one ([[OpenAIMcpTestModel]]). */
+  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply]
 }
 
 object McpToolModelCodec {
@@ -153,16 +157,23 @@ object McpToolModelCodec {
       Option.when(calls.nonEmpty)("tool_calls"->Json.arr(calls.map(call => Json.obj("id"->Json.fromString(call.id),"type"->Json.fromString("function"),"function"->Json.obj("name"->Json.fromString(call.name),"arguments"->Json.fromString(call.arguments.noSpaces))))*))
     McpModelReply(Json.obj(fields*),calls,if(calls.isEmpty) text else None)
   }
+  /** A run's refusal of a reply that [[reply]] accepted: `model-output` where one of its tool calls has an id that a
+    * reply of an earlier round of the run used (`used`). */
+  def fresh(reply: McpModelReply,used: Set[String]): Unit = Check(reply.calls.forall(call => !used.contains(call.id)),"model-output","duplicate tool call ID")
 }
 
-/** Each request is one model call (`http.marks`): a reply that [[McpToolModelCodec.reply]] refuses is a failed one. */
+/** Each request is one model call (`http.marks`): a reply that [[McpToolModelCodec.reply]] refuses is a failed one, and
+  * so is a reply that the run is going to refuse for an id of an earlier round ([[McpToolModelCodec.fresh]]). That
+  * refusal is the run's to raise, after its check of its caller: here it is told to the call
+  * (`ModelCall.refused`) and the reply is given. The run's own limits are no refusal of a reply: a call whose reply
+  * takes a run beyond its tool calls or its rounds is a completed one. */
 final class OpenAIMcpTestModel(http: ModelHttp,config: ModelConfig) extends McpTestModel {
   val metadata: McpRunModel = McpToolModelCodec.metadata(config)
   def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config,messages,tools)
-  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition]): IO[McpModelReply] = IO.defer {
+  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply] = IO.defer {
     McpRunJson.check(request,McpRunLimits.maximumRequestBytes,"mcp-context-limit")
     http.marks.annotation(AnnotationPurpose.McpTest)(call =>
       http.post(call,ModelCallContext(owner,ModelWorkload.McpTest),config.endpoint,config.credentialFile,config.timeoutSeconds,config.maxResponseBytes.min(McpRunLimits.maximumProviderBytes),request)
-        .map(McpToolModelCodec.reply(_,tools)))
+        .map(McpToolModelCodec.reply(_,tools)).flatTap(reply => IO(McpToolModelCodec.fresh(reply,used)).handleErrorWith(call.refused)))
   }
 }

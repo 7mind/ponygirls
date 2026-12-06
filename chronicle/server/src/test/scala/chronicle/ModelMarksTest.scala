@@ -5,11 +5,11 @@ import cats.effect.unsafe.implicits.global
 import chronicle.api.Message
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
 import org.http4s.{Http as _,Message as _,*}
 import org.http4s.client.Client
 import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,EmbeddingCall,EmbeddingCallEnd,EmbeddingGuard,EmbeddingPurpose,EmbeddingTelemetry,FailureName,IdentityState,ModelRecorder,MonotonicNanos,
   RetrievalError}
-import scala.concurrent.duration.*
 
 /** The marks of Chronicle's model calls (docs/drafts/20261205-0030-embedding-models/v3-chronicle-mounting-plan.md,
   * P1 to P4): what the shared recorder holds after calls of the embedder, the annotator and the MCP test model
@@ -45,7 +45,7 @@ final class ModelMarksTest extends munit.FunSuite {
   private val asked=Vector(Json.obj("role"->Json.fromString("system"),"content"->Json.fromString(McpToolModelCodec.system)),Json.obj("role"->Json.fromString("user"),"content"->Json.fromString("synthetic request")))
   private def mcp(http: ModelHttp): IO[McpModelReply] = {
     val model=new OpenAIMcpTestModel(http,config.annotation)
-    model.complete("a",model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions)
+    model.complete("a",model.request(asked,McpTestFixtures.definitions),McpTestFixtures.definitions,Set.empty)
   }
   private val refusal=RetrievalError("model-identity","synthetic refusal of the guard")
   /** An embedder whose identity's guard refuses as `guard` does. */
@@ -124,6 +124,88 @@ final class ModelMarksTest extends munit.FunSuite {
       "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
   }
 
+  /** A model that answers each round of a run with tool calls of the ids that `ids` gives for the round (the replies
+    * the run was given before it), and with its usage. */
+  private def calling(ids: Int => List[String]): HttpApp[IO] = cats.data.Kleisli(_.as[String].map { body =>
+    val round=Wire.parse(body).hcursor.get[Vector[Json]]("messages").toOption.get.count(_.hcursor.get[String]("role").toOption.contains("assistant"))
+    Response[IO](Status.Ok).withEntity(McpTestFixtures.toolReply(ids(round).map(id => (id,"search",Json.obj())),None).mapObject(_.add("usage",tokens)).noSpaces)
+  })
+  /** One run of the MCP test to its end, over the model's own client on `http` and tools that answer at once. */
+  private def run(http: ModelHttp): McpRunSnapshot = (for {
+    authorization <- McpTestFixtures.authorization
+    clock <- McpTestFixtures.clock
+    tools <- McpTestFixtures.tools((access,_,_,admission) => access.fresh *> IO { admission.consume(1L); Json.obj() })
+    ended <- McpTestRuns.resource(tools,new OpenAIMcpTestModel(http,config.annotation),authorization,clock,McpTestFixtures.encoding,IO(UUID.randomUUID())).use { runner =>
+      runner.connection(UUID.randomUUID()).use { connection =>
+        for {
+          catalog <- runner.catalog(McpTestFixtures.identity)
+          id <- IO(UUID.randomUUID())
+          _ <- runner.start(McpTestFixtures.identity,connection,catalog.instanceId,id,"synthetic request")
+          ended <- McpTestFixtures.settled(runner,McpTestFixtures.identity,catalog.instanceId,id)
+        } yield ended
+      }
+    }
+  } yield ended).unsafeRunSync()
+  test("what a run of the MCP test refuses of a reply that the model's client accepted: a reply that uses a tool call id of an earlier round again fails the run `model-output`, and its call is failed `model-output` without tokens; a reply that takes the run beyond its tool calls fails the run `mcp-call-limit`, and its call is completed, with its tokens") {
+    val held=recorder
+    // Each round asks for one search under the same id: the second reply is the one refused.
+    val reused=run(http(calling(_ => List("call-1")),ModelMarks.of(held)))
+    assertEquals((reused.state,reused.failure.map(_.code)),(McpRunState.Failed,Some("model-output")))
+    assertEquals(drained(held),Map(
+      "annotation/mcp-test/completed" -> 1L,"annotation/mcp-test/input_tokens" -> 11L,"annotation/mcp-test/output_tokens" -> 7L,"annotation/mcp-test/usage_calls" -> 1L,
+      "annotation/mcp-test/failed/model-output" -> 1L,"annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,
+      "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
+    // Each round asks for four searches under ids of its own: the reply of the round after the last that the run's
+    // tool calls admit is the one the run stops at.
+    val each=4
+    val rounds=(McpRunLimits.maximumToolCalls/each+1).toLong
+    val limited=run(http(calling(round => (0 until each).toList.map(index => s"call-$round-$index")),ModelMarks.of(held)))
+    assertEquals((limited.state,limited.failure.map(_.code)),(McpRunState.Failed,Some("mcp-call-limit")))
+    assertEquals(drained(held),Map(
+      "annotation/mcp-test/completed" -> rounds,"annotation/mcp-test/input_tokens" -> 11L*rounds,"annotation/mcp-test/output_tokens" -> 7L*rounds,"annotation/mcp-test/usage_calls" -> rounds,
+      "annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> rounds,
+      "annotation/mcp-test/wait" -> rounds,"annotation/mcp-test/request" -> rounds,"annotation/mcp-test/total" -> rounds,"annotation/all/ended_max" -> rounds))
+  }
+
+  test("a run's check of its caller comes before its refusal of a reply, as it did: a run whose caller's authority changed while the model answered with a tool call id of an earlier round ends as one that lost its authority, its trace erased, and that reply's call is a failed call `model-output` all the same") {
+    val held=recorder
+    (for {
+      authorization <- McpTestFixtures.authorization
+      clock <- McpTestFixtures.clock
+      tools <- McpTestFixtures.tools((access,_,_,admission) => access.fresh *> IO { admission.consume(1L); Json.obj() })
+      begun <- Deferred[IO,Unit]
+      checking <- Deferred[IO,Unit]
+      checked <- Deferred[IO,Unit]
+      // The model answers its first round when the case lets it. Its second answer, under the id of the first, comes
+      // when the caller's authority has changed; the run's next check of its caller is held where it has read that.
+      app: HttpApp[IO]=cats.data.Kleisli(_.as[String].flatMap { body =>
+        val second=Wire.parse(body).hcursor.get[Vector[Json]]("messages").toOption.get.exists(_.hcursor.get[String]("role").toOption.contains("assistant"))
+        (if(second) authorization.revision(2L) *> authorization.nextVerifyWait(checking,checked) else begun.get)
+          .as(Response[IO](Status.Ok).withEntity(McpTestFixtures.toolReply(List(("call-1","search",Json.obj())),None).mapObject(_.add("usage",tokens)).noSpaces))
+      })
+      ended <- McpTestRuns.resource(tools,new OpenAIMcpTestModel(http(app,ModelMarks.of(held)),config.annotation),authorization,clock,McpTestFixtures.encoding,IO(UUID.randomUUID())).use { runner =>
+        runner.connection(UUID.randomUUID()).use { connection =>
+          for {
+            catalog <- runner.catalog(McpTestFixtures.identity)
+            id <- IO(UUID.randomUUID())
+            _ <- runner.start(McpTestFixtures.identity,connection,catalog.instanceId,id,"synthetic request")
+            _ <- begun.complete(())
+            // The authority is as it was before the held check goes on, so that the case can read the run: the check
+            // fails by what it read.
+            _ <- checking.get.timeoutTo(scala.concurrent.duration.DurationInt(10).seconds,IO.raiseError(new AssertionError("the run checks its caller once the model has answered"))) *> authorization.revision(1L) *> checked.complete(())
+            ended <- McpTestFixtures.settled(runner,McpTestFixtures.identity,catalog.instanceId,id)
+          } yield ended
+        }
+      }
+    } yield {
+      assertEquals((ended.state,ended.failure.map(_.code),ended.events),(McpRunState.AuthorizationLost,Some("authorization-changed"),Nil))
+      assertEquals(drained(held),Map(
+        "annotation/mcp-test/completed" -> 1L,"annotation/mcp-test/input_tokens" -> 11L,"annotation/mcp-test/output_tokens" -> 7L,"annotation/mcp-test/usage_calls" -> 1L,
+        "annotation/mcp-test/failed/model-output" -> 1L,"annotation/mcp-test/in_flight_max" -> 1L,"annotation/mcp-test/ended_max" -> 2L,
+        "annotation/mcp-test/wait" -> 2L,"annotation/mcp-test/request" -> 1L,"annotation/mcp-test/total" -> 1L,"annotation/all/ended_max" -> 2L))
+    }).unsafeRunSync()
+  }
+
   test("a call whose caller cancels it is a cancelled call, and one that waits for the slot of its purpose is not in flight: the most in flight is the purpose's slots") {
     val held=recorder
     (for {
@@ -132,13 +214,24 @@ final class ModelMarksTest extends munit.FunSuite {
       // The first request is held until the case lets it go; every later one is answered at once.
       app: HttpApp[IO]=cats.data.Kleisli(_.as[String].flatMap(body => arrived.complete(()).flatMap(first => IO.whenA(first)(release.get)).as(
         Response[IO](Status.Ok).withEntity(vectors(Wire.parse(body).hcursor.get[List[String]]("input").toOption.get.size,config.embedding.dimensions).noSpaces))))
-      embedder=ModelFixtures.embedder(http(app,ModelMarks.of(held),IndexingCapacity(2,1,2)),config.copy(embedding=config.embedding.copy(timeoutSeconds=60)))
+      // The recorder's marks, of which a query's `queued` is told to the case as well.
+      waits <- Deferred[IO,Unit]
+      marks=new ModelMarks(new EmbeddingTelemetry {
+        def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = held.embedding.call(purpose).map(told => if(purpose!=EmbeddingPurpose.Query) told else new EmbeddingCall {
+          def queued: IO[Unit] = told.queued *> waits.complete(()).void
+          def started: IO[Unit] = told.started
+          def left: IO[Unit] = told.left
+          def ended(end: EmbeddingCallEnd): IO[Unit] = told.ended(end)
+        })
+      },held.annotation)
+      embedder=ModelFixtures.embedder(http(app,marks,IndexingCapacity(2,1,2)),config.copy(embedding=config.embedding.copy(timeoutSeconds=60)))
       first <- embedder.documents("a",List("one")).start
       _ <- arrived.get
       second <- embedder.documents("a",List("two")).start
       cancelled <- embedder.query("a","which").start
-      // Both wait for the one slot that the first call holds; the query's caller gives up.
-      _ <- IO.sleep(200.millis) *> cancelled.cancel
+      // Both wait for the one slot that the first call holds; the query's caller gives up once the query has told
+      // that it waits.
+      _ <- waits.get *> cancelled.cancel
       waiting <- IO(drained(held))
       _ <- release.complete(()) *> first.joinWithNever *> second.joinWithNever
       ended <- IO(drained(held))

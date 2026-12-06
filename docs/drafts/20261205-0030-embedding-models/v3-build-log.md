@@ -67,7 +67,9 @@ hands to `ModelHttp`, with the client's own acceptance of the answer. So an answ
 exchange is a failed call (the plan's correction of P2 and P3), and what a client refuses of its input before it
 has a request to hand over (the embedder's two bounds, `Models.scala:196-197`; the bounds of the annotator's request;
 an MCP test's `mcp-context-limit`) is no call: nothing was asked of a model, and the live table ("Right now") counts
-none there either. The hold that refuses a request before its slot is a call (the plan's section 6).
+none there either. The hold that refuses a request before its slot is a call (the plan's section 6). What the
+indexing job does with an answer after its client returned it is not told to the mark: the handoff's "Which answers
+add no tokens", below.
 
 **Built.**
 - `S/ModelMarks.scala` (new, P4). `ModelCall`: the four marks a request tells (`queued`, `started`, `left`,
@@ -82,7 +84,7 @@ none there either. The hold that refuses a request before its slot is a call (th
   finalizer, `left`; `exchanged` (`:134-135`) tells `answered` before the answer is decoded. `OpenAIEmbedder.embed`
   (`:188-205`, P2) opens the call with the inputs and their bytes, measured once for the bound and the size, and
   decodes the vectors inside it.
-- `S/ProblemPassageHttp.scala:56-57`, `S/McpTestModel.scala:164-166` (P3): each opens its call around its request; the
+- `S/ProblemPassageHttp.scala:59-60`, `S/McpTestModel.scala:175-177` (P3): each opens its call around its request; the
   MCP reply is decoded inside the call.
 - `S/plugins/ChroniclePlugin.scala:38-40`: the process's one `ModelRecorder` on the system's monotonic clock, and
   `ModelMarks.of` it; `ModelHttp` is wired with them by its constructor.
@@ -276,7 +278,7 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
   line. No wiring of this tree is absent (the ClickHouse storage has no server wiring).
 - S1's MCP test is asked of the production graph's own model client (the sixth case of `ModelsMountTest`), not
   through a browser's socket: it holds that the three clients tell the one recorder that the mount's loop drains.
-  Through the server S1 has the three other pairs.
+  Through the server S1 has the three other pairs. (No longer so: S1 has the fourth since the correction C3, below.)
 - S5's "a failed start leaves no row" is a start that PostgreSQL's registry refuses in its first phase (the
   registered embedding space is not the one the profile states); and S5 holds the brief's case of a probe that does
   not answer in time (the probe's table held exclusively: the minute has `recorder/minute` and no `index/` reading,
@@ -315,18 +317,53 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
 - **The route**: the table above. The page asks `GET /api/models/v1` with the session's cookie and no
   `Authorization`; only 404 without a body's `Failure` means "no view" (an absent mount); a 404 with `not-found` is
   a path the plane does not have.
+- **A token and a query** (added after the review of group 1): a request with an `Authorization` header and a
+  query string is refused 400 `invalid`, before 403: the account boundary asks for the query first
+  (`S/Http.scala:41`, then the header at `:45`). The table's row of the query is of any caller, and its row of the
+  token of a request without a query. Neither refusal reads anything of the view.
+- **What the view's reads wait for** (added after the review of group 1, whose finding 1 changed no code; made
+  exact after its last check). Three things, and the first is what they do not wait for.
+  - No publication gate: an answer's reads are on the requests' admission, the loop's writes and its probe on the
+    background admission, and neither takes the gate, which only `maintenance` and `publication` take
+    (`S/Database.scala:23,36,40,43,46`; slice 3, "Rule 1, by the lines").
+  - A connection, as every request waits for one, at most the pool's queue timeout
+    (`BlockingJdbcDatabase.scala:108`) and before the statement's deadline begins. On a pool without a background
+    lane of its own (the two keys omitted and fewer than eight connections, `JdbcConfig.scala:37,46`) requests and
+    background are one admission (`BlockingJdbcDatabase.scala:39-42`); at two connections it has one permit
+    beside the renewal's (`S/Database.scala:129`), and a publication's staging transaction, which runs on the
+    background admission under the publication timeout (`S/Database.scala:46`), can hold it. A read that gets no
+    connection in time fails by the store and is answered 503 with `Retry-After`.
+  - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
+    archive in its one transaction and holds them against readers until it ends; a search waits for that, and of
+    the view `rebuilding` and the probe do, which read such tables. Such a read waits at most its statement's
+    deadline of 5 s and is then answered 503 with `Retry-After`; a probe that runs out leaves its minute without
+    a reading of the index. And a start waits for a running probe at most the probe's deadline of 5 s (for a
+    summary's read of the archive at most that read's 5 s).
 - **The answer's members that Chronicle fills** (`ModelsPlane`'s Scaladoc states every member): `embedding.manifest`,
   `source` and `identity` from the process's embedding identity (`declared`, or `verified`, `unverified`,
-  `changed` of a reported one); `embedding.rebuilding`, present and true exactly while a session of the archive is
-  pending under the answering process's profile (`IndexProfiles.rebuilding`), read at each summary; `adopted` and
-  `earlier` from `ch_embedding_manifests`; `earlier[].embedded` and `.at` from `ch_model_adoptions` (the last
-  reading written under that adoption; absent for an adoption that no process of this release wrote under);
-  `annotation` (`model`, `revision`, `policy`: the configuration's `annotation.model`, `annotation.revision` and the
-  request policy's `identity`), always present; `index`, null until the answering process has written its first
-  minute under its adoption, and after a start that adopted. `history`: the four pairs `embedding/documents`,
+  `changed` of a reported one); `embedding.rebuilding`, the point after the next; `adopted` and `earlier` from
+  `ch_embedding_manifests`; `earlier[].embedded` and `.at` from `ch_model_adoptions` (the last reading written
+  under that adoption; absent for an adoption that no process of this release wrote under); `annotation` (`model`,
+  `revision`, `policy`: the configuration's `annotation.model`, `annotation.revision` and the request policy's
+  `identity`), always present; `index`, the next point. `history`: the four pairs `embedding/documents`,
   `embedding/queries`, `annotation/annotation`, `annotation/mcp-test`; `inFlightMax` of a pair is at most its slots
   (`indexing.embeddingRequests`, and `indexing.annotationSessions` for the two annotation purposes together, which
   share one gate); Chronicle's queue has no bound, so `model-busy` never occurs.
+- **`index`** (corrected after the review of group 1; this log said "null until the answering process has written
+  its first minute"): the last reading under the adoption the process is bound under (the ledger's adoption: the
+  manifest's id and the time it was adopted), where that reading's minute is among the last 60 of the answer's
+  time. So it is null only for an adoption with no fresh reading: after a start that adopted, until the process has
+  written its first minute, and where the last reading under the adoption is older than that hour. A restart under
+  the same adoption, and a second process under it, answer the last reading written under it before a minute of
+  their own: the reading is the adoption's, not the process's.
+- **`embedding.rebuilding` and a hold** (Q3 as narrowed after the last check). `rebuilding` is decided at each
+  summary: present and true while a session of the archive is pending under the answering process's profile
+  (`IndexProfiles.rebuilding`) and the process's identity is not held when `rebuilding` is asked
+  (`S/ServingModels.scala:64`). The plane reads the identity's state for the answer first and asks `rebuilding`
+  after it (`ModelsPlane.scala:166-167`), and `ServingModels.rebuilding` reads the state a second time: a summary
+  made while a hold begins or ends can carry `identity.state` `changed` and `rebuilding` true together, for that
+  one answer (a hold that ends between the two reads, with sessions pending). No summary before or after has
+  both. **The page needs a case with both**: it shows the hold and the notice then.
 - **The probe's function, and where its unit is decided**: `IndexProfiles.archive` and `IndexProfiles.Archive.index`
   (`S/IndexProfiles.scala:104-147`); its cases are `ModelMeasurementsTest`'s first two. The unit is pieces of
   published sessions (the owner's Q487): `sources` the pieces of the three classes, `embedded` those published under
@@ -336,8 +373,25 @@ added, `E/s4-pass.log`: `ModelsMountTest` 6 cases (17 s), `StaticHttpTest` 29, `
 - **`rebuilding` and the operations text** (Q3): the notice goes when no session is pending, which can be before
   the operator's read of "How far the change is" shows the end, and it returns when an owner retries a failed job
   (`ModelMeasurementsTest`, "the failed job retried").
-- **Tokens** (Q5 (a)): the tokens of an answer that Chronicle refused are in no sum; the call is under
-  `failed`/`model-output`. A response beyond its byte bound and an answer that is no JSON are `model-output` here.
+- **Which answers add no tokens** (Q5 as narrowed after the last check; the texts say it in these terms, and do
+  not say that the tokens of a refused answer are in no sum). What a call is counted as follows what the model's
+  client made of the answer.
+  - **Failed under `model-output`, without tokens**: an answer that the client's decoder refuses, inside its call
+    (the embedder's vectors, `S/Models.scala:199-204`; the annotator's decision, `S/ProblemPassageHttp.scala:59-60`
+    with `response`, `:25-45`; the MCP test's reply, `S/McpTestModel.scala:175-177`); a response beyond its byte
+    bound and an answer that is no JSON, which the request itself refuses (`S/Models.scala:140-141`); and a reply
+    of the MCP test's model that the run refuses for a tool call's id of an earlier round
+    (`S/McpTestModel.scala:162,177`, `S/McpTestRuns.scala:198`; the correction C5).
+  - **Completed, with its tokens**: an annotation answer that the client read and returned, and that the indexing
+    job then rejects in its own bookkeeping. With `indexing.annotationContinuations` on, an answer that stops at
+    a fragment boundary is one the client accepts (`ProblemPassages.ingressCovered`), and the job does not keep
+    it where the request for the rest of the window would exceed the request's bounds (`S/Models.scala:439`) or
+    where it is the window's fifth answer that is not final (`:437`; `keep`, `:436-448`). The job records the
+    rejection (`rejected`, `:449-454`) and asks the same request again, which is another call; at the window's
+    fifth recorded reason, which the fifth answer that is not final always is, it gives the window up instead and
+    the attempt fails (`:452`). Such a rejection is in the job's log line `annotation attempt failed` (`:451`),
+    with the code `model-output` and its reason, and not among the view's failures. With the setting off the
+    client's decoder refuses a boundary stop itself, and the call is a failed one.
 - **The two figures of the reading** (the coordinator's, on the team's database, 2026-12-06 10:35 UTC;
   `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/production-readings/`, `sql/57…`,
   `58…`, `58a…`, `58b…` and `out/` of the same names; 13,299 published sessions, 5,220,730 recorded pieces, 3,349
@@ -378,6 +432,283 @@ cluster, which was stopped by its pid file and removed (11:35 UTC).
 `0180e0218` slice 1; `4565d8bf4` slice 2; `6ab2408a7` slice 3; `0203a8e86` slice 4 (work in progress),
 `b57d6e799` its build log, `161e7710c` the read deadline of the ledger's history and of `rebuilding`; then this log's
 last sections. Nothing was pushed; `main` was not merged again.
+
+## Corrections after the review of group 1
+
+Of 2026-12-06, by another author, on `agent/em-v3` from `da99d6cab`: what the review of group 1 found
+(`…/evidence/V3/group1/review-1.md`, classified in `classification-review-1.md` beside it), corrected as the brief
+`campaign/unit-V3-group1-corrections.md` says: each correction's case first, seen to fail for its own reason, then
+the change, then the suites that reach it; one commit a correction. `C/` is
+`/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group1-corrections/`: the logs of the
+runs, each of one sbt on a PostgreSQL cluster of its own, made with the runner's marker and removed when the run
+ended (`C/one-suite.sh`). No existing assertion was changed or removed by a correction, but where a correction's
+paragraph lists one.
+
+### C2 (finding 2, ruling Q3): no notice of a rebuild in a hold (but in a summary made while the hold begins or ends)
+
+**The case**, `T/ModelsMountTest.scala`, "S5 with a reported identity that is held": a session of two pieces is
+published under one embedding space; a process without workers starts under another, which its embedding service
+reports (it adopts that manifest, and the session is pending under its profile); the service then reports a third
+manifest, without a restart. Through the route: before the hold `identity.state` is `verified`, `rebuilding` is
+true and the minute's reading has 2 pieces pending; in the hold the state is `changed` with the reported manifest
+and `rebuilding` is absent, while the minute that follows still reads 2 pieces pending and none embedded; once the
+service reports the bound manifest again, `verified` and `rebuilding` true.
+
+**Failed first** (`C/c2-failfirst.log`, the case alone added to `da99d6cab`): `ModelsMountTest`, 1 failed of 7, at
+"the hold, and no notice of a rebuild": obtained `(Some(changed), Some(<the reported id>), Some(true))` where the
+third is expected `None`: the hold with the notice.
+
+**The change**, `S/ServingModels.scala:58-64,71`: the binding's `rebuilding` is `ServingModels.rebuilding`, which asks
+the identity whether it is held (`EmbeddingIdentity.held`) each time it is asked, answers false in a hold without
+asking the store, and otherwise what `ModelMeasurements.rebuilding` answers. `IndexProfiles.rebuilding` and
+`ModelMeasurements.rebuilding` are as they were: they say what is pending, and the three statements stay equal
+(`ModelMeasurementsTest`).
+
+**A limit, which the last check found blocking and the coordinator settled by narrowing Q3.** The shared plane
+reads the identity's state and then `rebuilding`, one after the other (`ModelsPlane.scala:166-167`), and
+`rebuilding` reads the state again (`S/ServingModels.scala:64`): a summary made in the moment the state changes
+can have the state of the one moment and the notice of the next. Where a hold ends between the two reads and
+sessions are pending, that one answer has `identity.state` `changed` and `rebuilding` true together, which no
+summary before or after has; where a hold begins between them, it has `verified` and no notice. The case asks
+before and after completed changes of state, not during one. Not changed: the shared plane, which would have to
+read the state once for both. The page shows the hold and the notice together then, and group 2 holds that by a
+case of the page.
+
+**Runs** (`C/c2-pass.log`): `ModelsMountTest` 7 cases, `ModelMeasurementsTest` 6, `EmbeddingHoldTest` 4: 17 cases,
+0 failed.
+
+### C5 (finding 5, ruling Q5): a reply of the MCP test's model that the run refuses adds no tokens
+
+**The cases.**
+- `T/ModelsMountTest.scala`, "S2 through the server": an MCP test asked through a browser's socket of a server
+  without workers (the server's own dispatch: `BrowserRpc`, `McpTestRuns`, the graph's model client and tools).
+  The stub's model answers every round with one search under the same tool call id, and a usage of 11 and 7
+  tokens: the first reply is taken and its search made, the second uses that id again. The run ends `Failed` with
+  the code `model-output`, as it did; a minute later `history/1h` has for `annotation/mcp-test` one completed call,
+  `failed` `{"model-output":1}`, 11 and 7 tokens and one call with usage.
+- `T/ModelMarksTest.scala`, "what a run of the MCP test refuses of a reply that the model's client accepted" (no
+  database: `McpTestRuns` over `OpenAIMcpTestModel` and a recorder): the same run, with the recorder's numbers; and
+  a run whose rounds each ask for four searches under ids of their own, which ends `mcp-call-limit` at its
+  thirty-second reply: every one of its 32 calls is completed, with its tokens.
+- `T/ModelMarksTest.scala`, "a run's check of its caller comes before its refusal of a reply, as it did": the
+  caller's authority changes while the model gives its second answer, under the id of the first. The run ends
+  `AuthorizationLost` with `authorization-changed` and an erased trace, as it did before the correction, and the
+  recorder has one completed call and one failed under `model-output`, with the tokens of the first reply.
+
+**Failed first.** `C/c5-failfirst.log` (the first case alone added to the tree of C2's commit): `ModelsMountTest`,
+1 failed of 8, at the history: obtained `(2, {}, 22, 14, 2)` for `(1, {"model-output":1}, 11, 7, 1)`; the run's own
+end, `Failed` and `model-output`, had passed. `C/c5-unit-failfirst.log` (the change in place but for the telling of
+the refusal, `McpTestModel.scala:177` without its `flatTap`): `ModelMarksTest`, 1 failed of 7:
+`"annotation/mcp-test/completed" -> 2`, `input_tokens -> 22`, `output_tokens -> 14` and no `failed/model-output`.
+`C/c5-order-failfirst.log` (the third case, with the refusal raised inside the call in the place of being told,
+`McpTestModel.scala:177` by hand): `ModelMarksTest`, 1 failed of 8, `the run checks its caller once the model has
+answered`: the refusal had reached the run before its check of its caller, and the run had ended `Failed`.
+
+**The change.**
+- `S/McpTestModel.scala:160-162`, `McpToolModelCodec.fresh(reply, used)`: the round's check of the ids, as it was
+  written in `McpTestRuns` (the same code and detail), now in one place. `:78-82`, the port:
+  `McpTestModel.complete` takes a fourth parameter, `used`, the ids of the tool calls of the run's earlier rounds.
+  `:165-179`, `OpenAIMcpTestModel.complete`: inside its call, after the decoder, it makes that check and tells its
+  failure to the call (`ModelCall.refused`); the reply is returned.
+- `S/ModelMarks.scala:15-24` (`ModelCall.refused`), `:86-96`: a call whose request succeeded and which was told a
+  refusal ends failed under the refusal's name, at the moment it ended before; a failed call has no tokens.
+- `S/McpTestRuns.scala:195,198`: the round hands the model its `callIds` and calls `McpToolModelCodec.fresh` where
+  its check stood, after `guard`; the two limits follow it as they did.
+
+**Why the refusal is told to the call and raised by the run, not raised in the call.** Between the reply and the
+check of its ids the run checks its caller (`McpTestRuns.scala:196`, `guard`: the authority, the run's state, its
+deadline), and a failure there ends a run otherwise than a refused reply does (`AuthorizationLost` or `Expired`,
+the trace erased). A refusal raised inside the call would reach the run before that check. So the order of the
+run's failures is as it was, the call ends when it ended before (its times are the request's, not the run's
+check's), and one function decides both what the call is counted as and what the run raises.
+
+**Which refusals of a reply there are.** For a reply of `OpenAIMcpTestModel`: the decoder's
+(`McpToolModelCodec.reply`, inside the call since slice 2) and the round's check of the ids, and no other. The
+round's further `model-output` checks (`McpTestRuns.scala:207`, an empty tool reply; `:212`, an unknown tool;
+`:214-215`, the arguments) repeat the decoder's with the same definitions (`McpTestModel.scala:154, 144, 149-150`)
+and cannot refuse a reply that it returned: they guard the port against another model, which has no marks.
+`mcp-call-limit` and `mcp-round-limit` (`McpTestRuns.scala:199-200`) are the run's limits: untouched, and their
+call is completed (the second case). A failure of a tool that the run then calls, a search by meaning whose
+embedding answer is refused among them, is that call's own.
+
+**What the correction does not reach** (the last check's finding, settled by narrowing Q5): the annotator's path.
+An annotation answer that its client read and returned is a completed call with its tokens, whatever the indexing
+job does with it afterwards; with `indexing.annotationContinuations` on, the job rejects a boundary stop that it
+cannot keep (`S/Models.scala:437,439`) and nothing of that is told to the mark. The handoff's "Which answers add
+no tokens" has the two classes with their lines. No case of this log holds the annotator's class: the review
+names the one that reaches the rejection (`T/AnnotationContinuationTest.scala:853-876`), which reads no recorder.
+
+**Existing suites.** No assertion was changed or removed. Seven calls of `complete` gained `Set.empty`
+(`T/McpTestModelTest.scala` five, `T/ModelMarksTest.scala:48`, `T/ModelsMountTest.scala`'s case of the graph); one of
+those lines holds an assertion (`McpTestModelTest.scala:158`), whose expected value is as it was. Fixtures:
+`McpTestFixtures.BehavioralModel.complete` takes the parameter and does nothing with it (the run refuses, as
+before); `ModelFixtures.unmarked` has the mark `refused`; `ProviderStub.chatReply` (the body of a 200 answer of
+`/chat` where a case gives one; unset, the annotation as before); `ModelsMountCases.BrowserSocket` and `mcpTest`.
+
+**Runs** (`C/c5-pass.log`): `ModelsMountTest` 8, `ModelMarksTest` 7, `McpTestModelTest` 9, `McpTestRunsTest` 23,
+`McpTestLimitsTest` 11, `BrowserWebSocketTest` 22, `LiveMcpGraphTest` 2, `McpSearchGuidanceTest` 10, `ModelHttpTest`
+6, `InProcessModelAccountingTest` 8, `LoopbackModelAccountingTest` 6: 112 cases, 0 failed. With the third case,
+added last (`C/c5-order.log`): `ModelMarksTest` 8, `McpTestRunsTest` 23, `McpTestLimitsTest` 11: 42 cases, 0 failed.
+
+### C3 (finding 3): S1 holds all four pairs
+
+**The case**, `T/ModelsMountTest.scala`, S1: after the ingest that the worker annotates and embeds and the search by
+meaning, an MCP test is asked through a browser's socket of the same server (`ModelsMountCases.mcpTest`: `Hello`,
+the tools, `StartMcpTest`, and `ReadMcpTest` until the run is over; the stub answers a request with tools as the
+MCP test's model, in words, with the usage of every answer) and ends `Complete`. After the moved minute `history/1h`
+has, beside the three pairs, `annotation/mcp-test`: one completed call, no failure, 11 and 7 tokens, one call with
+usage, one observed total. The case's title says four pairs; its assertions of the three pairs, of the index and of
+the summary are as they were.
+
+**Failed first**, twice, each a line of the production tree changed by hand and restored.
+`C/c3-failfirst.log`, the model's client opening its call under the annotator's purpose
+(`McpTestModel.scala:175`, `AnnotationPurpose.Annotation`): S1 failed
+`no calls of annotation/mcp-test in {"version":1,"range":"1h",…}` after its assertions of the three pairs had
+passed (the call counted among the annotator's satisfies them); the case of the graph failed too, and C5's.
+`C/c3-failfirst-dispatch.log`, the review's own example, a run that takes a made-up reply and never asks its
+model (`McpTestRuns.scala:195`): S1 failed with the same line, and the case of the graph, which asks the model's
+client itself, passed. Before the correction S1 passed under both.
+
+**The change**: the case alone. The case of the graph stays as it was.
+
+**Runs** (`C/c3-pass.log`): `ModelsMountTest` 8; and, for the stub's new member, the suites whose model is the
+stub: `ProviderHoldDummyTest` 52, `ProviderHoldPostgresTest` 57, `ProviderCoolDownDummyTest` 9,
+`ProviderCoolDownPostgresTest` 9, `EmbeddingIdentityStartTest` 15, `EmbeddingHoldTest` 4,
+`EmbeddingGuardRequestTest` 5: 159 cases, 0 failed.
+
+### C6 (finding 6): S3 holds "nothing is read before the first check"
+
+**The case**, `T/ModelsMountTest.scala`, S3, its block of refused requests with the readings' three tables and the
+ledger's held against every reader (`:245-267`). Each of the thirteen requests (no cookie, a forged cookie, a token,
+a token beside a cookie, on three paths; another origin) is now asked through `unread`, which makes two
+observations of the store's side while the request is answered, neither a bound of time:
+- no statement waits for a lock of one of the four held tables (`ModelsMountCases.waiters`, of `pg_locks`, read
+  again and again until the answer is there): a read of a held table waits for it until its statement's time has
+  run out, the view's 5 s, so a request that reads has a waiting statement for as long;
+- the view's clock was not read (`ModelsMountCases.Minutes.readings`, a count): the plane reads its clock once for
+  each answer that it begins, before it reads anything of the store (`ModelsPlane.scala:148`), and the loop reads
+  it only while it makes a pass, so the case first waits until the loop waits for its boundary (`minutes.idle()`).
+
+**Failed first**, with `auth.browser(cookie(request));` taken out of the plane's first check by hand
+(`S/Http.scala:188`) and restored afterwards. `C/c6-failfirst.log`: S3 failed at its first refused request (no
+cookie, the summary): `a statement waits for a held table while a refused request is answered`, obtained 1 for
+0. `C/c6-failfirst-clock.log`, the same line out and the first observation taken out of the case by hand, so that
+the second is seen alone: `the view began an answer to a refused request`, obtained 8 readings for 7. And the
+review's finding itself, run: `C/c6-before.log`, the same line out and S3 as it was before this correction (the
+case's file of C3's commit): `ModelsMountTest` 8 of 8 passed, in 42 s where it takes 23 s (the refused requests
+waited for their reads' deadlines, and the second check answered them).
+
+**The change**: the case alone, and its fixture (`Minutes` counts its clock's readings). The five lines of the
+refused requests ask through `unread`; what each asserts of its answer (status, code, no `Set-Cookie`, one
+`Cache-Control: no-store`) is as it was.
+
+**Runs** (`C/c6-pass.log`): `ModelsMountTest` 8 cases, 0 failed. The first observation was written at first on
+every lock wait of the database (`pg_stat_activity`), and was narrowed to the held tables before the whole lane,
+so that no other wait of a database can fail the case; `c6-failfirst-first.log` and `c6-pass-first.log` are the
+runs of the first form (the same failure, 1 for 0, and 8 of 8), `c6-failfirst-clock.log` was run with it.
+
+### C4 (finding 4): the cancellation case waits for the mark it needs
+
+**The case**, `T/ModelMarksTest.scala`, "a call whose caller cancels it is a cancelled call…" (`:170-204`): the marks
+the embedder is given are the recorder's, of which a query's `queued` also completes a signal of the case; the
+case cancels the query when that signal has come, and sleeps for nothing (the file has no wait left, and no
+import of durations). Its assertions are as they were.
+
+**Failed first** (`C/c4-failfirst.log`): the case as it was, with its 200 ms, and the query's fiber delayed by
+500 ms before its marks are opened (one line by hand, a delay such as a scheduler can impose): 1 failed of 7, the
+recorder held no `embedding/queries/cancelled` and no `ended_max` of the query: the cancellation had come before
+the call had a mark. With the same delay the corrected case passes (`C/c4-delayed-pass.log`, 7 of 7). The other
+schedule the review names, a cancellation at once, was tried too (the case as it was without its sleep,
+`C/c4-nosleep.log`): it passed that once, so it shows nothing either way.
+
+**Runs** (`C/c4-pass.log`, the case as committed): `ModelMarksTest` 7 cases, 0 failed.
+
+### C1 (finding 1): no code; the texts
+
+The classification narrows rule 1's words and changes no code. The section "What group 2 needs of group 1" above
+has, for group 2's texts: "What the view's reads wait for" (no publication gate; a connection as every request
+waits for one, which on a pool of two connections a publication can hold; a start of another process as every
+read of the archive's tables waits for it; a start waits for a running probe at most the probe's 5 s); "`index`",
+which is the last reading under the adoption and so null only for an adoption with no fresh reading (the sentence
+of this log that said otherwise is replaced there); and "A token and a query", refused 400 before 403. The same
+section's points "`embedding.rebuilding` and a hold" and "Which answers add no tokens" say what C2 and C5 changed,
+and what they did not.
+
+### What group 2 must take
+
+**Signatures that changed** (all in `S/`; nothing of `shared/`, no migration, no configuration):
+- `McpTestModel.complete(owner, request, tools, used)`: a fourth parameter, the ids of the tool calls of the run's
+  earlier rounds. `McpTestRuns` gives its own; any other caller of a model's client gives the ids it has, or
+  `Set.empty`. `McpToolModelCodec.fresh(reply, used)` is new.
+- `ModelCall` has a fifth mark, `refused(refusal)`: an implementation of the trait outside `ModelMarks` needs it
+  (the test tree's `ModelFixtures.unmarked` has it).
+- In the test tree: `ProviderStub.chatReply`; `ModelsMountCases.BrowserSocket`, `ModelsMountCases.mcpTest` and
+  `Minutes.readings`.
+
+**Behaviour that changed**, both in the answers of `/api/models/v1`:
+- `embedding.rebuilding` is absent while the process's identity is held when `rebuilding` is asked. A summary
+  made while a hold begins or ends can carry the hold (`identity.state` `changed`) and the notice together, for
+  that one answer (C2's limit; Q3 as narrowed). **The page needs a case with both.**
+- In `history`, a reply of the MCP test's model that the run refuses for a tool call's id of an earlier round is
+  a call under `failed`/`model-output`, without tokens; it was a completed call with its tokens. That does not
+  make "the tokens of a refused answer are in no sum" true: an annotation answer that the client read and the
+  indexing job then rejects is a completed call with its tokens (Q5 as narrowed). The texts name the two classes,
+  as "Which answers add no tokens" has them.
+
+**For the texts**: the three points of C1, in "What group 2 needs of group 1".
+
+**Unchanged**: the route's statuses and their table, every other member of the answers, the loop and what it
+writes, the store's statements (`IndexProfiles.archive`, `rebuilding`), `ModelMeasurements`, `ModelsTiming`, the
+mount, the migration, the log's lines.
+
+### The whole run, and the commits
+
+On the coordinator's word (16:49 UTC, for a start not before 17:00), once, on the head `c954b30a5` (the tree
+clean), inside `nix develop .#chronicle`, with no other checkout's whole Chronicle lane running and a 1-minute load
+of 33 at its start:
+
+| Lane | Result | Suites | Cases | Failed, ignored | Time | From, to (UTC) | Log |
+|---|---|---:|---:|---|---:|---|---|
+| `chronicle/scripts/test.sh backend` (16 groups, one PostgreSQL cluster each) | PASS | 262 | 2,929 | 0, 0 | 482 s | 17:00:20, 17:08:22 | `C/lane-backend.log`, `C/lane-backend.out` |
+
+The four cases more than group 1's lane are the corrections' (`ModelsMountTest` 8 for 6, `ModelMarksTest` 8 for 6).
+No case failed, by a time bound or otherwise, so nothing was run alone. The ClickHouse lane, a native build, a
+browser run, `scripts/verify` and a Nix check were not run. Every cluster of the single-suite runs was stopped and
+removed by its runner.
+
+`8678c39e6` C2; `de62b9c00` C5, `c954b30a5` its case of the order; `c5af15489` C3; `b2dc588b0` C6, `f75452774` the
+finding's own run, `cd86d5d4b` the observation narrowed to the held tables; `591abacc2` C4; `cdf68c2c6` C1;
+`421cead9c`, `8de6736aa` and this section, the log. Nothing was pushed; `main` was not merged.
+
+### The close after the last check (documents and comments only)
+
+The reviewer's last check (`…/evidence/V3/group1/review-check-1.md`, classified in
+`classification-review-check-1.md` beside it) closed C3, C4 and C6 and accepted the narrowed rule 1 with one
+precision. It left two findings, of C2 and of C5, and the coordinator settled both by narrowing its rulings Q3 and
+Q5 (`campaign/unit-V3-group1.md`, its last section), not by code. This commit makes the log and the comments say
+what is built and no more; no statement of code and no case changed.
+
+- **`rebuilding` and a hold** (Q3 as narrowed): the handoff's new point "`embedding.rebuilding` and a hold", C2's
+  "A limit" and its heading, and "What group 2 must take", which said that the page needs no case of both: it
+  needs one. In the source, `IndexProfiles.rebuilding`'s comment (`S/IndexProfiles.scala:145-149`) said that the
+  view says so in that state; it says so of a process whose identity is not held. The comment of
+  `ServingModels.rebuilding` already had the two reads, and is as it was.
+- **Which answers add no tokens** (Q5 as narrowed): the handoff's point of that name in the place of "Tokens",
+  C5's heading and its new paragraph "What the correction does not reach", "What group 2 must take", and a
+  sentence of slice 2's "What a call is". In the source, the comment of `ModelMarks`
+  (`S/ModelMarks.scala:40-47`), which said that the tokens of an answer refused "in the client or after it" are
+  in no sum, and a clause at `OpenAIProblemPassageAnnotator` (`S/ProblemPassageHttp.scala:48-51`).
+- **What the view's reads wait for** (rule 1, made exact): the handoff's point, with the pool, and C1's summary of
+  it. In the source, the comment of `ModelMeasurements` (`S/ModelMeasurements.scala:24-34`), which said that no
+  unit of the class waits behind a maintenance pass or a publication: none waits for the publication gate, and
+  each waits for a connection.
+
+One thing is written otherwise than the close's brief has it, as the code has it: after a rejection in `keep`
+the job asks again unless the rejection is the window's fifth recorded reason, and the fifth answer that is not
+final always is that one (`S/Models.scala:437,452`): the window is then given up and the attempt fails.
+
+**Run** (`C/close-compile.out`): `scripts/sbt.sh compile` of the server, the four sources whose comments changed
+compiled, no error. Nothing else was run.
 
 # Unit V3, group 2: the page, the native check and the texts: build log
 
