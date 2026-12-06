@@ -397,23 +397,27 @@ above U+FFFF are among its characters).
 - A text of a script without spaces (Chinese, Japanese, Thai) is one word from punctuation to punctuation; the
   literal leg is the one that finds a term inside it.
 - Deleted entries of the FTS5 tables are removed by FTS5's own merges; nothing here compacts the database.
-- **A search narrowed to groups costs what it costs without a scope.** Measured on an index of 2,048 MB of session
-  text (1.03 million documents in 2,123 groups, 1.78 million chunks; a busy host; medians of 30 queries asked six
-  times): narrowed to the 10 groups of the largest project (341,000 documents) `words` took 14 and 29 ms where it
-  took 14 and 32 ms without a scope, and `literalCandidates` 19 and 36 ms where it took 19 and 35 ms; the same
-  project as a scope of its 341,000 keys took 645 ms and 348 ms. Narrowed to one group of 176 documents `words`
-  took 14 and 30 ms against 29 and 33 ms, and `literalCandidates` 18 and 31 ms against 18 and 31 ms. A narrowed
-  search is not faster than its matches allow: a pair of very frequent words took 1.2 s narrowed to that one group
-  and 1.8 s without a scope (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`,
-  "The index by group").
+- **A search narrowed to groups costs what it costs without a scope.** Measured three times on an index of
+  2,048 MB of session text (1.02 million documents in 2,156 groups, 1.77 million chunks; in memory-backed storage,
+  on a busy host, the three runs at once; medians of 30 queries asked six times, the three runs in turn). Narrowed
+  to the 10 groups of the largest project (342,000 documents), with queries of the whole index: `words` 48, 50 and
+  16 ms where it took 52, 52 and 22 ms without a scope, `literalCandidates` 33, 31 and 31 ms where it took 33, 33
+  and 31 ms; the same project as a scope of its 342,000 keys took 600 to 630 ms and 350 to 370 ms. Narrowed to one
+  group of 175 documents: `words` 32, 31 and 8 ms against 51, 50 and 21 ms, `literalCandidates` 30, 30 and 37 ms
+  against 33, 33 and 38 ms. A narrowed search is not faster than its matches allow: a pair of very frequent words
+  took 1.2 to 1.3 s narrowed to that one group and 1.9 to 2.0 s without a scope; a literal that 630,000 documents
+  hold, narrowed to that group, took 0.4 to 0.5 s to pass over all but 125 of them (1.0 to 1.4 s without a scope,
+  which returns them all). Narrowed to all 2,156 groups, which leave no document out, `words` took 7 to 12 ms more
+  than without a scope and `literalCandidates` 1 to 4 ms more: the names, and one lookup a match
+  (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`, "The index by group").
 - **How long `removeGroup` holds the write lock.** One call removes whole documents until those removed had 32
   chunks together: at most 31 chunks and then all the chunks of one more document, however many that document has.
   What takes the time is FTS5, which merges its segments while it commits deletions, in bursts. Measured on the same
   index (in memory-backed storage, on a busy host; not on a disk) for a group of 111,000 documents with 171,000
-  chunks: 5,093 calls and 342 s together; a call took 1.2 ms at the median, 104 ms at the 90th percentile and 1.1 s
-  at the 99th, the longest 1.3 s; none took the 5 s that another writer waits. With 64 chunks a call the longest
-  was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that index held the lock for 142 ms at the
-  median and 0.8 s at the longest. A document of very many chunks holds the lock for as long as its `remove` would.
+  chunks, three times: 5,101 calls and about 357 s together; a call took 1.2 ms at the median, 108 ms at the 90th
+  percentile and 1.1 s at the 99th, the longest 1.4 s; none took the 5 s that another writer waits. In earlier
+  runs with 64 chunks a call the longest was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that
+  index held the lock for 133 ms at the median and 0.9 s at the longest. A document of very many chunks holds the lock for as long as its `remove` would.
   Each call is its own transaction, so the lock is free between two calls, but SQLite keeps no queue for it: a
   caller that calls again at once leaves another connection's writer a gap of microseconds, and that writer, which
   looks for the lock every few milliseconds, can miss every gap and fail after its 5 s. A caller that removes a
