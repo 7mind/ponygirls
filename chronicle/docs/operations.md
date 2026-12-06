@@ -2164,12 +2164,14 @@ modules.
     the sessions that are pending under its own profile. The state is outside the preconditions: every process is
     restarted at a change (precondition 7).
 - **Earlier models.** The table has the 20 latest adoptions before the current one, each with the pieces that were
-  embedded under it at the last reading written under it, and "–" for an adoption under which no reading of the index
-  was written, as it is for every adoption that had ended before this release first started. The adoption that is
-  current when this release first starts under an unchanged manifest is kept (a start that keeps its manifest writes
-  no adoption), gets readings from then on, and shows its count once it is replaced. A process that still runs under
-  an adoption after the ledger replaced it goes on writing its readings, so that number can be of a later time than
-  the adoption's end.
+  embedded under it at the last reading of the index that was written under it, and "–" for an adoption under which no
+  such reading was written, as it is for every adoption that had ended before this release first started. The adoption
+  that is current when this release first starts under an unchanged manifest is kept (a start that keeps its manifest
+  writes no adoption), and a reading of the index can be written under it from then on. Once it is replaced it shows
+  the count of the last such reading, and keeps "–" where none was written: a process that was stopped before its
+  first minute boundary (a stop reads no index), or whose readings of the index all failed or ran out. A process that
+  still runs under an adoption after the ledger replaced it goes on writing its readings, so that number can be of a
+  later time than the adoption's end.
 - **Where it is kept, and for how long.** Migration 041 creates three tables, the services' shared store of
   readings under Chronicle's names: `ch_model_minutes` (a row for each minute, writing process and series),
   `ch_model_hours` (a row for each settled hour and series) and `ch_model_adoptions` (for each adoption of
@@ -2200,11 +2202,19 @@ modules.
     transaction can hold that permit for as long as the publication timeout allows. With its permit the unit borrows a
     connection of the pool and resets it, which is also the pool's test that the connection lives, under a budget of
     the pool's own for the borrows, the resets and their repetitions together: `databaseLimits.connectTimeoutMs` in
-    whole seconds, rounded up. Only then do its statements begin, each ended at the view's 5 s. So after a restart of
-    PostgreSQL, with permits free and the pool's connections stale, a read can wait longer than the queue timeout
-    before its first statement. A read for which either wait runs out fails by the store: the route answers 503
-    `unavailable` with `Retry-After: 5`, the loop's write waits for the passes that follow, and its reading of the
-    index is missing from the minute.
+    whole seconds, rounded up. Only then do its statements begin. So after a restart of PostgreSQL, with permits free
+    and the pool's connections stale, a unit can wait longer than the queue timeout before its first statement. A unit
+    for which either wait runs out fails by the store: for a read the route answers 503 `unavailable` with
+    `Retry-After: 5`, the loop's write waits for the passes that follow, and its reading of the index is missing from
+    the minute.
+  - Its own statements, each under a bound. The 5 s are of the view's reads (the readings, the ledger's adoptions, the
+    read behind the notice of a change) and of the reading of the index: each tightens the statement timeout of its
+    transaction to that deadline, and PostgreSQL ends a statement that runs longer. A write of the loop (a minute's
+    rows, the settling of an hour, the expiry) does not: it runs in an ordinary transaction of the pool, under the
+    timeouts that every unit of work has, `databaseLimits.statementTimeoutMs` for a statement and
+    `databaseLimits.lockTimeoutMs` for the wait for a lock, both required keys of the configuration. The second run
+    below shows it: on a database with 30 s for a statement and 35 s for a lock, each write that waited for the held
+    tables failed thirty seconds after it began, where a read of the same tables was answered after five.
   - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
     archive in its one transaction and holds them against readers until it ends. Of the view, the read behind
     the notice of a change and the reading of the index read such tables. Each waits at most its statement's 5 s:
