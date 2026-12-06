@@ -172,10 +172,7 @@ extension applies its rule to the answer. This is the contract, for any source a
   content alone), so the text of a guarded source is in the content and nowhere else in the result.
 - **The context archive never takes such a result**: a tool result whose `details.forwarded` is a non-empty
   list stays in the context, where the tool's extension can withhold it. In the archive it would be found
-  again by `context_recall`, or by `recall` itself, without any guard. This marker and the one a tool sets on
-  its own guarded result (`details.guarded` is `true`, as a search of `blabber` has it) are one contract: whoever
-  copies a tool result out of the context to a place where its extension cannot withhold it leaves both kinds
-  where they are.
+  again by `context_recall`, or by `recall` itself, without any guard.
 - **An answer without a marked source** has no `forwarded` in its `details`: the same result as before this
   contract.
 
@@ -184,8 +181,7 @@ forwards". The two extensions share no code: each states this shape, and a test 
 (`tests/blabber.test.mjs` here, `tests/forwarded.test.mjs` there). Only Blabber uses it now.
 
 What this does not cover is what Blabber's own guard does not cover either: a compaction summary and the
-Historian's capture read the session's entries, where a result is whole; and text that was archived before the
-archive had this rule stays in its archive.
+Historian's capture read the session's entries, where a result is whole.
 
 ## A source
 

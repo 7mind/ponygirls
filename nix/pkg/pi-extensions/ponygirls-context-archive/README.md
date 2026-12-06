@@ -139,22 +139,10 @@ Selection uses Pi's canonical, branch-local, compaction-aware projection:
 - Never rewrite user/system/custom content, assistant prose/reasoning, signed or
   malformed calls, errors, images, labeled tool groups, incomplete/ambiguous
   call/result groups, recovery-tool results, or entries another edit touched.
-- Never archive a guarded tool result. The contract, in the same words as in
-  the README of `ponygirls-blabber`, which marks its search results so
-  (`ponygirls-recall` marks the text of other tools that its answers hold):
-  A tool result whose `details.guarded` is `true` holds text that its tool's
-  extension may withhold from a provider; a result whose `details.forwarded` is
-  a non-empty array holds such text of other tools. Whoever copies a tool
-  result out of the context to a place where that extension cannot withhold it
-  leaves both kinds where they are.
-  The archive is such a place: `context_recall` would return the text
-  unguarded. So neither kind is a candidate, whatever its size and age.
-  One rule of compatibility, added on 2026-12-06: a result of the tool
-  `blabber` whose details say `action: "search"` counts as guarded, for the
-  search results that tool wrote before it set `guarded`. It is the only place
-  where the archive names another extension's tool, and it may go when no
-  session file written before that date is resumed any more. Text that was
-  archived before these rules stays in its archive.
+- Never archive a tool result that carries text under another tool's guard: one
+  whose `details.forwarded` is a non-empty list (as a result of `recall` with a
+  guarded source has it). It stays in the context, where that tool's extension
+  can withhold it; in the archive `context_recall` would return it unguarded.
 - Never equate identical invocations with identical historical observations.
   No re-archival of previously manifested/restored entries (avoids toggle churn).
 - Unsupported/missing model capacity inhibits selection, not ordinary work.

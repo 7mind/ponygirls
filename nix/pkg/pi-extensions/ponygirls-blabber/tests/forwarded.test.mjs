@@ -62,8 +62,7 @@ async function enabledSession() {
   const alice = service.client("alice");
   await alice.attach(new AttachRequest(ROOM, "pi:alice-worker", new AgentInfo("alice", "peer-host", "pi", "alice-worker", "peer/model", "low"), "worker", "", Accept.Room, undefined), never);
   await alice.post(new PostRequest(ROOM, "pi:alice-worker", [], "harbour notes", undefined, "pi:alice-1"), never);
-  return { host, command, context: (messages) => emit("context", { messages }), search: (id, query) => tool.execute(id, { action: "search", query }, undefined, undefined, ctx),
-    call: (id, params) => tool.execute(id, params, undefined, undefined, ctx) };
+  return { host, command, context: (messages) => emit("context", { messages }), search: (id, query) => tool.execute(id, { action: "search", query }, undefined, undefined, ctx) };
 }
 
 /** A result of another tool whose content holds the text of `found` among text of its own, with details of its own. */
@@ -191,27 +190,4 @@ test("the shape of a forwarded part, as the README states it and as the guard re
   // {tool, details}: the tool's name and the search's own details, unchanged.
   assert.deepEqual(parseForwardedSearches({ forwarded: [{ tool: "blabber", details: found.details }] }), [mark]);
   assert.deepEqual(parseForwardedSearches({ other: true, forwarded: [{ tool: "blabber", details: found.details }, { tool: "another", details: found.details }, { tool: "blabber", details: {} }] }), [mark, null]);
-});
-
-test("a search's result says that it is guarded and no other action's result does; the handler does not read that: a result without it, as an earlier version wrote it, is guarded as before", async () => {
-  const f = await enabledSession();
-  const found = await f.search("call_s", "harbour");
-  assert.equal(found.details.guarded, true);
-  // Also a search that found nothing: the handler withholds it as any search.
-  assert.equal((await f.search("call_n", "zeppelin")).details.guarded, true);
-  for (const [id, params] of [["call_p", { action: "send", body: "a note for the room" }], ["call_r", { action: "read" }], ["call_w", { action: "who" }]]) {
-    const other = await f.call(id, params);
-    assert.equal("guarded" in other.details, false, params.action);
-  }
-  const direct = (details) => ({ role: "toolResult", toolCallId: "call_s", toolName: TOOL_NAME, content: found.content, details, isError: false, timestamp: 1 });
-  const { guarded: _guarded, ...earlier } = found.details;
-  assert.deepEqual(parseSearchMark(earlier), parseSearchMark(found.details));
-  const one = (message) => { const rewritten = f.context([message]); return rewritten === undefined ? message : rewritten.messages[0]; };
-  // The member decides nothing for the handler: with it, without it, and with it false, the mark decides.
-  for (const details of [found.details, earlier, { ...found.details, guarded: false }]) assert.deepEqual(one(direct(details)), direct(details), "under its membership it is sent as it is");
-  await f.command("disable");
-  for (const details of [found.details, earlier, { ...found.details, guarded: false }]) assert.deepEqual(one(direct(details)), { ...direct(details), content: [WITHHELD] }, "disabled, its text is withheld and its details stay");
-  // A result of another action that said it were guarded is not withheld: the handler guards searches.
-  const read = { role: "toolResult", toolCallId: "call_r", toolName: TOOL_NAME, content: [{ type: "text", text: "a read" }], details: { action: "read", room: ROOM, count: 0, guarded: true }, isError: false, timestamp: 2 };
-  assert.deepEqual(one(read), read);
 });
