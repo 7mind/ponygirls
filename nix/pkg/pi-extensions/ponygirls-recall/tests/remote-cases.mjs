@@ -164,6 +164,8 @@ export const CHRONICLE_CASES = [
   { name: 'lexical, a quoted phrase and a minus', query: query('"kestrel gateway" -harbour', 'lexical') },
   { name: 'lexical, a colon', query: query('project:/fixture/worktrees/other-project mode:semantic kestrel', 'lexical') },
   { name: 'a refused query', query: query('k'.repeat(CHRONICLE_LONGEST_QUERY + 1), 'lexical') },
+  // The server takes a project of at most 256 characters: a working directory beyond that is refused by the server itself.
+  { name: 'a refused project', query: query('kestrel gateway', 'lexical', { project: { ...FIXTURE_PROJECT, directory: `/fixture/${'deep/'.repeat(60)}` } }) },
 ];
 const titlesOf = reading => reading.hits.map(hit => /^session [0-9a-f-]{36} "([^"]+)" /.exec(hit.what)[1]);
 export function verifyChronicle(cases) {
@@ -202,7 +204,11 @@ export function verifyChronicle(cases) {
   assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, a quoted phrase and a minus')), ['Kestrel gateway rollout']);
   // A colon is no syntax there: `project:` and `mode:` in the text are words to find, and no session holds them.
   assert.deepEqual(hitsOf(readings, 'lexical, a colon').hits, []);
-  assert.equal(readings.get('a refused query').kind, 'failed', JSON.stringify(readings.get('a refused query')));
+  // Two refusals: pi's, which holds the arguments against the tool's schema before it sends them, and the server's own.
+  const refused = readings.get('a refused query');
+  assert.equal(refused.kind, 'failed', JSON.stringify(refused));
+  assert.match(refused.reason, /^Validation failed for tool "mcp__chronicle__search_sessions": - query: expected at most 2048 characters/);
+  assert.deepEqual(readings.get('a refused project'), { kind: 'failed', reason: 'invalid: invalid text length' });
   // Each read call returned the passage of its hit, from that hit's session.
   for (const recorded of cases) {
     const reading = readings.get(recorded.name);

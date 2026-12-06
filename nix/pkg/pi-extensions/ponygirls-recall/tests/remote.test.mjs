@@ -48,7 +48,7 @@ for (const [service, cases, verify] of [['haystack', HAYSTACK_CASES, verifyHayst
     assert.equal(fixture.cases.length, cases.length);
     verify(fixture.cases);
     // Every case that reached the tool was answered by it: an error only where the case is one of a refusal.
-    for (const each of fixture.cases) assert.equal(each.outcome.isError, each.name === 'a refused query', each.name);
+    for (const each of fixture.cases) assert.equal(each.outcome.isError, each.name.startsWith('a refused '), each.name);
   });
 }
 
