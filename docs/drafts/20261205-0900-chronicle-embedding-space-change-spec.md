@@ -689,7 +689,10 @@ E1.R9**]**).
 **U7.R7.** In place of the unconditional statement the start reads the
 index's state (`valid`, `invalid` or `missing`, from `pg_index`, as `PostgresLifecycle.scala:64` reads the candidate
 index's) and `bytes`, which is `pg_table_size('ch_search_chunks')`: the heap and the out-of-line values without the
-indexes, 0 when the table does not exist. Then:
+indexes, 0 when the table does not exist. It reads them twice, in the start's own schema: before the start's first
+migration, and again immediately before the statement that builds the index; the rule below is applied at each,
+so an index dropped or left invalid, or a table grown across the bound, between the two refuses the start at the
+second (section 14, B7). Then:
 
 - `invalid`, at any size: the start is refused `migration-required`, "index ch_search_hnsw_d`<d>` is invalid (an
   interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release
@@ -2089,10 +2092,12 @@ that column and casts a parameter to `vector` **[C]**:
 | the second ranking of the candidates, `embedding <=> ?::vector` | `CandidateSql.scala:23-28`; `Search.scala:362-364` |
 | the clearing of a vector | `E2:PassageStorage.scala:51`, `:413-415`, `:444-446` |
 
-The building unit gives the stored form one name, `StoredVector`: the column, the type a parameter is cast to, the
+The building unit gives the stored form one name, `StoredVector`: the column, the
 function that reads a value's dimensions, and the vector index's name and definition for a number of dimensions.
-The index statement and the refusal's command of U7.R7 and every statement that this unit writes or changes take
-them from it. In U7 it has one value, today's, and changes no statement's text. With it the owner's answer to Q439
+The index statement and the refusal's command of U7.R7 take them from it. The type to which a statement casts a
+vector that it is given as a parameter is not a value of it: no statement that this unit writes or changes casts
+one, and the statements of the table above keep that type in their own texts, which the unit that changes the
+stored form changes with this object (section 14, B8). In U7 it has one value, today's, and changes no statement's text. With it the owner's answer to Q439
 (O5) changes that one definition and the statements of the table, not the requirements: U7.R7 (which index, and
 what its creation reads), U7.R16 (how a new vector is written), U7.R17 (which column a retirement clears) and
 U7.R21 (which column is tested and ranked) are stated over "the stored vector" and hold for either form.
@@ -2861,7 +2866,8 @@ found sixteen differences; two change a sentence here, and no requirement:
 | B1 | The plan's D10: cases of three contracts (their ClickHouse legs too) and 18 test doubles call `windowWork` with a decision's key and expect today's reuse, and `WindowReuseContract` is to hold unchanged (10.2) | U7.R11's sentence on `windowWork`: it is not changed for any key; the decision's read is a member beside it |
 | B2 | The plan's D14: a failed job's lane waits the failure back-off | 8.2 lists it |
 
-**During the build** (2026-12-05; slices S3, the start that retargets, and S4, the read of a window's decision).
+**During the build** (2026-12-05; slices S3, the start that retargets, S4, the read of a window's decision, and
+S5, the job).
 Sentences that said of the existing code what it does not do, or left a reading open; cases of the slices observed
 them, and no requirement changes:
 
@@ -2871,6 +2877,8 @@ them, and no requirement changes:
 | B4 | U7.R13's line: the parenthesis on `verified` could be read as "the named decision's input hash matched", whatever job the decision is of. Slice S4 built `named` as "the named decision is verified for the input" (U7.R10's three conditions): a reference to a decision of another session or annotation identity whose hash matches, a state that only a fixture writes, reads `input` | The parenthesis says what each value means, as built. The other reading would cost two more joins in the read of a reference for a state no writer makes |
 | B5 | U7.R13's line did not say what it prints where the published chain is not whole | `governingVersion=none stored=none verified=none`: no version governs, nothing was compared |
 | B6 | U7.R11, step 4, gave the candidate's content key as a hash of the input for every key. Slice S4 asks the lookup only for a key that carries a content hash, as `windowWork` does; the two agree for every key the worker builds | Step 4 says so |
+| B7 | U7.R7 said that the start reads the index's state and the table's size, once. After unit G1 (the start gates of migrations 017 and 038, from the review of group 1) the gate of the vector index is asked twice, in the start's own schema: before the first migration and immediately before the build. The build log of slice S5 has what holds the table between the second ask and the build (the locks of migrations 002 and 028, observed) | U7.R7's first paragraph says so; a table that grows across the bound between the two asks is refused at the second, which is a stated behaviour the first version did not have |
+| B8 | U7.R29 listed "the type a parameter is cast to" among what `StoredVector` holds. Group 1 built it; no statement of the unit read it, and by the coordinator's ruling for the end of slice S5 it was removed | U7.R29 says what the object holds, and that the type of a parameter's cast stays in the statements' own texts until the unit that changes the stored form |
 
 The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
 the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile
