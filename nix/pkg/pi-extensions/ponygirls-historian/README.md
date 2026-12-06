@@ -401,6 +401,8 @@ with this mode.
   session`; `available · <host> · the last find was ranked`, with `· N passages
   pending` and `· N episodes unindexed` where N is above 0; `available · <host> ·
   the last find was refused (…)`; or `failed · … · refused until the next session`.
+  The last also stands where the text index failed in the session (`failed · the
+  search index failed in this session (…) · …`), since the mode needs that index.
   Between the opening of the engine's half and the end of the first find it reads
   `available · <host> · opened`. `<host>` is the host name of the service's
   address, kept from the session's one reading of the settings; nothing else of the

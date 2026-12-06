@@ -25,6 +25,8 @@ says why). The controller then stages nothing for the field in that scope, neith
 a value nor inheritance, and opens no editor for it; the row carries the sentence
 for the selected scope (`closed`). The field is still resolved and shown, and it is
 open in every scope it does not name. A field without the member is open everywhere.
+A draft that was staged before its field closed is kept and not previewed: the row
+shows the saved value, and Apply still submits the draft to the adapter.
 
 The structural controller port is rendered by `@ponygirls/pi-ui`. Its
 `beginEdit()`/`beginApply()` actions run outside the pane. Disposing the controller

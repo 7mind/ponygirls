@@ -14,6 +14,7 @@ from pathlib import Path
 
 WIDTHS = (100, 60)
 MOCKUP = "1daf0d5ad124e0d49cd3f7471a7b35c7"
+EARLIER = "9c08b6266eef73ba338297a741e925e4"
 
 # (name of the capture, what was done and what the pane must show, the entry of files.txt that belongs to it or None)
 STEPS = [
@@ -26,22 +27,24 @@ STEPS = [
     ("05-status-saved-on", "Esc, then <code>/context-archive</code>: the status pane reads the switch again and says the same.", None),
     ("06-settings-on", "<code>/reload</code>, then the settings pane: the session started with the switch. No note; <code>r</code> is offered.", None),
     ("07-status-on", "The status pane after <code>/reload</code>: on. Nothing is archived in this session, so nothing was embedded or sent.", None),
-    ("08-historian-status", "<code>/historian</code> in the same session: the last fact, <em>Hybrid</em>, with the host of the service.", None),
+    ("08-historian-status", "<code>/historian</code> in the same session: the last fact, <em>Hybrid</em>, with the host of the service that "
+     "this session read at its start.", None),
     ("09-saved-off", "Settings, Space, <code>^S</code>: switched off. The file stays and says off; the reader says <em>off</em>, not faulty. "
      "The session keeps the mode until it starts again.", "off saved"),
     ("10-status-saved-off", "The status pane then: on in this session, off after <code>/reload</code>.", None),
     ("11-staged-inherit", "Settings, <code>r</code>: inheritance staged.", None),
     ("12-saved-inherit", "<code>^S</code>: the file is gone.", "inherit saved"),
     ("13-link-save-refused", "Space stages <em>on</em> again; then a symbolic link is put at the path from outside, as Home Manager would, and "
-     "<code>^S</code> is pressed. The save is refused with the reason. The link, its target and the target's directory are unchanged.",
+     "<code>^S</code> is pressed. The save is refused with the reason. The link, its target and the target's directory are unchanged. The row "
+     "shows the link's value as <em>managed</em> at once; the staged change is kept, unused (<code>· •</code>), until Esc discards it.",
      "after the refused save"),
     ("14-link-managed", "Esc, and the settings pane opened again: the link's value is shown as <em>managed</em>, the row is closed on this "
      "tab too.", None),
     ("15-link-keys-do-nothing", "Space, <code>r</code> and <code>^S</code> on that row: nothing is staged, nothing is saved.",
      "after space, r and ^S on the managed row"),
     ("16-status-managed", "The status pane with the link: on (the session of step 6 is still running), set by the host's configuration.", None),
-    ("17-faulty", "The link is removed and a file that is no switch is written by hand (<code>on</code>). The settings pane: the note and, "
-     "first in the description, the reader's reason.", "a faulty file written by hand"),
+    ("17-faulty", "The link is removed and a file that is no switch is written by hand (<code>on</code>). The settings pane: the note, which "
+     "also says that this session keeps the mode, and, first in the description, the reader's reason.", "a faulty file written by hand"),
     ("18-status-faulty-session-on", "The status pane in the session that still has the mode on: what the session does, then what the file is.", None),
     ("19-status-faulty", "<code>/reload</code>, then the status pane: the mode is off, with the reason.", None),
     ("20-faulty-session-off", "The settings pane in that session.", None),
@@ -53,19 +56,27 @@ STEPS = [
 ]
 
 DIFFERENCES = [
+    "<b>The fact <em>Embedding</em> and the row's description speak of the settings file</b>, where the mockup had the bare host and "
+    "<q>sent to the embedding service (host)</q>. The pane reads <code>search-defaults.json</code> when it opens; a running session read it "
+    "earlier, once, and may hold another reading. So the fact reads <code>search-defaults.json names …</code>, and the description "
+    "<q>They name … now</q> (steps 1 to 23). In a session that has read the file already the fact ends with <q>this session keeps its earlier "
+    "reading until /reload</q>, and a failed request is called this session's; no step here has such a session. Asked for by the review.",
+    "<b>The row's note can hold two parts</b>, joined with a dot, where the switch needs something and the session also differs from it "
+    "(step 17: <q>switch file faulty · this session keeps it until /reload</q>). The mockup had one note a state. Asked for by the review.",
     "<b>The dot of a closed row</b> is drawn in the pane's <em>muted</em> colour while its row is selected (steps 1, 14). The mockup drew it "
     "<em>dim</em> always. The shared pane uses <em>muted</em> on the selection band for everything that recedes, because <em>dim</em> is "
     "unreadable there; a closed row that is not selected keeps <em>dim</em> (by the pane's code; no step shows one).",
-    "<b>Step 13 was not in the mockup</b>: a link that appears while a change is staged. The pane shows the refusal and keeps the draft, so the "
-    "row reads <code>· •</code> with <code>^S save</code> still offered; a second save is refused again. Esc discards the draft.",
+    "<b>Step 13 was not in the mockup</b>: a link that appears while a change is staged. The pane shows the refusal and the link's value, and "
+    "keeps the draft without using it, so the row reads <code>· •</code> with <code>^S save</code> still offered; a second save is refused "
+    "again. Esc discards the draft.",
     "<b>Step 18 differs from the mockup's faulty state</b>, which was drawn for a session without the mode. In a session that has the mode on, "
     "the fact says what the session does and then that the file is faulty. Step 19 is the mockup's state.",
     "<b>Steps 10, 16 and 18 read <q>the embedding has not begun in this session</q></b> where the mockup's pictures of the same states showed "
     "counts: this account has no archive, so the session has embedded nothing. The counts are covered by the tests, not here.",
     "<b>Not driven here, and so not compared</b>: the states that need a session that embeds or a service that answers (counts, a failed "
     "request, a hold, a failure of the semantic half), refused search settings, a managed switch that says off, and the Historian's facts after "
-    "a find. The tests cover them. For refused search settings the words are doubled (<q>settings refused · the search settings are refused: "
-    "…</q>), because the engine's reader words its reason that way.",
+    "a find or a failed index. The tests cover them. For refused search settings the fact's words are doubled (<q>settings refused · the search "
+    "settings are refused: …</q>), because the engine's reader words its reason that way.",
     "<b>A managed switch that says off</b> reads <code>off · set by the host's configuration</code> in the status pane, without the hint that "
     "the settings pane switches it on. The mockup had no picture of it.",
 ]
@@ -99,8 +110,8 @@ PAGE = """<!doctype html>
 <body>
 <main>
 <h1>Search settings in the panes: the real panes, driven as a user</h1>
-<p>Evidence for the implementation of the mockup <code>{mockup}</code>, which the owner confirmed. Repository <code>ponygirls</code>, commit
-<code>{commit}</code>; extensions <code>ponygirls-context-archive</code> and <code>ponygirls-historian</code>.</p>
+<p>Evidence for the implementation of the mockup <code>{mockup}</code>, which the owner confirmed. It replaces the artifact
+<code>{earlier}</code>, made before the corrections of the review. Repository <code>ponygirls</code>, commit <code>{commit}</code>; extensions <code>ponygirls-context-archive</code> and <code>ponygirls-historian</code>.</p>
 <ul>
 <li>These are the real panes of Pi 1.8.0 with the two extensions as the flake builds them from that commit. Pi lists the copies it loaded:
 <code>{loaded}</code>.</li>
@@ -173,7 +184,7 @@ def main() -> None:
             (stood, reader), = said
             at = f'<p class="file">At the path of the switch file: {html.escape(stood)}. The reader: <code>{html.escape(reader)}</code></p>'
         blocks.append(f'<div class="state"><p class="caption"><b>{number}.</b> {caption}</p>{at}<div class="pair">{"".join(cells)}</div></div>')
-    page = PAGE.format(mockup=MOCKUP, commit=html.escape(field("commit")), tmux=html.escape(field("tmux")),
+    page = PAGE.format(mockup=MOCKUP, earlier=EARLIER, commit=html.escape(field("commit")), tmux=html.escape(field("tmux")),
                        loaded=html.escape(", ".join(loaded)), others=html.escape(", ".join(others)),
                        steps="\n".join(blocks), differences="\n".join(f"<li>{item}</li>" for item in DIFFERENCES))
     (site / "index.html").write_text(page, encoding="utf-8")

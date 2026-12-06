@@ -243,16 +243,30 @@ Limits and what was not verified:
 The six questions were answered as proposed: 1a, 2a, 3a, 4 yes, 5 no, 6 as shown. Where the implementation differs
 from the text above, and what it chose where the text is silent:
 
-Differences:
+Differences (the three marked "review" were asked for by the review of the implementation, on the same day):
 
 - **`Hybrid`, switch off and the path a link.** The fact reads `off · set by the host's configuration`, without
   `an experiment: /context-archive settings switches it on`: the pane cannot switch a link on.
 - **The dot of a closed row** is drawn `dim`, and `muted` while its row is selected. The prototype drew it `dim`
   always, which the shared pane avoids on the selection band (it is unreadable there).
-- **The words for refused search settings are doubled.** The engine's reader words its reason `the search settings
-  are refused: …`, so the fact reads `settings refused · the search settings are refused: …` and the description
-  `Its settings are refused (the search settings are refused: …)`. The reason is shown whole, as the reader gives
-  it. The reader does not give out the part after the colon by itself; that would be a change of the engine.
+- **The words for refused search settings are doubled in the fact.** The engine's reader words its reason `the
+  search settings are refused: …`, so the fact reads `settings refused · the search settings are refused: …`. The
+  reason is shown whole, as the reader gives it. The reader does not give out the part after the colon by itself;
+  that would be a change of the engine.
+- **The row's note can hold two parts** (review). The text gives one note a state. Where the switch needs
+  something and the session also differs from it, the row says both, joined with ` · `: for example
+  `needs an embedding service · not in this session yet: /reload`, or
+  `switch file faulty · this session keeps it until /reload`.
+- **The fact `Embedding` and the row's description speak of the settings file, not of the session** (review). The
+  fact reads `search-defaults.json names <host>` where the text has the bare host. In a session that has read the
+  file already it ends with `· this session keeps its earlier reading until /reload`, and a failed request is
+  `this session's last request failed (<kind>)`. The description reads `… are sent to the embedding service of the
+  host's search settings, which a session reads once, when it first needs the service. They name <host> now.`,
+  with `They name none now (…)` and `They cannot be used now (<reason>)` for the two other cases. The mockup's words
+  put the host of the file beside what a session does that may have read another file.
+- **The Historian's fact after the text index failed** (review). It reads `failed · the search index failed in this
+  session (<reason>) · refused until the next session`, also before a find of the mode was tried: the mode needs
+  that index, and the tool refuses it with the same reason.
 
 Chosen where the text is silent:
 
@@ -269,8 +283,16 @@ Chosen where the text is silent:
 - **A link that appears between the look at the path and the rename.** The write looks at the path just before it
   writes; the two are not one step, and the rename would then replace the link. A link that is there when the save
   begins is never touched.
-- **Which settings the fact `Embedding` shows.** Those that `search-defaults.json` holds when the pane opens. The
-  session read the file earlier, once; after a change of the file the two can differ until the next start.
+- **A link that appears while a change is staged.** The save is refused. The row then shows the link's value as
+  `managed`; the staged change is kept and not previewed, so the row reads `· •` and `^S save` stays offered until
+  Esc discards the draft. For this the shared controller leaves the draft of a closed field out of its preview.
+- **Which settings the fact `Embedding` shows.** Those that `search-defaults.json` holds when the pane opens. An
+  archive session reads the file itself once, when it first needs the service (at its first boundary with archives
+  or its first hybrid find), and never while its switch is off. What it read then and what the file holds now can
+  differ until the next start; the fact says so (see the differences above).
+- **The Historian keeps the host name.** Its ports keep the host name of the service, in memory, from the session's
+  one reading of the settings, and nothing else of the configuration. It is new state that exists only for the
+  fact; nothing reads it but the pane, and nothing is stored.
 - **The Historian's fact before the session has read the settings.** The pane has no fact `Hybrid` until then.
 - **The Historian's fact between the opening of the engine's half and the end of the first find.** It reads
   `available · <host> · opened`, the word the status line has for that state.
