@@ -200,9 +200,11 @@ async function read(engine, directory, dimensions, parts, hold) {
     started = now();
     const counts = vectors.counts(EVERYWHERE);
     say(`  Vectors.counts, scope all: ${ms(now() - started)} (${counts.withVector} of ${counts.chunks})`);
-    started = now();
-    vectors.counts(groups(100));
-    say(`  Vectors.counts, 100 groups: ${ms(now() - started)}`);
+    for (const count of [100, 10, 1]) {
+      started = now();
+      vectors.counts(groups(count));
+      say(`  Vectors.counts, ${count} groups: ${ms(now() - started)}`);
+    }
   }
   if (parts.includes('agreement')) {
     const few = queries.slice(0, AGREEMENT_QUERIES);

@@ -4,8 +4,9 @@ The local search engine of the Pi extensions (`docs/drafts/20261205-1815-local-s
 text half is a SQLite index (`node:sqlite`, FTS5) that names the documents that can contain a literal and ranks
 chunks by words. It stores no text, and it is as private as the text it indexes. It also stores the embedding
 vectors of chunks and ranks them exactly (below, Vectors), answers "the chunks nearest to this vector" from a
-USearch graph that each process builds over them in memory (below, The graph), and has the client of an embedding
-service (below, the embedding client). One object puts these together (below, Semantic and hybrid search): it
+USearch graph over them, which a process builds in memory or, where one process writes it to a file, maps from that
+file (below, The graph, and A graph as a file), and has the client of an embedding service (below, the embedding
+client). One object puts these together (below, Semantic and hybrid search): it
 embeds the chunks in the background and answers a query in words by meaning, alone or joined with the word
 ranking. Everything but the graph depends on Node's own modules only; the USearch addon is loaded when a graph is
 opened, or a semantic search with a service. The tools that use the engine are not here.
@@ -134,9 +135,11 @@ call again. Another connection reads the state before a call or after it, and a 
 The bound is there for the write lock (Limits). A name that is no group's removes nothing. Inside `transaction`
 the call is part of the caller's transaction, bound and all.
 
-The vectors, the graph and the search by meaning are not narrowed to groups: `Vectors.counts`, `Vectors.exact`,
-`VectorGraph.nearest`, `nearestHeld`, `semantic` and `hybrid` refuse a scope of groups (`scope-of-groups`) and never
-answer as if it were not there.
+The vectors, the graph and the search by meaning take a scope of groups too, with the same meaning: the chunks of
+the documents of the groups named, and nothing for an empty set or for names that no document has. `Vectors.counts`
+and `Vectors.exact` find the vectors of groups from the groups, so their cost is that of the groups' chunks and not
+of the index; what the graph does with such a scope is said under The graph, and what `semantic` and `hybrid` do
+under Semantic and hybrid search.
 
 **The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
 is none (its parent must exist) and sets the directory it created to mode 0700, whatever the process's umask. It
@@ -244,12 +247,21 @@ is not, by key, digest, start and length, a chunk of the index now (`not-a-chunk
 
 **`missing(limit)`** is the first `limit` chunks of the index without a live vector in the space, by key (by code
 point), then start. **`counts(scope)`** is the chunks in scope and how many of them have one. `limit` is 1 to 1,024.
+`counts` looks up a document and a chunk for every chunk in scope: 0.72 s for 339,000 chunks that all have a vector
+of 768 dimensions, 0.5 s for vectors of 128, 0.28 s under groups that hold 100,000 of them, about 3 ms for 1,000
+(What a graph as a file costs, below).
 
 **`exact(query, k, scope)`** brings the query to unit length as it does a stored vector (and refuses what `put`
 would refuse), and gives every live vector in scope a score: the products of the query's components and the stored
 ones, added in the order of the components in double precision. It returns the `k` best, higher score first, equal
 scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). It reads the vectors in pages of
-1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages.
+1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages; under a scope of
+groups it reads the vectors of the groups' documents, a row at a time, and no other.
+
+**`exactAfter(query, k, scope, afterId, limit)`** is `exact` over no more than the first `limit` live vectors in
+scope with an id above `afterId`, ids ascending. It returns the `k` best of them (`hits`), how many it weighed
+(`ranked`) and the id of the last of those (`lastId`; `afterId` where there was none). It is how a reader of a saved
+graph ranks what is newer than the graph. `limit` is a whole number from 1.
 
 **`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
 `afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
@@ -264,12 +276,12 @@ vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after wh
 number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
 
 **Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
-one transaction or part of the caller's, and what one connection commits another reads. A scope is everything or a
-set of keys: a scope of groups is refused (`scope-of-groups`).
+one transaction or part of the caller's, and what one connection commits another reads. A scope is everything, a
+set of keys or a set of groups.
 
-**Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory. It
-visits the vectors of every space of the index to find those of one, and those of every key to find those of a
-scope. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
+**Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory, and
+339,000 took 3.3 s. It visits the vectors of every space of the index to find those of one, and those of every key
+to find those of a scope of keys. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
 vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
 half drops every table whose name does not.
 
@@ -284,10 +296,13 @@ graph.nearest(queryVector, 10, { kind: 'all' });                // { hits, lacki
 graph.close();
 ```
 
-**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **It lives in memory only and is built
-from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds it from `Vectors.read`, and
-nothing of it is written to disk, for an index in a directory as for one in memory. Until it is built, `lacking`
-says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
+**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **The graph of `openVectorGraph` lives
+in memory only and is built from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds
+it from `Vectors.read`, and nothing of it is written to disk, for an index in a directory as for one in memory. No
+table is made for it and no file: a consumer that never asks for a file sees none. A graph that one process writes
+to a file and others map is opened by other calls (A graph as a file, below); what this section says of `nearest`,
+of `advance` and of keys that are not live holds for it too, with the differences said there. Until a graph is
+built, `lacking` says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
 `openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the
 vectors refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's
 section 4.3 and are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32
@@ -309,10 +324,11 @@ ranked by, distances over 2-byte floats, is not handed out. The answer is approx
 belongs among the `k` nearest may be missing from it (`agreement` measures how often).
 
 - **Scope `all`** is always answered by the graph: `method: 'graph'`.
-- **A scope of keys** with at most 1,024 live vectors (`SMALL_SCOPE_VECTORS`) is ranked by `Vectors.exact`:
-  `method: 'exact'`, and nothing is lacking. A larger one is answered by the graph, which cannot filter: it is asked
-  for 1,024 keys, what is outside the scope is dropped, and while fewer than `k` are left and the graph has more, it
-  is asked for four times as many. The last question asks for every key the graph holds.
+- **A scope of keys or of groups** with at most 1,024 live vectors (`SMALL_SCOPE_VECTORS`) is ranked by
+  `Vectors.exact`: `method: 'exact'`, and nothing is lacking. A larger one is answered by the graph, which cannot
+  filter: it is asked for 1,024 keys, what is outside the scope is dropped, and while fewer than `k` are left and
+  the graph has more, it is asked for four times as many. The last question asks for every key the graph holds. A
+  key is in a scope of groups when the document of its vector belongs to one of the groups now.
 - **`lacking`** is the number of live vectors in scope that the graph does not hold: those with an id above the
   last one it took in, counted in the store at each call without reading a vector. It is how a caller sees a graph
   that is not built yet: an empty graph answers no hits and counts every vector in scope. `nearest` adds nothing to
@@ -365,6 +381,133 @@ it put is counted in `lacking`; the graph itself is not changed there, since the
   graph answer with all its keys: time that grows with the graph, not with `k`.
 - `advance` blocks the process while it runs: a slice is as long as its budget, one insertion and the counts.
 - A graph is held whole in memory by every process that opens one, beside the store.
+- At the size of 339,000 vectors of 768 dimensions these become: 505 s to build (1.5 ms an insertion under a load
+  of 60), 0.7 s for the count of each `advance`, and about 900 MB of memory in each process. That is what A graph
+  as a file is for.
+
+## A graph as a file
+
+```ts
+import { nodeGraphFiles, openVectorGraphReader, openVectorGraphWriter } from '@ponygirls/pi-search';
+
+// The one process that writes:
+const writer = openVectorGraphWriter(index, vectors, '/path/to/graph', { clock: performance, files: nodeGraphFiles() });
+while (writer.advance({ vectors: 2_000, milliseconds: 500 }) > 0) await nextTurn();   // from what was saved, not from the first
+writer.save();                                                    // { generation, frontier, vectors, bytes }
+
+// Every other process:
+const reader = openVectorGraphReader(index, vectors, '/path/to/graph', { files: nodeGraphFiles() });
+reader.nearest(queryVector, 10, { kind: 'groups', groups });     // { hits, lacking, method }
+reader.state();                                                   // { mapped, unmapped, newer, lacking }
+```
+
+A graph of 339,000 vectors takes minutes to build, so a consumer of that size builds it in one process and lets
+the others map it. The file is derived: the vectors stay in the store, and the file can always be built again
+from them.
+
+**One writer, by the caller's word.** `openVectorGraphWriter` gives the graph in memory of the section above,
+with two additions: it is read from the saved file where the store names one that can be used (so a writer that
+starts again adds only what is newer than the file), and `save()` writes it. The engine does not arbitrate between
+writers: the caller guarantees that an index has one at a time (below, Two writers).
+
+**The store and the file.** The directory is the caller's: it is created where there is none, mode 0700, and held
+to the privacy of an index's directory (it may be that directory). A saved graph is one file of the addon,
+`graph-<generation>-<token>.usearch`, whose token no other save has. The store names it: the table `vector_graph`
+has one row a space (the space's row, which no second space gets) with the version of the saved form
+(`GRAPH_FILE_FORMAT`), the generation, the token, the last vector id the graph took in (`frontier`), the number of
+its keys and the size of the file. The table is made when the first writer is opened, and has the prefix of the
+vectors' tables: when the vectors are removed for other versions, it goes with them.
+
+**`save()`** does, in this order: counts the keys of vectors that are not live (below); writes the graph to a new
+file; waits until the file is on the disk (`fsync`), then until its name is; writes the row, in one transaction
+that first reads it; removes the files of the directory that have the name of a saved graph and that no row
+names. So the row is written last, and a file that a row names is never written again. It returns the saved
+graph, or null where it wrote nothing: the store holds no vector of the space, or the graph was discarded or is
+behind (below). It is refused inside a transaction of the index. It blocks the process while it counts and writes.
+
+**Whatever the writer was doing when it died, a reader finds a whole generation**: the one before where the
+writer died before the row was committed (a file half written, written and not on the disk, on the disk and not
+named), the new one where it died after (the files of the generation before not removed yet). A writer that is
+opened removes the files that no row names. Not tested, because no test can end a process inside SQLite's commit:
+that the row is there whole or not at all is SQLite's. After a loss of power the store may have lost its last
+commits (it runs with `synchronous = NORMAL`): it then names a generation whose file was removed, a reader maps
+nothing and says `missing`, and the writer builds from the first vector.
+
+**Readers map.** `openVectorGraphReader` never builds and never writes, in the store or in the directory: it makes
+no table, and no directory. At each call (`nearest`, `state`, `look`) it reads the row of its space and, where
+that names another graph than the one mapped, maps the file (`view`: milliseconds, whatever the size). It maps a
+file only if it is what the row says:
+
+| `unmapped` | What was found |
+|---|---|
+| `not-saved` | The store names no graph for this space: none was saved, or the space is another one (a model adopted since has another space; a space dropped and held again is another space). |
+| `another-format` | The row is of another `GRAPH_FILE_FORMAT`. |
+| `missing` | There is no file of that generation and token (other generations in the directory are not looked at), or no directory. |
+| `cut-short` | The file is shorter than the row says. |
+| `another-graph` | The file is longer than the row says, is no graph of the addon, or has other dimensions, another connectivity or another number of keys than the row and the space say. |
+
+A file of the right size, dimensions and number of keys that holds other vectors is not found out: nothing in a
+file of the addon names its space, and only the token in its name binds it to its row.
+
+**A mapped graph goes on answering.** A file that was mapped stays a whole graph of the space whatever the store
+names later, and every answer is checked against the table, so a reader answers from the graph it has mapped until
+it has mapped another: while the next generation is written, after the file was removed, and where the graph named
+now cannot be mapped (`state()` then says both: `mapped`, and why the named one is `unmapped`). It maps the new
+generation at its first call after the store names it. Where the store names no graph, none is mapped. Inside a
+transaction of the caller's, a reader sees the row as the transaction does; a file that this state names may be
+removed already, so a caller that reads in a transaction calls `look()` before it begins, as the semantic reader
+does. Outside one, a reader that finds the named file gone reads the row again, up to three times (`MAP_ATTEMPTS`).
+
+**`nearest` of a reader** answers from three sources, each hit a chunk of the index now, in scope, with the score
+of its own stored vector, in the order of `exact`:
+
+- **A scope of few live vectors** (keys or groups, at most 1,024) is ranked exactly as a whole, as by any graph.
+- **The mapped graph**, asked as the graph in memory is asked. A reader cannot take the keys of vectors that are
+  not live out of a mapped graph: it drops them from the answer and asks for more.
+- **The tail**: the live vectors in scope with an id above the graph's `frontier` are ranked exactly, the first
+  4,096 of them by id (`TAIL_EXACT_VECTORS`). An id is live once, so every live vector that the graph does not
+  hold is among them. `lacking` is the number of live vectors in scope beyond those 4,096: what the answer was
+  made without. Where no graph is mapped, the tail begins at the first vector.
+
+`state()` says the saved graph that is mapped (`generation`, `frontier`, `vectors`: its keys, `bytes`), why the
+one named is not mapped, how many live vectors of the space are `newer` than the mapped graph, and how many of
+those an answer under scope `all` is `lacking`.
+
+**Keys that are not live, and building again.** A writer's `advance` does not count them, as the `advance` of a
+graph in memory does at every call: the count reads every vector up to the last one taken in (0.7 s for 339,000).
+`save()` counts instead. Where more than a quarter of the keys are of vectors that are not live
+(`STALE_KEYS_SHARE`), it discards the graph and writes nothing; `advance` then builds it again from the first id.
+While a graph holds less than the saved one that its writer resumed from or saved (`state().behind`), `save()`
+writes nothing, so readers keep the whole graph, dead keys and all, until the new one holds as much. So removals
+alone change no file: a file keeps its dead keys until its writer saves again. What a reader pays for them
+meanwhile is asking the graph for more keys; it never answers a chunk that is not live.
+
+**`state()` of a writer** says the saved graph that the store names as this writer saved it or found it
+(`saved`), why it did not resume from the one it found (`notResumed`: one of the reasons of the table but
+`not-saved`), how many vectors the graph took in since it was saved or resumed (`unsaved`), and whether it is
+`behind`.
+
+**Two writers** are the caller's fault, and are found out where that is cheap. Each `save` and each `advance`
+first reads the row: where it names another graph than the one this writer saved or resumed last, another writer
+has saved, and the call throws `VectorGraphRefusal` (`another-writer`) and changes nothing in the store. No
+writer writes a file that a row names, so a mapped file is never changed under a reader. What is not found out:
+two writers of which neither has saved yet both build; and a writer that is opened removes a file that another
+has written and not named yet, after which the store names a file that is gone, readers say `missing` and rank
+the tail only, until the next save.
+
+**An index that the landed engine wrote** opens as before and is not changed by being opened, by a graph in
+memory or by a reader. The first opening of a writer adds the table `vector_graph` in one write transaction
+(it waits up to five seconds for another writer of the store) and changes nothing else. An engine that does not
+know the table works on such an index as before, beside this one or after it: it puts and removes documents and
+vectors, which readers then find newer than the file or not live; where it drops a space, the row of that space
+is left behind, names nothing that a reader looks at, and is removed, with its file, by the next save of a writer.
+
+**What a graph as a file costs.** Measured by `scripts/experiments/local-search/graph-file-trial.mjs` on 339,000
+synthetic vectors in 512 clusters, documents of one chunk in groups of 1,000, the index and the file in
+memory-backed storage, on a host of 128 hardware threads under a load of @LOAD@, at a lowered priority, one run
+each; medians of 40 questions for 10 chunks unless said. Read them as orders of magnitude.
+
+@COSTS@
 
 ## Where the fold differs from `TextFold`
 
@@ -834,17 +977,21 @@ of chunks without a vector and stores the vectors that come back; lets the graph
   the middle to a chunk that one leg ranks first, and a sentence's words rank chunks that have nothing to do with
   it (`docs/drafts/20261205-1815-local-search-engine/semantic-check-2-results.md`). No join that beats its better
   leg has been measured here.
+- **A scope** is everything, a set of keys or a set of groups, and means for both legs what it means for the word
+  search: under groups, the chunks of the documents of the groups named. A page under groups is the page under the
+  keys of those documents.
 - **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
   scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
   without those chunks. A hybrid page ranks such a chunk by its words where it has them. No vector that the graph
   does not hold is ranked, under any scope: `nearestHeld` ranks a scope of few keys from the stored vectors only
-  where the graph holds every one of them.
+  where the graph holds every one of them. The first part is counted in the store for every page, and the count
+  looks up every chunk in scope (What it costs, below); a page of a reader leaves it out (One writer and many
+  readers, below).
 - **`ranked`** is how many chunks the ranking holds within the window; a page beyond them is refused, so an empty
   page means that nothing was ranked.
 - **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
   was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
-  `scope-of-groups` (a scope of groups: the search by meaning is not narrowed to groups, and does not ignore the
-  narrowing); `not-configured`; `held`;
+  `not-configured`; `held`;
   `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
   white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
   within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
@@ -860,6 +1007,64 @@ adopted space, how many of those the graph holds, and how many chunks without a 
 documents that the index still holds; the failure of the last request of the background and the time before
 which no other is made; and the hold. `close()` closes the graph, of which nothing is kept; every later call is
 refused (`closed`).
+
+### One writer and many readers
+
+```ts
+import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, nodeGraphFiles, openSemanticReader, openSemanticWriter } from '@ponygirls/pi-search';
+
+// The one process that embeds and writes the graph:
+const writer = openSemanticWriter({
+  index, service, texts, graphDirectory: '/path/to/graph',
+  save: { afterVectors: GRAPH_SAVE_AFTER_VECTORS, intervalMilliseconds: GRAPH_SAVE_INTERVAL_MILLISECONDS },
+  dependencies: { clock: Date, graph: { clock: performance }, files: nodeGraphFiles() },
+});
+await writer.step({ vectors: 2_000, milliseconds: 200 }, signal);   // embeds, stores, grows the graph, saves when due
+writer.save();                                                       // now: before the process ends
+
+// A process that answers:
+const reader = openSemanticReader({ index, service, graphDirectory: '/path/to/graph', dependencies: { files: nodeGraphFiles() } });
+const page = await reader.hybrid('how the server restarts', { kind: 'groups', groups }, { limit: 10, offset: 0 }, signal);
+```
+
+`openSemanticSearch` gives an object with a graph of its own, in memory, and that is all this section has said so
+far. Where an index is too large for every process to build its graph, one process opens `openSemanticWriter` and
+every other one `openSemanticReader`, over a graph as a file (above).
+
+- **The writer** is a `SemanticSearch` in everything said above: adoption, steps, searches, holds. Its graph is a
+  `VectorGraphWriter` in `graphDirectory`: resumed from the saved file when the manifest is adopted, so a writer
+  that starts again embeds nothing anew and takes into the graph only the vectors newer than the file. **A step
+  saves when it is due**: after its graph took in vectors, where the graph has taken in at least
+  `save.afterVectors` since it was saved or resumed, is not behind the saved one, and `save.intervalMilliseconds`
+  have passed on the graph's clock since this object's last save. `GRAPH_SAVE_AFTER_VECTORS` (1,024) and
+  `GRAPH_SAVE_INTERVAL_MILLISECONDS` (60,000) are the values for a consumer that has no reason for others: a
+  reader ranks 1,024 newer vectors exactly in about the time of a search of the graph, and a save writes the
+  whole graph. A policy that is not a whole number of vectors from 1 and a time from 0 is refused when the object
+  is opened (`save-policy-out-of-range`). **`save()`** saves now, whatever the policy says, and counts for the
+  interval. A save is outside a step's budget, and blocks. Both saves count the graph's keys that are not live
+  first, and write nothing where the graph is discarded for them or is being built again (A graph as a file); a
+  step whose due save discarded the graph reports `more`. `save()` returns null where nothing was written, also
+  before a manifest is adopted. **`status()`** is the status above and `graph`: the writer's `state()` (the saved
+  graph, `unsaved`, `behind`, `notResumed`), null until a manifest is adopted. What `VectorGraphRefusal`
+  `another-writer` means is thrown by a step and by `save()`: the caller let two writers work on one index.
+- **The reader** answers `semantic` and `hybrid` and has no `step`: it embeds no document, adopts nothing, and
+  writes nothing in the store or the directory. It is bound, at its first call that needs it, to the manifest that
+  the index adopted last, whose document the index records: it does not ask the service what it serves, and its
+  one request is a search's query. Until the index has adopted a manifest its searches are refused
+  (`not-adopted`, without a failure); where the service's configuration refuses that manifest, they are refused
+  with the client's failure, and `status().failure` says it. It holds as every object does: when the service
+  answers its query under another identity (`another-identity`), and when the index has adopted another manifest
+  since (`superseded`; the next reader is bound to that one). Refusals are those of a search above, in the same
+  order.
+- **A reader's page** ranks by `VectorGraphReader.nearest`: the mapped graph, the vectors newer than it up to the
+  bound, a scope of few vectors exactly. **Its `pending` is `Nearest.lacking` alone**: the stored vectors in scope
+  that the ranking was made without, which is 0 while the writer keeps up. The chunks in scope that have no
+  vector are not counted for a page, because that count looks up every chunk of the scope. They are asked apart:
+  **`unembedded(scope)`**, which makes no request and is refused as a search is. `unembedded(scope)` added to a
+  page's `pending` is the `pending` of the writer's page for the same state.
+- **A reader's `status()`** makes no request and no such count: whether a service is configured, the adopted
+  manifest it is bound to (null: none adopted, or `failure`), the chunks of the index, the graph's `state()`
+  (what is mapped, why the named graph is not, `newer`, `lacking`), and the hold.
 
 ### What this unit added to the other parts
 
@@ -877,8 +1082,8 @@ refused (`closed`).
 
 ### What it costs, and its limits
 
-- **The graph is built again by the steps of every start** (The graph, above). Until it holds a vector, the
-  chunk is pending under scope `all`.
+- **The graph of an object with a graph of its own is built again by the steps of every start** (The graph,
+  above). Until it holds a vector, the chunk is pending under scope `all`. A writer resumes from its file.
 - **What the budget does not bound.** The graph counts its live keys at each `advance`, whatever its budget (40 ms
   for 20,000 vectors; The graph, above). The proof before a removal, once begun, is one transaction that lists
   the spaces with their vectors and counts the chunks and the vectors of the adopted space: it reads every chunk
@@ -887,8 +1092,15 @@ refused (`closed`).
   the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page.
 - **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
   costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
-- **`status()` counts in the store** and asks the graph one question to learn what it lacks; it is as dear as a
-  small search.
+- **`status()` counts in the store** and asks the graph one question to learn what it lacks. The count is
+  `Vectors.counts` under scope `all`, which looks up a document and a chunk for every chunk of the index: 40 ms at
+  20,000 chunks and 0.72 s at 339,000 (0.5 s with vectors of 128 dimensions; the lookups are the cost, not the
+  size of the vectors). A reader's `status()` leaves it out.
+- **Every page of a `SemanticSearch` and of a writer pays the same count for its scope**, for the first part of
+  `pending`: 0.72 s under scope `all` at 339,000 chunks, 0.28 s under groups that hold 100,000, @ONEGROUP@ under
+  one group of 1,000. An index over the columns that the count reads was tried and brought it to 0.43 s and
+  0.2 s, for 39 MB more in a store of 785 MB and 8 % more time for a `Vectors.put`; it is not made. A reader's
+  page does not count; `unembedded(scope)` costs the same when it is asked.
 - **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
   the pages read, the texts asked for and the graph, not the storing of at most 16 vectors, one page, or one text
   that is being cut.
