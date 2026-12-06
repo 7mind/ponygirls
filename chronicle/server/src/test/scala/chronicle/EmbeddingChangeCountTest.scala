@@ -29,6 +29,19 @@ object EmbeddingChangeCountCases extends munit.Assertions {
     "unmatchedReference","faulty","carriedFailed","carriedFailedPublished","noJob","noJobEmbedded","noJobPublished","unregistered","notWalked","notWalkedTimeout","notWalkedLock")
   /** The numbers of a line as a case states them: every number that it does not name is 0. */
   def stated(named: (String,Int)*): String = { val of=named.toMap; assert(of.keySet.subsetOf(numbers.toSet),of.keySet--numbers); numbers.map(name => s"$name=${of.getOrElse(name,0)}").mkString(" ") }
+  /** The owner's id of a line that has one, read back from the line (the specification's amendment E8): the text
+    * after ` owner=` up to the next space where it does not begin with a double quote, and otherwise the JSON string
+    * that begins there. */
+  def ownerOf(line: String)(using munit.Location): String = {
+    val from=line.indexOf(" owner=")+" owner=".length
+    assert(from>=" owner=".length,s"a line without an owner: $line")
+    if(!line.startsWith("\"",from)) line.substring(from).takeWhile(_!=' ')
+    else {
+      // The quote that ends the string: the first that an even number of backslashes precedes.
+      val end=(from+1 until line.length).find(at => line.charAt(at)=='"' && line.substring(from+1,at).reverse.takeWhile(_=='\\').length%2==0).getOrElse(fail(s"an id without its end: $line"))
+      io.circe.parser.parse(line.substring(from,end+1)).flatMap(_.as[String]).fold(error => fail(s"$error: $line"),identity)
+    }
+  }
   /** One run of the count: its lines in their order, the class that the walk told its observer of each session, and
     * what the run answered (whether the count is complete). */
   final case class Counted(lines: List[String],classes: Map[UUID,Outcome],complete: Boolean) {
@@ -592,6 +605,28 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     val lane=new EmbeddingSpaceJobCases.Lane(changed,"asked")
     assertEquals(lane.drained()._1,Nil)
     assertEquals(of.map((owner,session) => owner->changed.job(EmbeddingSpaceJobCases.job(changed,session)).state),Map("a"->JobState.Complete,"b"->JobState.Queued,"c"->JobState.Queued))
+  }}
+
+  test("an owner's id in a line (the specification's amendment E8): an id that holds a line feed, a space, a double quote, a backslash, a control character, a character outside ASCII or one outside the Basic Multilingual Plane is written as a JSON string of printable ASCII, so that every line is one line and each id is read back from its line exactly; an id of printable ASCII without those three is written as it is") { database { first =>
+    // Each with the form that its line must have.
+    val odd=List("team\nops"->"\"team\\u000aops\"","two words"->"\"two words\"","say \"so\""->"\"say \\\"so\\\"\"","back\\slash"->"\"back\\\\slash\"","del\u007f"->"\"del\\u007f\"",
+      "zo\u00eb"->"\"zo\\u00eb\"","\ud83d\ude00smile"->"\"\\ud83d\\ude00smile\"","p=q:r/s~{t}"->"p=q:r/s~{t}")
+    val declared=first.config.copy(users=first.config.users++odd.zipWithIndex.map { case ((id,_),at) => first.config.users.head.copy(id=id,login=s"odd-$at") })
+    val s=first.under(declared)
+    val session=publishedBy(s,"team\nops",one("of the owner whose id holds a line feed"))
+    val made=counted(s,declared)
+    assertEquals(made.classes,Map(session->Outcome.Verified))
+    // What standard output holds is the lines, each followed by a line feed: no id writes a second line, or a character that is not printable ASCII.
+    assertEquals(made.lines.mkString("\n").split('\n').toList,made.lines,"every line is one line")
+    made.lines.foreach(line => assert(line.forall(char => char>=' ' && char<='~'),s"a character outside printable ASCII: $line"))
+    assertEquals(made.owners.map(ownerOf).toSet,(List("a","b","c")++odd.map(_._1)).toSet,"each id is read back from its line")
+    odd.foreach { (id,written) =>
+      val numbers=if(id=="team\nops") stated("sessions"->1,"verified"->1) else stated()
+      assertEquals(made.owners.filter(ownerOf(_)==id),List(s"embedding change count owner=$written indexing=on $numbers"),s"the line of $written")
+    }
+    List("a","b","c").foreach(id => assertEquals(made.owner(id),s"embedding change count owner=$id indexing=on ${stated()}"))
+    assertEquals(made.totals.head,s"embedding change count total indexing=on owners=${3+odd.size} ${stated("sessions"->1,"verified"->1)}")
+    assert(made.complete)
   }}
 
   test("CC.N17: what a unit reads once, and what at each reference: for a head without an epoch with three windows of own decisions, the chain once, the values of its one job once, and the row of a decision at each window; for a chain of four members of which one governs no window, the chain once and the values of each of the three governing jobs once, at the first window that it governs, and never those of the fourth; for a session that a change embedded again, the chain once, at each window the row of a decision, which is none, and then the row of the reference, and the values of the named job once, after the first reference; the classes are those of the reader that asks at each window") { database { s =>
