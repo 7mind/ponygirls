@@ -826,9 +826,22 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   search whose membership changed while it ran fails and returns nothing.
   **What the extension cannot take back:** Pi keeps the original result in the
   session journal and the transcript (ctrl+o shows it); a compaction summary,
-  or the model's own later messages written while the result was current, may
-  repeat what it found, and the handler sees only the results themselves.
-  Results of `read` and `who` are not withheld.
+  the Historian's capture, or the model's own later messages written while the
+  result was current, may repeat what it found, and the handler sees only the
+  results themselves. Results of `read` and `who` are not withheld.
+- **A search's result says that it is guarded**: its details have
+  `guarded: true`, and no other action's result has it. The contract, which the
+  context archive keeps: a tool result whose `details.guarded` is `true` holds text that its tool's
+  extension may withhold from a provider; a result whose `details.forwarded` is
+  a non-empty array holds such text of other tools. Whoever copies a tool
+  result out of the context to a place where that extension cannot withhold it
+  leaves both kinds where they are.
+  So a search result is never moved into the context archive, where
+  `context_recall` would return its text whatever the membership. The handler
+  does not read this member: a result of an earlier version, which lacks it, is
+  withheld by its membership as before, and the archive knows such a result by
+  the tool's name and its action. A search result that was archived before
+  this rule stays in its archive.
 - **Search results that another tool forwards.** A tool that calls `blabber` from inside its own call and puts
   what a search found into its own result (the tool `recall` of `ponygirls-recall` does) says so in that result's
   `details`, and the same handler applies the same rule to that result as a whole: the conditions, the reading of
@@ -854,8 +867,7 @@ membership's token (`src/search.ts`; the comments of `SearchRequest`,
   - A part of another tool, and `details` of any other shape, are left alone.
 
   What the extension cannot take back holds here too. The context archive does not take a result that carries
-  such a part, so a forwarded copy is not found again through `context_recall`; a search result of `blabber`
-  itself of 4,096 characters or more is archived as any tool's result is.
+  such a part, as it does not take a search's own result (above): the two markers are one contract.
 - **A search wakes nobody**: it delivers nothing, moves no cursor, writes no
   journal entry and changes neither the wake budget nor a hold.
 
