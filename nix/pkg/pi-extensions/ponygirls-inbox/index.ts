@@ -70,25 +70,18 @@ export interface InboxDependencies {
   exchangeDirectory: string | null;
 }
 
-const QUOTES = ["\"", "'", "`"];
-
-/** The script of the exchange directory that a request names, when it names one: a path under it that ends in `.sh`. */
+/**
+ * The script of the exchange directory that a request names, when it names one as the environment skill writes it:
+ * `<directory>/<name>.sh`, directly in the directory, with a name of letters, digits and `._@+-`, and not as the
+ * tail of a longer path. Nothing else is recognised (a name with a space, a subdirectory, a file `<name>.sh.bak`):
+ * such a request is taken as every request was before markers.
+ */
 function exchangeScript(exchangeDirectory: string, texts: readonly string[]): string | null {
-  const directory = `${exchangeDirectory}/`;
+  const directory = exchangeDirectory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const script = new RegExp(`(?<![\\w./~-])${directory}/[A-Za-z0-9._@+-]+?\\.sh(?![A-Za-z0-9_@+-]|\\.[A-Za-z0-9_@+-])`);
   for (const text of texts) {
-    for (let from = text.indexOf(directory); from !== -1; from = text.indexOf(directory, from + 1)) {
-      const before = from === 0 ? "" : text[from - 1]!;
-      // Inside a longer path (/var/tmp/exchange/u/...) these characters are not the session's directory.
-      if (/[\w./~-]/.test(before)) continue;
-      const rest = text.slice(from);
-      // In quotes the path runs to the closing quote and may hold spaces.
-      const closing = QUOTES.includes(before) ? rest.indexOf(before) : -1;
-      const quoted = closing === -1 ? null : rest.slice(0, closing);
-      if (quoted !== null && quoted.endsWith(".sh") && !/[\r\n]/.test(quoted)) return quoted;
-      // Otherwise as written in prose or in a command: up to a space, a quote or a bracket, without the sentence's punctuation.
-      const bare = /^[^\s"'`<>()]+/.exec(rest)![0].replace(/[.,;:!?]+$/, "");
-      if (bare.endsWith(".sh")) return bare;
-    }
+    const found = script.exec(text);
+    if (found !== null) return found[0];
   }
   return null;
 }

@@ -367,7 +367,7 @@ for (const adapter of [
 			assert.deepEqual(store.get("a", "OA1"), marked);
 			assert.deepEqual(store.list("a"), [marked]);
 			for (const marker of ["job.done", "./job.done", "", " ", "/tmp/exchange/u/", "/tmp/a\nb.done", "/tmp/a\rb.done", "/tmp/a\0b.done", "/tmp/a\tb.done", "/tmp/a\x7fb.done",
-				"/tmp/a\u2028b.done", "/tmp/a\u2029b.done", `/${"m".repeat(INBOX_LIMITS.marker)}`, 7, undefined]) {
+				"/tmp/a\u0085b.done", "/tmp/a\u009fb.done", "/tmp/a\u2028b.done", "/tmp/a\u2029b.done", `/${"m".repeat(INBOX_LIMITS.marker)}`, 7, undefined]) {
 				assert.throws(() => store.request("a", request({ toolCallId: "invalid", marker } as Partial<RequestInput>)), errorCode("validation"), JSON.stringify(marker)?.slice(0, 40));
 			}
 			assert.equal(store.request("a", request({ toolCallId: "next" })).id, "OA2", "refused requests consume no number");

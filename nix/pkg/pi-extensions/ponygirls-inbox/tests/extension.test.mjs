@@ -1195,7 +1195,7 @@ test("a request whose marker is there already is refused, and a replayed call st
   f.files.add("/x/stale.done");
   await assert.rejects(f.call({ action: "request", request: "Run it again", marker: "/x/stale.done" }, "stale"),
     /^Error: \/x\/stale\.done exists already\. A marker is a file that the action creates when it ends: use a fresh name for the script and its files$/);
-  await assert.rejects(f.call({ action: "request", request: "Run it", marker: "relative.done" }, "relative"), /marker must be the absolute path of a file, on one line/);
+  await assert.rejects(f.call({ action: "request", request: "Run it", marker: "relative.done" }, "relative"), /marker must be the absolute path of a file, without control characters or line separators/);
   await assert.rejects(f.call({ action: "ask", question: "A question?", marker: "/x/q.done" }, "question"), /marker belongs to request, not to ask/);
   assert.deepEqual((await f.call({ action: "list", status: "all" }, "list")).details.items, [], "a refused request stores nothing");
 
@@ -1215,11 +1215,12 @@ test("in a session with an exchange directory, a request that names a script of 
     { request: "Run the script", instructions: "Its output goes to /tmp/exchange/u/job-1.out.\n```bash\nbash /tmp/exchange/u/job-1.sh\n```" },
     { request: "In a host terminal, run /tmp/exchange/u/job-1.sh." },
     { request: "Run the script", instructions: "Review /tmp/exchange/u/job-1.sh, then run it." },
-    { request: "Run the script", instructions: "The copy at /var/tmp/exchange/u/job-1.sh is old; the user's script is '/tmp/exchange/u/job-1.sh" },
+    { request: "Run the script", instructions: "The copy at /var/tmp/exchange/u/job-1.sh is old; the user's script is '/tmp/exchange/u/job-1.sh'" },
+    { request: "Review [/tmp/exchange/u/job-1.sh] and run it" },
+    { request: "Run the script", instructions: "SCRIPT=/tmp/exchange/u/job-1.sh; bash \"$SCRIPT\"" },
+    { request: "Run the script", instructions: "/tmp/exchange/u/job-1.sh.bak is the earlier version; run /tmp/exchange/u/job-1.sh..." },
   ]) await assert.rejects(f.call({ action: "request", ...params }, "refused"), refusal, JSON.stringify(params));
-  // In quotes a name may hold a space: the script and its marker are named whole.
-  await assert.rejects(f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job 1.sh"' }, "spaced"),
-    /names the exchange script \/tmp\/exchange\/u\/job 1\.sh and gives no marker\. Pass marker with the file the script creates when it ends \(\/tmp\/exchange\/u\/job 1\.done by the environment skill\)/);
+  await assert.rejects(f.call({ action: "request", request: "Run /tmp/exchange/u/a.b_c@d+e-1.sh.sh" }, "characters"), /names the exchange script \/tmp\/exchange\/u\/a\.b_c@d\+e-1\.sh\.sh and gives no marker\. .* \(\/tmp\/exchange\/u\/a\.b_c@d\+e-1\.sh\.done by the environment skill\)/);
   assert.deepEqual((await f.call({ action: "list", status: "all" }, "list")).details.items, []);
 
   const made = await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"', marker: "/tmp/exchange/u/job-1.done" }, "marked");
@@ -1229,6 +1230,12 @@ test("in a session with an exchange directory, a request that names a script of 
   assert.equal((await f.call({ action: "request", request: "Read /tmp/exchange/users.sh" }, "sibling")).details.id, "OA3");
   // The directory's characters inside a longer path are another directory.
   assert.equal((await f.call({ action: "request", request: "Run /var/tmp/exchange/u/job-1.sh, then ~/tmp/exchange/u/job-2.sh and x/tmp/exchange/u/job-3.sh" }, "elsewhere")).details.id, "OA4");
+  // Only `<directory>/<name>.sh` with a name of letters, digits and ._@+- is recognised: every other spelling is requested as before.
+  const unrecognised = ['bash "/tmp/exchange/u/job 1.sh"', "bash /tmp/exchange/u/sub/job-1.sh", 'bash "/tmp/exchange/u/../job-1.sh"', "Run `/tmp/exchange/u/tool /opt/run.sh`",
+    "cp /tmp/exchange/u/job-1.sh.bak /tmp/exchange/u/job-1.shell", "Read /tmp/exchange/u/job-1.shx and /tmp/exchange/u/.sh"];
+  for (const [index, instructions] of unrecognised.entries()) {
+    assert.equal((await f.call({ action: "request", request: "Run the script", instructions }, `unrecognised-${index}`)).details.id, `OA${5 + index}`, instructions);
+  }
   // A call that is replayed gets its item, whatever is true of its script by then.
   assert.equal((await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"' }, "marked")).details.id, "OA1");
 });
