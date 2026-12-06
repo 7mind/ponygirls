@@ -3,7 +3,6 @@ import { Type, type Static } from 'typebox';
 import { answerText } from './answer-text.ts';
 import { ask, type Asking, type Outcome } from './asking.ts';
 import { DATE_FORMS, instantOf, type Instant } from './dates.ts';
-import type { ProjectOutcome } from './project-asking.ts';
 import { DEFAULT_LIMIT, DIRECTIONS, MAX_LIMIT, MODES, QUESTION_BOUND_MILLISECONDS, type Direction, type Filter, type Mode, type Question } from './question.ts';
 import type { Setting } from './setting.ts';
 
@@ -85,8 +84,6 @@ export interface Asker {
   /** Null while the switch is off: a call is then refused. */
   root(): string | null;
   setting(): Setting;
-  /** The project of a working directory, asked outside this thread and ended at the bound. */
-  project(cwd: string, bound: number, signal: AbortSignal): Promise<ProjectOutcome>;
   ask(asking: Asking): Promise<Outcome>;
   thread: URL;
 }
@@ -103,20 +100,7 @@ export function recallTool(asker: Asker) {
       const ownFile = ctx.sessionManager.getSessionFile();
       let request: Request;
       try { request = requestOf(params, { setting: asker.setting(), ownFile: ownFile === undefined ? null : ownFile }); } catch (error) { return refuse({ kind: 'failed', reason: error instanceof Error ? error.message : String(error) }); }
-      // One bound for the whole call: what telling the project takes is taken from the question's time.
-      const started = Date.now();
-      let question = request.question;
-      if (request.scope === 'project' && question.kind !== 'read') {
-        const told = await asker.project(ctx.cwd, QUESTION_BOUND_MILLISECONDS, signal);
-        if (told.kind === 'timed-out') return refuse({ kind: 'timed-out', bound: QUESTION_BOUND_MILLISECONDS });
-        if (told.kind === 'failed') return refuse(told);
-        if (told.project === null) return refuse({ kind: 'failed', reason: 'this session\'s working directory names no project; scope "all" searches every project' });
-        question = { ...question, filter: { ...question.filter, project: told.project } };
-      }
-      const left = QUESTION_BOUND_MILLISECONDS - (Date.now() - started);
-      if (left <= 0) return refuse({ kind: 'timed-out', bound: QUESTION_BOUND_MILLISECONDS });
-      const outcome = await asker.ask({ root, question, bound: left, thread: asker.thread, signal });
-      if (outcome.kind === 'timed-out') return refuse({ kind: 'timed-out', bound: QUESTION_BOUND_MILLISECONDS });
+      const outcome = await asker.ask({ root, question: request.question, projectOf: request.scope === 'project' ? ctx.cwd : null, bound: QUESTION_BOUND_MILLISECONDS, thread: asker.thread, signal });
       if (outcome.kind !== 'answered' || outcome.answer.kind === 'refused') return refuse(outcome);
       return { content: [{ type: 'text', text: answerText(outcome, request.offset, QUESTION_BOUND_MILLISECONDS) }], details: outcome.answer };
     },
