@@ -36,7 +36,7 @@ function decision(number: number, overrides: Partial<Question> = {}): Question {
 function action(number: number, overrides: Partial<OperatorAction> = {}): OperatorAction {
   return {
     kind: "action", id: `OA${number}`, number, project: "/projects/pony/.git", request: `Merge request ${number}`,
-    instructions: "1. Open it.\n2. Press **Merge**.", context: "The next part waits on it.", status: "pending", note: null,
+    instructions: "1. Open it.\n2. Press **Merge**.", context: "The next part waits on it.", marker: null, status: "pending", note: null, closedOnMarker: false,
     revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "session", toolCallId: `request-${number}`,
     ...overrides,
   };

@@ -37,9 +37,13 @@ export interface OperatorAction extends ItemBase {
 	kind: "action";
 	request: string;
 	instructions: string;
+	/** Absolute path of a file that the action creates when it ends; null when it leaves none. */
+	marker: string | null;
 	status: ActionStatus;
 	/** The user's note on the outcome; null while pending and when none was written. */
 	note: string | null;
+	/** The action stands as closed by `closeOnMarker`: its marker appeared and nobody has reported on it since. */
+	closedOnMarker: boolean;
 }
 
 export type InboxItem = Question | OperatorAction;
@@ -58,6 +62,7 @@ export interface RequestInput {
 	request: string;
 	instructions: string;
 	context: string;
+	marker: string | null;
 	sessionId: string;
 	toolCallId: string;
 }
@@ -83,6 +88,11 @@ export interface InboxStore {
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem;
 	/**
+	 * Closes an operator action as done because its marker appeared. Only an action that has a marker and that
+	 * nobody has resolved or reopened is closed so: any other is a conflict, and the item stays as it is.
+	 */
+	closeOnMarker(project: string, id: string): OperatorAction;
+	/**
 	 * Differs after every committed change to any project's items, through this store or another connection.
 	 * While it is equal, a list read at the earlier value is still current; reading it does not read the items.
 	 */
@@ -100,6 +110,7 @@ export const INBOX_LIMITS = Object.freeze({
 	recommendation: 4_000,
 	answer: 16_000,
 	note: 16_000,
+	marker: 4_096,
 	project: 16_384,
 	sessionId: 4_096,
 	toolCallId: 4_096,
@@ -171,12 +182,22 @@ function validateAsk(project: string, input: AskInput): void {
 	}
 }
 
+function validateMarker(marker: unknown): void {
+	if (marker === null) return;
+	text(marker, "marker", INBOX_LIMITS.marker, true);
+	// The path is shown inside the texts the model reads: no control character (C0, DEL, C1) and no line or paragraph separator.
+	if (!marker.startsWith("/") || marker.endsWith("/") || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(marker)) {
+		throw new InboxStoreError("validation", "marker must be the absolute path of a file, without control characters or line separators");
+	}
+}
+
 function validateRequest(project: string, input: RequestInput): void {
 	validateProject(project);
 	if (!input || typeof input !== "object") throw new InboxStoreError("validation", "Request input is required");
 	text(input.request, "request", INBOX_LIMITS.request, true);
 	text(input.instructions, "instructions", INBOX_LIMITS.instructions, false);
 	text(input.context, "context", INBOX_LIMITS.context, false);
+	validateMarker(input.marker);
 	validateOrigin(input);
 }
 
@@ -231,6 +252,25 @@ function checkRevision(item: InboxItem, revision: number): void {
 	}
 }
 
+/** The revision of an item that nobody has resolved or reopened, and the one its closing on the marker gives it. */
+const FIRST_REVISION = 1;
+const MARKER_REVISION = FIRST_REVISION + 1;
+
+/** An operator action with a marker; one that `awaitsMarker` is still to be closed on it. */
+export type MarkedAction = OperatorAction & { marker: string };
+
+/** Whether an item is an operator action that its marker may close: one that nobody has resolved or reopened. */
+export function awaitsMarker(item: InboxItem): item is MarkedAction {
+	return item.kind === "action" && item.marker !== null && item.status === "pending" && item.revision === FIRST_REVISION;
+}
+
+/** What `closeOnMarker` makes of an item, or the error that says why this item is not closed so. */
+function markerClosure(item: InboxItem, updatedAt: string): OperatorAction {
+	if (item.kind !== "action" || item.marker === null) throw new InboxStoreError("validation", `${item.id} has no marker to close it on`);
+	checkRevision(item, FIRST_REVISION);
+	return { ...item, status: "done", note: null, closedOnMarker: true, revision: MARKER_REVISION, updatedAt };
+}
+
 /**
  * Both kinds in one list, oldest first. Each kind keeps its ascending numbers, which are the order of its
  * creation, whatever its timestamps say (a clock set back does not reorder a kind); a question and an action are
@@ -248,7 +288,7 @@ function interleave(questions: readonly Question[], actions: readonly OperatorAc
 function withState<T extends InboxItem>(item: T, state: { status: ItemStatus; text: string | null }, revision: number, updatedAt: string): T {
 	return item.kind === "question"
 		? { ...item, status: state.status as QuestionStatus, answer: state.text, revision, updatedAt }
-		: { ...item, status: state.status as ActionStatus, note: state.text, revision, updatedAt };
+		: { ...item, status: state.status as ActionStatus, note: state.text, closedOnMarker: false, revision, updatedAt };
 }
 
 /** A strict in-memory implementation for consumers and the shared contract tests. */
@@ -310,7 +350,7 @@ export class MemoryInboxStore implements InboxStore {
 		const now = new Date().toISOString();
 		const action: OperatorAction = {
 			...input, kind: "action", id: itemId("action", actions.length + 1), project, number: actions.length + 1,
-			status: "pending", note: null, revision: 1, createdAt: now, updatedAt: now,
+			status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now,
 		};
 		actions.push(action);
 		this.changes++;
@@ -330,6 +370,14 @@ export class MemoryInboxStore implements InboxStore {
 		return copy(updated);
 	}
 
+	closeOnMarker(project: string, id: string): OperatorAction {
+		this.ensureOpen();
+		const closed = markerClosure(this.get(project, id), new Date().toISOString());
+		this.items(project).action[closed.number - 1] = closed;
+		this.changes++;
+		return copy(closed);
+	}
+
 	generation(): string {
 		this.ensureOpen();
 		return String(this.changes);
@@ -342,7 +390,7 @@ export class MemoryInboxStore implements InboxStore {
 
 const SCHEMA_VERSION = 1;
 const QUESTION_COLUMNS = "project, number, question, context, options, recommended, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id";
-const ACTION_COLUMNS = "project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id";
+const ACTION_COLUMNS = "project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id, marker, marker_revision";
 
 type Row = Record<string, unknown>;
 
@@ -385,12 +433,17 @@ function actionFromRow(row: Row): OperatorAction {
 			request: row.request as string,
 			instructions: row.instructions as string,
 			context: row.context as string,
+			marker: row.marker as string | null,
 			sessionId: row.session_id as string,
 			toolCallId: row.tool_call_id as string,
 		};
 		validateRequest(row.project as string, input);
 		validateActionState(row.status, row.note);
-		return { ...input, ...rowBase(row, "action"), kind: "action", status: row.status as ActionStatus, note: row.note as string | null };
+		// `closeOnMarker` writes one revision, and any later change of the item leaves it behind.
+		if (row.marker_revision !== null && row.marker_revision !== MARKER_REVISION) throw new Error("Invalid marker revision");
+		const closedOnMarker = row.marker_revision !== null && row.revision === MARKER_REVISION;
+		if (closedOnMarker && (row.status !== "done" || row.note !== null || input.marker === null)) throw new Error("Invalid marker closure");
+		return { ...input, ...rowBase(row, "action"), kind: "action", status: row.status as ActionStatus, note: row.note as string | null, closedOnMarker };
 	} catch (cause) {
 		throw new InboxStoreError("schema", "Invalid operator action record; database was not reset", { cause });
 	}
@@ -416,9 +469,9 @@ function privateDatabasePath(path: string): string {
 
 /**
  * Questions live in the tables of the first schema (`projects`, `decisions`); what came later is added to it
- * without a new schema version: a column of recommended options, a second sequence per project and the table of
- * operator actions. The code of the first schema names its columns and tables, so sessions that still run it
- * keep reading and writing questions in the same file and do not see what they do not know.
+ * without a new schema version: a column of recommended options, a second sequence per project, the table of
+ * operator actions and its two marker columns. Earlier code names its columns and tables, so sessions that still
+ * run it keep reading and writing what they know in the same file and do not see the rest.
  */
 export class SqliteInboxStore implements InboxStore {
 	private readonly database: DatabaseSync;
@@ -515,6 +568,12 @@ export class SqliteInboxStore implements InboxStore {
 				CHECK(note IS NULL OR (status IN ('done', 'dismissed') AND length(trim(note)) > 0))
 			) STRICT;
 		`);
+		if (!has("operator_actions", "marker")) {
+			this.database.exec("ALTER TABLE operator_actions ADD COLUMN marker TEXT CHECK(marker IS NULL OR length(marker) > 0)");
+		}
+		if (!has("operator_actions", "marker_revision")) {
+			this.database.exec("ALTER TABLE operator_actions ADD COLUMN marker_revision INTEGER CHECK(marker_revision IS NULL OR marker_revision > 1)");
+		}
 	}
 
 	private ensureOpen(): void {
@@ -601,10 +660,10 @@ export class SqliteInboxStore implements InboxStore {
 			if (existing) return actionFromRow(existing);
 			const number = this.allocate(project, "next_action_number");
 			const now = new Date().toISOString();
-			this.database.prepare(`INSERT INTO operator_actions (${ACTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-				project, number, input.request, input.instructions, input.context, "pending", null, 1, now, now, input.sessionId, input.toolCallId,
+			this.database.prepare(`INSERT INTO operator_actions (${ACTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+				project, number, input.request, input.instructions, input.context, "pending", null, 1, now, now, input.sessionId, input.toolCallId, input.marker, null,
 			);
-			return { ...input, kind: "action", id: itemId("action", number), project, number, status: "pending", note: null, revision: 1, createdAt: now, updatedAt: now };
+			return { ...input, kind: "action", id: itemId("action", number), project, number, status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now };
 		});
 	}
 
@@ -621,6 +680,16 @@ export class SqliteInboxStore implements InboxStore {
 				: "UPDATE operator_actions SET status = ?, note = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?";
 			this.database.prepare(statement).run(state.status, state.text, new Date().toISOString(), project, item.number, revision);
 			return this.get(project, id);
+		});
+	}
+
+	closeOnMarker(project: string, id: string): OperatorAction {
+		this.ensureOpen();
+		return this.transaction(() => {
+			const closed = markerClosure(this.get(project, id), new Date().toISOString());
+			this.database.prepare("UPDATE operator_actions SET status = ?, note = ?, revision = ?, marker_revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
+				.run(closed.status, closed.note, closed.revision, closed.revision, closed.updatedAt, project, closed.number, FIRST_REVISION);
+			return closed;
 		});
 	}
 
