@@ -68,8 +68,9 @@ Each fails without what it guards: say how you know for 2, 3 and 4.
 ## Paths and rules
 
 - Yours: `nix/pkg/pi-extensions/ponygirls-session-index/`. Not yours: any other extension.
-- The base of the unit is the main line commit that your task message names. Do not merge the main checkout's local `main` if it has
-  moved beyond what is published (`git fetch` and `origin/main` tell): your unit stands on published commits.
+- The base of the unit is the main line commit that your task message names. Do not merge the main
+  checkout's local `main` if it has moved beyond what is published (`git fetch` and `origin/main` tell): your
+  unit stands on published commits.
 - Corrections subtract; no new setting, no option. A checkpoint commit at least every fifteen minutes; every
   run bounded; no push. No session of Pi in the owner's `~/.pi/agent`.
 - Checks on the committed tree, all exit 0: the bundle `.#ponygirls-pi-extensions`, and the checks
