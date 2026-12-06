@@ -165,6 +165,8 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       if (settled || overdue()) return;
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
+      // The tool's own bound ended the search: the nested call has ended by itself, and there is nothing to abort.
+      else if (reading.kind === 'timed-out') settle({ status: 'timed-out', reason: beginning(reading.reason, REASON_MAX_CHARS) }, asked);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
       else {
         const guarded = reading.forwarded === undefined ? {} : { forwarded: reading.forwarded };
