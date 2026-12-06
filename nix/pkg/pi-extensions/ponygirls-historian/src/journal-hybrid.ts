@@ -21,16 +21,25 @@ export interface SemanticPorts {
   open(parts: SemanticParts): SemanticSearch;
   /** Milliseconds since the epoch: the engine's times of an adoption and of its next attempt. */
   epoch(): number;
+  /** The host name of the service that `service` gave last, for the status pane; null where it gave none. Ports without it show no host. */
+  host?(): string | null;
 }
 /** The ports of a session of Pi whose agent directory is `agentDirectory`. */
 export function systemSemanticPorts(agentDirectory: string): SemanticPorts {
+  // Kept from the one reading of the settings that a session makes: the host name, and nothing else of the configuration.
+  let host: string | null = null;
   return {
     service: async () => {
+      host = null;
       const { embedding } = await readSearchSettings(agentDirectory, nodeSearchSettingsDependencies());
-      return embedding === null ? null : embeddingService(embedding, nodeEmbeddingDependencies());
+      if (embedding === null) return null;
+      const service = embeddingService(embedding, nodeEmbeddingDependencies());
+      host = new URL(embedding.operationUrl).hostname;
+      return service;
     },
     open: openSemanticSearch,
     epoch: () => Date.now(),
+    host: () => host,
   };
 }
 
@@ -46,9 +55,20 @@ export interface RankedFound {
   readonly nextOffset: number | null;
 }
 
+/** What the last find of the mode came to in a session whose semantic half is open; none where no find has ended yet. */
+export type LastFind =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ranked'; readonly pending: number; readonly unindexed: number }
+  | { readonly kind: 'refused'; readonly refusal: string };
+/** What the mode has come to in the session, as values: the state behind `JournalHybrid.statusClause`, and failed too where the text index failed. */
+export type MeaningStatus =
+  | { readonly kind: 'unused' }
+  | { readonly kind: 'open'; readonly last: LastFind }
+  | { readonly kind: 'failed'; readonly reason: string };
+
 type MeaningState =
   | { readonly kind: 'unused' }
-  | { readonly kind: 'open'; readonly index: SearchIndex; readonly semantic: SemanticSearch; readonly last: string }
+  | { readonly kind: 'open'; readonly index: SearchIndex; readonly semantic: SemanticSearch; readonly last: LastFind }
   | { readonly kind: 'failed'; readonly reason: string };
 
 const CANCELLED = 'find refused: the call was cancelled, or its session ended';
@@ -130,10 +150,24 @@ export class JournalHybrid implements TextSource {
     catch { /* The graph is given up either way; nothing of it is kept. */ }
   }
 
+  /**
+   * What the mode has come to in this session, for the status pane. A text index that failed in the session refuses
+   * the mode until the next one, whatever this half has come to: the status line says that of the index itself.
+   */
+  status(): MeaningStatus {
+    if (this.state.kind === 'failed') return this.state;
+    const index = this.search.failure();
+    if (index !== null) return { kind: 'failed', reason: `the search index failed in this session (${index})` };
+    return this.state.kind === 'open' ? { kind: 'open', last: this.state.last } : this.state;
+  }
+
   /** A sentence for the status line of the index. */
   statusClause(): string {
     if (this.state.kind === 'failed') return `Search by meaning: failed (${this.state.reason}); mode hybrid is refused until the next session.`;
-    return `Search by meaning: ${this.state.kind === 'open' ? this.state.last : 'not used in this session'}.`;
+    if (this.state.kind === 'unused') return 'Search by meaning: not used in this session.';
+    const { last } = this.state;
+    return `Search by meaning: ${last.kind === 'none' ? 'opened' : last.kind === 'refused' ? `the last find was refused (${last.refusal})`
+      : `the last find was ranked with ${last.pending} passages pending and ${last.unindexed} episodes unindexed`}.`;
   }
 
   /** The title or the claim that a key names, where the journal has it as latest under that digest now. */
@@ -179,7 +213,7 @@ export class JournalHybrid implements TextSource {
       const pending = page.pending + page.hits.length - passages.length;
       const ranked = new Map([...held].map(revision => [revision.episodeId, revision.revision]));
       const unindexed = latestNow.filter(revision => ranked.get(revision.episodeId) !== revision.revision).length;
-      this.state = { kind: 'open', index, semantic, last: `the last find was ranked with ${pending} passages pending and ${unindexed} episodes unindexed` };
+      this.state = { kind: 'open', index, semantic, last: { kind: 'ranked', pending, unindexed } };
       const next = offset + page.hits.length;
       return { passages, pending, unindexed, nextOffset: next < page.ranked ? next : null };
     } catch (error) {
@@ -194,7 +228,7 @@ export class JournalHybrid implements TextSource {
   private opened(index: SearchIndex): SemanticSearch {
     if (this.state.kind === 'open' && this.state.index === index) return this.state.semantic;
     const semantic = this.ports.open({ index, service: this.service, texts: this, dependencies: { clock: { now: this.ports.epoch }, graph: { clock: { now: this.now } } } });
-    this.state = { kind: 'open', index, semantic, last: 'opened' };
+    this.state = { kind: 'open', index, semantic, last: { kind: 'none' } };
     return semantic;
   }
 
@@ -236,7 +270,7 @@ export class JournalHybrid implements TextSource {
   private refusalOf(error: unknown): Error {
     if (error instanceof HybridRefusal || (error instanceof SemanticRefusal && error.reason.kind !== 'held')) {
       const refusal = error instanceof HybridRefusal ? error.message : `find refused: ${error.message}`;
-      if (this.state.kind === 'open') this.state = { ...this.state, last: `the last find was refused (${refusal})` };
+      if (this.state.kind === 'open') this.state = { ...this.state, last: { kind: 'refused', refusal } };
       return new Error(refusal);
     }
     const reason = error instanceof Error ? error.message : String(error);
