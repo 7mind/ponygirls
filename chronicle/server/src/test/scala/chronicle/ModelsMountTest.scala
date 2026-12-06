@@ -11,7 +11,7 @@ import java.net.http.{HttpClient,HttpRequest,HttpResponse,WebSocket}
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture,CompletionStage,ConcurrentLinkedQueue,CountDownLatch,LinkedBlockingQueue,Semaphore,TimeUnit}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import org.http4s.{Http as _,HttpApp}
 import org.http4s.client.Client
 import ponygirls.retrieval.{ManifestEvent,ModelReadingsWriter,ModelRecorder,ModelsPlane}
@@ -25,14 +25,19 @@ object ModelsMountCases extends munit.Assertions {
   /** The time of a case's Models view (ModelsTiming): a clock that stands until the case moves it a minute on, and a
     * wait to a minute boundary that ends when it does. The loop's two deadlines (its wait for the probe and its
     * stop, both `ModelReadingsWriter.ProbeDeadline` long) are waited for in real time; the clock stands thirty
-    * seconds past a minute, so no wait to a boundary is of that length. One loop a clock. */
+    * seconds past a minute, so no wait to a boundary is of that length. One loop a clock. The clock's readings are
+    * counted: the loop reads it while it makes a pass and not while it waits for its boundary, and the plane reads
+    * it once for each answer that it begins, before it reads anything of the store. */
   final class Minutes(start: Instant) {
     require(start.getEpochSecond%60==30,"a case's clock stands thirty seconds past a minute")
     private val current=new AtomicReference(start)
+    private val read=new AtomicInteger(0)
     private val (arrived,go)=(new Semaphore(0),new Semaphore(0))
-    val timing: ModelsTiming = ModelsTiming(IO(current.get),
+    val timing: ModelsTiming = ModelsTiming(IO { read.incrementAndGet(); current.get },
       wait => if(wait==ModelReadingsWriter.ProbeDeadline || wait==ModelReadingsWriter.StopDeadline) IO.sleep(wait) else IO.interruptible { arrived.release(); go.acquire() },ModelReadingsWriter.ProbeDeadline,ModelsPlane.ReadDeadline)
     def now: Instant = current.get
+    /** How often the view's clock was read so far. */
+    def readings: Int = read.get
     /** The minute the clock is in. */
     def minute: Long = current.get.getEpochSecond/60
     /** Returns when the loop waits for its next minute boundary: what it had to write and settle is done. */
@@ -234,15 +239,28 @@ final class ModelsMountTest extends munit.FunSuite {
         assertEquals((answer.status,answer.json.hcursor.get[Int]("version").toOption),(200,Some(1)),path)
         assertEquals((answer.header("Set-Cookie"),answer.header("Cache-Control"),answer.header("Content-Type")),(Nil,List("no-store"),List("application/json")),path)
       }
-      // Refused before anything of the readings is read: each answer comes while no reader gets at their tables.
+      def waiting: Int = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")(_.getInt(1)).get)
+      // Refused before anything of the readings is read: each answer comes while no reader gets at their tables,
+      // and the store is not asked for it. A read of a held table waits for it until its statement's time has run
+      // out, and every read of an answer follows the plane's reading of its clock: so, while a refused request is
+      // answered, no statement of the database waits for a lock, and the clock, which the loop leaves alone until
+      // its minute ends, is not read.
+      minutes.idle()
       locked(store.db,"ch_model_minutes,ch_model_hours,ch_model_adoptions,ch_embedding_manifests") {
-        List(summaryPath,history("1h"),s"${ModelsPlane.Root}/no-such-resource").foreach { path =>
-          answered(ask(path),401,"unauthorized")
-          answered(ask(path,"Cookie" -> s"${config.sessionCookieName}=forged"),401,"unauthorized")
-          answered(ask(path,token),403,"forbidden")
-          answered(ask(path,cookie,token),403,"forbidden")
+        def unread(request: => Answer): Answer = {
+          val begun=minutes.readings
+          val pending=CompletableFuture.supplyAsync[Answer](() => request)
+          while(!pending.isDone) { assertEquals(waiting,0,"a statement waits for the held tables while a refused request is answered"); Thread.sleep(5) }
+          assertEquals(minutes.readings,begun,"the view began an answer to a refused request")
+          pending.get(30,TimeUnit.SECONDS)
         }
-        answered(ask(summaryPath,cookie,"Origin" -> "http://another.example"),403,"forbidden")
+        List(summaryPath,history("1h"),s"${ModelsPlane.Root}/no-such-resource").foreach { path =>
+          answered(unread(ask(path)),401,"unauthorized")
+          answered(unread(ask(path,"Cookie" -> s"${config.sessionCookieName}=forged")),401,"unauthorized")
+          answered(unread(ask(path,token)),403,"forbidden")
+          answered(unread(ask(path,cookie,token)),403,"forbidden")
+        }
+        answered(unread(ask(summaryPath,cookie,"Origin" -> "http://another.example")),403,"forbidden")
       }
       // A signed-in browser's other requests under the path.
       answered(ask(summaryPath+"?range=1h",cookie),400,"invalid")
@@ -264,7 +282,6 @@ final class ModelsMountTest extends munit.FunSuite {
       // A session that ends while the readings are read: the refusal replaces the answer.
       val auth=new Auth(store.db,config)
       val ending=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
-      def waiting: Int = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")(_.getInt(1)).get)
       val read=locked(store.db,"ch_model_adoptions") {
         val pending=CompletableFuture.supplyAsync[Answer](() => ask(summaryPath,"Cookie" -> s"${config.sessionCookieName}=$ending"))
         awaited("the answer's read waits for the readings")(waiting>0)
