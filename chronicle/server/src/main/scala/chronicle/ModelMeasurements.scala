@@ -25,10 +25,13 @@ import scala.concurrent.duration.FiniteDuration
   * [[rebuilding]]) runs on the requests' admission; what the writer loop does once a minute ([[recording]],
   * [[probe]]) on the background admission, beside the worker's short units. Neither takes the publication gate,
   * which long background work and the staging of a publication hold ([[Database.maintenance]],
-  * [[Database.publication]]): no unit of this class waits behind a maintenance pass or a publication. A statement
-  * of an answer's reads and of the probe still waits where another transaction holds a table of the archive
-  * against readers, as a start of another process does while it migrates: it waits at most its deadline, and then
-  * fails by the store.
+  * [[Database.publication]]): no unit of this class waits for that gate. Each waits for a connection of its
+  * admission, as every unit of work on the pool does, at most the pool's queue timeout and before its statement's
+  * deadline begins: on a pool without a background admission of its own the two admissions are one
+  * (`BlockingJdbcDatabase`), and at two connections that one has a single permit beside the renewal's, which a
+  * publication's staging transaction can hold. A statement of an answer's reads and of the probe also waits where
+  * another transaction holds a table of the archive against readers, as a start of another process does while it
+  * migrates: it waits at most its deadline, and then fails by the store.
   *
   * '''Failures.''' A unit that the store fails leaves as every unit of the PostgreSQL adapters does, a
   * [[StorageFailure]], and the two stores name such a failure by a fixed code ([[ModelMeasurements.failureCode]]). A

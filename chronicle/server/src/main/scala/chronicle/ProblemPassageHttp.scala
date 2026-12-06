@@ -45,7 +45,10 @@ object ProblemPassageHttp {
   }
 }
 
-/** Each request is one model call (`http.marks`): an answer that [[ProblemPassageHttp.response]] refuses is a failed one. */
+/** Each request is one model call (`http.marks`): an answer that [[ProblemPassageHttp.response]] refuses is a failed one.
+  * What the indexing job does afterwards with an answer that is returned to it is not told to the mark: an answer that
+  * the job rejects in its own bookkeeping ([[Worker]]'s `keep`: a boundary stop that it does not keep) is a completed
+  * call, with its tokens. */
 final class OpenAIProblemPassageAnnotator(http: ModelHttp,config: Config) extends ProblemPassageAnnotator {
   private val continuations=config.indexing.annotationContinuations
   def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
