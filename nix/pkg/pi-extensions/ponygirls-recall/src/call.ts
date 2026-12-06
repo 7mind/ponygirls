@@ -1,6 +1,6 @@
 // One call of `recall`: which sources are asked, each under its bound of time, and what each came to.
 import { mcpAbsence } from './mcp.ts';
-import { RECALL_MODES, type RecallHit, type RegisteredTool, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
+import { isReadOf, RECALL_MODES, type RecallHit, type RegisteredTool, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolCall, type ToolOutcome } from './source.ts';
 
 /** How long one source has, by where it is, and how long the whole call has. */
 export interface RecallBounds { readonly localSourceMs: number; readonly remoteSourceMs: number; readonly callMs: number }
@@ -204,4 +204,59 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
     cancelBound();
     signal.removeEventListener('abort', onCancel);
   }
+}
+
+/** What a read through `recall` came to. `text` is the tool's text as it gave it. */
+export type ReadResult = { readonly id: string; readonly title: string; readonly tool: string } & (
+  | { readonly status: 'read'; readonly text: string; readonly durationMs: number }
+  | { readonly status: 'failed' | 'timed-out'; readonly reason: string; readonly durationMs: number }
+  | { readonly status: 'unavailable' | 'not-installed'; readonly reason: string });
+
+/** The source whose read this call is, or undefined: no other call is made through `recall`. */
+export function sourceOfRead(sources: readonly RecallSource[], call: ToolCall): RecallSource | undefined {
+  return sources.find(source => source.reads !== null && isReadOf(source.reads, call));
+}
+
+/**
+ * Reads a hit: the call of its read line, made once, under what holds for a search of that source. Whether the
+ * source's tools can be called is `presence`'s to say; the source's own bound ends a read that takes longer, and an
+ * outcome that comes at or after the bound is a timeout too. Rejects when `signal` ends the call, and where the call
+ * is no read of a source of `sources`: the caller refuses such a call before it comes here.
+ */
+export async function readHit(sources: readonly RecallSource[], call: ToolCall, host: ToolHost, timers: RecallTimers, bounds: RecallBounds, signal: AbortSignal): Promise<ReadResult> {
+  if (signal.aborted) throw new Error(CANCELLED);
+  const source = sourceOfRead(sources, call);
+  if (source === undefined) throw new Error(`Recall invariant violated: ${call.tool} is no read of a source`);
+  const named = { id: source.id, title: source.title, tool: call.tool };
+  const absent = presence(source, { registered: host.registered(), active: new Set(host.active()) });
+  if (absent !== null) return { ...named, status: absent.status === 'not-installed' ? 'not-installed' : 'unavailable', reason: absent.reason };
+  const own = source.place === 'local' ? bounds.localSourceMs : bounds.remoteSourceMs;
+  const nested = new AbortController();
+  const started = timers.elapsed();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (end: () => void) => {
+      if (settled) return;
+      settled = true;
+      cancelOwn();
+      signal.removeEventListener('abort', onCancel);
+      end();
+    };
+    const took = () => Math.round(timers.elapsed() - started);
+    const failed = (reason: string) => settle(() => resolve({ ...named, status: 'failed', reason: reason.trim() === '' ? NO_REASON : beginning(reason, REASON_MAX_CHARS), durationMs: took() }));
+    const givenUp = () => { settle(() => resolve({ ...named, status: 'timed-out', reason: `no answer within its ${own} ms`, durationMs: took() })); nested.abort(); };
+    const overdue = (): boolean => {
+      if (timers.elapsed() - started < own) return false;
+      givenUp();
+      return true;
+    };
+    const onCancel = () => { settle(() => reject(new Error(CANCELLED))); nested.abort(); };
+    const cancelOwn = timers.after(own, givenUp);
+    signal.addEventListener('abort', onCancel, { once: true });
+    (async () => host.execute(call.tool, call.args, nested.signal))().then(outcome => {
+      if (settled || overdue()) return;
+      if (outcome.isError) failed(outcome.text);
+      else settle(() => resolve({ ...named, status: 'read', text: outcome.text, durationMs: took() }));
+    }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
+  });
 }

@@ -94,6 +94,7 @@ export function scriptedSource(id, overrides = {}) {
   return {
     id, title: `Title of ${id}`, holds: `what ${id} holds`, place: 'local', tools: [tool], offered: `${id} offers it while it is switched on`,
     abilities: { modes: ALL_MODES, project: true, dates: true, longestQuery: null }, ownMode: 'own-default',
+    reads: { tool, always: {} },
     plan: query => ({ kind: 'call', call: { tool, args: { ...query } }, searched: `everything of ${id} (${query.scope})` }),
     read(outcome) {
       if (outcome.isError) return { kind: 'failed', reason: outcome.text };
