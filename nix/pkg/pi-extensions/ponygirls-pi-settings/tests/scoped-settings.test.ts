@@ -139,3 +139,21 @@ test('a field that closes while a value waits in its editor stages nothing', asy
   const edit = c.beginEdit(); assert.ok(edit); await edit.run(new AbortController().signal);
   assert.deepEqual(c.pending('session'), []); assert.equal(c.state().rows[1].closed, 'Closed meanwhile.');
 });
+
+test('a draft of a field that closes after it was staged is kept and not previewed: its row shows what is saved, and the open drafts beside it are previewed', () => {
+  const f = fixture(); let reason = '';
+  f.set({ ...f.read(), managed: { enabled: false, model: 'managed' } });
+  const fields: ScopedSettingFields<Values> = { ...f.fields, enabled: { ...f.fields.enabled, get closed() { return { global: reason }; } } };
+  const notes: boolean[] = [];
+  const c = new ScopedSettingsController<Values>({ fields, order: f.order, inactive: (_key, values) => { notes.push(values.enabled); return ''; }, adapter: { read: f.read, apply() {}, applied() {} } });
+  c.selectScope('global'); c.toggleSelected(); c.select(1); c.inheritSelected(); c.select(0);
+  const shown = () => { notes.length = 0; const row = c.state().rows[0]; return [row.checked, row.localSet, row.effectiveText, row.origin, row.staged, new Set(notes).size === 1 && notes[0]]; };
+  assert.deepEqual(shown(), [true, true, 'on', 'global', true, true], 'while the field is open its draft is previewed');
+  reason = 'Set by the host.';
+  assert.deepEqual(shown(), [false, false, 'off', 'managed', true, false], 'closed: the saved value and its origin, and the note of that value');
+  assert.equal(c.state().rows[0].closed, 'Set by the host.');
+  assert.deepEqual(c.preview().global, {});
+  assert.deepEqual(c.pending('global'), [{ key: 'enabled', op: 'set', value: true }], 'the draft is kept');
+  reason = '';
+  assert.deepEqual(shown(), [true, true, 'on', 'global', true, true], 'open again, it is previewed again');
+});

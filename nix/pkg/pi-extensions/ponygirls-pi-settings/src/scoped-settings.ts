@@ -798,11 +798,14 @@ export class ScopedSettingsController<V extends object>
       global: this.snapshot.global,
     };
 
+    // A draft of a field that has closed since it was staged is kept and
+    // not previewed: its row shows what is saved, as a closed row does.
     layers[scope] = applyScopedSettingsChanges(
       this.options.fields,
       this.order,
       layers[scope],
-      this.pending(scope),
+      this.pending(scope).filter(change =>
+        this.closedReason(scope, change.key) === ''),
     );
 
     return {

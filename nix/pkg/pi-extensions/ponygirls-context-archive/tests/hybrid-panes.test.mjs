@@ -210,6 +210,7 @@ test("a session whose panes are never opened asks nothing of the switch's panes,
     assert.equal(JSON.stringify(instance.tool().parameters), BASE_PARAMETERS);
   }
   for (let round = 0; ; round++) {
+    assert.ok(round < 100, "the archiving of the fixture comes to its end");
     plain.request(); paned.request();
     const planned = round % 2 === 0 ? [plain.turnEnd(), paned.turnEnd()] : [plain.beforeSettle(), paned.beforeSettle()];
     assert.deepEqual(planned[1], planned[0], `the batch of boundary ${round}`);
@@ -376,19 +377,29 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     instance.shutdown();
   }
 
-  // A link that takes the place of the file while a change is staged: the save is refused in the pane, and the link stays.
-  rmSync(path); rmSync(target, { force: true });
-  const watch = watchedPanes(directory);
-  const instance = tuiInstance(SessionManager.inMemory(), systemHybrid(directory), watch.ports);
-  const settings = await instance.settings();
-  settings.pane().handleInput(SPACE);
-  symlinkSync(target, path);
-  await instance.save();
-  assert.match(settings.lines().join("\n"), /Apply did not complete: Error: context-archive-hybrid\.json is a symbolic link, which the host's configuration sets: it is not written\./);
-  assert.equal(lstatSync(path).isSymbolicLink(), true);
-  assert.equal(existsSync(target), false, "nothing was written through the link");
-  assert.deepEqual(readdirSync(directory).sort(), [HYBRID_SWITCH_FILENAME, SEARCH_SETTINGS_FILE, "store"]);
-  await instance.close(settings.showing); instance.shutdown();
+  // A link that takes the place of the file while a change is staged: the save is refused in the pane, the link stays,
+  // and the row shows at once what the link says, not what was staged.
+  for (const content of [OFF, null]) {
+    rmSync(path, { force: true }); rmSync(target, { force: true });
+    const watch = watchedPanes(directory);
+    const instance = tuiInstance(SessionManager.inMemory(), systemHybrid(directory), watch.ports);
+    const settings = await instance.settings();
+    settings.pane().handleInput(SPACE);
+    assert.deepEqual(settings.row(), { box: "[x]", here: "on •", effective: "on · global", note: "not in this session yet: /reload" });
+    if (content !== null) writeFileSync(target, content);
+    symlinkSync(target, path);
+    await instance.save();
+    assert.match(settings.text(), /Apply did not complete: Error: context-archive-hybrid\.json is a symbolic link, which the host's configuration sets: it is not written\./);
+    assert.deepEqual(settings.row(), { box: "[ ]", here: "· •", effective: "off · managed", note: content === null ? "switch file faulty" : "" }, String(content));
+    assert.ok(settings.lines().includes(`Set by the host's configuration: ${HYBRID_SWITCH_FILENAME} is a link into the Nix store and is not written here.`));
+    assert.deepEqual(watch.writes, [true], "the one write, which was refused");
+    assert.equal(lstatSync(path).isSymbolicLink(), true);
+    assert.equal(readlinkSync(path), target);
+    assert.deepEqual(readdirSync(store), content === null ? [] : ["switch.json"], "nothing was written through the link or beside its target");
+    if (content !== null) assert.equal(readFileSync(target, "utf8"), content);
+    assert.deepEqual(readdirSync(directory).sort(), [HYBRID_SWITCH_FILENAME, SEARCH_SETTINGS_FILE, "store"]);
+    await instance.close(settings.showing); instance.shutdown();
+  }
 });
 
 test("a faulty file is shown with the reader's own reason, the mode is off, and a saved value replaces the file", async (t) => {
@@ -452,10 +463,17 @@ function archivedSession(count = 3) {
 test("the note of the row is the one of its state, for every state of the switch, of the session and of the search settings", async (t) => {
   const switches = { absent: null, on: ON, off: OFF, faulty: "{" };
   const services = { configured: SERVICE, none: null, refused: '{"version":1,"embedding":' };
-  // What the note says: whether the mode would be on at the next start, then what it needs, then how the running session differs.
-  const expected = (file, service, sessionOn) => file === "faulty" ? "switch file faulty"
-    : file === "on" ? (service === "none" ? "needs an embedding service" : service === "refused" ? "search settings refused" : sessionOn ? "" : "not in this session yet: /reload")
-    : sessionOn ? "this session keeps it until /reload" : "";
+  // What the note says: what the switch still needs, then how the running session differs from it; both where both hold.
+  const NOT_YET = "not in this session yet: /reload", KEEPS = "this session keeps it until /reload";
+  const without = { false: "", true: KEEPS }, faulty = { false: "switch file faulty", true: `switch file faulty · ${KEEPS}` };
+  const NOTES = {
+    absent: { configured: without, none: without, refused: without },
+    off: { configured: without, none: without, refused: without },
+    faulty: { configured: faulty, none: faulty, refused: faulty },
+    on: { configured: { false: NOT_YET, true: "" }, none: { false: `needs an embedding service · ${NOT_YET}`, true: "needs an embedding service" },
+      refused: { false: `search settings refused · ${NOT_YET}`, true: "search settings refused" } },
+  };
+  const expected = (file, service, sessionOn) => NOTES[file][service][sessionOn];
   const seen = new Set();
   for (const [file, content] of Object.entries(switches)) for (const [service, settingsFile] of Object.entries(services)) for (const sessionOn of [false, true]) {
     const directory = agentDirectory(t, { ...(content === null ? {} : { [HYBRID_SWITCH_FILENAME]: content }), ...(settingsFile === null ? {} : { [SEARCH_SETTINGS_FILE]: settingsFile }) });
@@ -469,19 +487,25 @@ test("the note of the row is the one of its state, for every state of the switch
     seen.add(row.note);
     // The description names the service by its host, or says that there is none, or why its settings cannot be used.
     const description = settings.text();
-    assert.equal(description.includes(`are sent to the embedding service (${HOST}). Read when a session starts`), service === "configured", name);
-    assert.equal(description.includes("None is configured: programs.pi.search.embedding names one; until then mode hybrid is refused."), service === "none", name);
-    assert.equal(description.includes(`Its settings are refused (${REFUSED}); until they are sound mode hybrid is refused.`), service === "refused", name);
+    assert.ok(description.includes("are sent to the embedding service of the host's search settings, which a session reads once, when it first needs the service. They "), name);
+    assert.equal(description.includes(`They name ${HOST} now. The switch is read when a session starts`), service === "configured", name);
+    assert.equal(description.includes("They name none now (programs.pi.search.embedding names one); a session that finds none refuses mode hybrid."), service === "none", name);
+    assert.equal(description.includes(`They cannot be used now (${REFUSED}); a session that finds them so refuses mode hybrid.`), service === "refused", name);
     assert.equal(description.includes("faulty"), file === "faulty", name);
     await instance.close(settings.showing); instance.shutdown();
     assert.deepEqual(listing(directory), before, `${name}: looking writes nothing`);
   }
-  assert.deepEqual([...seen].sort(), ["", "needs an embedding service", "not in this session yet: /reload", "search settings refused", "switch file faulty", "this session keeps it until /reload"]);
+  assert.deepEqual([...seen].sort(), ["", "needs an embedding service", `needs an embedding service · ${NOT_YET}`, NOT_YET, "search settings refused", `search settings refused · ${NOT_YET}`,
+    "switch file faulty", `switch file faulty · ${KEEPS}`, KEEPS]);
   // A change that is staged counts as what the pane would save: the note follows it before the save.
   const place = { read: { kind: "off" }, present: false, link: false };
-  assert.equal(hybridNote(place, { kind: "configured", host: HOST }, false, true), "not in this session yet: /reload");
+  assert.equal(hybridNote(place, { kind: "configured", host: HOST }, false, true), NOT_YET);
   assert.equal(hybridNote(place, { kind: "configured", host: HOST }, true, true), "");
+  assert.equal(hybridNote(place, { kind: "none" }, false, true), `needs an embedding service · ${NOT_YET}`);
 });
+
+/** The fact `Embedding` for the fixture's settings, and what it adds in a session that has read its settings already. */
+const NAMED = `${SEARCH_SETTINGS_FILE} names ${HOST}`, KEPT = "this session keeps its earlier reading until /reload";
 
 test("the facts of the status pane say what the switch, the session's half and the service have come to, each from its own values", async (t) => {
   const embedded = (status) => /\nHybrid search: on; (\d+) of (\d+) passages embedded, (\d+) of them ready to rank/.exec(status).slice(1).map(Number);
@@ -496,18 +520,18 @@ test("the facts of the status pane say what the switch, the session's half and t
     assert.deepEqual([watch.places, watch.readings], [1, 0], "the switch is read when the pane opens; the search settings are not");
     // Switched on after the start: the session stays without the mode, and the service is shown.
     writeFileSync(join(directory, HYBRID_SWITCH_FILENAME), ON);
-    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["off in this session · on after /reload and in new sessions", HOST]);
+    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["off in this session · on after /reload and in new sessions", NAMED]);
     assert.deepEqual([watch.places, watch.readings], [2, 1]);
     assert.equal(instance.tool().description, BASE_DESCRIPTION, "the session does not follow the file");
     // The next start does.
     instance.start();
     assert.equal(instance.tool().description, HYBRID_DESCRIPTION);
-    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · the embedding has not begun in this session", HOST]);
+    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · the embedding has not begun in this session", NAMED]);
     // Switched off after the start, and removed: the session keeps the mode until its next start.
     for (const content of [OFF, null]) {
       if (content === null) rmSync(join(directory, HYBRID_SWITCH_FILENAME)); else writeFileSync(join(directory, HYBRID_SWITCH_FILENAME), content);
       assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]),
-        ["on in this session · the embedding has not begun in this session · off after /reload and in new sessions", HOST]);
+        ["on in this session · the embedding has not begun in this session · off after /reload and in new sessions", NAMED]);
     }
     writeFileSync(join(directory, HYBRID_SWITCH_FILENAME), "{");
     assert.equal((await instance.facts()).Hybrid, "on in this session · the embedding has not begun in this session · off after /reload and in new sessions"
@@ -532,7 +556,7 @@ test("the facts of the status pane say what the switch, the session's half and t
       const facts = await instance.facts();
       if (withVector === chunks && inGraph === chunks && chunks > 0) { assert.equal(facts.Hybrid, `on · ${chunks} passages embedded and ready to rank`); break; }
       assert.equal(facts.Hybrid, `on · ${withVector} of ${chunks} passages embedded · ${inGraph} ready to rank`);
-      assert.equal(facts.Embedding, HOST);
+      assert.equal(facts.Embedding, `${NAMED} · ${KEPT}`);
       if (withVector > 0) partial = facts.Hybrid;
       assert.ok(boundary < 199, "the embedding came to its end");
     }
@@ -542,7 +566,10 @@ test("the facts of the status pane say what the switch, the session's half and t
     service.fail("documents", { kind: "status", status: 503 }, 1);
     instance.request(); instance.turnEnd(); await settled();
     assert.match(await instance.status(), /; the last request to the embedding service failed \(status\)\.$/);
-    assert.equal((await instance.facts()).Embedding, `${HOST} · the last request failed (status)`);
+    assert.equal((await instance.facts()).Embedding, `${NAMED} · ${KEPT} · this session's last request failed (status)`);
+    // The settings file comes to name another host: the fact says what the file names, and whose the failed request was.
+    writeFileSync(join(directory, SEARCH_SETTINGS_FILE), SERVICE.replaceAll(HOST, "other.example.net"));
+    assert.equal((await instance.facts()).Embedding, `${SEARCH_SETTINGS_FILE} names other.example.net · ${KEPT} · this session's last request failed (status)`);
     instance.shutdown();
   }
   // Held: the service answers under another identity than the adopted one, and the mode is refused for the session.
@@ -571,10 +598,19 @@ test("the facts of the status pane say what the switch, the session's half and t
       ["on · the embedding has not begun in this session", "not configured · programs.pi.search.embedding names one"]);
     await boundary();
     assert.match(await instance.status(), /\nHybrid search: on, but no embedding service is configured; mode hybrid is refused\.$/);
-    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · mode hybrid is refused", "not configured · programs.pi.search.embedding names one"]);
+    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · mode hybrid is refused", `not configured · programs.pi.search.embedding names one · ${KEPT}`]);
+    // Settings for a service are installed after the session read that there is none: the session goes on refusing and sends nothing,
+    // and the panes say what the file names now, not where this session sends.
+    writeFileSync(join(directory, SEARCH_SETTINGS_FILE), SERVICE);
+    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · mode hybrid is refused", `${NAMED} · ${KEPT}`]);
+    const settings = await instance.settings();
+    assert.ok(settings.text().includes(`are sent to the embedding service of the host's search settings, which a session reads once, when it first needs the service. They name ${HOST} now.`));
+    assert.equal(settings.row().note, "");
+    await instance.close(settings.showing);
+    await assert.rejects(instance.recall({ action: "find", mode: "hybrid", query: "passage of the fixture" }), /no embedding service is configured/);
     // Settings that the reader refuses: the half of the session fails on them, and the pane says why they cannot be used.
     writeFileSync(join(directory, SEARCH_SETTINGS_FILE), '{"version":1,"embedding":');
-    assert.equal((await instance.facts()).Embedding, `settings refused · ${REFUSED}`);
+    assert.equal((await instance.facts()).Embedding, `settings refused · ${REFUSED} · ${KEPT}`);
     instance.start();
     await boundary();
     assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), [`failed · ${REFUSED} · mode hybrid is refused in this session`, `settings refused · ${REFUSED}`]);
@@ -588,7 +624,7 @@ test("the facts of the status pane say what the switch, the session's half and t
     const instance = tuiInstance(archivedSession(), SWITCHED_ON(semantic.ports), systemHybridPanes(directory));
     instance.request(); instance.turnEnd(); await settled();
     assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]),
-      ["failed · the USearch addon could not be loaded: no vector graph can be opened · mode hybrid is refused in this session", HOST]);
+      ["failed · the USearch addon could not be loaded: no vector graph can be opened · mode hybrid is refused in this session", NAMED]);
     instance.shutdown();
   }
 });
@@ -602,12 +638,12 @@ test("the state of each fact is what its colour says: ok while it works, attenti
   assert.deepEqual(states({ place: { read: { kind: "faulty", reason: "it is no JSON" }, present: true, link: false }, session: null, embedding: null }), [["Hybrid", ["attention", "attention"]]]);
   assert.deepEqual(states({ place: on, session: null, embedding: service }), [["Hybrid", ["settled", "plain"]], ["Embedding", ["plain"]]]);
   assert.deepEqual(states({ place: on, session: { kind: "not-begun" }, embedding: service }), [["Hybrid", ["ok", "plain"]], ["Embedding", ["plain"]]]);
-  assert.deepEqual(states({ place: on, session: counts, embedding: service }), [["Hybrid", ["ok", "plain", "plain", "plain"]], ["Embedding", ["plain"]]]);
+  assert.deepEqual(states({ place: on, session: counts, embedding: service }), [["Hybrid", ["ok", "plain", "plain", "plain"]], ["Embedding", ["plain", "plain"]]]);
   assert.deepEqual(hybridFacts({ place: on, session: counts, embedding: service })[0].value.map(({ text }) => text),
     ["on", "3 of 5 passages embedded", "2 ready to rank", "1 not of this branch or of an original that verifies"]);
-  assert.deepEqual(states({ place: on, session: { ...counts, lastFailure: "timeout" }, embedding: service }), [["Hybrid", ["ok", "plain", "plain", "plain"]], ["Embedding", ["plain", "attention"]]]);
+  assert.deepEqual(states({ place: on, session: { ...counts, lastFailure: "timeout" }, embedding: service }), [["Hybrid", ["ok", "plain", "plain", "plain"]], ["Embedding", ["plain", "plain", "attention"]]]);
   assert.deepEqual(states({ place: on, session: { ...counts, hold: "another-identity" }, embedding: service })[0], ["Hybrid", ["attention", "attention", "plain", "plain", "plain"]]);
-  assert.deepEqual(states({ place: on, session: { kind: "unconfigured" }, embedding: { kind: "none" } }), [["Hybrid", ["attention", "attention"]], ["Embedding", ["attention", "plain"]]]);
+  assert.deepEqual(states({ place: on, session: { kind: "unconfigured" }, embedding: { kind: "none" } }), [["Hybrid", ["attention", "attention"]], ["Embedding", ["attention", "plain", "plain"]]]);
   assert.deepEqual(states({ place: on, session: { kind: "failed", reason: "broken" }, embedding: { kind: "refused", reason: REFUSED } }), [["Hybrid", ["error", "error", "plain"]], ["Embedding", ["attention", "attention"]]]);
   // Counts are written as the panes write counts.
   assert.equal(hybridFacts({ place: on, session: { ...counts, chunks: 12345, withVector: 12345, inGraph: 12345, unavailable: 0 }, embedding: service })[0].value[1].text, "12,345 passages embedded and ready to rank");
@@ -631,7 +667,7 @@ test("nothing of the embedding service is shown but its host name: no port, path
   shown.push(...pane.render(WIDE));
   pane.handleInput(ESCAPE); await showing;
   const text = shown.join("\n");
-  assert.ok(text.includes(`embedding service (${HOST})`) && text.includes(`Embedding   ${HOST}`), "the host is shown in both panes");
+  assert.ok(text.includes(`They name ${HOST} now.`) && text.includes(`Embedding   ${NAMED}`), "the host is shown in both panes");
   for (const secret of NEVER_SHOWN) assert.equal(text.includes(secret), false, secret);
   assert.deepEqual(instance.notifications, []);
   instance.shutdown();
@@ -644,7 +680,7 @@ test("nothing of the embedding service is shown but its host name: no port, path
   const settings = await refusing.settings();
   const refused = [settings.text(), ...Object.values(await refusing.facts())].join("\n");
   await refusing.close(settings.showing);
-  assert.ok(refused.includes(`Its settings are refused (${reading.reason})`) && refused.includes(`settings refused · ${reading.reason}`), "the refusal is shown in both panes");
+  assert.ok(refused.includes(`They cannot be used now (${reading.reason})`) && refused.includes(`settings refused · ${reading.reason}`), "the refusal is shown in both panes");
   for (const secret of [...NEVER_SHOWN, "USERSECRET", "USERNAME7", HOST]) assert.equal(refused.includes(secret), false, secret);
   refusing.shutdown();
 });
@@ -670,8 +706,8 @@ test("a fault of the new pane code stays in the pane: a reading or a write that 
   watch.failure = (name) => name === "embedding" ? new Error("the settings port is broken") : null;
   let settings = await instance.settings();
   settings.pane().handleInput(SPACE);
-  assert.equal(settings.row().note, "search settings refused");
-  assert.ok(settings.lines().join("\n").includes("Its settings are refused (the settings port is broken); until they are sound mode hybrid is refused."));
+  assert.equal(settings.row().note, "search settings refused · not in this session yet: /reload");
+  assert.ok(settings.text().includes("They cannot be used now (the settings port is broken); a session that finds them so refuses mode hybrid."));
   await instance.close(settings.showing);
   assert.deepEqual(errors(), []);
   await works("after a reading of the search settings that throws");
@@ -793,7 +829,7 @@ test("a pipe at the path of the switch or of the search settings is not waited f
   const settings = await instance.settings();
   assert.deepEqual(settings.row(), { box: "[ ]", here: "inherit", effective: "off · default", note: "switch file faulty" });
   settings.pane().handleInput(SPACE);
-  assert.equal(settings.row().note, "search settings refused");
+  assert.equal(settings.row().note, "search settings refused · not in this session yet: /reload");
   await instance.save();
   assert.deepEqual(readHybridSwitch(path), { kind: "on" });
   assert.equal(readFileSync(path, "utf8"), ON, "the pipe was replaced by the file");

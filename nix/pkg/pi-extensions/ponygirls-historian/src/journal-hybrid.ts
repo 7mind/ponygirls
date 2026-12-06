@@ -60,7 +60,7 @@ export type LastFind =
   | { readonly kind: 'none' }
   | { readonly kind: 'ranked'; readonly pending: number; readonly unindexed: number }
   | { readonly kind: 'refused'; readonly refusal: string };
-/** What the mode has come to in the session, as values. `JournalHybrid.statusClause` says the same in a sentence. */
+/** What the mode has come to in the session, as values: the state behind `JournalHybrid.statusClause`, and failed too where the text index failed. */
 export type MeaningStatus =
   | { readonly kind: 'unused' }
   | { readonly kind: 'open'; readonly last: LastFind }
@@ -150,17 +150,22 @@ export class JournalHybrid implements TextSource {
     catch { /* The graph is given up either way; nothing of it is kept. */ }
   }
 
-  /** What the mode has come to in this session, for the status pane and the status line. */
+  /**
+   * What the mode has come to in this session, for the status pane. A text index that failed in the session refuses
+   * the mode until the next one, whatever this half has come to: the status line says that of the index itself.
+   */
   status(): MeaningStatus {
+    if (this.state.kind === 'failed') return this.state;
+    const index = this.search.failure();
+    if (index !== null) return { kind: 'failed', reason: `the search index failed in this session (${index})` };
     return this.state.kind === 'open' ? { kind: 'open', last: this.state.last } : this.state;
   }
 
   /** A sentence for the status line of the index. */
   statusClause(): string {
-    const status = this.status();
-    if (status.kind === 'failed') return `Search by meaning: failed (${status.reason}); mode hybrid is refused until the next session.`;
-    if (status.kind === 'unused') return 'Search by meaning: not used in this session.';
-    const { last } = status;
+    if (this.state.kind === 'failed') return `Search by meaning: failed (${this.state.reason}); mode hybrid is refused until the next session.`;
+    if (this.state.kind === 'unused') return 'Search by meaning: not used in this session.';
+    const { last } = this.state;
     return `Search by meaning: ${last.kind === 'none' ? 'opened' : last.kind === 'refused' ? `the last find was refused (${last.refusal})`
       : `the last find was ranked with ${last.pending} passages pending and ${last.unindexed} episodes unindexed`}.`;
   }
