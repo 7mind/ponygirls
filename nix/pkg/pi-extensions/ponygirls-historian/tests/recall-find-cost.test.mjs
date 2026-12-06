@@ -1,0 +1,85 @@
+// What a find asks of the index: a number of calls that does not grow with the journal or with the hits, and a
+// bringing up to date that spends a call's time on the episodes it puts.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { join } from 'node:path';
+import { openSearchIndex } from '@ponygirls/pi-search';
+import { INDEXING_BUDGET_MILLISECONDS, MAX_EPISODES_INDEXED_A_CALL } from '../src/journal-search.ts';
+import { nameOf, named, scratch, steppingClock, toolOn, watchedPorts } from './recall-fixtures.mjs';
+
+/** A latest revision of an episode as the journal gives it; its claims cite no evidence, so reading a hit asks the journal for none. */
+function revisionOf(episode, revision, title, texts) {
+  return { episodeId: `episode-${String(episode).padStart(5, '0')}`, revision, owner: 'session-a', recordedAt: '2026-12-06T10:00:00.000Z', title, kind: 'experiment', status: 'ongoing',
+    claims: texts.map(text => ({ section: 'observation', basis: 'observed', text, evidence: [] })) };
+}
+/** A journal that holds these latest revisions, the newest first, and nothing else: `latest` is what a test changes. */
+function journalOf(t, name, latest) {
+  const journal = { latest, searchDirectory: join(scratch(t, name), 'search') };
+  journal.store = { latest: () => journal.latest, episodeRevision: () => { throw new Error('a find reads no single revision'); }, evidenceSource: () => { throw new Error('these claims cite no evidence'); } };
+  return journal;
+}
+/** Finds until the index holds every episode, with a clock that never ends a call's work; returns how many it took. */
+async function filled(t, journal) {
+  const tool = toolOn(t, journal, watchedPorts(steppingClock(0)).ports);
+  for (let calls = 1; ; calls++) if ((await tool.details({ action: 'find', query: 'absent' })).unindexed === 0) return calls;
+}
+const documentsIn = directory => { const index = openSearchIndex({ directory }); try { return index.counts().documents; } finally { index.close(); } };
+
+test('a find reaches a revision that the index does not hold however many it holds: the time of a call is spent on what it puts, not on asking', async t => {
+  const held = 2000;
+  const oldest = revisionOf(0, 1, 'The oldest episode', ['the one claim with a needle']);
+  const newer = Array.from({ length: held }, (_, at) => revisionOf(held - at, 1, `Episode ${held - at}`, ['a claim that holds nothing asked for']));
+  const journal = journalOf(t, 'recall-cost-reach', newer);
+  assert.equal(await filled(t, journal), Math.ceil(held / MAX_EPISODES_INDEXED_A_CALL), 'every call put as many episodes as a call may');
+  assert.equal(documentsIn(journal.searchDirectory), 2 * held);
+
+  // The journal gains nothing new; the episode that the index does not hold is the oldest, after 2,000 held ones.
+  journal.latest = [...newer, oldest];
+  // A clock that a call may read a hundred times before its time is spent: asking it before each held episode
+  // would end the call long before the oldest.
+  const step = 1;
+  assert.ok(held * step > INDEXING_BUDGET_MILLISECONDS);
+  const clock = steppingClock(step);
+  const watch = watchedPorts(clock);
+  const tool = toolOn(t, journal, watch.ports);
+  for (const mode of ['words', 'literal']) {
+    const found = await tool.details({ action: 'find', mode, query: 'needle' });
+    assert.deepEqual([found.total, found.unindexed, found.hits.map(nameOf)], [1, 0, [named(oldest.episodeId, 0)]], mode);
+  }
+  assert.equal(clock.time, 2 * step, 'the clock was read when the first call began and before the one episode it put, and by the second call not at all');
+  assert.deepEqual([watch.calls.put, watch.calls.transaction, watch.calls.digestOf], [2, 1, 2], 'one episode was put, and a digest asked for each of its two documents alone');
+  assert.equal(documentsIn(journal.searchDirectory), 2 * held + 2);
+});
+
+test('the calls a find makes of the index do not grow with the journal or with the hits: all digests once, the documents that hold the words once, and no page of a ranking', async t => {
+  const made = {};
+  for (const episodes of [30, 300]) {
+    // Every episode holds the needle, in its title and in two claims: three hits an episode.
+    const latest = Array.from({ length: episodes }, (_, at) => revisionOf(episodes - at, 1, `Needle ${at}`, ['a needle here', 'nothing here', 'and a needle there']));
+    const journal = journalOf(t, `recall-cost-calls-${episodes}`, latest);
+    await filled(t, journal);
+    const watch = watchedPorts(steppingClock(0));
+    const tool = toolOn(t, journal, watch.ports);
+    const calls = async request => { watch.calls = {}; const answer = await tool.details({ action: 'find', ...request }); return { calls: watch.calls, total: answer.total, unindexed: answer.unindexed }; };
+    made[episodes] = {
+      words: await calls({ query: 'needle' }),
+      lastPage: await calls({ query: 'needle', offset: 3 * episodes - 1 }),
+      literal: await calls({ mode: 'literal', query: 'needle' }),
+      absent: await calls({ query: 'absent' }),
+    };
+    assert.deepEqual(made[episodes].words, { calls: { read: 1, digests: 1, wordKeys: 1 }, total: 3 * episodes, unindexed: 0 }, `${episodes} episodes, words`);
+    assert.deepEqual(made[episodes].lastPage, made[episodes].words, `${episodes} episodes, the last page of the hits`);
+    assert.deepEqual(made[episodes].literal, { calls: { read: 1, digests: 1, literalCandidates: 1 }, total: 2 * episodes, unindexed: 0 }, `${episodes} episodes, literal`);
+    assert.deepEqual(made[episodes].absent, { calls: { read: 1, digests: 1, wordKeys: 1 }, total: 0, unindexed: 0 }, `${episodes} episodes, no hit`);
+
+    // Two episodes gain a revision: the call that puts them reads the digests before and after, and asks a digest
+    // for each document it puts and for nothing else.
+    const revised = [revisionOf(episodes, 2, 'Needle, revised', ['a needle here', 'and a new claim', 'and another', 'and a fourth']), revisionOf(episodes - 1, 2, 'Needle, revised', ['one claim'])];
+    journal.latest = [...revised, ...latest.slice(2)];
+    const putting = await calls({ query: 'needle' });
+    // Five and two documents; a removal is tried for each claim that the revision before had beyond the new one, and once more.
+    assert.deepEqual(putting, { calls: { read: 2, digests: 2, transaction: 2, digestOf: 7, put: 7, remove: 4, wordKeys: 1 }, total: 3 * episodes - 3, unindexed: 0 }, `${episodes} episodes, a call that puts two`);
+    assert.deepEqual((await calls({ query: 'needle' })).calls, { read: 1, digests: 1, wordKeys: 1 }, 'and the next call puts nothing');
+  }
+  assert.deepEqual(Object.values(made[300]).map(({ calls }) => calls), Object.values(made[30]).map(({ calls }) => calls), 'ten times the episodes and the hits, the same calls');
+});
