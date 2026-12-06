@@ -126,6 +126,7 @@ const options = argumentsOf(process.argv.slice(2));
 const { startWorker } = await moduleOf(options.extensions, 'worker-host.ts');
 const { openSessionIndex } = await moduleOf(options.extensions, 'session-index.ts');
 const { repositoryRedaction } = await moduleOf(options.extensions, 'redaction.ts');
+const { partDocuments } = await moduleOf(options.extensions, 'engine.ts');
 
 const runtime = process.env.XDG_RUNTIME_DIR;
 if (runtime === undefined || runtime === '') throw new Error('XDG_RUNTIME_DIR is not set: the index is built nowhere else');
@@ -264,7 +265,8 @@ console.log(`   the build in all: ${seconds(builtAt - buildStarted)} s from the 
 function report(label) {
   const text = textOf(index);
   const files = index.catalogue.files();
-  const [conversation, activity] = [index.conversation.counts(), index.activity.counts()];
+  // An index holds one document more than its parts: the one that names its writer.
+  const [conversation, activity] = [index.conversation, index.activity].map((body) => ({ documents: partDocuments(body), chunks: body.counts().chunks }));
   const failure = index.catalogue.failure();
   console.log(`${label} files ${files.length} (main ${files.filter((file) => file.origin === 'main').length}, subagent ${files.filter((file) => file.origin === 'subagent').length}); read ${megabytes(sum(files.map((file) => file.offset)))} MB of ${megabytes(sum(files.map((file) => file.size)))} MB; lines that are no entry ${sum(files.map((file) => file.skippedLines))}; parts the redaction could not read ${sum(files.map((file) => file.unreadableParts))}; sessions without a project ${files.filter((file) => file.project === null).length}; projects ${new Set(files.map((file) => file.project)).size}; a failure recorded: ${failure === null ? 'none' : failure.text.split(':')[0]}`);
   console.log(`   conversation index: ${conversation.documents} documents, ${conversation.chunks} chunks, ${megabytes(directoryBytes(join(root, 'conversation')))} MB for ${megabytes(text.conversationBytes)} MB of text; activity index: ${activity.documents} documents, ${activity.chunks} chunks, ${megabytes(directoryBytes(join(root, 'activity')))} MB for ${megabytes(text.activityBytes)} MB of text; catalogue ${megabytes(sum(readdirSync(root).filter((name) => name.startsWith('catalogue')).map((name) => statSync(join(root, name)).size)))} MB`);
