@@ -1130,13 +1130,72 @@ Added to existing cases, nothing taken away: CC.N4's case of a session's unit (t
 
 `20261206T180437Z-k1-k6-fast.log` at `2c7708678`: 86 suites, 1,012 cases, none failed.
 
+## The close after the last check (2026-12-06, from `c6b85fa42`)
+
+The reviewer's last check of `c6b85fa42` (`evidence/U7c-build/review-check-1.md`: revise, 4 blocking) closed K1,
+K3, K4's code, K6, K7 with E15 and E11, and left four points. The coordinator's close
+(`campaign/unit-U7c-close.md`, with `evidence/U7c-build/classification-review-check-1.md`) names them Z1 and Z2
+(a) to (c); the specification's E6, E9, E13 and E14 changed with it on the campaign's line. No reviewer follows:
+the coordinator reads the close against the code.
+
+### Z1 (K5; E14): an argument that is no option of the script is named by its place alone
+
+**The fault.** Of an option that the script does not have, K5 wrote the lower-case letters and hyphens that its
+name begins with. Where an address stands in an option's place that is the first label of the address:
+`--corp-host.example:8000/v1` was refused with `--corp-host: no option of this script is written so
+(--NAME=VALUE)`.
+
+**The case first** (`EmbeddingProfileIdsTest`, "an argument that is no option of the script is refused by its
+place alone, with none of its own characters …"). Three arguments hold the token `corp-host`, which is no word of
+the script (asserted): `--corp-host.example:8000/v1` as the first argument, `--corp-host` as the sixth, and
+`--embedding-endpiont=http://corp-host.example:8000/v1` as the last (the control: the script refused it without
+the token before the change too). For each: the token is on neither stream; then the status is 2, nothing is on
+standard output, and standard error is `embedding-profile-ids: refused: argument <place>: no option of this
+script` and nothing else. **Red on the script as it was** (`corrections/20261206T190052Z-z1-red.log`), at the
+first assertion: the arguments whose token was written, with what was written, were the first two
+(`embedding-profile-ids: refused: --corp-host: no option of this script is written so (--NAME=VALUE)` and
+`embedding-profile-ids: refused: --corp-host: no option of this script`), and the control was not among them. By
+hand: `corrections/z1/before.txt`.
+
+**The change** (`chronicle/scripts/embedding-profile-ids.py`, `options`). An argument that does not begin with
+`--`, and one whose name before its first `=` is no option of the script, are refused alike: `argument <n>: no
+option of this script`, `<n>` the argument's place among the arguments, from 1. Nothing of the argument is read
+into the line. A refusal of an option that the script has keeps its name, which is the script's own
+(`--<name>: no value`, `--<name>: given twice`, `missing: --<name>, …`, the validators' labels). **The usage's
+line does not follow a refusal.** A refusal stays one line on standard error, as the script's header and the
+operations text say of it; the place finds the argument in the operator's own command; and `--help` alone prints
+the options, which the header and the operations text now say. Green:
+`corrections/20261206T190349Z-z1-green.log` (5 cases, none failed). By hand: `corrections/z1/after.txt`, and
+`corrections/z1/after-others.txt` (the other refusals, `--help`, and the four ids of the text's example, which
+are unchanged).
+
+**Existing assertions changed**, all in K5's case of this unit ("the script never writes an option's value …",
+whose title now reads "an argument that is no option of the script is refused with its place alone"):
+
+| The arguments' last | Was refused with | Is refused with |
+|---|---|---|
+| `--annotation-endpoin=<address>` | `--annotation-endpoin: no option of this script` | `argument 13: no option of this script` |
+| `--annotation-endpoin`, then the address | `--annotation-endpoin: no option of this script` | `argument 13: no option of this script` |
+| `--annotation-endpoint:<address>` | `--annotation-endpoint: no option of this script is written so (--NAME=VALUE)` | `argument 13: no option of this script` |
+| the address alone | `argument 13: no option (--NAME=VALUE)` | `argument 13: no option of this script` |
+
+**The texts.** The operations text quoted the refusal of `--annotation-endpoin`. The line is now copied from a
+run of the changed script (`corrections/texts/script-refusal-z1.*`, written into the text by
+`corrections/texts/texts-z1.py`), and the sentence before it says by what an argument that is no option is named.
+
+**The native executable** of the texts' runs is untouched by this. It is of `116ce8a46`, and
+`git diff --stat 116ce8a46 HEAD -- chronicle/server/src/main` is empty. Of `chronicle/scripts` the commits after
+`116ce8a46` change this script alone, which is no part of the executable; K2's sentence above ("no main code and
+no script") was of K2's commit.
+
 ## Where the build stands (kept current at every commit)
 
-- The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). **The corrections after the
-  review, K1 to K7 and K2's texts, are committed**; the section above has each. The native executable of the
-  texts' runs is of `116ce8a46`, and no commit after it changes main code or a script.
-- **Still to do: `chronicle/scripts/test.sh backend`, once**, on the coordinator's word (asked when K2 was
-  committed; other units' lanes are before it), then the corrections' report.
+- The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). The corrections after the
+  review, K1 to K7 and K2's texts, ended at `c6b85fa42`. **The close after the last check**: Z1 is committed
+  (above); **Z2, three sentences of the operations text, is next**.
+- **Still to do after Z2: the count's suite, the three pins' suites and the fast list once; then
+  `chronicle/scripts/test.sh backend`, once**, without a further word (the close), and the close's report.
+- The native executable of the texts' runs is of `116ce8a46`; no commit after it changes main code.
 - `main` is not merged again (the corrections' brief). The specification's section 16 is on the campaign's line
   and not in this branch.
 - This unit's `/tmp` cluster is `/tmp/u7c-pg.ur3meA` (the evidence directory's `cluster.sh stop` removes it); it

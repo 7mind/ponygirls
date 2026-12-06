@@ -32,13 +32,14 @@ Refused, with status 2 and nothing printed on standard output: a member with a q
 outside U+0020 to U+007E (the JSON text of any other member is the member between two quotes); an address that is
 empty or has a character outside U+0021 to U+007E (an address is digested as its bytes, so a stray space or line end
 would change the ids unseen: give the hash instead); dimensions that are no integer; a sendDimensions that is neither
-`true` nor `false`; a hash that is not 64 lower-case hexadecimal digits; an option that the script does not have, one
-without a value, one given twice, a missing member, and an argument that is no option.
+`true` nor `false`; a hash that is not 64 lower-case hexadecimal digits; an argument that is no option of the script;
+an option without a value, or given twice; and a missing member.
 
 A refusal is one line on standard error, `embedding-profile-ids: refused: ...`. It names the option that it refuses
 and never an option's value: an address that the script is given is in no line that it writes, however its option
-was mistyped. So the script reads its arguments itself, and of an option that it does not have it writes the name's
-own characters alone.
+was mistyped. So the script reads its arguments itself, and an argument that is no option of the script it names
+by its place among the arguments, from 1, and by none of its own characters: what begins such an argument can be the
+beginning of an address. `--help` alone prints the options.
 """
 import hashlib
 import re
@@ -94,18 +95,15 @@ def endpoint(name: str, address, given) -> str:
 
 def options(arguments) -> dict:
     """The options that `arguments` give, by name: each is --NAME=VALUE, or --NAME and VALUE as the next argument.
-    What is refused is named by an option's name or by an argument's place, never by anything that can be a value:
-    of an option that the script does not have, the lower-case letters and hyphens that its name begins with."""
+    What is refused is named by a name that the script has or by an argument's place, never by anything that an
+    argument holds: an argument that is no option of the script is refused by its place alone."""
     given = {}
     place = 0
     while place < len(arguments):
         argument = arguments[place]
-        if not argument.startswith("--"):
-            raise Refused(f"argument {place + 1}: no option (--NAME=VALUE)")
         name, separator, value = argument[2:].partition("=")
-        if name not in MEMBERS + ENDPOINTS:
-            written = re.match(r"[a-z-]*", name).group(0)
-            raise Refused(f"--{written}: no option of this script" + ("" if written == name else " is written so (--NAME=VALUE)"))
+        if not argument.startswith("--") or name not in MEMBERS + ENDPOINTS:
+            raise Refused(f"argument {place + 1}: no option of this script")
         if not separator:
             place += 1
             if place == len(arguments) or arguments[place].startswith("--"):

@@ -92,7 +92,7 @@ final class EmbeddingProfileIdsTest extends munit.FunSuite {
     run(invented++List(inventedAddresses(1))).refused
   }
 
-  test("the script never writes an option's value (the specification's amendment E14): an option that it does not have is refused with its name alone, an argument that is no option with its place, and an option without a value or given twice with its name; an address that it is given is in neither output, however its option is mistyped") {
+  test("the script never writes an option's value (the specification's amendment E14): an argument that is no option of the script is refused with its place alone, and an option of the script without a value or given twice with its name; an address that it is given is in neither output, however its option is mistyped") {
     // An address with what an address can hold: a credential, and a `=` of its own.
     val address="https://user:secret@annotation.invalid/v1/chat/completions?key=value"
     val members=invented.map((name,value) => s"--$name=$value"):+s"--embedding-endpoint=${inventedAddresses(0)._2}"
@@ -101,17 +101,32 @@ final class EmbeddingProfileIdsTest extends munit.FunSuite {
       List("secret","annotation.invalid","key=value").foreach(part => assert(!of.err.contains(part) && !of.out.contains(part),s"the address is in an output: ${of.err}${of.out}"))
       assertEquals((of.status,of.out,of.err),(2,"",s"embedding-profile-ids: refused: $told\n"))
     }
+    val last=s"argument ${members.size+1}: no option of this script"
     // The review's input: the option of the annotation endpoint misspelt, with its address.
-    refusal(members:+s"--annotation-endpoin=$address","--annotation-endpoin: no option of this script")
-    refusal(members++List("--annotation-endpoin",address),"--annotation-endpoin: no option of this script")
-    // A colon where the `=` belongs: the text before the first `=` holds the address, and only the name's own characters are written.
-    refusal(members:+s"--annotation-endpoint:$address","--annotation-endpoint: no option of this script is written so (--NAME=VALUE)")
-    refusal(members:+address,s"argument ${members.size+1}: no option (--NAME=VALUE)")
+    refusal(members:+s"--annotation-endpoin=$address",last)
+    refusal(members++List("--annotation-endpoin",address),last)
+    // A colon where the `=` belongs: the text before the first `=` holds the address.
+    refusal(members:+s"--annotation-endpoint:$address",last)
+    refusal(members:+address,last)
     refusal(members++List("--annotation-endpoint"),"--annotation-endpoint: no value")
     refusal(List("--annotation-endpoint",s"--embedding-model=$address")++members,"--annotation-endpoint: no value")
     refusal(members++List(s"--annotation-endpoint=$address",s"--annotation-endpoint=$address"),"--annotation-endpoint: given twice")
     refusal(members.filterNot(member => member.startsWith("--dimensions=") || member.startsWith("--passage-identity="))++List("--annotation-endpoint",address),"missing: --dimensions, --passage-identity")
     // The same members with the option spelt right, in both forms of an option.
     assertEquals(ran(members++List("--annotation-endpoint",inventedAddresses(1)._2)).ids,run(invented++inventedAddresses).ids)
+  }
+
+  test("an argument that is no option of the script is refused by its place alone, with none of its own characters (the specification's amendment E14, as made exact after the last check of the build): what begins such an argument can be the beginning of an address, so the token `corp-host` of `--corp-host.example:8000/v1`, of `--corp-host` and of `--embedding-endpiont=http://corp-host.example:8000/v1` is in no line that the script writes") {
+    // No word of the script: no option's name, no refusal and no line of the usage holds it.
+    val token="corp-host"
+    assert(!Files.readString(script).contains(token),"the token is a word of the script")
+    val members=invented.map((name,value) => s"--$name=$value"):+s"--annotation-endpoint=${inventedAddresses(1)._2}"
+    // An address in an option's place; letters and hyphens alone, as an option's name has them; and an address after
+    // a mistyped name of an option, which was refused without the token before this case was written (the control).
+    // Each at a place of its own among the arguments: the first, one in the middle, the last.
+    val probes=List("--corp-host.example:8000/v1"->0,"--corp-host"->5,"--embedding-endpiont=http://corp-host.example:8000/v1"->members.size)
+    val told=probes.map { (probe,before) => (probe,before+1,ran(members.take(before)++List(probe)++members.drop(before))) }
+    assertEquals(told.collect { case (probe,_,of) if of.err.contains(token) || of.out.contains(token) => probe->(of.err+of.out).trim },Nil,"an argument that is no option, and what the script wrote with its token")
+    told.foreach { (probe,place,of) => assertEquals((of.status,of.out,of.err),(2,"",s"embedding-profile-ids: refused: argument $place: no option of this script\n"),probe) }
   }
 }
