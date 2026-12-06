@@ -2,15 +2,18 @@
 // neither repeat nor skip, one state of each index a question, candidates that are neither hits nor misses, a
 // first prompt and a name that are only given as indexed and redacted, and the bounds of `read`.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { openSearchIndex } from '@ponygirls/pi-search';
 import { find, identityOfFile, list, read, type Budget } from '../src/asked.ts';
 import { instantOf } from '../src/dates.ts';
 import { PARTS_AN_ENTRY, READ_BYTES_EACH_WAY, RESULT_BYTES, type Filter, type Found, type Listed, type Question, type ReadOut } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
-import { INDEX_DIRECTORIES, type SessionIndex } from '../src/session-index.ts';
+import { answerText } from '../src/answer-text.ts';
+import { INDEX_DIRECTORIES, openSessionIndex, type SessionIndex } from '../src/session-index.ts';
 import { FIRST_PAGE, keyOfPlace } from './recall-support.ts';
 import { Corpus, NO_REDACTION, assistant, holdingBench, text, toolResult, user, withScratch, write, type Bench, type Entry } from './support.ts';
 
@@ -181,14 +184,33 @@ test('literal: every candidate left uncompared is counted, also in a session tha
   });
 });
 
-test('a literal of spaces is a text to look for', async () => {
+test('a literal is found and shown as it is written: spaces and tabs as they are, a line break as \\n in the one line of a hit; by words an excerpt is one line of single spaces as before', async () => {
   await withBench('none', async ({ scratch, corpus, bench, index }) => {
     write(corpus.mainPath('--p--', 'spaced'), [header('spaced', scratch, day(1)), user(1, 'left   right'), user(2, 'left  right')]);
     write(corpus.mainPath('--p--', 'plain'), [header('plain', scratch, day(2)), user(1, 'left right')]);
+    write(corpus.mainPath('--p--', 'broken'), [header('broken', scratch, day(3)), user(1, 'the first line\nsecond line,\twith a tab   and spaces')]);
     await bench.pass('everything');
-    const answer = found(index, { query: '   ', mode: 'literal' });
-    assert.deepEqual(answer.hits.map((hit) => [hit.session.session, hit.excerpt, hit.more]), [['spaced', 'left right', { conversation: 0, activity: 0 }]]);
-    assert.equal(answer.exact, true);
+    const spaces = found(index, { query: '   ', mode: 'literal' });
+    assert.deepEqual(spaces.hits.map((hit) => [hit.session.session, hit.excerpt]), [['broken', 'the first line\nsecond line,\twith a tab   and spaces'], ['spaced', 'left   right']]);
+    assert.deepEqual(spaces.hits[1]!.more, { conversation: 0, activity: 0 });
+    assert.equal(spaces.exact, true);
+    for (const literal of ['   ', 'line\nsecond', 'line,\twith', 'tab   and']) {
+      const answer = found(index, { query: literal, mode: 'literal' });
+      assert.ok(answer.hits.length > 0 && answer.hits.every((hit) => hit.excerpt!.includes(literal)), `the excerpt holds ${JSON.stringify(literal)} as it was asked`);
+    }
+    // What a model reads of it: one line a hit, the line break as the two characters, the tab and the spaces themselves.
+    const text = answerText({ kind: 'answered', answer: found(index, { query: 'line\nsecond', mode: 'literal' }) }, 0, 4_000).split('\n');
+    assert.equal(text[3], '   matches in the conversation; user: "the first line\\nsecond line,\twith a tab   and spaces"');
+    // By words nothing changed: runs of white space are one space.
+    assert.equal(found(index, { query: 'second tab' }).hits[0]!.excerpt, 'the first line second line, with a tab and spaces');
+    // A literal longer than an excerpt is shown from its beginning; a shorter one whole, with what stands before it.
+    const long = `${'x'.repeat(250)} needle ${'tail word '.repeat(40)}`;
+    write(corpus.mainPath('--p--', 'long'), [header('long', scratch, day(4)), user(1, `${'lead '.repeat(100)}${long}`)]);
+    await bench.pass('everything');
+    for (const literal of [long.slice(0, 280), long.slice(0, 300), long.slice(0, 400)]) {
+      const excerpt = found(index, { query: literal, mode: 'literal' }).hits[0]!.excerpt!;
+      assert.ok(excerpt.includes(literal.slice(0, 300)), `a literal of ${literal.length} characters`);
+    }
   });
 });
 
@@ -359,5 +381,104 @@ test('read at a hit shows the passage that was found: a later block of an entry 
     // A place without a part, as read gives it to read on, shows the entry from its first part.
     const plain = read(asking, { kind: 'read', session: 'deep', place: keyOfPlace(found(index, { query: 'needle' }).hits[0]!.place).split(':').slice(0, 2).join(':'), direction: 'after', setting: 'everything', ownFile: null });
     assert.ok(plain.kind === 'read' && plain.entries[0]!.parts[0]!.text.startsWith('block 0') && plain.entries[0]!.parts.every((part) => !part.asked));
+  });
+});
+
+test('what an answer says was read is in what it searched: a worker\'s batch committed between a question\'s reads is found, or the answer says the index is behind', async () => {
+  await withScratch(async (scratch) => {
+    const corpus = new Corpus(scratch);
+    const root = join(scratch, 'index');
+    // A worker in a process of its own: its pass is committed while the question, which is synchronous, stands between two reads.
+    const workerPass = (): void => {
+      const pass = spawnSync(process.execPath, [fileURLToPath(new URL('./pass-process.ts', import.meta.url)), root, corpus.agentDirectory, 'everything'], { encoding: 'utf8' });
+      assert.equal(pass.status, 0, pass.stderr);
+    };
+    write(corpus.mainPath('--p--', 'old'), [header('old', scratch, day(1)), user(1, 'nothing of the kind')]);
+    workerPass();
+    const index = openSessionIndex(root, NO_REDACTION);
+    try {
+      /** The index with a catalogue that lets a worker's pass happen right after the first read of how far the index is or of its session files. */
+      const interleaved = (): { index: SessionIndex; passes: () => number } => {
+        let passes = 0;
+        const catalogue = new Proxy(index.catalogue, {
+          get(target, name) {
+            const value: unknown = Reflect.get(target, name, target);
+            if (typeof value !== 'function') return value;
+            return (...given: unknown[]): unknown => {
+              const result: unknown = Reflect.apply(value, target, given);
+              if ((name === 'progress' || name === 'files' || name === 'filesOfProject') && passes === 0) { passes += 1; workerPass(); }
+              return result;
+            };
+          },
+        });
+        return { index: { ...index, catalogue }, passes: () => passes };
+      };
+      const behind = (state: Found['state']): boolean => !state.built || state.unread.files > 0;
+      for (const [at, kind] of (['words', 'literal', 'list'] as const).entries()) {
+        const session = `written-${kind}`;
+        // A new session with the match; the worker reads it during the question.
+        write(corpus.mainPath('--p--', session), [header(session, scratch, day(10 + at)), user(1, `the needle of ${kind}`)]);
+        const during = interleaved();
+        const asking = { index: during.index, redaction: NO_REDACTION, own: null };
+        if (kind === 'list') {
+          const listed = list(asking, { kind: 'list', filter: ALL, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE });
+          assert.ok(listed.kind === 'listed');
+          assert.equal(during.passes(), 1);
+          assert.ok(listed.sessions.some((shown) => shown.session === session) || behind(listed.state), 'list: the new session is there, or the answer says the index is behind');
+        } else {
+          const answer = find(asking, { kind: 'find', query: `needle of ${kind}`, mode: kind, filter: ALL, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED);
+          assert.ok(answer.kind === 'found');
+          assert.equal(during.passes(), 1);
+          assert.ok(answer.hits.some((hit) => hit.session.session === session) || behind(answer.state), `${kind}: the match is there, or the answer says the index is behind; it said ${JSON.stringify({ sessions: answer.sessions, exact: answer.exact, state: answer.state })}`);
+        }
+        // Afterwards, at rest, it is found and the index is whole.
+        const after = found(index, { query: `needle of ${kind}`, mode: kind === 'list' ? 'words' : kind });
+        assert.deepEqual({ sessions: after.sessions, built: after.state.built, unread: after.state.unread.files }, { sessions: 1, built: true, unread: 0 });
+      }
+    } finally {
+      index.close();
+    }
+  });
+});
+
+test('read at a hit\'s place whose line changed marks nothing, says that the passage is gone, and shows the text as it is now', async () => {
+  await withBench('none', async ({ scratch, corpus, bench, index }) => {
+    const filler = Array.from({ length: 80 }, (_, at) => toolResult(100 + at, `filler ${'lorem ipsum dolor '.repeat(12)}${at}`));
+    const path = corpus.mainPath('--p--', 'changing');
+    write(path, [header('changing', scratch, day(1)), ...filler.slice(0, 40), user(1, 'the harbour light was told of'), assistant(2, [text('an answer about it')]), ...filler.slice(40)]);
+    await bench.pass('everything');
+    const asking = { index, redaction: NO_REDACTION, own: null };
+    const at = (place: string): ReadOut => {
+      const out = read(asking, { kind: 'read', session: 'changing', place, direction: 'after', setting: 'everything', ownFile: null });
+      if (out.kind !== 'read') throw new Error(out.reason);
+      return out;
+    };
+    const before = found(index, { query: 'harbour light' }).hits[0]!;
+    const whole = at(before.place);
+    assert.deepEqual({ gone: whole.passageGone, entry: whole.entries[0]!.asked, part: whole.entries[0]!.parts.map((part) => [part.asked, part.text]) }, { gone: false, entry: true, part: [[true, 'the harbour light was told of']] });
+
+    // The line changes in place, between the worker's windows: the index still holds the text that was there.
+    const descriptor = openSync(path, 'r+');
+    writeSync(descriptor, 'the harbour LIGHT was sold of', readFileSync(path).indexOf('the harbour light was told of'));
+    closeSync(descriptor);
+    const after = found(index, { query: 'harbour light' }).hits[0]!;
+    assert.deepEqual({ excerpt: after.excerpt, place: after.place }, { excerpt: null, place: keyOfPlace(before.place) });
+    // The place as it was taken before the change, and as a hit gives it after: neither marks anything.
+    for (const place of [before.place, after.place]) {
+      const out = at(place);
+      assert.equal(out.passageGone, true);
+      assert.deepEqual(out.entries.slice(0, 2).map((entry) => [entry.asked, entry.parts.map((part) => [part.asked, part.text])]),
+        [[false, [[false, 'the harbour LIGHT was sold of']]], [false, [[false, 'an answer about it']]]], 'the text at that place as it is now, unmarked');
+      const shown = answerText({ kind: 'answered', answer: out }, 0, 4_000).split('\n');
+      assert.equal(shown[2], 'The passage of that hit is no longer in the session file as it was indexed: nothing is marked, and what follows is the session\'s text at that place as it is now.');
+      assert.ok(shown.every((line) => !line.startsWith('>>') && !line.includes('the passage asked for')));
+    }
+    // A place that names the entry only, as read gives it to read on, asks for no passage: it is read as before.
+    const plain = at(keyOfPlace(before.place).split(':').slice(0, 2).join(':'));
+    assert.deepEqual({ gone: plain.passageGone, entry: plain.entries[0]!.asked }, { gone: false, entry: true });
+    // The file is cut before the place: nothing is there now, and the answer says so.
+    writeFileSync(path, readFileSync(path).subarray(0, 200));
+    const none = read(asking, { kind: 'read', session: 'changing', place: before.place, direction: 'after', setting: 'everything', ownFile: null });
+    assert.deepEqual(none, { kind: 'refused', reason: 'the passage of that hit is no longer in the session file as it was indexed, and no entry begins at its place now' });
   });
 });
