@@ -1,52 +1,58 @@
 #!/usr/bin/env node
 /**
  * What a `find` of the Historian's tool historian_recall costs as a journal grows, on synthetic episodes of the shape
- * of a large real journal of 6 December 2026 (1,700 episodes, 3.9 texts an episode, 220 characters a text, a common
- * word in two texts of five). It runs the extension's own search (`JournalSearch.find`, which the tool's `find`
- * calls) with the real engine over an index in a private directory, and no journal file: the cost of reading the
- * journal (`JournalStore.latest`, 23 ms at 1,700 episodes) and of the evidence lines of a hit are not in its times.
+ * of the large real journals of 6 December 2026 (3.9 texts an episode, 35 words and 217 characters a text, the most
+ * frequent word in 73% of the texts). It runs the extension's own search (`JournalSearch.find`, which the tool's
+ * `find` calls) with the real engine over an index in a private directory, and no journal file: the cost of reading
+ * the journal (`JournalStore.latest`, 23 ms at 1,700 episodes) and of the evidence lines of a hit are not in its times.
  *
  *   search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
- *   node journal-find-scaling.mjs --search "$search" [EPISODES ...]        (default: 1700 3400 6800)
+ *   node journal-find-scaling.mjs --search "$search" [--extension HISTORIAN_DIRECTORY] [EPISODES ...]
  *
- * For each size it fills the index by finds, as a session does (at most 64 episodes and 100 ms a call), until every
- * episode is held or five finds in a row put none (the filling has stopped: `bringUpToDate` of `journal-search.ts`
- * spends its 100 ms on asking the index for the episodes it holds, the newest first, and returns before it reaches
- * one that it does not hold). Then it times, as the median of three calls: a find for two rare words, a find for the common word, a find for a literal; for the common word also
- * the part of the call that is spent in `SearchIndex.words` (the pages of 100 that `namedByWords` of
- * `journal-search.ts` reads to the end), and the time of one statement that names the same documents without a
- * ranking, which is what a change of the engine could give instead. The index lives in a directory made under
- * $XDG_RUNTIME_DIR and removed at the end, on a failure and on a signal too. Synthetic text only; no model, no network.
+ * The sizes default to 1700 3400 17000. `--extension` names the directory of the Historian extension whose search is
+ * measured (default: this repository's), so that the sources of another commit can be measured with their engine.
+ *
+ * For each size: the first find on an empty index, for the widest word; then finds for a word that no text holds
+ * until every episode is held or five in a row put none (the filling has stopped), as a session fills an index (at
+ * most 64 episodes and 100 ms a call); then, as the median of five calls: a find for two rare words, for the widest
+ * word (its first page, and a page from the middle of its hits), and for a literal. The index lives in a directory
+ * made under $XDG_RUNTIME_DIR and removed at the end, on a failure and on a signal too. Synthetic text only; no
+ * model, no network.
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = 'usage: node journal-find-scaling.mjs --search PI_SEARCH_PACKAGE [EPISODES ...]';
-const EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
+const USAGE = 'usage: node journal-find-scaling.mjs --search PI_SEARCH_PACKAGE [--extension HISTORIAN_DIRECTORY] [EPISODES ...]';
+const OWN_EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
 const SEED = 20261206;
 const CLAIMS_AN_EPISODE = 3;
-const WORDS_A_TEXT = 30;
-const VOCABULARY = 5000;
-/** The share of the texts that hold the common word: that of the most common word of the real journal. */
-const COMMON_SHARE = 0.42;
-const COMMON_WORD = 'common';
-const REPEATS = 3;
+const WORDS_A_TEXT = 35;
+const VOCABULARY = 9000;
+/** The share of the texts that hold the widest word: that of the most frequent word of the real journals. */
+const WIDEST_SHARE = 0.73;
+const WIDEST_WORD = 'widest';
+const REPEATS = 5;
 /** After so many finds in a row that put no episode into the index, the filling is said to have stopped. */
 const STALLED_CALLS = 5;
 const PAGE = 10;
 
-const argv = process.argv.slice(2);
-if (argv[0] !== '--search' || argv[1] === undefined) throw new Error(USAGE);
-const sizes = argv.slice(2).length === 0 ? [1700, 3400, 6800] : argv.slice(2).map(Number);
+const named = {};
+const positional = [];
+for (let at = 0, argv = process.argv.slice(2); at < argv.length; at++) {
+  if (argv[at] === '--search' || argv[at] === '--extension') named[argv[at].slice(2)] = argv[++at];
+  else positional.push(argv[at]);
+}
+if (named.search === undefined) throw new Error(USAGE);
+const sizes = positional.length === 0 ? [1700, 3400, 17000] : positional.map(Number);
 if (sizes.some((size) => !Number.isSafeInteger(size) || size < 1)) throw new Error(USAGE);
+const EXTENSION = named.extension === undefined ? OWN_EXTENSION : pathToFileURL(named.extension.endsWith('/') ? named.extension : `${named.extension}/`);
 
-const manifest = JSON.parse(readFileSync(join(argv[1], 'package.json'), 'utf8')).exports['.'];
-const ENGINE = pathToFileURL(join(argv[1], manifest.import === undefined ? manifest.default : manifest.import)).href;
+const manifest = JSON.parse(readFileSync(join(named.search, 'package.json'), 'utf8')).exports['.'];
+const ENGINE = pathToFileURL(join(named.search, manifest.import === undefined ? manifest.default : manifest.import)).href;
 registerHooks({ resolve: (specifier, context, nextResolve) => nextResolve(specifier === '@ponygirls/pi-search' ? ENGINE : specifier, context) });
 const { JournalSearch, SYSTEM_SEARCH_PORTS } = await import(new URL('src/journal-search.ts', EXTENSION).href);
 
@@ -63,10 +69,10 @@ function below(bound) {
   mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
   return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 0x1_0000_0000) * bound);
 }
-/** A text of words of six letters; the common word stands in a fixed share of the texts. */
+/** A text of words of five letters; the widest word stands in a fixed share of the texts. */
 function syntheticText() {
-  const drawn = Array.from({ length: WORDS_A_TEXT }, () => `w${String(below(VOCABULARY)).padStart(5, '0')}`);
-  if (below(100) < COMMON_SHARE * 100) drawn[below(drawn.length)] = COMMON_WORD;
+  const drawn = Array.from({ length: WORDS_A_TEXT }, () => `w${String(below(VOCABULARY)).padStart(4, '0')}`);
+  if (below(100) < WIDEST_SHARE * 100) drawn[below(drawn.length)] = WIDEST_WORD;
   return drawn.join(' ');
 }
 function syntheticJournal(episodes) {
@@ -84,25 +90,19 @@ process.on('exit', () => {
 });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
 
-console.log(`synthetic journals: ${1 + CLAIMS_AN_EPISODE} texts an episode, ${WORDS_A_TEXT} words a text, the common word in ${COMMON_SHARE * 100}% of the texts; times in ms, the median of ${REPEATS} calls after the filling`);
-console.log('episodes  texts fill-calls  fill-s left-unindexed rare-words common-word (hits; in SearchIndex.words; its calls) literal one-statement-for-the-common-word');
+console.log(`synthetic journals: ${1 + CLAIMS_AN_EPISODE} texts an episode, ${WORDS_A_TEXT} words a text, the widest word in ${WIDEST_SHARE * 100}% of the texts; times in ms, after the filling the median of ${REPEATS} calls`);
+console.log('episodes  texts first-call fill-calls  fill-s left-unindexed rare-words widest-first-page widest-middle-page (hits) literal');
 for (const episodes of sizes) {
   const latest = syntheticJournal(episodes);
-  const directory = join(scratch, String(episodes));
-  /** The time and the calls of `SearchIndex.words` since it was last reset. */
-  const wordPages = { ms: 0, calls: 0 };
-  const ports = { now: SYSTEM_SEARCH_PORTS.now, open: (where) => {
-    const index = SYSTEM_SEARCH_PORTS.open(where);
-    const words = index.words.bind(index);
-    index.words = (...given) => { const started = now(); try { return words(...given); } finally { wordPages.ms += now() - started; wordPages.calls++; } };
-    return index;
-  } };
-  const search = new JournalSearch(ports, directory);
+  const search = new JournalSearch(SYSTEM_SEARCH_PORTS, join(scratch, String(episodes)));
   opened.push(() => search.close());
 
-  // Filling, by finds for a word that no text holds.
+  const firstStarted = now();
+  let unindexed = search.find(latest, 'words', WIDEST_WORD, 0, PAGE).unindexed;
+  const firstCall = now() - firstStarted;
+  // Filling, by finds for a word that no text holds; the first find is counted with them.
   const fillStarted = now();
-  let fillCalls = 0, unindexed = episodes, stalled = 0;
+  let fillCalls = 1, stalled = 0;
   while (unindexed !== 0 && stalled < STALLED_CALLS) {
     await breath();
     const left = search.find(latest, 'words', 'absentword', 0, 1).unindexed;
@@ -112,34 +112,23 @@ for (const episodes of sizes) {
   }
   const fillSeconds = (now() - fillStarted) / 1000;
 
-  const rare = latest[Math.floor(episodes / 2)].claims[0].text.split(' ').filter((word) => word !== COMMON_WORD).slice(0, 2).join(' ');
+  const rare = latest[Math.floor(episodes / 2)].claims[0].text.split(' ').filter((word) => word !== WIDEST_WORD).slice(0, 2).join(' ');
   const literal = latest[Math.floor(episodes / 3)].claims[1].text.slice(7, 23);
-  const timed = async (mode, query) => {
-    const times = [], inWords = [];
-    let total = 0, calls = 0;
+  const timed = async (mode, query, offsetOf) => {
+    const times = [];
+    let total = search.find(latest, mode, query, 0, PAGE).total;
     for (let repeat = 0; repeat < REPEATS; repeat++) {
       await breath();
-      wordPages.ms = 0; wordPages.calls = 0;
       const started = now();
-      total = search.find(latest, mode, query, 0, PAGE).total;
-      times.push(now() - started); inWords.push(wordPages.ms); calls = wordPages.calls;
+      total = search.find(latest, mode, query, offsetOf(total), PAGE).total;
+      times.push(now() - started);
     }
-    return { ms: median(times), inWords: median(inWords), calls, total };
+    return { ms: median(times), total };
   };
-  const rareTime = await timed('words', rare), commonTime = await timed('words', COMMON_WORD), literalTime = await timed('literal', literal);
-
-  // One statement that names every document that holds the common word, without a ranking and without pages: the
-  // engine's own tables, read through a connection of this script that can write nothing.
-  const database = new DatabaseSync(join(directory, 'index.sqlite'), { readOnly: true });
-  opened.push(() => database.close());
-  const term = `"${Buffer.from(COMMON_WORD, 'utf8').toString('hex')}"`;
-  const statement = database.prepare('SELECT DISTINCT d.key AS key FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN document d ON d.id = c.document WHERE words MATCH ?');
-  const oneTimes = [];
-  let named = 0;
-  for (let repeat = 0; repeat < REPEATS; repeat++) { const started = now(); named = statement.all(term).length; oneTimes.push(now() - started); }
-  database.close();
+  const first = () => 0, middle = (total) => Math.floor(total / 2);
+  const rareTime = await timed('words', rare, first), widestFirst = await timed('words', WIDEST_WORD, first), widestMiddle = await timed('words', WIDEST_WORD, middle), literalTime = await timed('literal', literal, first);
   search.close();
 
-  console.log(`${String(episodes).padStart(8)} ${String(latest.length * (1 + CLAIMS_AN_EPISODE)).padStart(6)} ${String(fillCalls).padStart(10)} ${fillSeconds.toFixed(1).padStart(7)} ${String(unindexed).padStart(14)} ${rareTime.ms.toFixed(0).padStart(10)} ` +
-    `${commonTime.ms.toFixed(0).padStart(11)} (${commonTime.total}; ${commonTime.inWords.toFixed(0)}; ${commonTime.calls}) ${literalTime.ms.toFixed(0).padStart(7)} ${median(oneTimes).toFixed(0).padStart(6)} (${named} documents)`);
+  console.log(`${String(episodes).padStart(8)} ${String(latest.length * (1 + CLAIMS_AN_EPISODE)).padStart(6)} ${firstCall.toFixed(0).padStart(10)} ${String(fillCalls).padStart(10)} ${fillSeconds.toFixed(1).padStart(7)} ${String(unindexed).padStart(14)} ` +
+    `${rareTime.ms.toFixed(0).padStart(10)} ${widestFirst.ms.toFixed(0).padStart(17)} ${widestMiddle.ms.toFixed(0).padStart(18)} (${widestFirst.total}) ${literalTime.ms.toFixed(0).padStart(7)}`);
 }

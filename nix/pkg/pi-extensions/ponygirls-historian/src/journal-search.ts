@@ -80,10 +80,17 @@ export function askedForms(query: string): RunForms[] {
   if (asked.length === 0) throw new SearchRefusal({ kind: 'no-word' });
   return asked;
 }
-/** Whether a text holds every run of a query, by the words the engine indexes of a chunk that is the whole text. */
+/**
+ * Whether a text holds every run of a query, by the words the engine indexes of a chunk that is the whole text: its
+ * words and its parts, without those above the limit. No form that `askedForms` returns is above the limit, so a
+ * word above it is never looked for and is not sorted out here. A query that the words alone satisfy is satisfied
+ * by the words and the parts, so the parts are cut only where the words do not suffice.
+ */
 function holds(text: string, asked: readonly RunForms[]): boolean {
-  const held = new Set([...words(text), ...parts(text)].filter(withinLimit));
-  return asked.every(run => run.words.every(word => held.has(word)) || (run.parts !== null && run.parts.every(part => held.has(part))));
+  const whole = words(text);
+  const satisfiedBy = (held: readonly string[]): boolean =>
+    asked.every(run => run.words.every(word => held.includes(word)) || (run.parts !== null && run.parts.every(part => held.includes(part))));
+  return satisfiedBy(whole) || satisfiedBy([...whole, ...parts(text)]);
 }
 /** A text derived from a source text, with the unit of the source that each of its UTF-16 units begins at. */
 interface Derived { readonly text: string; readonly starts: readonly number[] }
@@ -275,7 +282,7 @@ export class JournalSearch {
 /** Whether an index of these digests holds a revision: every one of its documents is there under the revision's digest. */
 function holdsRevision(digests: ReadonlyMap<string, string>, revision: Revision): boolean {
   const digest = revisionDigest(revision);
-  return searchedTexts(revision).every(({ key }) => digests.get(key) === digest);
+  return digests.get(titleKey(revision.episodeId)) === digest && revision.claims.every((_, position) => digests.get(claimKey(revision.episodeId, position)) === digest);
 }
 
 /** The revisions of `latest` that the index holds, by one reading of all its digests. Inside a read of the caller's it is of that read's state. */
