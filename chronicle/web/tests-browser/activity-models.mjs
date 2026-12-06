@@ -25,7 +25,7 @@ const WEB_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MODELS_API = '/api/models/v1', OUTLET = '[data-models-outlet]';
 const STEADY = 'chronicle-models', CHANGE = 'chronicle-models-change';
 const SUB = 'The models this service calls, what its index holds of the embedding model and how the calls went. The figures cover the whole service, not only your conversations.';
-const CHANGE_SENTENCE = 'Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed holds no search back: it is in no semantic or hybrid answer, and word search finds it, until it is embedded again.';
+const CHANGE_SENTENCE = 'Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
 // The shared tokens of the distances the section keeps (tokens.css): the gap of a stack, and a page head's margin under it.
 const STACK_GAP = 24, PAGE_HEAD_MARGIN = 24;
 // Page time in which a drawn view must show: the view draws its plots in an animation frame, which a paused clock holds.

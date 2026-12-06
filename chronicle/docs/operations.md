@@ -2104,10 +2104,13 @@ modules.
   - "waiting": those of the *pending* sessions, which are published under another space while their owner
     targets the deployment's profile and the job of their head under it is `Queued` or `Running`;
   - "failed": those of the *waiting* sessions of that section, which are all the others that are published under
-    another space: a session whose job failed, and equally a session that waits without a failed job (its head
-    has no job under the deployment's profile, or its owner targets another profile). The label is the shared
-    view's. No reader is refused for this class, and an owner's failed jobs in **Activity** explain only a part
-    of it;
+    another space: a session whose job failed, and equally a session that waits without a failed job (its head has
+    no job under the deployment's profile, or its owner targets another profile). The label is the shared view's. No
+    reader is refused `embedding-change` for this class. A reader whose view holds a session of an owner whose
+    target is not a registered profile is refused `unavailable`, as before a change, and such a session, where it is
+    published under another space, is counted in this class. What a search finds of a session of this class is in
+    that section's table: nothing by its meaning, and by its words what the lexical modes and the archive's Hybrid
+    mode find. An owner's failed jobs in **Activity** explain only a part of the class;
   - "of N pieces": the three together.
 
   A session that was never published is in no number, whatever its job does: new sessions and sessions whose
@@ -2139,10 +2142,11 @@ modules.
   - The share and the time left are of all N pieces, the pieces counted as "failed" among them, which no job
     embeds until a person acts ("The two job errors of a change" above). While a session waits so, the share does
     not reach 100 % and the time left counts work that the change will not do.
-  - The title, and the hold's sentence "A restart takes the reported model into use and embeds all N pieces
-    again", say more than the server does: a change embeds again the sessions whose jobs succeed and leaves the
-    others counted as "failed" (the owner's decision that nobody is refused for them). The sentence under the
-    progress says what a reader is refused, as "While the archive is embedded again" has it.
+  - The title, and the hold's sentence "A restart takes the reported model into use and embeds all N pieces again",
+    say more than the server does: a change embeds again the sessions whose jobs succeed and leaves the others
+    counted as "failed" (the owner's decision that the change's refusal waits for none of them). The sentence under
+    the progress says for which sessions the change refuses a reader and for which it does not, as "While the
+    archive is embedded again" has it.
   - The notice is decided at each answer of the summary, which an open page asks every 30 s. It goes when no
     session of the archive is pending. That can be before the read of "How far the change is" above shows the end
     of the change: that read counts every unfinished job of the deployment's profile, of sessions that were never

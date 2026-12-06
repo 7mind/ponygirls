@@ -728,7 +728,8 @@ index's line and the notice of a change as the page shows them.
   sentence under the notice of a model change, written from the code: "Semantic and hybrid search are refused while
   a session that you can read is waiting to be embedded again; word search is not affected. A session counted as
   failed holds no search back: it is in no semantic or hybrid answer, and word search finds it, until it is embedded
-  again." Read from: `S/IndexProfiles.scala:156-171` (`semantic`: the reader's own target, the registered space,
+  again." (**Two clauses of this form were false; the correction R5 replaced it**: "Corrections after the review of
+  group 2", below.) Read from: `S/IndexProfiles.scala:156-171` (`semantic`: the reader's own target, the registered space,
   then `Check(shown.progress.pending==0,"embedding-change",…)` of `visible` for that reader, lines 86-103: *pending*
   is published under another space, the owner on the deployment's profile, the head's job Queued or Running; the
   view's "waiting"); `S/Search.scala:607-608` and `S/ArchiveIndex.scala:514-518` (the two callers: a `Search` of
@@ -1221,4 +1222,67 @@ unchanged).
 **Runs.** The two cases alone on the unchanged hook: 2 passed (`C2/r4-cases-present.log`). `activity-models.mjs`
 alone: 10 cases, 0 failed (`C2/r4-models-run.log`). `npm run typecheck && npm test` in `W/`: 194 tests, 0 failed
 (`C2/r4-unit.log`).
+
+### R5 (finding 5): the sentence about a change
+
+**The sentence as it reads** (`MW/models-client.js`, `APP_TEXT.chronicle.change`): "Semantic and hybrid search are
+refused while a session that you can read is waiting to be embedded again; word search is not affected. A session
+counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is
+embedded again."
+
+**Two forms were refused, each for one false clause.**
+- The first form (slice 5's, `b55e66ca4`): "A session counted as failed **holds no search back**". False: the case
+  N18 has a session of that count (published under another space, its owner's target not a registered profile)
+  whose readers are refused `unavailable` (`T/EmbeddingSpaceSearchContract.scala:268-279`; `visible`'s `unknown`,
+  `S/IndexProfiles.scala:92,169`, checked before the change's own refusal). The review's finding 5.
+- The correction file's form: "is not waited for: **it is in no semantic or hybrid answer**". False for the
+  archive's search in the Hybrid mode: a session of that class is a member of a text operand there by its words
+  (`S/ArchiveIndex.scala:389-396`: the operand's word parts `w<i>` and `v<i>` are read with "No window and no
+  profile", and `:416-417` makes them members in Hybrid). The contract holds it: N16's route "the archive,
+  mode:hybrid, an operand whose word the sessions hold" is `Reach.Worded` and expects the embedded and the waiting
+  sessions (`T/EmbeddingSpaceSearchContract.scala:81,90`, the case at `:180`), and the operations text's own table
+  says so. Found on the reading that the correction asked for, told to the coordinator before anything was
+  committed, and the coordinator took the clause as proposed.
+
+**The clauses as read, at this head.** "refused while a session that you can read is waiting to be embedded again":
+`IndexProfiles.semantic` (`S/IndexProfiles.scala:156-171`) refuses `embedding-change` while `visible`'s second
+count is not zero (`:170`; `:90-103`), the sessions that the index shows the reader, published under another space,
+whose owner targets the deployment's profile and whose head's job under it is Queued or Running: the class that
+`archive` counts as `pending` (`:128-147`) and the view shows as "waiting"; both searches ask it for every mode but
+Lexical (`S/Search.scala:607-608`, `S/ArchiveIndex.scala:514-518`). "word search is not affected": the lexical modes
+do not ask. "is not waited for": `visible`'s third count is in no check. "no search finds it by its meaning": every
+leg by meaning reads pieces of the deployment's space alone (`S/Search.scala:522`, `:566`, `:582`;
+`S/ArchiveIndex.scala:363,406,409`; N17). "word search finds it": the lexical search finds every published session
+and the lexical archive every head (N16, N18). The sentence says nothing of what a hybrid search finds by words
+(the search's: no such session, `S/Search.scala:488`; the archive's: by a word of the operand), nor of the refusal
+`unavailable`.
+
+**Failed first**, the assertions changed and the module as it was: the module's unit tests, 1 of 59
+(`C2/r5-unit-failfirst.log`: the actual text "… holds no search back: it is in no semantic or hybrid answer …"
+against the expected "… is not waited for: no search finds it by its meaning …"); the page's case of a change
+(`C2/r5-page-failfirst.log`: the same two texts, `AssertionError`, "Expected values to be strictly equal").
+
+**The change.** `MW/models-client.js:56-66` (the sentence and the comment above it); `MW/dev/mock/export.mjs` (the
+difference `change-sentence`: its text and its description); `MW/dev/mock/chronicle-models-change.expected.json`,
+written again by the generator, two strings (`items[44].text`, the sentence; `purposeful[6].what`, the
+description; `C2/r5-export.log`: the same counts of every page as before); `MW/README.md` (the host's bullet and the
+list of the differences on purpose, which also said "no reader is refused for a session that …");
+`chronicle/docs/operations.md`, "The Models view", the class "failed": no reader is refused `embedding-change`
+for it; a reader whose view holds a session of an owner whose target is not a registered profile is refused
+`unavailable` as before a change, and such a session, where it is published under another space, is counted in the
+class; what a search finds of the class is in the table of "While the archive is embedded again". The same
+section's "(the owner's decision that nobody is refused for them)" says "that the change's refusal waits for none
+of them".
+
+**Changed assertions**, each for the sentence (R5), and no other:
+- `MW/tests/models-client.test.mjs:227`: the notice's sentence.
+- `MW/tests/browser.mjs:272`: the notice's text ends with the sentence.
+- `MW/dev/mock/chronicle-models-change.expected.json`, item 44: the paragraph that the module's page must show.
+- `W/tests-browser/activity-models.mjs:28`, `CHANGE_SENTENCE`, which the case of a change and the case of a hold
+  with a change assert.
+
+**Runs.** `node --test MW/tests/models-client.test.mjs MW/tests/census.test.mjs`: 59 tests, 0 failed
+(`C2/r5-unit-pass.log`). `W/tests-browser/activity-models.mjs` alone: 10 cases, 0 failed (`C2/r5-models-run.log`).
+**Not run here:** the module's browser test, whose one assertion changed; it runs in `models-web-browser`, on the
+coordinator's word.
 
