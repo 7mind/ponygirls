@@ -158,7 +158,69 @@ statistics by source (kept in memory, reset on reload; queries and errors are no
 
 ## 3. Numbers
 
-To be filled from the census (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`).
+From a census of every session file of the host bigvm0 on 6 December 2026, numbers only
+(`scripts/experiments/session-index/census.mjs`; its output is `session-census-output.txt` in the directory of
+this proposal). The trial of the engine at this size is in section 3.4.
+
+### 3.1 How much text there is
+
+| | Main sessions | Subagent sessions | Both |
+|---|---:|---:|---:|
+| Files | 505 | 12,550 | 13,055 |
+| Bytes of the files | 8.8 GB | 16.2 GB | 24.9 GB |
+| of them text a search could index | 2.1 GB | 8.6 GB | 10.7 GB |
+| of them signatures of thinking, images, JSON structure | 6.6 GB | 7.6 GB | 14.2 GB |
+
+Text by kind, in MB, with how many 2,048-byte chunks the engine would make of it:
+
+| Kind | Main | Subagent | Both | Chunks, both | Repeated exactly |
+|---|---:|---:|---:|---:|---:|
+| Tool results | 1,009 | 5,993 | 7,002 | 4,596,000 | 38 % |
+| Tool call arguments | 436 | 1,180 | 1,616 | 2,117,000 | 19 % |
+| Thinking | 155 | 547 | 702 | 1,316,000 | 15 % |
+| Summaries of compactions and branches | 195 | 79 | 274 | 141,000 | 14 % |
+| Assistant text | 35 | 101 | 137 | 133,000 | 25 % |
+| User text (in a subagent session: the task) | 1.3 | 85 | 86 | 65,000 | 29 % |
+| Tool declarations and system prompt sections | 68 | 545 | 613 | 607,000 | 98 to 100 % |
+| Entries and messages of extensions | 174 | 27 | 201 | 370,000 | mixed |
+| **Prose**: user text, assistant text, summaries | 232 | 265 | 497 | 339,000 | 20 % |
+| **All text** | 2,107 | 8,557 | 10,664 | 9,448,000 | 42 % |
+
+- **Prose is under 5 % of the text.** What a user typed in all main sessions is 1.3 MB.
+- **Tool results are two thirds**, and three of every eight bytes of them occur again elsewhere, byte for byte.
+  No part is above 70 KB: Pi already bounds a tool result.
+- A summary of a compaction is long (the median is 71 KB, the largest 1.1 MB): it is a model's own account of a
+  session so far, the nearest thing a session file has to Chronicle's summaries.
+- Repetition was measured on a sixteenth of the hash space of the parts' content.
+
+### 3.2 Where it is and how it grows
+
+- **Five projects hold 96 % of the main sessions' text**, the largest alone 48.5 % (1,022 MB in 58 sessions); of
+  135 project directories with a session, the median holds one session and almost no text.
+- **By month** (all text, both kinds): October 0.9 GB, November 7.1 GB, the first six days of December 2.7 GB.
+  The main sessions alone: 1.4 GB in November.
+- **Every subagent session can be attached** to its governing session: the name of its root directory is the id
+  of a main session of this host for 12,545 of 12,550, and the working directory places the other five.
+- Reading is cheap: all 24.9 GB were read, split, parsed and hashed in 46 s by seven processes (84 MB a second
+  a process).
+
+### 3.3 What search by meaning would cost
+
+At the 145 chunks a second measured on the host's embedding server, and 2-byte floats:
+
+| What is embedded | Chunks | To embed | Vectors at 768 d | at 128 d | A scan of all of them, 768 d |
+|---|---:|---:|---:|---:|---:|
+| Prose of main sessions | 149,000 | 17 min | 229 MB | 38 MB | about 0.15 s |
+| Prose of both | 339,000 | 39 min | 521 MB | 87 MB | about 0.35 s |
+| All text of both | 9,448,000 | 18 hours | 14.5 GB | 2.4 GB | about 10 s |
+
+The scan times are scaled from this session's earlier measurement (about 0.1 s for 100,000 vectors of 768
+dimensions in JavaScript). The engine's graph would instead be built again at each start of each process, at
+0.6 to 1 ms a vector: three to six minutes for the prose of both, and hours for all text.
+
+### 3.4 The engine's text index at this size
+
+To be filled from the trial (`session-census-results.md`).
 
 ## 4. The session index
 
