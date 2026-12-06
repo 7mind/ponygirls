@@ -2168,10 +2168,10 @@ modules.
   such reading was written, as it is for every adoption that had ended before this release first started. The adoption
   that is current when this release first starts under an unchanged manifest is kept (a start that keeps its manifest
   writes no adoption), and a reading of the index can be written under it from then on. Once it is replaced it shows
-  the count of the last such reading, and keeps "–" where none was written: a process that was stopped before its
-  first minute boundary (a stop reads no index), or whose readings of the index all failed or ran out. A process that
-  still runs under an adoption after the ledger replaced it goes on writing its readings, so that number can be of a
-  later time than the adoption's end.
+  the count of the last such reading, and keeps "–" where none was written, as under a process that was stopped before
+  its first minute boundary (a stop reads no index) or one whose readings of the index all failed or ran out. A
+  process that still runs under an adoption after the ledger replaced it goes on writing its readings, so that number
+  can be of a later time than the adoption's end.
 - **Where it is kept, and for how long.** Migration 041 creates three tables, the services' shared store of
   readings under Chronicle's names: `ch_model_minutes` (a row for each minute, writing process and series),
   `ch_model_hours` (a row for each settled hour and series) and `ch_model_adoptions` (for each adoption of
@@ -2208,13 +2208,16 @@ modules.
     `Retry-After: 5`, the loop's write waits for the passes that follow, and its reading of the index is missing from
     the minute.
   - Its own statements, each under a bound. The 5 s are of the view's reads (the readings, the ledger's adoptions, the
-    read behind the notice of a change) and of the reading of the index: each tightens the statement timeout of its
-    transaction to that deadline, and PostgreSQL ends a statement that runs longer. A write of the loop (a minute's
-    rows, the settling of an hour, the expiry) does not: it runs in an ordinary transaction of the pool, under the
-    timeouts that every unit of work has, `databaseLimits.statementTimeoutMs` for a statement and
-    `databaseLimits.lockTimeoutMs` for the wait for a lock, both required keys of the configuration. The second run
-    below shows it: on a database with 30 s for a statement and 35 s for a lock, each write that waited for the held
-    tables failed thirty seconds after it began, where a read of the same tables was answered after five.
+    read behind the notice of a change) and of the reading of the index: each shortens the statement timeout of its
+    transaction to that deadline (one that is shorter already stays), and PostgreSQL ends a statement that runs
+    longer. A write of the loop (a minute's rows, the settling of an hour, the expiry) does not: it runs in an
+    ordinary transaction of the pool, under the timeouts that every unit of work has, at most
+    `databaseLimits.statementTimeoutMs` for a statement and `databaseLimits.lockTimeoutMs` for the wait for a lock,
+    both required keys of the configuration (the pool shortens a session's timeouts to them and lengthens none, so a
+    shorter one that the role has in the database stays). The second run below shows it: with `databaseLimits` of 30 s
+    for a statement and 35 s for a lock, which the fixture's database also gives the role, each write that waited for
+    the held tables failed thirty seconds after its minute boundary, where a read of the same tables was answered
+    after five.
   - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
     archive in its one transaction and holds them against readers until it ends. Of the view, the read behind
     the notice of a change and the reading of the index read such tables. Each waits at most its statement's 5 s:

@@ -1346,7 +1346,8 @@ left; told to the coordinator.
 The reviewer's last check of `1416936b1` (`E2/review-check-1.md`: revise, 3 blocking, all of texts; the coordinator's
 classification beside it) closed everything but three sentences. By the exit rule there is no third round:
 `campaign/unit-V3-group2-close.md` has S1 to S3, the coordinator reads each against the code. `3b516a058` is S1,
-`3ed675ff3` S2 and S3, and this commit the log. Logs are under `C2/close/`.
+`3ed675ff3` S2 and S3, `92282da0c` this section, and the commit after it three clauses of S2 and S3 made exact
+(below; it is the closing head, on which the four checks ran). Logs are under `C2/close/`.
 
 ### S1: the sentence's first clause
 
@@ -1418,18 +1419,34 @@ for byte as they were).
   (`ModelReadingsWriter.scala:135-137`), a stop takes the minute in progress with no reading of the index
   (`:204-205`), and the plane gives an earlier adoption `embedded` only where a reading exists
   (`ModelsPlane.scala:175-177`). The text reads now: "Once it is replaced it shows the count of the last such
-  reading, and keeps "–" where none was written: a process that was stopped before its first minute boundary (a stop
-  reads no index), or whose readings of the index all failed or ran out."
+  reading, and keeps "–" where none was written, as under a process that was stopped before its first minute
+  boundary (a stop reads no index) or one whose readings of the index all failed or ran out." The two are examples
+  and no list: a reading that was taken and never written (a store that took no write until the process ended)
+  leaves "–" as well. Chronicle's writer always has an adoption to write under (`S/ServingModels.scala:55`).
 - **S3, what a unit waits for.** R6 had written "Only then do its statements begin, each ended at the view's 5 s" of
   reads and writes alike. The 5 s are of the view's reads and of the reading of the index, each of which tightens
   the statement timeout of its transaction (`S/ModelMeasurements.scala:55-58` the readings, `:69` the ledger's
   adoptions, `:73` the read behind the notice, `:80-81` the reading of the index); a write of the loop runs in an
   ordinary transaction of the pool (`:54`), under the timeouts that the pool sets on every connection
   (`JdbcTransactionEngine.scala:241-256`) from two required keys of the configuration,
-  `databaseLimits.statementTimeoutMs` and `databaseLimits.lockTimeoutMs` (`S/Core.scala:398-399`). The text has a
-  sub-point of its own for it, and says what its own second run shows: on a database with 30 s for a statement and
-  35 s for a lock (`E2/pg-settings.mjs`, the owned fixture's limits) each write that waited for the held tables
-  failed thirty seconds after it began, where a read of the same tables was answered after five.
+  `databaseLimits.statementTimeoutMs` and `databaseLimits.lockTimeoutMs` (`S/Core.scala:398-399`, inside the
+  required `databaseLimits`, `:421`). The text has a sub-point of its own for it, which reads: "A write of the loop
+  (a minute's rows, the settling of an hour, the expiry) does not: it runs in an ordinary transaction of the pool,
+  under the timeouts that every unit of work has, at most `databaseLimits.statementTimeoutMs` for a statement and
+  `databaseLimits.lockTimeoutMs` for the wait for a lock, both required keys of the configuration (the pool shortens
+  a session's timeouts to them and lengthens none, so a shorter one that the role has in the database stays). The
+  second run below shows it: with `databaseLimits` of 30 s for a statement and 35 s for a lock, which the fixture's
+  database also gives the role, each write that waited for the held tables failed thirty seconds after its minute
+  boundary, where a read of the same tables was answered after five."
+- **Three clauses made exact after `92282da0c`**, before any check of the second round was started (the round's
+  script was waiting for a lane of this user and was stopped by hand; `C2/close/checks.log` has the line).
+  S2's two conditions are examples ("as under … or one …"). S3: "at most" the two options, since the pool's reset
+  makes each timeout the smaller of its bound and the session's own (`ServerTimeout.scala:10-12,23-27`), and the
+  same of the 5 s ("one that is shorter already stays"); and "thirty seconds after its minute boundary" for "after
+  it began", which is what the run's log has (`E2/s7-probe-held.log:18-27`: each line of a failed write at 30.0 s
+  past a minute, and no line of a write's start). The fixture's values were read from a run and not from the
+  brief: `C2/close/s3-pg-settings.log` (`statement_timeout=30000ms`, `lock_timeout=35000ms` for a session of the
+  owned database; the descriptor's limits `statementTimeoutMs` 30000, `lockTimeoutMs` 35000).
 
 ### The four checks, twice
 
@@ -1450,8 +1467,8 @@ database that is not the wrapper's own is refused, and the server was not run". 
 0.8 s before a boundary and the reading that listed the new point ended 2.0 s after it, at a load of 58.8. Nothing
 failed by a time bound.
 
-**On this commit**, the closing head: the same four once more, by the same gate, without a further word. Their
-results are in `C2/close/checks.log` and in the report; no commit follows them.
+**On the closing head** (the commit after `92282da0c`): the same four once more, by the same gate, without a
+further word. Their results are in `C2/close/checks.log` and in the report; no commit follows them.
 
 ### Not verified at the close
 
