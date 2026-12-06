@@ -222,7 +222,10 @@ The leg ends with the scenarios of the dashboard's Models view (`models-scenario
 a server without the view (the page's one question answered 404 in the browser: no entry, no outlet, `#models`
 read as any unknown fragment, `#models?project=notes` as the old Browse link it then is), a server that does not
 say whether it has the view (the question answered 503, and not answered: the entry is offered and the view says
-what it could not read), the lexical-only server ("Not configured"), the navigation (a first load at `#models`,
+what it could not read), a server that never answers the question (on a page whose clock stands still: no entry
+and no outlet until the view module's own deadline of a request, `MODELS_REQUEST_TIMEOUT_MS`, a millisecond before
+it too; at it the page ends the request, offers the entry, and the view opens and reads the server itself), the
+lexical-only server ("Not configured"), the navigation (a first load at `#models`,
 the entries of the navigation, a scrolled list and a scrolled answer of Search that return after Back, the same
 outlet under the same parent, sign-out), an address that begins `#models` and reads as an old Browse link (the
 view is shown and the address stays, also while the server has not answered yet), and the shared module's own
