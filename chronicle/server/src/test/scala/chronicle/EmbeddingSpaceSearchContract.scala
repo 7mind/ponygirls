@@ -12,7 +12,8 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   val word="topic"
   val absent="zinc"
   /** The vector of every query, which is the vector of a piece published `near`; a piece published `far` is farther
-    * from it. Both have the dimensions of every embedding space of the fixtures. */
+    * from it. Both have the dimensions of the fixtures' configuration, which every embedding space of these cases
+    * has; a case of a space of other dimensions gives its own vector. */
   val near: List[Double]=List(1.0,0.0,0.0)
   val far: List[Double]=List(0.6,0.8,0.0)
   val none=SearchFilter(None,None,None,None,Nil)
@@ -38,9 +39,11 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   /** The sessions of a search's hits, each counted. */
   def hits(result: SearchResult): Set[UUID] = { assertEquals(result.total,result.hits.size,"the count is of the sessions returned"); result.hits.map(_.session.id).toSet }
   /** The sessions that an archive expression selects for `reader`, each counted. */
-  def rows(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = {
+  def rows(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = rows(index,reader,expression,near)
+  /** The same, where every text operand of an expression by meaning is embedded as `vector`. */
+  def rows(index: ArchiveIndex,reader: String,expression: String,vector: List[Double]): Set[UUID] = {
     val parsed=ArchiveExpression.parse(expression)
-    val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,near)))
+    val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector)))
     assertEquals(page.total,page.rows.size.toLong,"the count is of the rows returned"); page.rows.map(_.head.id).toSet
   }
   /** What a read answered: the sessions, or its refusal's code and detail. */

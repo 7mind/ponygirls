@@ -27,6 +27,14 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   /** The profiles that this archive's process executes (above). */
   private var catalog: IndexProfileCatalog = built
+  /** The embedding space that the configuration of this archive's process states: its profile's, which
+    * IndexProfileCatalog.current makes from the `embedding` block of a process's configuration, so that the space's
+    * dimensions are that block's. A process judges the width of a vector by them, as PostgreSQL's adapters judge it
+    * by `config.embedding.dimensions` of their own process: of the pieces that it publishes
+    * (PostgresArchive.writePieces), and of a query and of the pieces that its semantic legs rank (SearchPolicy.vector
+    * and SearchPolicy.dimensions, in PostgresSearch and PostgresArchiveIndex). So a start under a space of other
+    * dimensions changes the width that this archive takes, and nothing of the first configuration decides it. */
+  private def space: EmbeddingSpaceDescriptor = catalog.preferred.embedding
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   // The epochs (AccessEpochs): advanced by hand at every write that PostgreSQL's triggers advance them at (migrations
   // 009, 014, 020, 032), by one for each row those count.
@@ -438,7 +446,10 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   // What the indexes (MemorySearch) take of this archive's state: each head as the session reads answer of it (the
   // owner's indexing choice, the published view and what a read through it is refused, the session's view as a read
   // charges it, a job as a status read shows it), read once for one read of an index.
-  protected def searchConfig: Config = config
+  /** The first configuration under the embedding space of this archive's process ([[space]]), as ConfigFile.resolved
+    * makes a process's configuration of a file's settings and the space of a manifest: of it the indexes read the
+    * dimensions of a query and of a piece. */
+  protected def searchConfig: Config = config.copy(embedding=EmbeddingBlock.Declared(config.embedding).access.identified(space))
   protected def searchCatalog: IndexProfileCatalog = catalog
   protected def registeredSpace(profile: String): Option[String] = registry._2.get(profile).map(_._1)
   protected def reading(reader: String): MemoryReading = {
@@ -679,12 +690,16 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   /** The source's retirements, then the embedding parts of the claim's run if it has ended (PostgresArchive.retire). */
   def retire(c: Claim): Unit = synchronized { retireSource(c.sessionId); removeEndedParts(Some((c.jobId,c.runId))) }
   def searchRows: SearchRows = synchronized(publications.searchRows)
+  /** ContractStore.vectorWidths: of the session's generations that a publication switched to, the pieces that have a
+    * search entry. */
+  def vectorWidths(session: UUID): Set[Int] = synchronized(generations.valuesIterator.filter(_.sessionId==session).flatMap(_.chunks).collect { case indexed if publications.searchable(indexed.chunk.id) => indexed.vector.size }.toSet)
   def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
   private val publications=new MemoryPublications(config,new MemoryPublications.Archive {
     def current(claim: Claim): Boolean = valid(claim)
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && DummyArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
+    def dimensions: Int = space.dimensions
     def job(id: UUID): Option[MemoryPublications.Queued] = jobs.get(id).map(j => MemoryPublications.Queued(j.claim.sessionId,j.claim.profile,j.claim.revision,j.claim.runId,j.claim.revisionBinding.id,j.claim.snapshot.digest))
     def published(session: UUID): Option[MemoryPublications.Published] = for { (view,_,profile) <- DummyArchive.this.published.get(session); id <- view.generationId; stored <- generations.get(id) }
       yield MemoryPublications.Published(id,view.revision,profile,retired(id),stored.format.contains(PassageFormat.ContextAwareProblems))
@@ -716,7 +731,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   private def publishGeneration(c: Claim,generation: UUID,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[ProblemsPublication]): Boolean = synchronized {
     if(!valid(c)) false else {
       Check(catalog.resolve(c.profile).policy==policy,"invalid","publication payload does not match profile policy")
-      problems.foreach(_.validate(c,config.embedding.dimensions,ProblemPassages.Source(c.messages.decoded)))
+      problems.foreach(_.validate(c,space.dimensions,ProblemPassages.Source(c.messages.decoded)))
       if(!valid(c)) false else if(published.get(c.sessionId).exists(_._1.revision>c.revision)) { supersede(jobs(c.jobId)); false } else {
         val h=head(c.owner,c.sessionId); h.indexed=Some(c.revision)
         val view=ContentView(c.revision,Some(generation))

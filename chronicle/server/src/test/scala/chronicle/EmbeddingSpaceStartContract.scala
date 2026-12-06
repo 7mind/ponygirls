@@ -12,6 +12,9 @@ object EmbeddingSpaceCases extends munit.Assertions {
   /** `config` under another embedding space of the same dimensions: its profile is of the same annotation identity
     * (policy and descriptor) and of another space. */
   def space(config: Config,name: String): Config = config.copy(embedding=config.embedding.copy(revision=name))
+  /** `config` under another embedding space of `dimensions` dimensions, of the same annotation identity: a vector
+    * of that space has another width than one of `config`'s where `dimensions` is not the configuration's. */
+  def space(config: Config,name: String,dimensions: Int): Config = config.copy(embedding=config.embedding.copy(revision=name,dimensions=dimensions))
   /** `config` under another annotation model: its profile is of another annotation identity on the same embedding
     * space. */
   def annotated(config: Config,name: String): Config = config.copy(annotation=config.annotation.copy(model=name))
