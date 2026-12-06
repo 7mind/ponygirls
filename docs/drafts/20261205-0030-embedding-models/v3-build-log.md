@@ -529,3 +529,19 @@ refused requests ask through `unread`; what each asserts of its answer (status, 
 the block.
 
 **Runs** (`C/c6-pass.log`): `ModelsMountTest` 8 cases, 0 failed.
+
+### C4 (finding 4): the cancellation case waits for the mark it needs
+
+**The case**, `T/ModelMarksTest.scala`, "a call whose caller cancels it is a cancelled call…" (`:169-200`): the marks
+the embedder is given are the recorder's, of which a query's `queued` also completes a signal of the case; the
+case cancels the query when that signal has come, and sleeps for nothing (the file has no wait left, and no
+import of durations). Its two assertions are as they were.
+
+**Failed first** (`C/c4-failfirst.log`): the case as it was, with its 200 ms, and the query's fiber delayed by
+500 ms before its marks are opened (one line by hand, a delay such as a scheduler can impose): 1 failed of 7, the
+recorder held no `embedding/queries/cancelled` and no `ended_max` of the query: the cancellation had come before
+the call had a mark. With the same delay the corrected case passes (`C/c4-delayed-pass.log`, 7 of 7). The other
+schedule the review names, a cancellation at once, was tried too (the case as it was without its sleep,
+`C/c4-nosleep.log`): it passed that once, so it shows nothing either way.
+
+**Runs** (`C/c4-pass.log`, the case as committed): `ModelMarksTest` 7 cases, 0 failed.
