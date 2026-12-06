@@ -320,4 +320,4 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
 final class EmbeddingSpaceSearchDummyTest extends EmbeddingSpaceSearchContract(MemoryAdapter)
 /** The contract on stores whose spaces are of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R14, SV.R24, SV.R26). */
-final class EmbeddingSpaceSearchDummyTextTest extends EmbeddingSpaceSearchContract(new MemoryFormAdapter(SpaceForm.Text))
+final class EmbeddingSpaceSearchDummyPieceTest extends EmbeddingSpaceSearchContract(new MemoryFormAdapter(SpaceForm.Piece))

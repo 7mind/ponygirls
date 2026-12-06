@@ -257,5 +257,5 @@ abstract class ArchiveRelevanceCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(intercept[DomainError](call(f,q,"a")).code,"unavailable")
   }}
 }
-class ArchiveRelevanceTest extends ArchiveRelevanceCases(SpaceForm.Piece)
-class ArchiveRelevanceTextTest extends ArchiveRelevanceCases(SpaceForm.Text)
+class ArchiveRelevanceTest extends ArchiveRelevanceCases(SpaceForm.Text)
+class ArchiveRelevancePieceTest extends ArchiveRelevanceCases(SpaceForm.Piece)

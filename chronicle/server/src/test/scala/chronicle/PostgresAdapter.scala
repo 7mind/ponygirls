@@ -134,7 +134,9 @@ object PostgresAdapter extends StoreAdapter {
   private def registry(c: java.sql.Connection,config: Config): Unit = {
     val configured=EmbeddingSpaceDescriptor.from(config.embedding).id
     // The tables of a space of the form `text` exist for as long as its row does: they go with the spaces that go.
-    TextVectorInvariant.registered(c).filter(_.space!=configured).foreach(dropped(c,_))
+    // What a case left of the configured space's two tables after it took one away goes too: the start that follows
+    // then finds none of the space's five objects and makes them, where it would refuse a part of them (SV.R21).
+    TextVectorInvariant.registered(c).filter(text => text.space!=configured || !TextVectorInvariant.established(c,text)).foreach(dropped(c,_))
     Sql.exec(c,"DELETE FROM ch_embedding_space_changes")
     Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
     Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",configured); ()
@@ -181,6 +183,20 @@ object PostgresAdapter extends StoreAdapter {
     admit(own,c.getMetaData.getURL)
     val space=EmbeddingSpaceDescriptor.from(declared.embedding)
     if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form)
+  }
+  /** A registration as a start makes one, for a case that registers a catalog by itself beside its store
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21): the registry's rows
+    * (IndexProfileCatalog.register) and, of each of its spaces that is of the form `text`, the space's two tables
+    * with their indexes and its trigger, by the start's own function (StoredVector.Text.establish). The tables of a
+    * registered space of the form `text` exist for as long as its row does, and the fixture's oracle of I1T names a
+    * space that is without them. A space of `catalog` that has no row is registered in `form`, as [[planting]]
+    * registers one: of the form `piece` by the statement of the release before the unit. In the caller's
+    * transaction; refused on a connection of a database that the runner's marker does not name. */
+  def registered(c: java.sql.Connection,catalog: IndexProfileCatalog,form: SpaceForm): Unit = {
+    admit(own,c.getMetaData.getURL)
+    catalog.profiles.map(_.embedding).distinct.foreach(space => if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form))
+    catalog.register(c)
+    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c) })
   }
   /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
     * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more

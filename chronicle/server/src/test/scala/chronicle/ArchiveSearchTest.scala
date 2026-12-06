@@ -327,5 +327,5 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(intercept[DomainError](app.read(access,Operation.ArchiveSearch(query("mode:lexical needle"))).unsafeRunSync()).code,"unauthorized")
   }}
 }
-class ArchiveSearchTest extends ArchiveSearchCases(SpaceForm.Piece)
-class ArchiveSearchTextTest extends ArchiveSearchCases(SpaceForm.Text)
+class ArchiveSearchTest extends ArchiveSearchCases(SpaceForm.Text)
+class ArchiveSearchPieceTest extends ArchiveSearchCases(SpaceForm.Piece)

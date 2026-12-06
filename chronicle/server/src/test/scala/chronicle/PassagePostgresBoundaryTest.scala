@@ -4,9 +4,9 @@ import chronicle.api.*
 import java.util.UUID
 import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
 
-class PassagePostgresBoundaryTest extends PassagePostgresBoundaryCases(SpaceForm.Piece)
+class PassagePostgresBoundaryTest extends PassagePostgresBoundaryCases(SpaceForm.Text)
 /** The same cases on a space of the form `text` (SV.R26: the purge's legs). */
-class PassagePostgresBoundaryTextTest extends PassagePostgresBoundaryCases(SpaceForm.Text)
+class PassagePostgresBoundaryPieceTest extends PassagePostgresBoundaryCases(SpaceForm.Piece)
 abstract class PassagePostgresBoundaryCases(form: SpaceForm) extends munit.FunSuite {
   import ProblemPublicationFixtures.*
   private def transition(db: Database): Unit = {

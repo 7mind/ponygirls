@@ -201,5 +201,5 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
   }
 }
-class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Piece)
-class SemanticLegBudgetTextTest extends SemanticLegBudgetCases(SpaceForm.Text)
+class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Text)
+class SemanticLegBudgetPieceTest extends SemanticLegBudgetCases(SpaceForm.Piece)

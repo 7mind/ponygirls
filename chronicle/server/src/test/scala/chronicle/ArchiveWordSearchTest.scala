@@ -303,6 +303,9 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
         SELECT md5('plan-chunk'||i)::uuid,?,?::jsonb||jsonb_build_object('id',md5('plan-chunk'||i)::uuid,'text','everyword '||(SELECT string_agg('w'||((i*31+j*17)%20000),' ') FROM generate_series(1,100) j)),''::tsvector,'[1,0,0]'::vector,i
         FROM generate_series(0,?) i""",generation,chunk,passages-1)
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+      // The rows above have their vectors in them, as a space of the form piece keeps one: they are moved to where the
+      // configured space's form keeps a vector (SV.R5).
+      PostgresAdapter.settled(c,s.config)
       Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,session)
     }
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ phraseto_tsquery('english','everyword')"),passages)

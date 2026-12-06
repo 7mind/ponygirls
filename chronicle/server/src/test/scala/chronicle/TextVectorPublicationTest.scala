@@ -35,7 +35,9 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     * the space's two tables is written under its owner's lock, or the writing statement fails ([[locked]]). */
   private def text(run: (Archive,StoredVector.Text) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),SpaceForm.Text) { store =>
     store.db.transaction(StoredVector.of(_,EmbeddingSpaceDescriptor.from(store.config.embedding).id)) match {
-      case Some(space: StoredVector.Text) => locked(store.db,space); run(new Archive(store),space)
+      // The fixture's triggers go when the case ends: the space's tables stay for the cases and the suites that
+      // follow, whose own statements write rows of them under no lock.
+      case Some(space: StoredVector.Text) => locked(store.db,space); try run(new Archive(store),space) finally store.db.transaction { c => Sql.exec(c,"DROP FUNCTION text_vector_test_locked() CASCADE"); () }
       case other => fail(s"the configured space of a store of the form text is $other")
     }
   }
@@ -75,7 +77,7 @@ final class TextVectorPublicationTest extends munit.FunSuite {
   }
   private def stored(f: Archive): (Int,Int) = f.db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_chunks),(SELECT count(*) FROM ch_search_chunks)")(r => (r.getInt(1),r.getInt(2))).get)
 
-  test("N7: a publication into a space of the form piece sends the statements of the release before the unit for its chunks with their vectors, its pieces, the parent's pieces that an append writes again, and its search rows") { archive { f =>
+  test("N7: a publication into a space of the form piece sends the statements of the release before the unit for its chunks with their vectors, its pieces, the parent's pieces that an append writes again, and its search rows") { archive(SpaceForm.Piece) { f =>
     val recorded=new RecordedStatements
     Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),recorded)) { db =>
       val worker=f.workerOver(new PostgresArchive(db,f.config))

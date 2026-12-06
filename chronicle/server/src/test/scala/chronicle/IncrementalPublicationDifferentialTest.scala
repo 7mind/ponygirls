@@ -640,5 +640,5 @@ abstract class IncrementalPublicationDifferentialCases(form: SpaceForm) extends 
     }
   }}
 }
-class IncrementalPublicationDifferentialTest extends IncrementalPublicationDifferentialCases(SpaceForm.Piece)
-class IncrementalPublicationDifferentialTextTest extends IncrementalPublicationDifferentialCases(SpaceForm.Text)
+class IncrementalPublicationDifferentialTest extends IncrementalPublicationDifferentialCases(SpaceForm.Text)
+class IncrementalPublicationDifferentialPieceTest extends IncrementalPublicationDifferentialCases(SpaceForm.Piece)

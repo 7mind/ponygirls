@@ -205,7 +205,7 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     * is made. */
   private def process[A](store: PostgresStore,of: Config)(use: PostgresArchive => A): A = {
     val catalog=IndexProfileCatalog.current(of)
-    store.db.transaction(catalog.register)
+    store.db.transaction(PostgresAdapter.registered(_,catalog,SpaceForm.Text))
     Using.resource(new Database(of,catalog))(db => use(new PostgresArchive(db,of)))
   }
   /** One session of owner `a` whose revisions are indexed under several profiles, a job each. */
@@ -291,7 +291,7 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
       archive.checkpoint(claim,plain(claim,0,input).copy(part=1),accepted("part 1"))
       archive.checkpoint(claim,plain(claim,1,input),accepted("part 0"))
     }
-    store.db.transaction(IndexProfileCatalog.current(space).register)
+    store.db.transaction(PostgresAdapter.registered(_,IndexProfileCatalog.current(space),SpaceForm.Text))
     val reader=scene.job(fixture)((_,_) => ())
     assert(secondSpace(store.db,reader.profile))
     refer(store.db,reader,0,earlier,0,1); refer(store.db,reader,1,earlier,1)
@@ -312,10 +312,10 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     assertEquals(intercept[DomainError](read()).code,"internal")
     // The schema permits a second profile of one policy and descriptor on one space; no writer makes one.
     store.db.transaction(c => assertEquals(Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) SELECT 'a-second-profile-of-the-space',embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?",reader.profile),1))
-    store.db.transaction(IndexProfileCatalog.current(identity).register)
+    store.db.transaction(PostgresAdapter.registered(_,IndexProfileCatalog.current(identity),SpaceForm.Text))
     assert(!secondSpace(store.db,reader.profile) && !secondSpace(store.db,identity.profile) && !secondSpace(store.db,"a-second-profile-of-the-space") && !secondSpace(store.db,"no such profile"))
     assertEquals(intercept[DomainError](read()).code,"internal")
-    store.db.transaction(IndexProfileCatalog.current(space).register)
+    store.db.transaction(PostgresAdapter.registered(_,IndexProfileCatalog.current(space),SpaceForm.Text))
     assert(secondSpace(store.db,reader.profile) && secondSpace(store.db,space.profile) && secondSpace(store.db,"a-second-profile-of-the-space") && !secondSpace(store.db,identity.profile))
     assertEquals(read(),Some(accepted("without a content hash")))
   }}
@@ -339,7 +339,7 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     def verified(of: Claim,named: PublishedDecisions.Stored,input: Json): Boolean = store.db.transaction(PublishedDecisions.verified(_,of,named,input))
     val space=IndexProfileCatalog.current(fixture.copy(embedding=fixture.embedding.copy(revision="another-space")))
     val identity=IndexProfileCatalog.current(fixture.copy(annotation=fixture.annotation.copy(model="another-annotation-model")))
-    store.db.transaction { c => space.register(c); identity.register(c) }
+    store.db.transaction { c => PostgresAdapter.registered(c,space,SpaceForm.Text); PostgresAdapter.registered(c,identity,SpaceForm.Text) }
     assert(verified(claim,decision,input))
     assert(verified(claim.copy(profile=space.preferred.profile),decision,input),"a claim of another embedding space of the decision's annotation identity")
     assert(!verified(claim,decision,another),"another input")

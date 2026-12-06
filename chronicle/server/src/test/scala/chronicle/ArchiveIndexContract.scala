@@ -749,5 +749,5 @@ final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)
 final class ArchiveIndexPostgresTest extends ArchiveIndexContract(PostgresAdapter)
 /** The contract on stores whose spaces are of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26). */
-final class ArchiveIndexDummyTextTest extends ArchiveIndexContract(new MemoryFormAdapter(SpaceForm.Text))
-final class ArchiveIndexPostgresTextTest extends ArchiveIndexContract(new PostgresFormAdapter(SpaceForm.Text))
+final class ArchiveIndexDummyPieceTest extends ArchiveIndexContract(new MemoryFormAdapter(SpaceForm.Piece))
+final class ArchiveIndexPostgresPieceTest extends ArchiveIndexContract(new PostgresFormAdapter(SpaceForm.Piece))

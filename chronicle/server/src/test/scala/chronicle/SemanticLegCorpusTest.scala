@@ -396,5 +396,5 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((sessions(off(("a","user:b mode:semantic needle"))),sessions(off(("a","project:main needle")))),(Set.empty[UUID],Set(plain,again)))
   }}
 }
-class SemanticLegCorpusTest extends SemanticLegCorpusCases(SpaceForm.Piece)
-class SemanticLegCorpusTextTest extends SemanticLegCorpusCases(SpaceForm.Text)
+class SemanticLegCorpusTest extends SemanticLegCorpusCases(SpaceForm.Text)
+class SemanticLegCorpusPieceTest extends SemanticLegCorpusCases(SpaceForm.Piece)

@@ -181,5 +181,5 @@ abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(browse(index,"a",q).rows.head.head.id,out.sessionId)
   }}
 }
-class ArchiveIndexTest extends ArchiveIndexSqlCases(SpaceForm.Piece)
-class ArchiveIndexTextTest extends ArchiveIndexSqlCases(SpaceForm.Text)
+class ArchiveIndexTest extends ArchiveIndexSqlCases(SpaceForm.Text)
+class ArchiveIndexPieceTest extends ArchiveIndexSqlCases(SpaceForm.Piece)

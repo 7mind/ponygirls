@@ -215,4 +215,4 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
 final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchPostgresCases(PostgresAdapter)
 /** The same on a store whose spaces are of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). */
-final class EmbeddingSpaceSearchPostgresTextTest extends EmbeddingSpaceSearchPostgresCases(new PostgresFormAdapter(SpaceForm.Text))
+final class EmbeddingSpaceSearchPostgresPieceTest extends EmbeddingSpaceSearchPostgresCases(new PostgresFormAdapter(SpaceForm.Piece))

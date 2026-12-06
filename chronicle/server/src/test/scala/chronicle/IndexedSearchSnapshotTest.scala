@@ -118,5 +118,5 @@ abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuit
     } finally { db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")); PostgresAdapter.unformed(db,config,form) }
   }
 }
-class IndexedSearchSnapshotTest extends IndexedSearchSnapshotCases(SpaceForm.Piece)
-class IndexedSearchSnapshotTextTest extends IndexedSearchSnapshotCases(SpaceForm.Text)
+class IndexedSearchSnapshotTest extends IndexedSearchSnapshotCases(SpaceForm.Text)
+class IndexedSearchSnapshotPieceTest extends IndexedSearchSnapshotCases(SpaceForm.Piece)

@@ -329,5 +329,5 @@ abstract class PostgresPassageWorkerCases(form: SpaceForm) extends PassageWorker
     assertEquals(canonical.map(_.takeWhile(_!='|')),"checkpoint" :: List("passage","chunk","search").flatMap(List.fill(3)(_)))
   }}
 }
-class PostgresPassageWorkerTest extends PostgresPassageWorkerCases(SpaceForm.Piece)
-class PostgresPassageWorkerTextTest extends PostgresPassageWorkerCases(SpaceForm.Text)
+class PostgresPassageWorkerTest extends PostgresPassageWorkerCases(SpaceForm.Text)
+class PostgresPassageWorkerPieceTest extends PostgresPassageWorkerCases(SpaceForm.Piece)

@@ -415,5 +415,5 @@ abstract class StagedGenerationCases(form: SpaceForm) extends munit.FunSuite {
     } finally db.initialize()
   }}
 }
-class StagedGenerationTest extends StagedGenerationCases(SpaceForm.Piece)
-class StagedGenerationTextTest extends StagedGenerationCases(SpaceForm.Text)
+class StagedGenerationTest extends StagedGenerationCases(SpaceForm.Text)
+class StagedGenerationPieceTest extends StagedGenerationCases(SpaceForm.Piece)

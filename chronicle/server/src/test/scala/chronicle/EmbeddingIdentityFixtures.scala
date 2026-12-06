@@ -196,9 +196,13 @@ object IdentityCases extends munit.Assertions {
     Sql.rows(c,"SELECT id,source,document FROM ch_embedding_manifests ORDER BY ordinal")(r =>
       (r.getString(1),r.getString(2),EmbeddingManifest.parse(r.getString(3)).details.nonEmpty))
   }
-  /** Every stored vector, of what search serves and of every piece. */
+  /** Every stored vector, of what search serves and of every piece, read where the piece's space keeps it
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R5): in the row, of a space of the form
+    * `piece`; of a space of the form `text` the vector of the piece's owner and text that its reference names. */
   def vectors(db: Database): List[String] = db.transaction { c =>
-    Sql.rows(c,"SELECT 'search:'||id::text||embedding::text FROM ch_search_chunks ORDER BY id")(_.getString(1))++Sql.rows(c,"SELECT 'chunk:'||id::text||embedding::text FROM ch_chunks ORDER BY id")(_.getString(1))
+    val referred=TextVectorInvariant.registered(c).filter(TextVectorInvariant.established(c,_))
+    def vector(alias: String): String = (s"$alias.embedding::text"::referred.map(PostgresAdapter.vectorText(_,alias))).mkString("coalesce(",",",")")
+    Sql.rows(c,s"SELECT 'search:'||sc.id::text||${vector("sc")} FROM ch_search_chunks sc ORDER BY sc.id")(_.getString(1))++Sql.rows(c,s"SELECT 'chunk:'||ch.id::text||${vector("ch")} FROM ch_chunks ch ORDER BY ch.id")(_.getString(1))
   }
   /** The registered embedding spaces and profiles. */
   def registered(db: Database): (List[String],List[String]) = db.transaction { c =>
@@ -238,5 +242,11 @@ object IdentityCases extends munit.Assertions {
   def scenario(adjust: Config => Config)(run: (Config,PostgresStore,ProviderStub) => Unit): Unit =
     ProviderStub.resource.use { stub =>
       IO.blocking { val config=adjust(stub.configure(Fixtures.config().copy(listenPort=0))); PostgresAdapter.database(config)(store => run(config,store,stub)) }
+    }.unsafeRunSync()
+  /** [[scenario]] with the configured embedding space registered in `form`
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). */
+  def scenario(form: SpaceForm,adjust: Config => Config)(run: (Config,PostgresStore,ProviderStub) => Unit): Unit =
+    ProviderStub.resource.use { stub =>
+      IO.blocking { val config=adjust(stub.configure(Fixtures.config().copy(listenPort=0))); PostgresAdapter.database(config,form)(store => run(config,store,stub)) }
     }.unsafeRunSync()
 }

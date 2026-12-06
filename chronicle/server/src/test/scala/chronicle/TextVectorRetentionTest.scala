@@ -46,7 +46,7 @@ final class TextVectorRetentionTest extends munit.FunSuite {
   private def broken(f: Archive): List[String] = f.db.transaction(TextVectorInvariant.broken)
   private def finding(ordinal: Int): String = StoredVector.key(s"finding number $ordinal")
 
-  test("N7: the retirements of a space of the form piece send the statements of the release before the unit: the unit of a superseded range and the unit of a replaced generation") { archive { f =>
+  test("N7: the retirements of a space of the form piece send the statements of the release before the unit: the unit of a superseded range and the unit of a replaced generation") { archive(SpaceForm.Piece) { f =>
     val recorded=new RecordedStatements
     Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),recorded)) { db =>
       val session=f.first("a",twoPassages(200,100)); drain(f.workerOver(new PostgresArchive(db,f.config)))

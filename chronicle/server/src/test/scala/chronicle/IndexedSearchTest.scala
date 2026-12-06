@@ -303,5 +303,5 @@ abstract class IndexedSearchCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(intercept[DomainError](config.copy(embedding=config.embedding.copy(dimensions=4001)).validate()).code,"config")
   }}
 }
-class IndexedSearchTest extends IndexedSearchCases(SpaceForm.Piece)
-class IndexedSearchTextTest extends IndexedSearchCases(SpaceForm.Text)
+class IndexedSearchTest extends IndexedSearchCases(SpaceForm.Text)
+class IndexedSearchPieceTest extends IndexedSearchCases(SpaceForm.Piece)

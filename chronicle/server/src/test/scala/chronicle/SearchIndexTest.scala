@@ -1025,5 +1025,5 @@ final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)
 /** The contract on stores whose spaces are of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): until a start registers a space in
   * that form, the fixtures plant it. */
-final class SearchIndexDummyTextTest extends SearchIndexContract(new MemoryFormAdapter(SpaceForm.Text))
-final class SearchIndexPostgresTextTest extends SearchIndexContract(new PostgresFormAdapter(SpaceForm.Text))
+final class SearchIndexDummyPieceTest extends SearchIndexContract(new MemoryFormAdapter(SpaceForm.Piece))
+final class SearchIndexPostgresPieceTest extends SearchIndexContract(new PostgresFormAdapter(SpaceForm.Piece))

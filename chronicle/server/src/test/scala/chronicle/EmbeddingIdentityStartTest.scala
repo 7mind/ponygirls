@@ -14,9 +14,14 @@ import scala.util.Using
 /** A start resolves the embedding identity before anything is built from it and records it in the ledger of adopted
   * manifests: Chronicle's own stages (`Main.served`, the commands of `Main.run`) and `PostgresLifecycle.start` on the
   * suite's database, against a loopback embedding service that reports its manifest and stamps its answers. */
-final class EmbeddingIdentityStartTest extends munit.FunSuite {
+abstract class EmbeddingIdentityStartCases(form: SpaceForm) extends munit.FunSuite {
   import IdentityCases.*
   override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.DurationInt(5).minutes
+  /** A case on the suite's database, its configured embedding space registered in the suite's form. */
+  private def scenario(adjust: Config => Config)(run: (Config,PostgresStore,ProviderStub) => Unit): Unit = IdentityCases.scenario(form,adjust)(run)
+  /** A case of an archive as a release before the unit left it: its space is of the form `piece`, with vectors in
+    * rows and the index over the search rows. */
+  private def pieceOnly(name: String)(body: => Unit): Unit = form match { case SpaceForm.Piece => test(name)(body); case SpaceForm.Text => () }
   private def catalog(config: Config): IndexProfileCatalog = IndexProfileCatalog.current(config)
   /** Adapters of the configuration a server resolved, on a pool of their own: the catalogue of `config`. */
   private def under[A](config: Config)(use: (Database,PostgresArchive) => A): A = Using.resource(new Database(config,catalog(config)))(db => use(db,new PostgresArchive(db,config)))
@@ -46,11 +51,17 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assertEquals(ledger(store.db),List((served.id,"reported",true)))
         assert(registered(store.db)._1.contains(served.id) && registered(store.db)._2.contains(config.profile),"the space and the profile of the manifest are registered")
         assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT profile FROM ch_owner_targets")(_.getString(1))),List(config.profile),"every user's target is the profile of the adopted manifest")
-        assertEquals(store.db.transaction(c => Sql.one(c,"SELECT to_regclass('ch_search_hnsw_d5') IS NOT NULL")(_.getBoolean(1))),Some(true),"the start made the index of the manifest's dimensions")
+        // The manifest's space had no row: the start registered it in the form text (SV.R1), made its two tables, and
+        // asked for no index over the search rows of its dimensions (SV.R21). Before the unit of the stored vectors
+        // a start made that index.
+        assertEquals(store.db.transaction(c => Sql.one(c,"SELECT concat_ws('|',(SELECT vector_form FROM ch_embedding_spaces WHERE id=?),(SELECT count(*) FROM pg_class WHERE relkind='r' AND relname IN(?,?)),to_regclass('ch_search_hnsw_d5') IS NOT NULL)",
+          served.id,StoredVector.Text(served.id,5).vectors,StoredVector.Text(served.id,5).pieces)(_.getString(1))),Some("text|2|f"),"the start made the tables of the manifest's space, and no index over the search rows")
         val receipt=under(config)((_,archive) => archive.ingest("a",Fixtures.snapshot()))
         complete(store,receipt.jobId)
         assertEquals(store.db.transaction(c => Sql.one(c,"SELECT g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(_.getString(1))),Some(config.profile))
-        assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT vector_dims(embedding) FROM ch_search_chunks")(_.getInt(1))),List(5))
+        // The space's stored vectors, each reached through its piece's reference (SV.R5): the search rows hold none.
+        val adopted=StoredVector.Text(served.id,5)
+        assertEquals(store.db.transaction(c => Sql.rows(c,s"SELECT DISTINCT vector_dims(v.embedding),sc.embedding IS NULL FROM ch_search_chunks sc${adopted.referred("sc.id")}")(r => (r.getInt(1),r.getBoolean(2)))),List((5,true)))
         assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
         assertEquals(total(server.search(token,"archive",SearchMode.Hybrid)),Right(1))
         assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
@@ -448,10 +459,10 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
     before.keys.toList.sorted.foreach(part => assertEquals(archived(store.db)(part),before(part),part))
     assertEquals((ledger(store.db),ledgerTable(),migrated()),(List(row),Some(true),Some(1)))
   }
-  test("a published archive of the release before the ledger, started with today's declared block: the profiles, the spaces, the targets, the published generation, the jobs, the vectors and the vector index are as they were, and the ledger holds one adoption of the archive's embedding space") {
+  pieceOnly("a published archive of the release before the ledger, started with today's declared block: the profiles, the spaces, the targets, the published generation, the jobs, the vectors and the vector index are as they were, and the ledger holds one adoption of the archive's embedding space") {
     startedOnAPublishedArchive(reportedBlock=false)
   }
-  test("a published archive of the release before the ledger, started directly with a reported block whose manifest states the same seven values: the same rows, the same vector index, no job, and one adoption of that id") {
+  pieceOnly("a published archive of the release before the ledger, started directly with a reported block whose manifest states the same seven values: the same rows, the same vector index, no job, and one adoption of that id") {
     startedOnAPublishedArchive(reportedBlock=true)
   }
   test("a model without a document prefix: a reported manifest whose document prefix is empty is adopted, and its space verifies where ingest and semantic search verify it") {
@@ -514,3 +525,5 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
     }
   }
 }
+final class EmbeddingIdentityStartTest extends EmbeddingIdentityStartCases(SpaceForm.Text)
+final class EmbeddingIdentityStartPieceTest extends EmbeddingIdentityStartCases(SpaceForm.Piece)

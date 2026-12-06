@@ -251,8 +251,9 @@ private[chronicle] object VectorRetentionFixtures {
       generation
     }
   }
-  def archive(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(new Archive(store)))
-  /** [[archive]] with the configured embedding space registered in `form`. */
+  /** One emptied database of the runner whose configured embedding space is registered in `form`, with the workers
+    * of a case. A suite states its form: a start registers a space without a row in the form `text`, and a space of
+    * the form `piece` is one that the fixture plants as a release before the unit registered it (SV.R26). */
   def archive(form: SpaceForm)(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(store => run(new Archive(store)))
 
   /** The line with which a pass names a retirement that it left queued (PassageStorage.warn): of a generation, or of
@@ -987,5 +988,5 @@ abstract class VectorRetentionCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((f.queued,f.broken,f.warnings),(f.nothingQueued,Nil,Nil))
   }}
 }
-class VectorRetentionTest extends VectorRetentionCases(SpaceForm.Piece)
-class VectorRetentionTextTest extends VectorRetentionCases(SpaceForm.Text)
+class VectorRetentionTest extends VectorRetentionCases(SpaceForm.Text)
+class VectorRetentionPieceTest extends VectorRetentionCases(SpaceForm.Piece)

@@ -43,7 +43,7 @@ abstract class ReindexCohortCases(form: SpaceForm) extends munit.FunSuite {
     archive.ingest("a",Fixtures.snapshot())
     val retired=IndexProfileCatalog.current(config.copy(annotation=config.annotation.copy(revision="unconfigured-revision")))
     db.transaction { c =>
-      retired.register(c)
+      PostgresAdapter.registered(c,retired,form)
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",retired.preferred.profile)
       Sql.exec(c,"UPDATE ch_jobs SET profile=?,state='Failed'",retired.preferred.profile)
     }
@@ -222,5 +222,5 @@ abstract class ReindexCohortCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(summaries(changed,"a",receipt.sessionId),List("asked s0","asked s64"))
   }}
 }
-class ReindexCohortTest extends ReindexCohortCases(SpaceForm.Piece)
-class ReindexCohortTextTest extends ReindexCohortCases(SpaceForm.Text)
+class ReindexCohortTest extends ReindexCohortCases(SpaceForm.Text)
+class ReindexCohortPieceTest extends ReindexCohortCases(SpaceForm.Piece)

@@ -63,12 +63,14 @@ object IndexProfiles {
   /** Registry rows of retired policies stay in the database as inert labels of tombstones and old jobs; nothing reads them. */
   private val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
   /** The form in which [[register]] records an embedding space that has no row
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): its statement names none, so the row has
-    * the default of the column, `piece` (migration 042). A space that has a row keeps the form of its row, whatever
-    * this answers. */
-  def registers(space: EmbeddingSpaceDescriptor): StoredVector = StoredVector.Piece
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): `text`, which its statement names. A
+    * space that has a row keeps the form of its row, whatever this answers: one that a release before the unit
+    * registered is `piece` by the default of the column (migration 042), and a return to a space finds its form
+    * (SV.R22). From the commit of the first start that registers a space so, no release before the unit is started
+    * on the database (SV.R23). */
+  def registers(space: EmbeddingSpaceDescriptor): StoredVector = StoredVector.Text(space.id,space.dimensions)
   def register(c: Connection,profile: IndexProfile): Unit = {
-    Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",profile.embedding.id,profile.embedding.json.noSpaces)
+    Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text') ON CONFLICT DO NOTHING",profile.embedding.id,profile.embedding.json.noSpaces)
     Check(Sql.one(c,"SELECT descriptor=?::jsonb FROM ch_embedding_spaces WHERE id=?",profile.embedding.json.noSpaces,profile.embedding.id)(_.getBoolean(1)).contains(true),"config","immutable embedding space descriptor mismatch")
     Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) VALUES(?,?,?,?::jsonb) ON CONFLICT DO NOTHING",profile.profile,profile.embedding.id,profile.policy.toString,profile.descriptor.noSpaces)
     Check(Sql.one(c,"SELECT embedding_space=? AND policy=? AND descriptor=?::jsonb FROM ch_index_profiles WHERE profile=?",profile.embedding.id,profile.policy.toString,profile.descriptor.noSpaces,profile.profile)(_.getBoolean(1)).contains(true),"config","immutable index profile descriptor mismatch")

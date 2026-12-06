@@ -349,7 +349,7 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     // search is not refused for the publication.
     val incompatible=store.config.copy(embedding=store.config.embedding.copy(revision="different-space-same-dimensions"))
     store.db.transaction { c =>
-      IndexProfileCatalog.current(incompatible).register(c)
+      PostgresAdapter.registered(c,IndexProfileCatalog.current(incompatible),form)
       assertEquals((Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",incompatible.profile,new UUID(1L,0L)),Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",incompatible.profile,new UUID(1L,0L))),(1,1))
     }
     val scope=SessionScope(List(near,far),Nil)
@@ -713,7 +713,7 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
   private def incompatible(store: PostgresStore,ids: List[UUID]): Unit = if(ids.nonEmpty) {
     val other=store.config.copy(embedding=store.config.embedding.copy(revision="different-space-same-dimensions"))
     store.db.transaction { c =>
-      IndexProfileCatalog.current(other).register(c)
+      PostgresAdapter.registered(c,IndexProfileCatalog.current(other),form)
       ids.foreach(id => assertEquals((Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",other.profile,id),Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",other.profile,id)),(1,1)))
     }
   }
@@ -1235,5 +1235,5 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(searches.unchanged("a",lexical(word))(List((0,2)),windows)((0,2))._1,16)
   }}
 }
-class SearchManyMatchesTest extends SearchManyMatchesCases(SpaceForm.Piece)
-class SearchManyMatchesTextTest extends SearchManyMatchesCases(SpaceForm.Text)
+class SearchManyMatchesTest extends SearchManyMatchesCases(SpaceForm.Text)
+class SearchManyMatchesPieceTest extends SearchManyMatchesCases(SpaceForm.Piece)

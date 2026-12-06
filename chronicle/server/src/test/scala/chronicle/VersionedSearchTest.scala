@@ -164,5 +164,5 @@ abstract class VersionedSearchCases(form: SpaceForm) extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 }
-class VersionedSearchTest extends VersionedSearchCases(SpaceForm.Piece)
-class VersionedSearchTextTest extends VersionedSearchCases(SpaceForm.Text)
+class VersionedSearchTest extends VersionedSearchCases(SpaceForm.Text)
+class VersionedSearchPieceTest extends VersionedSearchCases(SpaceForm.Piece)

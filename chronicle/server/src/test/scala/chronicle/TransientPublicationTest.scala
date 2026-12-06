@@ -708,5 +708,5 @@ abstract class TransientPublicationCases(form: SpaceForm) extends munit.FunSuite
     }
   }
 }
-class TransientPublicationTest extends TransientPublicationCases(SpaceForm.Piece)
-class TransientPublicationTextTest extends TransientPublicationCases(SpaceForm.Text)
+class TransientPublicationTest extends TransientPublicationCases(SpaceForm.Text)
+class TransientPublicationPieceTest extends TransientPublicationCases(SpaceForm.Piece)

@@ -637,5 +637,5 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(ordered.map(_.map(hit => (hit._1,hit._2))),List.fill(3)(sessions.map(_ -> 0)))
   }}
 }
-class GenerationLineageTest extends GenerationLineageCases(SpaceForm.Piece)
-class GenerationLineageTextTest extends GenerationLineageCases(SpaceForm.Text)
+class GenerationLineageTest extends GenerationLineageCases(SpaceForm.Text)
+class GenerationLineagePieceTest extends GenerationLineageCases(SpaceForm.Piece)

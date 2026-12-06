@@ -164,5 +164,5 @@ abstract class StreamedPublicationDifferentialCases(form: SpaceForm) extends mun
     }
   }
 }
-class StreamedPublicationDifferentialTest extends StreamedPublicationDifferentialCases(SpaceForm.Piece)
-class StreamedPublicationDifferentialTextTest extends StreamedPublicationDifferentialCases(SpaceForm.Text)
+class StreamedPublicationDifferentialTest extends StreamedPublicationDifferentialCases(SpaceForm.Text)
+class StreamedPublicationDifferentialPieceTest extends StreamedPublicationDifferentialCases(SpaceForm.Piece)

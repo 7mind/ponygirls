@@ -538,5 +538,5 @@ final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(Memor
 final class StorageMaintenancePostgresTest extends StorageMaintenanceContract(PostgresAdapter)
 /** The same on stores whose configured embedding space is of the form `text`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26). */
-final class StorageMaintenanceDummyTextTest extends StorageMaintenanceContract(new MemoryFormAdapter(SpaceForm.Text))
-final class StorageMaintenancePostgresTextTest extends StorageMaintenanceContract(new PostgresFormAdapter(SpaceForm.Text))
+final class StorageMaintenanceDummyPieceTest extends StorageMaintenanceContract(new MemoryFormAdapter(SpaceForm.Piece))
+final class StorageMaintenancePostgresPieceTest extends StorageMaintenanceContract(new PostgresFormAdapter(SpaceForm.Piece))

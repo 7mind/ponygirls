@@ -34,12 +34,20 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
   /** Takes back what a case planted when the case ends: its column, and with it the form of every row; the column
     * is then made as the migration makes it, by the migration's own text. */
   private def unplanted(db: Database)(run: => Unit): Unit = try run finally {
+    // The tables of the spaces that a case's start registered in the form text go first: with the column their
+    // rows lose the form by which the fixture that follows would find them.
+    db.transaction { c =>
+      Sql.rows(c,"SELECT r.relname FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname ~ '^ch_text_(pieces|vectors)_' ORDER BY r.relname")(_.getString(1))
+        .foreach(table => Sql.exec(c,s"DROP TABLE IF EXISTS $table"))
+    }
     sql(db,absent)
     db.transaction(c => scala.util.Using.resource(c.createStatement())(statement => { statement.execute(migration); () }))
   }
   /** A case on the suite's database, started with the fixture's configuration and emptied: the column is as the
-    * migration makes it. */
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => unplanted(store.db)(run(store)))
+    * migration makes it, and the configured space is one that a release before the unit of the stored vectors
+    * registered, of the form `piece` and without a table of its own: the cases take the column away and put others
+    * in its place, which leaves a space the form of the column's default. */
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece)(store => unplanted(store.db)(run(store)))
   private def space(config: Config): String = EmbeddingSpaceDescriptor.from(config.embedding).id
   /** The text of the refusal that names `forms`. */
   private def refusal(forms: String): String =
@@ -67,7 +75,7 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
     sql(store.db,absent)
     assertEquals(forms(store.db),Set((space(store.config),"none")))
     Fixtures.initialize(next)
-    assertEquals(forms(store.db),Set((space(store.config),"piece"),(space(next),"piece")))
+    assertEquals(forms(store.db),Set((space(store.config),"piece"),(space(next),"text")))
   }}
 
   test("a start on a database whose every space is of the form piece succeeds, and leaves the rows and the migrations that a start on a database without the column leaves") { database { store =>
@@ -108,8 +116,11 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
       val after=stored(store.db)
       // What the refused starts would have written: each of the compared parts is another now.
       (tables:+"indexes").foreach(part => assertNotEquals(after(part),before(part),part))
-      assert(after("indexes").exists(_.startsWith(index+" ")),after("indexes").toString)
-      assertEquals(forms(store.db),Set((space(store.config),"piece"),("stored-form-later-release","piece"),(space(next),"piece")))
+      // The space that the start registers is of the form text (SV.R1): the index that the start builds is the
+      // space's own, over its vector table, and none over the search rows (SV.R21).
+      val built=StoredVector.Text(space(next),width).index
+      assert(after("indexes").exists(_.startsWith(built+" ")) && !after("indexes").exists(_.startsWith(index+" ")),after("indexes").toString)
+      assertEquals(forms(store.db),Set((space(store.config),"piece"),("stored-form-later-release","piece"),(space(next),"text")))
     } finally sql(store.db,s"DROP INDEX IF EXISTS $index")
   }}
 
@@ -182,15 +193,15 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
       assertEquals(scoped.transaction(c => Sql.one(c,"SELECT to_regclass('ch_embedding_spaces')='public.ch_embedding_spaces'::regclass")(_.getBoolean(1))),Some(true),"the name resolves to the other archive's table along the path")
       scoped.initialize()
       assertEquals(scoped.transaction(c => Sql.one(c,s"SELECT to_regclass('ch_embedding_spaces')='$schema.ch_embedding_spaces'::regclass")(_.getBoolean(1))),Some(true),"the start made a table of its own")
-      assertEquals(forms(scoped),Set((space(store.config),"piece")))
+      assertEquals(forms(scoped),Set((space(store.config),"text")))
       scoped.initialize()
-      assertEquals(forms(scoped),Set((space(store.config),"piece")))
+      assertEquals(forms(scoped),Set((space(store.config),"text")))
     }
     assertEquals(forms(store.db),other)
   }}
 
   test("migrate, serve and serve-standby on a database with a space of a form that the release does not know end with the one line of a failed start, which names the stage migrate, migration-required and the refusal's text, exit 1 and write nothing") {
-    scenario(identity) { (config,store,_) => unplanted(store.db) {
+    scenario(SpaceForm.Piece,identity) { (config,store,_) => unplanted(store.db) {
       planted(store.db,unchecked)
       registered(store.db,"stored-form-later-release","later")
       val before=stored(store.db)

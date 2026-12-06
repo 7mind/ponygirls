@@ -218,7 +218,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     db.transaction(x => Sql.exec(x,"UPDATE ch_generations SET profile='opaque-same-dimensions' WHERE session_id=?",out.sessionId)); rejected()
     assertEquals(intercept[DomainError](a.claim(Set("opaque-same-dimensions"),ClaimScope.Owner("a"),300)).code,"unavailable")
     val incompatible=c.copy(embedding=c.embedding.copy(revision="different-space-same-dimensions"))
-    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
+    db.transaction { x => PostgresAdapter.registered(x,IndexProfileCatalog.current(incompatible),SpaceForm.Text); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
     waits()
     // The configured model on a v1 space (a transport hash prepended): no approval can bridge it any more.
     val v1=Json.arr((Vector(Json.fromString("embedding-space-v1"),Json.fromString("e"*64))++catalog.preferred.embedding.json.asArray.get.tail)*)
