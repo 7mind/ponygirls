@@ -156,9 +156,10 @@ class Queue(unittest.TestCase):
         with open(self.list, "w") as handle:
             json.dump([{"name": "a-job-of-test-claims-that-never-starts-%d" % os.getpid(), "gpu": False, "venv": "plain", "argv": [], "after": ["a job that is not in the list"]}], handle)
 
-    def queue(self, name):
+    def queue(self, name, jobs):
+        """Starts a queue on the list at `jobs`, with the status file `name`."""
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "student-env", "gpu_queue.py")
-        started = subprocess.Popen([sys.executable, script, self.list, "1", os.path.join(self.temporary.name, name), "1"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        started = subprocess.Popen([sys.executable, script, jobs, "1", os.path.join(self.temporary.name, name), "1"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                    env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         self.addCleanup(started.stderr.close)
         self.addCleanup(started.wait)
@@ -173,13 +174,13 @@ class Queue(unittest.TestCase):
             return None
 
     def test_two_queues_started_on_one_list_do_not_both_run_it(self):
-        first = self.queue("first")
+        first = self.queue("first", self.list)
         for _ in range(300):
             if os.path.exists(os.path.join(self.temporary.name, "first")):
                 break
             time.sleep(0.1)
         self.assertTrue(os.path.exists(os.path.join(self.temporary.name, "first")), "the first queue did not start")
-        second = self.queue("second")
+        second = self.queue("second", self.list)
         code = self.ended(second, 30)
         self.assertIsNotNone(code, "a second queue runs the list that the first is running")
         self.assertNotEqual(code, 0)
@@ -189,7 +190,7 @@ class Queue(unittest.TestCase):
         # A queue that is killed leaves its claim, and the claim is not taken over.
         first.terminate()
         first.wait()
-        third = self.queue("third")
+        third = self.queue("third", self.list)
         self.assertNotEqual(self.ended(third, 30), 0)
         self.assertIn("then remove the claim's directory", third.stderr.read())
         # Removed by hand, the list is run again; a queue that ends ends its claim.
@@ -197,11 +198,56 @@ class Queue(unittest.TestCase):
         os.rmdir(self.list + ".claim")
         with open(self.list, "w") as handle:
             handle.write("[]")
-        fourth = self.queue("fourth")
+        fourth = self.queue("fourth", self.list)
         self.assertEqual(self.ended(fourth, 30), 0)
         with open(os.path.join(self.temporary.name, "fourth")) as handle:
             self.assertIn("queue ended", handle.read())
         self.assertFalse(os.path.exists(self.list + ".claim"))
+
+    def linked(self, name):
+        """A symbolic link to the list, in a directory of its own."""
+        os.mkdir(os.path.join(self.temporary.name, name))
+        alias = os.path.join(self.temporary.name, name, "jobs.json")
+        os.symlink(self.list, alias)
+        return alias
+
+    def test_a_claimed_list_given_through_a_link_is_not_run(self):
+        # The reviewer's second check, Y2: with the list's own claim present, a queue that was given the list
+        # through a symbolic link ran it and wrote its status: its claim was made beside the name it was given.
+        with open(self.list, "w") as handle:
+            handle.write("[]")
+        os.mkdir(self.list + ".claim")
+        beside = os.path.join(self.temporary.name, "alias.json")
+        os.symlink(self.list, beside)
+        for name, alias in (("a link beside the list", beside), ("a link in another directory", self.linked("elsewhere"))):
+            queue = self.queue("the status of " + name, alias)
+            self.assertNotEqual(self.ended(queue, 30), 0, "a queue ran a claimed list that it was given through a symbolic link (%s)" % name)
+            self.assertIn("refused: %s.claim is claimed" % os.path.realpath(self.list), queue.stderr.read())
+            self.assertFalse(os.path.exists(os.path.join(self.temporary.name, "the status of " + name)))
+            self.assertFalse(os.path.lexists(alias + ".claim"))
+        self.assertEqual(os.listdir(self.list + ".claim"), [])
+        # Without the claim the list is run through a link too, and the claim it makes meanwhile is the list's own.
+        os.rmdir(self.list + ".claim")
+        queue = self.queue("unclaimed", beside)
+        self.assertEqual(self.ended(queue, 30), 0)
+        self.assertFalse(os.path.lexists(beside + ".claim") or os.path.exists(self.list + ".claim"))
+
+    def test_a_second_queue_started_through_a_link_to_the_list_is_refused(self):
+        first = self.queue("first", self.list)
+        for _ in range(300):
+            if os.path.exists(os.path.join(self.temporary.name, "first")):
+                break
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(os.path.join(self.temporary.name, "first")), "the first queue did not start")
+        second = self.queue("second", self.linked("elsewhere"))
+        code = self.ended(second, 30)
+        self.assertIsNotNone(code, "a second queue runs, through a symbolic link, the list that the first is running")
+        self.assertNotEqual(code, 0)
+        self.assertIn("%s.claim is claimed (gpu_queue.py, process %d on host" % (os.path.realpath(self.list), first.pid), second.stderr.read())
+        self.assertFalse(os.path.exists(os.path.join(self.temporary.name, "second")))
+        self.assertIsNone(self.ended(first, 0.1))
+        first.terminate()
+        first.wait()
 
 
 if __name__ == "__main__":
