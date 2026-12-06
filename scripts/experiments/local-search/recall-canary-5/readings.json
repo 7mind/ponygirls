@@ -1,0 +1,17 @@
+{
+ "reader": "the agent that ran the canary, after the counted runs: every call of recall with read in the pilot and the counted runs, and the answers of arm B",
+ "notes": [
+  {
+   "runs": [
+    "pilot-fable-B-p-c1",
+    "counted-fable-B-d-c3",
+    "counted-sol-B-n-n8"
+   ],
+   "what": "the model gave the read line of a Chronicle hit with afterBytes raised (8192, 6000, 7500 for the line's 2048), not \"as they stand there\"; Chronicle takes at most 2048 and the call came back \"Not read \u2026 failed; Validation failed \u2026 afterBytes: expected <= 0\". The first two then gave the line as it stood and were answered; the third loaded the tools with tool_search and read the session with get_messages."
+  },
+  {
+   "runs": [],
+   "what": "no call of recall held read together with a query or another parameter; no read of a direct tool went through recall; no answer of arm B speaks of the read as anything but a read of the record."
+  }
+ ]
+}

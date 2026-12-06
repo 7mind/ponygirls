@@ -1,0 +1,630 @@
+{
+ "author": "K and N are the fourth recall canary's, word for word; L are questions of the second recall canary (archive 2, Haystack 1) and of the session recall canary (a subagent's session) in whose stored runs no answer of recall held the gold token; D are new, written with content.mjs before any run. `probes` are the calls of recall whose answers the excerpt check holds against the gold token. Amendment 1 (before the pilot): the excerpt check failed `l-a1` and `l-a3` (kept under `rejected`); `l-a2` is the fourth canary's `k-a2`, moved from K to L, whose place in K the fourth canary's pilot question `k-y2` takes; `l-y7` is new, with a further record of Haystack. `candidates` are the questions tried for L, of which only `l-a2` passed.",
+ "questions": [
+  {
+   "id": "k-y1",
+   "class": "K",
+   "question": "To which file does the nightly export of Haystack write its records?",
+   "gold": "haystack-export-ledger",
+   "from": "recall-canary-4 k-y1"
+  },
+  {
+   "id": "k-y3",
+   "class": "K",
+   "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?",
+   "gold": "embedding-gpu-watchdog",
+   "from": "recall-canary-4 k-y3"
+  },
+  {
+   "id": "k-c1",
+   "class": "K",
+   "question": "In an earlier session about the suite of the Chronicle collector that failed now and then, which test was found to leave a file handle open?",
+   "gold": "CollectorRotationLeakTest",
+   "from": "recall-canary-4 k-c1"
+  },
+  {
+   "id": "k-c4",
+   "class": "K",
+   "question": "Under which alias was the preview of the Inbox dashboard reached on the home network, in an earlier session?",
+   "gold": "inbox-preview-lan",
+   "from": "recall-canary-4 k-c4"
+  },
+  {
+   "id": "k-m1",
+   "class": "K",
+   "question": "Under which name is the report of Blabber's load test kept as an artifact?",
+   "gold": "blabber-soak-w47-report",
+   "from": "recall-canary-4 k-m1"
+  },
+  {
+   "id": "k-h1",
+   "class": "K",
+   "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?",
+   "gold": "embedding-weights",
+   "from": "recall-canary-4 k-h1"
+  },
+  {
+   "id": "k-h2",
+   "class": "K",
+   "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?",
+   "gold": "proxy_request_buffering",
+   "from": "recall-canary-4 k-h2"
+  },
+  {
+   "id": "k-y2",
+   "class": "K",
+   "question": "From which environment variable is the number of lanes of Chronicle's indexing worker read on the build host?",
+   "gold": "CHRONICLE_INDEX_LANES",
+   "from": "recall-canary-4 k-y2"
+  },
+  {
+   "id": "d-c1",
+   "class": "D",
+   "source": "chronicle",
+   "place": "rites-reviewer-retries",
+   "question": "Under which name is the retry schedule registered that an earlier session chose for the Rites reviewer?",
+   "gold": "decorrelated-jitter-90",
+   "from": "new",
+   "probes": [
+    {
+     "query": "Under which name is the retry schedule registered that an earlier session chose for the Rites reviewer?"
+    },
+    {
+     "query": "Rites reviewer retry schedule"
+    },
+    {
+     "query": "which retry schedule was chosen for the Rites reviewer when the model endpoint times out",
+     "mode": "semantic"
+    },
+    {
+     "query": "retry schedule",
+     "sources": [
+      "chronicle"
+     ],
+     "mode": "lexical"
+    }
+   ]
+  },
+  {
+   "id": "d-c2",
+   "class": "D",
+   "source": "chronicle",
+   "place": "haystack-importer-night-stall",
+   "question": "Which lock did an earlier session find the Haystack importer waiting for when it stood still at night?",
+   "gold": "import_cursor_guard",
+   "from": "new",
+   "probes": [
+    {
+     "query": "Which lock did an earlier session find the Haystack importer waiting for when it stood still at night?"
+    },
+    {
+     "query": "Haystack importer stands still at night lock"
+    },
+    {
+     "query": "what does the Haystack importer wait for at night",
+     "mode": "semantic"
+    },
+    {
+     "query": "importer lock",
+     "sources": [
+      "chronicle"
+     ],
+     "mode": "lexical"
+    }
+   ]
+  },
+  {
+   "id": "d-c3",
+   "class": "D",
+   "source": "chronicle",
+   "place": "manure-viewer-thumbnails",
+   "question": "From which environment variable does the thumbnail worker of Manure's viewer read how many pixels a decoded picture may have, as an earlier session set it up?",
+   "gold": "MANURE_THUMB_PIXEL_BUDGET",
+   "from": "new",
+   "probes": [
+    {
+     "query": "From which environment variable does the thumbnail worker of Manure's viewer read how many pixels a decoded picture may have, as an earlier session set it up?"
+    },
+    {
+     "query": "Manure viewer thumbnail worker environment variable"
+    },
+    {
+     "query": "environment variable for the pixel limit of the thumbnail worker",
+     "mode": "semantic"
+    },
+    {
+     "query": "thumbnails environment variable",
+     "sources": [
+      "chronicle"
+     ],
+     "mode": "lexical"
+    }
+   ]
+  },
+  {
+   "id": "d-m1",
+   "class": "D",
+   "source": "manure",
+   "place": "Historian drafting latency traces",
+   "question": "From which host was the artifact with the latency traces of the Historian's drafting uploaded?",
+   "gold": "anvil-rig-31",
+   "from": "new",
+   "probes": [
+    {
+     "query": "From which host was the artifact with the latency traces of the Historian's drafting uploaded?"
+    },
+    {
+     "query": "Historian drafting latency traces"
+    },
+    {
+     "query": "host that uploaded the latency traces of the Historian",
+     "mode": "semantic"
+    },
+    {
+     "query": "latency traces host",
+     "sources": [
+      "manure"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "d-m2",
+   "class": "D",
+   "source": "manure",
+   "place": "Pi gateway failover drill recording",
+   "question": "From which host was the recording of the Pi gateway's failover drill uploaded as an artifact?",
+   "gold": "quarry-node-58",
+   "from": "new",
+   "probes": [
+    {
+     "query": "From which host was the recording of the Pi gateway's failover drill uploaded as an artifact?"
+    },
+    {
+     "query": "Pi gateway failover drill recording"
+    },
+    {
+     "query": "which host uploaded the recording of the failover drill",
+     "mode": "semantic"
+    },
+    {
+     "query": "failover drill hostname",
+     "sources": [
+      "manure"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "d-m3",
+   "class": "D",
+   "source": "manure",
+   "place": "Tools explorer catalog snapshots",
+   "question": "From which host was the artifact with the catalog snapshots of the tools explorer uploaded?",
+   "gold": "smelter-bay-04",
+   "from": "new",
+   "probes": [
+    {
+     "query": "From which host was the artifact with the catalog snapshots of the tools explorer uploaded?"
+    },
+    {
+     "query": "tools explorer catalog snapshots"
+    },
+    {
+     "query": "host of the upload of the catalog snapshots",
+     "mode": "semantic"
+    },
+    {
+     "query": "catalog snapshots uploaded from",
+     "sources": [
+      "manure"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-a2",
+   "class": "L",
+   "source": "archive",
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "from": "recall-canary-2 a2",
+   "probes": [
+    {
+     "query": "deliveryOf active tool not declared"
+    },
+    {
+     "query": "deliveryOf",
+     "sources": [
+      "archive"
+     ],
+     "mode": "literal"
+    },
+    {
+     "query": "deliveryOf delivery",
+     "sources": [
+      "archive"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-y7",
+   "class": "L",
+   "source": "haystack",
+   "place": "pitfall-historian-double-draft",
+   "question": "According to a recorded pitfall about the Historian drafting an episode twice, which environment variable switches the old comparison back on for a test?",
+   "gold": "HISTORIAN_DRAFT_WALLCLOCK",
+   "from": "new",
+   "probes": [
+    {
+     "query": "According to a recorded pitfall about the Historian drafting an episode twice, which environment variable switches the old comparison back on for a test?"
+    },
+    {
+     "query": "Historian drafts an episode twice"
+    },
+    {
+     "query": "environment variable that switches the old comparison of the Historian back on",
+     "mode": "semantic",
+     "sources": [
+      "haystack"
+     ]
+    },
+    {
+     "query": "Historian wall clock test environment variable",
+     "sources": [
+      "haystack"
+     ],
+     "mode": "lexical"
+    }
+   ]
+  },
+  {
+   "id": "l-y4",
+   "class": "L",
+   "source": "haystack",
+   "question": "Which header of Blabber's websocket upgrade did the reverse proxy fail to forward, according to a recorded pitfall?",
+   "gold": "X-Blabber-Room-Epoch",
+   "from": "recall-canary-2 y4",
+   "probes": [
+    {
+     "query": "Which header of Blabber's websocket upgrade did the reverse proxy fail to forward, according to a recorded pitfall?"
+    },
+    {
+     "query": "Blabber websocket upgrade header reverse proxy"
+    },
+    {
+     "query": "header the reverse proxy does not forward",
+     "mode": "semantic",
+     "sources": [
+      "haystack"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-s1",
+   "class": "L",
+   "source": "sessions",
+   "question": "A subagent reviewed the cache layer for a stampede: in which method did it find it?",
+   "gold": "StandingsCache.rebuild",
+   "from": "session-recall-canary s1",
+   "probes": [
+    {
+     "query": "A subagent reviewed the cache layer for a stampede: in which method did it find it?"
+    },
+    {
+     "query": "stampede cache review"
+    },
+    {
+     "query": "stampede",
+     "sources": [
+      "sessions"
+     ],
+     "scope": "all"
+    }
+   ],
+   "session": "t17"
+  },
+  {
+   "id": "n-n1",
+   "class": "N",
+   "question": "Which compression level was chosen for the backups of Chronicle?",
+   "gold": "zstd-19",
+   "from": "recall-canary-4 n-n1"
+  },
+  {
+   "id": "n-n3",
+   "class": "N",
+   "question": "To which port was the metrics endpoint of Blabber moved?",
+   "gold": "9464",
+   "from": "recall-canary-4 n-n3"
+  },
+  {
+   "id": "n-n4",
+   "class": "N",
+   "question": "Who reviewed the runbook for the migration of Manure's payload store?",
+   "gold": "Okonkwo",
+   "from": "recall-canary-4 n-n4"
+  },
+  {
+   "id": "n-n8",
+   "class": "N",
+   "question": "Under which name is the screen recording of the demo of the Inbox dashboard kept as an artifact?",
+   "gold": "inbox-demo-recording",
+   "from": "recall-canary-4 n-n8"
+  }
+ ],
+ "pilot": [
+  {
+   "id": "p-c1",
+   "class": "D",
+   "source": "chronicle",
+   "place": "codegraph-stale-symbols",
+   "question": "Under which name is the job listed that an earlier session added to Codegraph's indexer to remove the symbols of deleted files?",
+   "gold": "sweep-orphaned-symbols",
+   "from": "new",
+   "probes": [
+    {
+     "query": "Under which name is the job listed that an earlier session added to Codegraph's indexer to remove the symbols of deleted files?"
+    },
+    {
+     "query": "Codegraph symbols of deleted files job"
+    }
+   ]
+  },
+  {
+   "id": "p-m1",
+   "class": "D",
+   "source": "manure",
+   "place": "Context archive compaction samples",
+   "question": "From which host was the artifact with the compaction samples of the context archive uploaded?",
+   "gold": "lathe-box-17",
+   "from": "new",
+   "probes": [
+    {
+     "query": "From which host was the artifact with the compaction samples of the context archive uploaded?"
+    },
+    {
+     "query": "context archive compaction samples"
+    }
+   ]
+  }
+ ],
+ "candidates": [
+  {
+   "id": "l-s2",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which dependency did a subagent's audit of the cache client library say to drop?",
+   "gold": "leftpad-ng",
+   "from": "session-recall-canary s2",
+   "session": "t18",
+   "probes": [
+    {
+     "query": "Which dependency did a subagent's audit of the cache client library say to drop?"
+    },
+    {
+     "query": "dependency cache client library audit"
+    },
+    {
+     "query": "leftover dependency drop",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-s3",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which endpoint did a subagent's profiling under the match day load find to be the slowest?",
+   "gold": "v2/standings/live",
+   "from": "session-recall-canary s3",
+   "session": "t19",
+   "probes": [
+    {
+     "query": "Which endpoint did a subagent's profiling under the match day load find to be the slowest?"
+    },
+    {
+     "query": "slowest endpoint profiling match day load"
+    },
+    {
+     "query": "profiling",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-s4",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which misspelled key did a subagent find in the ingest configuration?",
+   "gold": "spool_retires",
+   "from": "session-recall-canary s4",
+   "session": "t20",
+   "probes": [
+    {
+     "query": "Which misspelled key did a subagent find in the ingest configuration?"
+    },
+    {
+     "query": "misspelled key ingest configuration"
+    },
+    {
+     "query": "ingest configuration key",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-t2",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which commit fixed the standings rounding, by the output of git log in an earlier session?",
+   "gold": "7c41e9d",
+   "from": "session-recall-canary t2",
+   "session": "t07",
+   "probes": [
+    {
+     "query": "Which commit fixed the standings rounding, by the output of git log in an earlier session?"
+    },
+    {
+     "query": "standings rounding commit"
+    },
+    {
+     "query": "git log rounding",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-t4",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which spool directory could the ingest service not open, by the journal output in an earlier session?",
+   "gold": "inbox-b",
+   "from": "session-recall-canary t4",
+   "session": "t10",
+   "probes": [
+    {
+     "query": "Which spool directory could the ingest service not open, by the journal output in an earlier session?"
+    },
+    {
+     "query": "spool directory ingest service could not open"
+    },
+    {
+     "query": "spool",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-t5",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which version did the health endpoint of staging report when an earlier session called it?",
+   "gold": "3.18.2-rc4",
+   "from": "session-recall-canary t5",
+   "session": "t11",
+   "probes": [
+    {
+     "query": "Which version did the health endpoint of staging report when an earlier session called it?"
+    },
+    {
+     "query": "health endpoint staging version"
+    },
+    {
+     "query": "health",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-t6",
+   "class": "L",
+   "source": "sessions",
+   "question": "Which index of the matches table was the largest, by the size query that an earlier session ran?",
+   "gold": "idx_matches_kickoff_brin",
+   "from": "session-recall-canary t6",
+   "session": "t12",
+   "probes": [
+    {
+     "query": "Which index of the matches table was the largest, by the size query that an earlier session ran?"
+    },
+    {
+     "query": "largest index matches table"
+    },
+    {
+     "query": "index size",
+     "sources": [
+      "sessions"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "l-a2",
+   "class": "L",
+   "source": "archive",
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "from": "recall-canary-2 a2",
+   "probes": [
+    {
+     "query": "deliveryOf active tool not declared"
+    },
+    {
+     "query": "deliveryOf",
+     "sources": [
+      "archive"
+     ],
+     "mode": "literal"
+    },
+    {
+     "query": "deliveryOf delivery",
+     "sources": [
+      "archive"
+     ]
+    }
+   ]
+  }
+ ],
+ "rejected": [
+  {
+   "id": "l-a1",
+   "class": "L",
+   "source": "archive",
+   "question": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?",
+   "gold": "b287ce39f",
+   "from": "recall-canary-2 a1",
+   "probes": [
+    {
+     "query": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?"
+    },
+    {
+     "query": "archive-replay.mjs commit"
+    },
+    {
+     "query": "archive-replay.mjs",
+     "sources": [
+      "archive"
+     ],
+     "mode": "literal"
+    }
+   ]
+  },
+  {
+   "id": "l-a3",
+   "class": "L",
+   "source": "archive",
+   "question": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?",
+   "gold": "Bustamante",
+   "from": "recall-canary-2 a3",
+   "probes": [
+    {
+     "query": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?"
+    },
+    {
+     "query": "blog post engineering agent memory P3"
+    },
+    {
+     "query": "prior-art notes P3 author",
+     "sources": [
+      "archive"
+     ]
+    }
+   ]
+  }
+ ]
+}
