@@ -115,7 +115,7 @@ object IndexProfiles {
     Check(Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb",embedding.id,embedding.json.noSpaces)(_=>true).contains(true),"unavailable","configured embedding space descriptor is unavailable")
     val shown=visible(c,reader,archive,deployment)
     Check(!shown.unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
-    Check(shown.progress.pending==0,"unavailable",Application.embeddingChange(shown.progress.embedded,shown.progress.pending))
+    Check(shown.progress.pending==0,"embedding-change",Application.embeddingChange(shown.progress.embedded,shown.progress.pending))
   }
   /** OFFSET 0 keeps this a per-row filter: pulled up into a join, an underestimated number of profiles on the configured
     * space can make a full chunk scan the repeated inner side of a nested loop. */

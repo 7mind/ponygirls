@@ -50,7 +50,7 @@ def main():
                 place_of[piece] = session["place"]
 
     started = time.monotonic()
-    model = local_llm.LocalModel(arguments.model_dir)
+    model = local_llm.LocalModel(arguments.model_dir, local_llm.PLAIN_OPTIONS)
     loaded = time.monotonic()
     queries, pending, counts = {}, drawn, {}
     for attempt, sampling in (("first", benchmark_eval.WRITER_FIRST), ("second", benchmark_eval.WRITER_SECOND)):
