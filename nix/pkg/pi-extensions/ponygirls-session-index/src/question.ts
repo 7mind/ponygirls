@@ -83,7 +83,8 @@ export interface Hit {
   /** Null where the passage's text can no longer be read from the session file. */
   readonly kind: PartKind | null;
   readonly excerpt: string | null;
-  /** How many more parts of the session match, in each index; null where the bound left no time to count. */
+  /** How many more parts of the session match, in each index; null where that is not known: the bound left no
+   *  time to count, or a candidate of the session could not be read back. */
   readonly more: { readonly conversation: number; readonly activity: number } | null;
 }
 

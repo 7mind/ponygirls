@@ -6,9 +6,10 @@ const MILLISECOND_DIGITS = 3;
 const FRACTION = /(T[^.]*\.)(\d+)/;
 export const DATE_FORMS = 'a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z';
 
-/** A point in time as exactly as it was written: whole milliseconds, and what the text has beyond them, as a
- *  fraction of one millisecond. */
-export interface Instant { readonly milliseconds: number; readonly beyond: number }
+/** A point in time as exactly as it was written: whole milliseconds, and the digits that the text has beyond
+ *  them, without the zeros at their end: `''` for a whole millisecond, `'1'` for a tenth of one more. */
+export interface Instant { readonly milliseconds: number; readonly beyond: string }
+const ZEROS_AT_THE_END = /0+$/;
 
 /** The instant a text of a time names, or null where the language's parser reads none in it. */
 export function stampOf(value: string): Instant | null {
@@ -17,7 +18,7 @@ export function stampOf(value: string): Instant | null {
   // The parser drops what a millisecond does not hold; it is kept apart, so that two times order as written.
   const milliseconds = Date.parse(digits.length > MILLISECOND_DIGITS ? value.replace(FRACTION, `$1${digits.slice(0, MILLISECOND_DIGITS)}`) : value);
   if (Number.isNaN(milliseconds)) return null;
-  return { milliseconds, beyond: digits.length > MILLISECOND_DIGITS ? Number(`0.${digits.slice(MILLISECOND_DIGITS)}`) : 0 };
+  return { milliseconds, beyond: digits.slice(MILLISECOND_DIGITS).replace(ZEROS_AT_THE_END, '') };
 }
 
 /** The instant a bound names: a date is its first instant in UTC. Null for any other text than the forms above,
@@ -33,5 +34,6 @@ export function instantOf(value: string): Instant | null {
 
 /** Below zero where `a` is earlier than `b`, zero where they are one instant. */
 export function compareInstants(a: Instant, b: Instant): number {
-  return a.milliseconds - b.milliseconds || a.beyond - b.beyond;
+  // Digits after a point order as texts do: no digit is lost, however many there are.
+  return a.milliseconds - b.milliseconds || (a.beyond < b.beyond ? -1 : a.beyond > b.beyond ? 1 : 0);
 }
