@@ -5,11 +5,13 @@ import { CHECKING_SHARE, type Answer, type Question } from './question.ts';
 import type { ProcessAsked, ProcessReply } from './question-process.ts';
 import { WORKER_ENVIRONMENT } from './worker-host.ts';
 
-/** What became of a question: its answer, or that it was ended at the bound, or that it failed. */
-export type Outcome =
-  | { readonly kind: 'answered'; readonly answer: Answer }
+/** What became of what a process of its own was asked: its answer, or that it was ended at the bound, or that it failed. */
+export type ProcessOutcome<Reply> =
+  | { readonly kind: 'answered'; readonly answer: Reply }
   | { readonly kind: 'timed-out'; readonly bound: number }
   | { readonly kind: 'failed'; readonly reason: string };
+/** What became of a question. */
+export type Outcome = ProcessOutcome<Answer>;
 
 export interface Asking {
   readonly root: string;
@@ -38,6 +40,13 @@ const KILL = 'SIGKILL';
  *  question is left running when this returns. */
 export function ask(asking: Asking): Promise<Outcome> {
   const asked: Asked = { root: asking.root, question: asking.question, projectOf: asking.projectOf, checkUntil: Date.now() + asking.bound * CHECKING_SHARE };
+  return inProcess<Asked, Answer>(asked, asking.thread, asking.bound, asking.signal);
+}
+
+/** Has the module `thread` answer `given` in a thread of a process of its own, which is ended, with what it
+ *  started, when it has answered, at the bound and when `signal` aborts: the way of a question, for anything
+ *  that reads the index and must not hold the process that asks. */
+export function inProcess<Given, Reply>(given: Given, thread: URL, bound: number, signal: AbortSignal): Promise<ProcessOutcome<Reply>> {
   return new Promise((resolve) => {
     // A group of its own, so that the process and the Git it may have started are ended together; Git's variables
     // and nothing else of this process's environment.
@@ -47,24 +56,24 @@ export function ask(asking: Asking): Promise<Outcome> {
     });
     let settled = false;
     let gone = false;
-    const settle = (outcome: Outcome): void => {
+    const settle = (outcome: ProcessOutcome<Reply>): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      asking.signal.removeEventListener('abort', cancelled);
+      signal.removeEventListener('abort', cancelled);
       // An answer came, or none will: either way nothing of the question has anything left to do. A process that
       // has ended already is not signalled: its number may be another's by now.
       if (!gone && child.pid !== undefined) { try { process.kill(-child.pid, KILL); } catch { /* ended meanwhile */ } }
       resolve(outcome);
     };
     const cancelled = (): void => settle({ kind: 'failed', reason: 'the call was cancelled' });
-    const timer = setTimeout(() => settle({ kind: 'timed-out', bound: asking.bound }), asking.bound);
-    asking.signal.addEventListener('abort', cancelled);
-    child.once('message', (reply: ProcessReply) => settle('answer' in reply ? { kind: 'answered', answer: reply.answer } : { kind: 'failed', reason: reply.failure }));
+    const timer = setTimeout(() => settle({ kind: 'timed-out', bound }), bound);
+    signal.addEventListener('abort', cancelled);
+    child.once('message', (reply: ProcessReply<Reply>) => settle('answer' in reply ? { kind: 'answered', answer: reply.answer } : { kind: 'failed', reason: reply.failure }));
     child.once('error', (error) => settle({ kind: 'failed', reason: error.message }));
     child.once('exit', () => { gone = true; settle({ kind: 'failed', reason: 'the question\'s process ended without an answer' }); });
-    if (asking.signal.aborted) { cancelled(); return; }
-    const sent: ProcessAsked = { asked, thread: asking.thread.href, bound: asking.bound + OWN_END_GRACE_MILLISECONDS, heapMegabytes: QUESTION_HEAP_MEGABYTES };
+    if (signal.aborted) { cancelled(); return; }
+    const sent: ProcessAsked<Given> = { asked: given, thread: thread.href, bound: bound + OWN_END_GRACE_MILLISECONDS, heapMegabytes: QUESTION_HEAP_MEGABYTES };
     child.send(sent, (error) => { if (error !== null) settle({ kind: 'failed', reason: error.message }); });
   });
 }

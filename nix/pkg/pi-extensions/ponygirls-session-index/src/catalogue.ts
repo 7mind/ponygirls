@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import type { FileStatus } from './discovery.ts';
@@ -258,6 +258,17 @@ export class Catalogue {
     }
   }
 
+  /** Runs `body` in one read transaction: what it reads is the catalogue of one moment, whatever a worker
+   *  commits meanwhile. */
+  reading<T>(body: () => T): T {
+    this.#database.exec('BEGIN');
+    try {
+      return body();
+    } finally {
+      this.#database.exec('COMMIT');
+    }
+  }
+
   // ------------------------------------------------------------------------------------------------- the lease
 
   lease(): Lease | null {
@@ -497,6 +508,27 @@ export function openCatalogue(root: string): Catalogue {
     return new Catalogue(database);
   } catch (error) {
     database.close();
+    throw error;
+  }
+}
+
+/** Opens the catalogue of the index under `root` for reading where there is one, and makes nothing: null where
+ *  the root, the file or its tables are not there (yet). The engine keeps a read-only connection from writing;
+ *  beside a catalogue whose last connection has closed it puts the two files of the write-ahead log back. */
+export function readCatalogue(root: string): Catalogue | null {
+  const path = join(root, CATALOGUE_FILE_NAME);
+  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
+  const database = new DatabaseSync(path, { readOnly: true, timeout: BUSY_TIMEOUT_MILLISECONDS });
+  try {
+    if (database.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'version'`).get() === undefined) {
+      database.close();
+      return null;
+    }
+    const format = database.prepare('SELECT format FROM version').get()?.format;
+    if (format !== CATALOGUE_FORMAT) throw new CatalogueFormatChanged(Number(format));
+    return new Catalogue(database);
+  } catch (error) {
+    if (database.isOpen) database.close();
     throw error;
   }
 }
