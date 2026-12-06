@@ -13,6 +13,8 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
   private val specified="ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece' CHECK(vector_form IN('piece','text'))"
   /** The column of a release later than that one, which knows a third form: without the check of the two. */
   private val unchecked="ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece'"
+  /** The column of a release that this one knows nothing of: a row need name no form. */
+  private val nullable="ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text DEFAULT 'piece'"
   /** A width that no other suite configures: the vector index of that width is this suite's alone. */
   private val width=11
   private val index="ch_search_hnsw_d11"
@@ -44,7 +46,7 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
   /** What a start leaves, by value: the rows of [[tables]], a space's without its form. */
   private def values(db: Database): Map[String,List[String]] = rows(db,"(to_jsonb(r)-'vector_form')::text")
   /** Every registered space of the schema where the connections of `db` make their relations, with its form: `none`
-    * where the table has no such column. */
+    * where its row names none (the table has no such column, or the row's form is NULL). */
   private def forms(db: Database): Set[(String,String)] = db.transaction(c => Sql.rows(c,"SELECT s.id,coalesce(to_jsonb(s)->>'vector_form','none') FROM ch_embedding_spaces s")(r => (r.getString(1),r.getString(2)))).toSet
 
   test("a start on a database without the column succeeds and registers its space, as before") { database { store =>
@@ -102,6 +104,25 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
     val before=stored(store.db)
     assertEquals(refused(store.config),refusal("later, text"))
     assertEquals(stored(store.db),before)
+  }}
+
+  test("a start on a database with a space whose row names no form is refused, migration-required, with fixed words for it, and writes nothing; with that space's form set to piece the same start succeeds; the words are sorted with the names of the forms") { database { store =>
+    sql(store.db,nullable)
+    sql(store.db,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES('stored-form-unrecorded','{}'::jsonb,NULL)")
+    assertEquals(forms(store.db),Set((space(store.config),"piece"),("stored-form-unrecorded","none")))
+    // The start has a migration to record.
+    sql(store.db,"DELETE FROM ch_schema_migrations WHERE version=40")
+    val before=stored(store.db)
+    assertEquals(refused(store.config),refusal("no form recorded"))
+    assertEquals(stored(store.db),before)
+    sql(store.db,"UPDATE ch_embedding_spaces SET vector_form='piece' WHERE id='stored-form-unrecorded'")
+    Fixtures.initialize(store.config)
+    val after=stored(store.db)
+    List("ch_schema_migrations","ch_users").foreach(part => assertNotEquals(after(part),before(part),part))
+    assertEquals(forms(store.db),Set((space(store.config),"piece"),("stored-form-unrecorded","piece")))
+    sql(store.db,"UPDATE ch_embedding_spaces SET vector_form=NULL WHERE id='stored-form-unrecorded'")
+    List("stored-form-a" -> "text","stored-form-b" -> "later").foreach((id,form) => registered(store.db,id,form))
+    assertEquals(refused(store.config),refusal("later, no form recorded, text"))
   }}
 
   test("the gate looks where the start makes its relations: a start in a schema of its own succeeds, on a fresh schema and again on the started one, although the archive behind it on the search path has the column and a space of the form text") { database { store =>
