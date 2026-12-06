@@ -190,6 +190,10 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def retirements: Int
   /** What the store keeps to answer searches from, of every source and generation. */
   def searchRows: SearchRows
+  /** The numbers of components of the vectors that the store keeps to answer searches of `session` by meaning: of
+    * each search entry of the session's pieces ([[SearchRows]]), whatever generation wrote it. A case reads it while
+    * no generation of the session is staged. */
+  def vectorWidths(session: UUID): Set[Int]
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
 
@@ -369,6 +373,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def leftBehind(source: UUID): Int = value.leftBehind(source)
   def retirements: Int = value.pendingRetirements
   def searchRows: SearchRows = value.searchRows
+  def vectorWidths(session: UUID): Set[Int] = value.vectorWidths(session)
   def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)

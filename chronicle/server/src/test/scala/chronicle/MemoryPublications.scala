@@ -409,7 +409,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       owned(claim,staging)
-      Check(batch.forall(_.vector.size==config.embedding.dimensions),"invalid","publication embedding")
+      Check(batch.forall(_.vector.size==archive.dimensions),"invalid","publication embedding")
       archive.refuse { case StoreOperation.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
       batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,piece))
       staging.point=staging.point.copy(step=step)
@@ -505,6 +505,9 @@ object MemoryPublications {
     def leased(claim: Claim): Boolean
     /** Fails `invalid` unless the claim's profile publishes passages. */
     def requirePolicy(claim: Claim): Unit
+    /** The dimensions of the embedding space of the archive's process: the width of every piece that a publication
+      * of that process stages (PostgresArchive.writePieces judges a piece by its own process's configuration). */
+    def dimensions: Int
     def job(id: UUID): Option[Queued]
     def published(session: UUID): Option[Published]
     /** The rows of a switched generation that still has them. */
