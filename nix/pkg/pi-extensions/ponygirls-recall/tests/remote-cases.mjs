@@ -3,6 +3,7 @@
 // reads the recorded answers.
 import assert from 'node:assert/strict';
 import { mcpAnswer } from '../src/mcp.ts';
+import { CHRONICLE, CHRONICLE_CONTEXT_BYTES, CHRONICLE_LONGEST_QUERY, CHRONICLE_READ, CHRONICLE_SEARCH } from '../src/chronicle.ts';
 import { HAYSTACK, HAYSTACK_GET, HAYSTACK_LONGEST_QUERY, HAYSTACK_RETRIEVE } from '../src/haystack.ts';
 import { MANURE, MANURE_GET, MANURE_LONGEST_TEXT, MANURE_SEARCH } from '../src/manure.ts';
 
@@ -142,5 +143,70 @@ export function verifyManure(cases) {
   // Each read call returned the artifact of its hit.
   for (const recorded of cases) {
     for (const read of recorded.reads) assert.equal(JSON.parse(mcpAnswer(read.outcome).text).artifact_id, read.call.args.artifact_id, `${recorded.name}: get_artifact returned ${read.call.args.artifact_id}`);
+  }
+}
+
+// Chronicle. Three sessions: two of the project of the session that asks, started on 20 November and on 2 December,
+// and one of another project. All three speak of a kestrel gateway.
+const WORKDIR = FIXTURE_PROJECT.directory;
+export const CHRONICLE_CASES = [
+  { name: 'lexical, the project', query: query('kestrel gateway', 'lexical') },
+  { name: 'semantic, the project', query: query('restarting the kestrel gateway', 'semantic') },
+  { name: 'hybrid, the project', query: query('kestrel gateway', 'hybrid') },
+  { name: 'lexical, every project', query: query('kestrel gateway', 'lexical', { scope: 'all', limit: 10 }) },
+  { name: 'lexical, from a date on', query: query('kestrel gateway', 'lexical', { after: '2026-12-01' }) },
+  { name: 'lexical, before a date', query: query('kestrel gateway', 'lexical', { before: '2026-12-01' }) },
+  { name: 'lexical, between two instants', query: query('kestrel gateway', 'lexical', { scope: 'all', after: '2026-11-25T12:00:00Z', before: '2026-12-02T10:00:00+01:00' }) },
+  { name: 'lexical, no hit', query: query('zeppelin', 'lexical') },
+  { name: 'lexical, a quoted phrase and a minus', query: query('"kestrel gateway" -harbour', 'lexical') },
+  { name: 'lexical, a colon', query: query('project:/fixture/worktrees/other-project mode:semantic kestrel', 'lexical') },
+  { name: 'a refused query', query: query('k'.repeat(CHRONICLE_LONGEST_QUERY + 1), 'lexical') },
+];
+const titlesOf = reading => reading.hits.map(hit => /^session [0-9a-f-]{36} "([^"]+)" /.exec(hit.what)[1]);
+export function verifyChronicle(cases) {
+  const readings = readCases(CHRONICLE, cases, CHRONICLE_CASES);
+  const plan = name => byName(cases, name).call;
+  assert.deepEqual(plan('lexical, the project'), { tool: CHRONICLE_SEARCH, args: { query: 'kestrel gateway', mode: 'lexical', project: WORKDIR, limit: 3 } });
+  assert.deepEqual(plan('lexical, every project').args, { query: 'kestrel gateway', mode: 'lexical', limit: 10 }, 'scope all: no project is given');
+  assert.deepEqual(plan('lexical, from a date on').args, { query: 'kestrel gateway', mode: 'lexical', project: WORKDIR, after: '2026-12-01T00:00:00.000Z', limit: 3 });
+  assert.deepEqual(plan('lexical, before a date').args, { query: 'kestrel gateway', mode: 'lexical', project: WORKDIR, before: '2026-11-30T23:59:59.999Z', limit: 3 }, "the tool's bound includes its instant; recall's does not");
+  assert.deepEqual(plan('lexical, between two instants').args, { query: 'kestrel gateway', mode: 'lexical', after: '2026-11-25T12:00:00.000Z', before: '2026-12-02T08:59:59.999Z', limit: 3 });
+
+  const lexical = hitsOf(readings, 'lexical, the project');
+  assert.deepEqual([lexical.total, lexical.partial, lexical.mode], [2, null, undefined], 'a lexical answer counts its matches');
+  assert.deepEqual(titlesOf(lexical).sort(), ['Harbour ledger rebuild', 'Kestrel gateway rollout']);
+  const rollout = lexical.hits.find(hit => hit.what.includes('"Kestrel gateway rollout"'));
+  assert.match(rollout.what, new RegExp(`^session [0-9a-f-]{36} "Kestrel gateway rollout" \\(started 2026-11-20T10:00:00.000Z; project ${WORKDIR}\\)$`));
+  assert.match(rollout.excerpt, /kestrel gateway/);
+  assert.deepEqual(Object.keys(rollout.read.args), ['sessionId', 'view', 'anchor', 'beforeBytes', 'afterBytes']);
+  assert.deepEqual([rollout.read.tool, rollout.read.args.beforeBytes, rollout.read.args.afterBytes], [CHRONICLE_READ, CHRONICLE_CONTEXT_BYTES, CHRONICLE_CONTEXT_BYTES]);
+  assert.ok(rollout.what.includes(rollout.read.args.sessionId));
+  for (const name of ['semantic, the project', 'hybrid, the project']) {
+    const ranked = hitsOf(readings, name);
+    assert.deepEqual([ranked.total, ranked.partial], [null, null], `${name}: a ranking counts candidates, not matches`);
+    assert.ok(ranked.hits.length >= 1, name);
+  }
+  for (const name of ['lexical, the project', 'semantic, the project', 'hybrid, the project', 'lexical, from a date on', 'lexical, before a date', 'lexical, a quoted phrase and a minus', 'lexical, a colon']) {
+    assert.ok(hitsOf(readings, name).hits.every(hit => hit.what.endsWith(`; project ${WORKDIR})`)), `${name}: nothing of another project under the scope project`);
+  }
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, every project')).sort(), ['Harbour ledger rebuild', 'Kestrel dashboards', 'Kestrel gateway rollout'], 'scope all reaches the other project');
+  // The dates are on a session's start: the session of 2 December, the session of 20 November, and the one that started at the first instant asked for.
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, from a date on')), ['Harbour ledger rebuild']);
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, before a date')), ['Kestrel gateway rollout']);
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, between two instants')), ['Kestrel dashboards'], 'from 25 November 12:00 on, and not the session that started at 09:00 UTC on 2 December, the instant of `before`');
+  assert.deepEqual(hitsOf(readings, 'lexical, no hit'), { kind: 'hits', hits: [], total: 0, partial: null });
+  // The dialect of the lexical mode: a quoted phrase, and a leading minus that leaves a session out.
+  assert.deepEqual(titlesOf(hitsOf(readings, 'lexical, a quoted phrase and a minus')), ['Kestrel gateway rollout']);
+  // A colon is no syntax there: `project:` and `mode:` in the text are words to find, and no session holds them.
+  assert.deepEqual(hitsOf(readings, 'lexical, a colon').hits, []);
+  assert.equal(readings.get('a refused query').kind, 'failed', JSON.stringify(readings.get('a refused query')));
+  // Each read call returned the passage of its hit, from that hit's session.
+  for (const recorded of cases) {
+    const reading = readings.get(recorded.name);
+    recorded.reads.forEach((read, index) => {
+      const context = JSON.parse(mcpAnswer(read.outcome).text).MessageContext.result;
+      assert.equal(context.sessionId, read.call.args.sessionId, recorded.name);
+      assert.ok(context.excerpts.some(excerpt => excerpt.text.includes(reading.hits[index].excerpt) || reading.hits[index].excerpt.includes(excerpt.text)), `${recorded.name}: the context holds the passage of hit ${index + 1}`);
+    });
   }
 }
