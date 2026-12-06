@@ -1396,7 +1396,8 @@ Lines are of the tree at `e9f3ecfff`. `operations.md` is `chronicle/docs/operati
 9. **Size.** The plan estimated 300 lines of text; the section is 490, the other edits about 40.
 10. **The README's leg tables are not made in these commits.** Their script reads the reports of the two lanes
     (`test.sh backend`, then `test.sh clickhouse`), which by the coordinator's word run after the corrections of the
-    group's review are merged into this worktree; the tables are made once, then.
+    group's review are merged into this worktree; the tables are made once, then. (Made: "Group 3, slice S8, its
+    end", at the end of this log.)
 
 ### What the next author must know
 
@@ -1413,7 +1414,8 @@ Lines are of the tree at `e9f3ecfff`. `operations.md` is `chronicle/docs/operati
 ### Open
 
 - U7.R26, the measurement (D16).
-- The runs of the slice's end and the README's leg tables: after the merge of the review's corrections (point 10).
+- The runs of the slice's end and the README's leg tables were open when this section was written; they are in
+  "Group 3, slice S8, its end", at the end of this log.
 
 ### After the first reading
 
@@ -1989,3 +1991,115 @@ and removed; times in UTC on 2026-12-06; outputs in `/tmp/em-u7-g3c.9GvD72/close
   interlock's suite ran there in a JVM of the runner, 5 cases.
 - **Afterwards**: `pgrep -af 'postgres -D'` shows no cluster of these runs, and the roots that they made are
   removed.
+
+## Group 3, slice S8, its end: the runs on the merged tree, a sentence of the README, the leg tables
+
+Author's task run `a1e16d8b`, 2026-12-06, after the texts' last check (`4e388b0ab`). The coordinator merged into
+this worktree, by his own hand: `b847857fc` (the corrections of group 3 after the review), `3f59eedf1` (the
+campaign's line, `433ab9465`, which holds main up to `b39465da8`: unit U9's statement for many matches and its
+cases), and later `949b8d3ef` (the close of the corrections) and `35cb6bd52` (one line in a fixture of unit U9's
+suite). The author's commits of this part: `60f429f40`, `3827b25e5` and the commit that holds this section.
+**No behaviour changes**, and no assertion.
+
+### The README's sentence on one PostgreSQL suite
+
+`chronicle/README.md:64-82` (the inner loop's sentence on one suite, and the paragraph after it): with
+`CHRONICLE_TEST_JDBC` set the fixtures open the database only when the marker file of the runner's root names it,
+what the failure is without that, and the two commands for a cluster of one's own. The wording is the corrections'
+author's, passed by the coordinator; read from the test tree: `PostgresAdapter.scala:15-25` (the two variables, the
+file, the marker word, the refusal's message), `:58-69` (`owned`), `:73` (`admit`), `:78` (`named`), `:82-85`
+(`required`: without the variable a case is skipped); `Fixtures.scala:105-106` (the configuration takes its URL
+from `named`); `chronicle/scripts/test-postgres.sh:49-52` (the runner writes the marker and unsets the variable).
+
+`60f429f40` wrote of the marker's line "(the URL without parameters from `?` on)", read from `owned` as it was
+then, a cut at the `?`. The close of the corrections (`949b8d3ef`) changed the rule: the text up to the first `?`
+must be a line of the marker, and a parameter of another name than the four of `PostgresAdapter.parameters` (`:44`)
+refuses the URL whatever the marker holds. The parenthesis is corrected in this commit, on the coordinator's word
+and from `:58-69` read again: "(the plain URL, `jdbc:postgresql://host:port/database`, which the variable is given:
+a parameter of another name than the four that the fixtures append, `currentSchema`, `options`, `ApplicationName`
+and `assumeMinServerVersion`, refuses the variable's URL whatever the file holds)". Not said in the README: what
+may stand before `jdbc:postgresql://` (the wrapping drivers of the test tree, `:31-36`), which no developer's
+variable holds.
+
+### One reconcile of the merge in this unit's test tree
+
+`3827b25e5`, by the coordinator's ruling: `EmbeddingSpaceSearchPostgresTest.scala:58` gives `LexicalRanking` its
+fourth argument, the product's window (`SearchPolicy.rankedWindow`). Unit U9 gave `LexicalRanking` the parameter
+`window` without a default (`Search.scala:303-312`); this unit's suite of slice S6 built one with three, and the
+merged tree did not compile. The route of that suite is the product's ranking with every text sent to the
+statement for many matches, and the window is no part of the rule. Nothing of unit U9's changes.
+
+### The runs
+
+Inside `nix develop .#chronicle`, one after another, each started below a 1-minute load of 60 on the coordinator's
+word. The loads are the 1-minute load at the start and at the end. Times are UTC.
+
+| Run | Head | When | Result | Suites, cases | Load |
+|---|---|---|---|---|---|
+| `chronicle/scripts/test.sh backend` | `60f429f40` | 05:53:18 to 05:54:01 | FAIL at compilation, 40 s: no suite ran | none | 33.0, 27.8 |
+| `chronicle/scripts/test.sh backend` | `3827b25e5` | 05:59:30 to 06:07:18 | FAIL, 463 s: one case failed | 258 suites, 2,894 cases, 1 failed, 0 ignored | 31.3, 26.9 |
+| `testOnly chronicle.SearchManyMatchesTest`, alone, on a cluster of the author's with the marker | `3827b25e5` | 06:24:04 to 06:25:25 | passed | 30 cases, 0 failed, 0 ignored | 53.2 (60.9 when sbt began), 29.8 |
+| `chronicle/scripts/test.sh clickhouse` | `3827b25e5` | 06:26:31 to 06:39:57 | PASS, 806 s | 34 suites, 248 cases, 0 failures, 0 errors, 0 skipped | 35.9, 14.2 |
+| `chronicle/scripts/test.sh backend` | `35cb6bd52` | 07:01:51 to 07:08:47 | PASS, 412 s | 258 suites, 2,894 cases, 0 failed, 0 ignored | 24.0, 14.4 |
+
+- The first run's error: `EmbeddingSpaceSearchPostgresTest.scala:58:112`, "missing argument for parameter window of
+  method apply in object LexicalRanking" (the reconcile above).
+- The ClickHouse lane ran on `3827b25e5`. The commits between it and `35cb6bd52` change `PostgresAdapter.scala`,
+  `PostgresAdapterInterlockTest.scala`, `SearchManyMatchesTest.scala` (all of the test tree) and this log (`git
+  diff --stat 3827b25e5 35cb6bd52`): no suite of that lane and not `ClickHouseAdapter`. The lane was not run again,
+  by the coordinator's word. By the corrections' section above ("Open") and the coordinator's word it is the first
+  run of the lane with the two members that the corrections gave the test tree's ClickHouse adapter.
+- In the last run's reports: `EmbeddingSpaceJobDummyTest` 13 cases and `EmbeddingSpaceJobTest` 18,
+  `PublishedDecisionDummyTest` 10 and `PublishedDecisionPostgresTest` 17, `PostgresAdapterInterlockTest` 5, as
+  the corrections' author gave them; `OwnerProfileSwitchHttpTest` 6, with this slice's case.
+- Not run at the slice's end: the Nix checks (no description changed since their third run), a native build,
+  `scripts/verify`.
+
+### The one case that failed, a case of unit U9
+
+`SearchManyMatchesTest`, "specified: the statement for many matches asks the word index once, whatever it then
+takes of the answer", at its first combination ("0 ranked whole, window 3, Lexical, generic plan false",
+`SearchManyMatchesTest.scala:917` as it was): the word index's node was one `Bitmap Index Scan` with `Actual Loops`
+4.0 that returned 80, where 1.0 and 20 are expected. The case came with the merge of main; no run of this unit had
+run it before.
+
+- **Read by the author**: the case's file was main's, byte for byte; nothing that this unit changes of
+  `Search.scala` is in `statement`, `corpus` or `picked`. **Inferred from the numbers** (the plan was not printed):
+  4 is the number of sessions of the case's fixture, so the planner had put the corpus outside and the lists' index
+  inside in the one join that `matched` holds. The author named this unit's fixtures (their reset removes the users
+  that the configuration does not declare) as one of three possible causes, beside the history of the group's
+  database and the timing of autovacuum; the suite alone then passed.
+- **Established by the coordinator, not by the author** (the message of `35cb6bd52`): an earlier case of the suite
+  analyzes the database with its own rows, TRUNCATE keeps those column statistics, and autovacuum analyzes again
+  once a minute, so the case passed or failed by timing, on main as on the merged tree; this unit's reset is not
+  the cause. His commit makes the fixture `probed` analyze the database after it is built. What that message
+  leaves to unit U9's owner (the join inside `matched` is the planner's choice on a small corpus) is not this
+  unit's.
+- The lone run replaced that suite's report in `chronicle/target/test-reports`; the last backend run wrote every
+  report of its lane again.
+
+### The leg tables
+
+`python3 chronicle/scripts/clickhouse-legs.py chronicle/target/test-reports`, exit 0, after the last backend run.
+The tool was given that one directory, because it held both lanes: the 258 reports of the backend run on
+`35cb6bd52` and the 34 of the ClickHouse run (written 06:30 to 06:39), and no other file. The backend lane does
+not move what it finds there (seen after both whole backend runs; `test-postgres.sh` has no such step), where the
+head of the tool says that each lane does; the ClickHouse lane does. The README's two tables and the three lines
+under them (`chronicle/README.md:749-790`) are the tool's output, byte for byte. What changed, four lines:
+
+| Line | Before | Now |
+|---|---|---|
+| `IndexCheckpointsContract` | 7 in memory, 8 on PostgreSQL, 4 on ClickHouse; 3 registrations wait (Accounts 1, Publications 3) | 11, 16, 4; 5 wait (Accounts 1, Publications 5) |
+| `WindowReuseContract` | 12 on PostgreSQL | 16 |
+| registrations that wait, by part | Accounts 57, Publications 82 | Accounts 57, Publications 84 |
+| contract suites without a leg on ClickHouse | 20 names | 24: with `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `PublishedDecisionContract` |
+
+The line of the ClickHouse lane is as it was: 34 suites, 248 cases, 23 legs of 22 contracts with 148 cases, 11
+suites of the storage alone with 100. The contracts that the unit added have no leg on ClickHouse, so the tables
+hold their names and not their counts; the counts are in "The runs" above, from the reports.
+
+### Open
+
+- U7.R26, the measurement (D16).
+- The head of `chronicle/scripts/clickhouse-legs.py` says that each lane moves the earlier reports into its run's
+  directory; the backend lane does not. Not changed here: it is no text of this slice.
