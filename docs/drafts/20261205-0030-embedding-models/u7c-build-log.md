@@ -622,10 +622,11 @@ The suite's first form did not compile (`given` is a word of the language; two n
 
 | Log | Result | Load before |
 |---|---|---|
-| `20261206T142316Z-s8-ids.log` | `EmbeddingProfileIdsTest`, 3 cases, none failed | 36.43 |
+| `20261206T142412Z-s8-ids.log` | `EmbeddingProfileIdsTest`, 3 cases, none failed | 36.43 |
 | `20261206T142731Z-s8-fast.log` | `test-fast.sh`: 86 suites, none failed | 36.91 |
 
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S8. **Next: the line to the coordinator for the word for S9** (the generator, the two measurement runs, the native build), then the merge of `main` before the texts (D8) and S10.
-- This unit's cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
+- Committed and run: S0 to S8. **S9 (the measurement) is in hand; the coordinator's word for it was given at 14:44 UTC** (the cluster and the load at once; the native build not before 14:56 UTC and below a load of 60; runs (a) and (b) each once, each below a load of 50 at its start and not beside a `chronicle/scripts/test-postgres.sh` of any checkout; at each run's start and end the time, the three load figures and `iostat -dx 2 2` for `dm-0`; leg H of the upload harness writes to the same volume).
+- The generator and the walk's runner are `chronicle/server/src/test/scala/chronicle/EmbeddingChangeCountMeasurement.scala` (a runnable object, no suite), committed after its trial: 22 sessions of every kind on a database of their own on the `/tmp` cluster, generated and then walked by the count (17 verified through all their 153 windows, the others as their kind says; `…-trial-generate.log`, `…-trial-walk.log` in the evidence directory). `measure.sh` there runs one mode of it. Still to do of S9: the generator's `jobs` check on the trial, the scratch cluster under `/mnt/dev-data/pavel-legacy-rehearsal/`, the load, run (a), the native build, run (b), the figures into this log.
+- Then: the merge of `main` before the texts (D8), S10. This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it).
