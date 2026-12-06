@@ -2,7 +2,7 @@
 // `Activity indexed`, which is a file of its own. Nothing of this file runs in a session whose pane is not opened.
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { ScopedSettingsController, scopedBooleanField, type ScopedSettingsScope, type ScopedSettingsSnapshot, type ScopedSettingsState, type SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
-import { countedIn, measured, settingNote, valueLines, VALUE_WORDS, type PaneState } from './panes.ts';
+import { changeLeft, countedIn, measured, settingNote, valueLines, VALUE_WORDS, type PaneState } from './panes.ts';
 import { DEFAULT_SETTING, isSetting, type Setting } from './setting.ts';
 import { INDEXED_FILE, SWITCH_DEFAULT, type IndexedPlace } from './settings.ts';
 
@@ -37,16 +37,13 @@ export function valueListTitle(state: PaneState): string {
   return counted === '' ? INDEXED_LABEL : `${INDEXED_LABEL} · text ${counted}`;
 }
 
-/** The description of the row: what the file's fault is, what the worker still does, what the values differ in
+/** The description of the row: what the file's fault is, what is left of a change, what the values differ in
  *  and what each indexes on this host. */
 export function indexedDescription(state: PaneState): string {
   const { place } = state;
   const faulty = place.read.kind !== 'faulty' ? ''
     : `${INDEXED_FILE} is faulty (${place.read.reason}): the tool and the worker stay as they are${place.link ? '' : '; saving a value here replaces it'}. `;
-  const progress = state.index.kind === 'read' ? state.index.reading.progress : null;
-  const doing = progress === null ? ''
-    : progress.activityToRemove > 0 ? 'The worker is removing what this value leaves out; answers say until then that the index is being changed. '
-    : progress.activityMissing.files > 0 ? 'The worker is indexing what this value adds; answers say until then that the index is being changed. ' : '';
+  const doing = state.index.kind === 'read' ? changeLeft(state.index.reading) : '';
   const measure = measured(state.index);
   const counted = countedIn(measure);
   const figures = valueLines(measure).map(({ line }) => line).join('; ');
