@@ -8,11 +8,14 @@ appended to the store: the bytes' place in the store's file and their SHA-256, u
 them. student_rule.py final admits a store only if its answers of pooled pairs are those bytes (student_rule.bound).
 Unit J2's tools (judge_parts.py, judge.py, student_judge.py) are called as they are.
 
-    grade   one part of a judge's grading of a run (judge_parts.py grade, one or two GPUs), then the part file's
-            SHA-256 beside it (<part>.written.json), with the model that wrote it and its loading options.
-    merge   the parts appended to the judge's store whole, with the store's record (judge_parts.py merge). Each
-            part must be the file `grade` wrote; what the store's file gained must be exactly the parts' answers;
-            the gain's place and digest go into the final run's record.
+    grade   one part of a judge's grading of a run (judge_parts.py grade, one or two GPUs), then this script's
+            record of the grading beside the part (<part>.written.json): the SHA-256 of the part's answers and of
+            the record that unit J2's tool wrote beside them (<part>.json), the model and its loading options.
+    merge   the parts appended to the judge's store whole, with the store's record (judge_parts.py merge). A part
+            is merged only with the record of the grading that wrote it (checked_part): its answers, the record
+            of unit J2's tool beside it and this script's record must be the files of one grading, and that
+            grading's model and loading options the store's. What the store's file gained must be exactly the
+            parts' answers; the gain's place and digest go into the final run's record.
     again   the pairs without a grade asked again (student_regrade.py again); what the store's file gained goes
             into the final run's record with, for each answer, its pair and the number of its request.
 
@@ -85,6 +88,49 @@ def written_path(part):
     return part + ".written.json"
 
 
+def of_the_store(view, model, options):
+    """Whether a model and its loading options are a store's, as unit J2's judge.checked_judge compares a writer
+    with a store: with the view's identity.json and options.json and with every record of the store's log. That
+    function refuses and has no other answer, so its refusal is the answer here."""
+    import judge
+    try:
+        judge.checked_judge(view, model, options)
+    except SystemExit:
+        return False
+    return True
+
+
+def checked_part(view, run, part, place, count):
+    """This script's record of the grading that wrote a part (<part>.written.json), after what a part must pass to
+    be merged as part `place` of `count` of a grading of `run`. A part has three files: its answers, the record of
+    unit J2's tool beside them (<part>.json, from which judge_parts.py merge takes the model and the options that
+    it writes into the store's log) and this script's record. They are merged only as the files of one grading
+    of this store:
+
+    1. the part's bytes are those that its grading wrote;
+    2. the record beside it is the one that grading wrote (its SHA-256, taken when the part was graded);
+    3. the model and the loading options that the grading recorded are the store's (of_the_store).
+
+    Without the second and the third, the answers of a grading by other loading options were appended under the
+    store's identity and options: the record of unit J2's tool from another grading of the same part stood
+    beside them, and nothing compared it or the recorded options (the reviewer's second check, Y1). A refusal
+    names the part and which of these failed; nothing is appended then, because every part is checked before the
+    first is merged."""
+    written = store.required_json(written_path(part))
+
+    def refuse(what):
+        raise SystemExit("refused: %s is not merged: %s" % (part, what))
+    if (written["run"], written["part"], written["of"]) != (run, place, count):
+        refuse("it is not part %d of %d of a grading of run %s" % (place, count, run))
+    if written["sha256"] != student_judge.sha256_of(part):
+        refuse("its bytes are not those that its grading wrote")
+    if written["record_sha256"] != student_judge.sha256_of(part + ".json"):
+        refuse("the record beside it, %s.json, is not the one that its grading wrote" % part)
+    if not of_the_store(view, written["model"], written["options"]):
+        refuse("the model or the loading options of its grading are not the store's")
+    return written
+
+
 def grade(arguments):
     import judge_parts
     student = store.require_data_dir(arguments.student_dir)
@@ -92,8 +138,9 @@ def grade(arguments):
     judge_parts.grade(argparse.Namespace(data_dir=view, run=arguments.run, slices=arguments.slices, model_dir=arguments.model_dir, options=arguments.options, part=arguments.part,
                                          of=arguments.of, out=arguments.out))
     identity = local_llm.identity(arguments.model_dir)
-    written = {"sha256": student_judge.sha256_of(arguments.out), "bytes": os.path.getsize(arguments.out), "judge": student_judge.judge_key(identity), "model": identity,
-               "options": local_llm.read_options(arguments.options), "run": arguments.run, "part": arguments.part, "of": arguments.of}
+    written = {"sha256": student_judge.sha256_of(arguments.out), "bytes": os.path.getsize(arguments.out), "record_sha256": student_judge.sha256_of(arguments.out + ".json"),
+               "judge": student_judge.judge_key(identity), "model": identity, "options": local_llm.read_options(arguments.options), "run": arguments.run, "part": arguments.part,
+               "of": arguments.of}
     store.write_json(written_path(arguments.out), written)
     print(json.dumps({name: written[name] for name in ("judge", "run", "part", "of", "bytes", "sha256")}))
 
@@ -104,12 +151,7 @@ def merge(arguments):
     view = student_judge.checked_view(student, arguments.model_dir)
     identity = local_llm.identity(arguments.model_dir)
     files = arguments.parts.split(",")
-    parts = []
-    for place, part in enumerate(files, start=1):
-        written = store.required_json(written_path(part))
-        if (written["model"], written["run"], written["part"], written["of"]) != (identity, arguments.run, place, len(files)) or written["sha256"] != student_judge.sha256_of(part):
-            raise SystemExit("refused: %s is not the part %d of %d that this judge's grading of run %s wrote" % (part, place, len(files), arguments.run))
-        parts.append({"part": place, "sha256": written["sha256"]})
+    parts = [{"part": place, "sha256": checked_part(view, arguments.run, part, place, len(files))["sha256"]} for place, part in enumerate(files, start=1)]
     path = store_path(view)
     expected = "".join(json.dumps(line) + "\n" for line in judge_parts.interleaved([store.required_lines(part) for part in files])).encode("ascii")
     # The store is claimed from before its size is read until what it gained is recorded: nothing else appends
