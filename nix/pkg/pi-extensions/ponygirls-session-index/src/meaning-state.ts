@@ -1,11 +1,10 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { SearchSettingsError, VectorGraphUnavailable, openSemanticReader, type EmbeddingConfiguration, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
-import { CATALOGUE_FILE_NAME, type EmbeddingState } from './catalogue.ts';
+import { SearchSettingsError, VectorGraphUnavailable, openSearchIndex, openSemanticReader, type EmbeddingConfiguration, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
+import { readCatalogue, type EmbeddingState } from './catalogue.ts';
 import { GRAPH_DIRECTORY, settingsWords } from './embedding.ts';
-import type { Meaning } from './ranked.ts';
-import type { Redaction } from './redaction.ts';
-import { INDEX_DIRECTORIES, openSessionIndex } from './session-index.ts';
+import { nodeMeaning, type Meaning } from './ranked.ts';
+import { INDEX_DIRECTORIES } from './session-index.ts';
 
 // How far the search by meaning of an index is, as data for whoever shows it. It is read from the search
 // settings, the catalogue, the conversation index and the saved graph: nothing is made, and the embedding
@@ -35,10 +34,12 @@ export interface MeaningState {
   readonly recorded: EmbeddingState;
 }
 
-/** The state of the search by meaning of the index under `root`, or null where there is no index there. */
-export async function meaningState(root: string, redaction: Redaction, sources: Pick<Meaning, 'configured' | 'service' | 'files'>): Promise<MeaningState | null> {
-  // Opening an index makes what is missing of it: an index that is not all there is not opened.
-  if (![CATALOGUE_FILE_NAME, INDEX_DIRECTORIES.conversation, INDEX_DIRECTORIES.activity].every((name) => existsSync(join(root, name)))) return null;
+/** The state of the search by meaning of the index under `root`, or null where there is no index there: no
+ *  catalogue, or no conversation index. It opens the catalogue for reading and makes nothing. */
+export async function meaningState(root: string, sources: Pick<Meaning, 'configured' | 'service' | 'files'>): Promise<MeaningState | null> {
+  const directory = join(root, INDEX_DIRECTORIES.conversation);
+  // Opening an index makes its directory: one that is not there is not opened.
+  if (!existsSync(directory)) return null;
   let configuration: EmbeddingConfiguration | null;
   let unreadable: string | null = null;
   try {
@@ -48,15 +49,18 @@ export async function meaningState(root: string, redaction: Redaction, sources: 
     configuration = null;
     unreadable = settingsWords(error);
   }
-  const index = openSessionIndex(root, redaction);
+  const catalogue = readCatalogue(root);
+  if (catalogue === null) return null;
+  let recorded: EmbeddingState;
+  try { recorded = catalogue.embedding(); } finally { catalogue.close(); }
+  const conversation = openSearchIndex({ directory });
   try {
-    const recorded = index.catalogue.embedding();
-    const none = { model: null, chunks: index.conversation.counts().chunks, withVector: null, graph: null, recorded };
+    const none = { model: null, chunks: conversation.counts().chunks, withVector: null, graph: null, recorded };
     if (unreadable !== null) return { ...none, service: null, unavailable: unreadable };
     if (configuration === null) return { ...none, service: false, unavailable: null };
     let reader;
     try {
-      reader = openSemanticReader({ index: index.conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: sources.files } });
+      reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: sources.files } });
     } catch (error) {
       if (!(error instanceof VectorGraphUnavailable)) throw error;
       return { ...none, service: true, unavailable: 'the addon of the vector graph cannot be loaded' };
@@ -74,6 +78,19 @@ export async function meaningState(root: string, redaction: Redaction, sources: 
       reader.close();
     }
   } finally {
-    index.close();
+    conversation.close();
   }
+}
+
+/** What a reading of the state is started with, in a process of its own (`meaning-thread.ts`): the index's
+ *  directory, and the agent directory whose search settings name the embedding service. */
+export interface MeaningAsked { readonly root: string; readonly agentDirectory: string }
+
+/** The module that reads the state in a thread of a process of its own: what `inProcess` of `asking.ts` takes. */
+export const MEANING_THREAD = new URL('./meaning-thread.ts', import.meta.url);
+
+/** The state as a Node process reads it: the count of the passages with a vector reads every chunk, so it runs
+ *  where a pane's reading of the index runs, and not in a session's process. */
+export function readMeaning(asked: MeaningAsked): Promise<MeaningState | null> {
+  return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal));
 }
