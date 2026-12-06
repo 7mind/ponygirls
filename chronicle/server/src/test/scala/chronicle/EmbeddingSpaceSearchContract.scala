@@ -29,8 +29,8 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
     * one. A refusal is raised as the store raises it, or as the wire carries it. */
   final case class Route(name: String,reach: Reach,ask: (String,List[UUID]) => Set[UUID])
   /** The code and the detail of the refusal while `pending` of a reader's sessions are still to be embedded again and
-    * `embedded` are (U7.R22). */
-  def refused(embedded: Int,pending: Int): (String,String) = ("unavailable",
+    * `embedded` are (U7.R22; its code, U7b.R5). */
+  def refused(embedded: Int,pending: Int): (String,String) = ("embedding-change",
     s"semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: $embedded of ${embedded+pending} sessions that you can read are embedded; word search is not affected")
   def refusal(embedded: Int,pending: Int): Either[(String,String),Set[UUID]] = Left(refused(embedded,pending))
   /** The refusal for a profile that is not registered, as it was before a change refused anybody. */

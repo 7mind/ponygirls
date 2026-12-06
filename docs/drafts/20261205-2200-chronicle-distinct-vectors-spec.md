@@ -158,6 +158,7 @@ space (`IndexProfiles.register`, `IndexProfiles.scala:65-66`) names the column w
 `ON CONFLICT DO NOTHING`: a space without a row becomes `text`, a space with a row keeps its form. No statement
 updates the column. Every decision that depends on the form reads it from the row: for the configured space once,
 in the start's transaction (SV.R21), and for a generation's space in the unit that retires it (SV.R16).
+**Amended (section 17, A1):** where the configured space's form is read.
 *Why:* Q439's "no separate conversion" and Q469's "the present space keeps the defect": a space's rows are of one
 form, so the form is a property of the space ([U7] O5, column (b)); the default is choice C1. A new database's
 first space is `text` (ruling 8). *Rests on:* `migrations/007_owner_profiles.sql:1-4`; `IndexProfiles.scala:65-68`.
@@ -566,7 +567,7 @@ Then, under the start lock (`PostgresLifecycle.scala:189`), the same transaction
 
 | The row | What the start does |
 |---|---|
-| none, or of the form `text` | It registers the space (SV.R1) and creates what SV.R2 names and does not find. It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13). |
+| none, or of the form `text` | It registers the space (SV.R1) and creates what SV.R2 names and does not find (**amended, section 17, A2:** it creates the five objects where none exists, and refuses a partial state). It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13). |
 | of the form `piece` | Everything as U7 has it, U7.R7 included, and no table of SV.R2. |
 
 *Why:* ruling 1 ("created by the start that registers the space"); correction R3 (the review's third finding).
@@ -875,8 +876,9 @@ T5 one for each of the trigger and the queue.
 ## 15. Put to the owner
 
 Each point where what a caller, an operator or an owner observes changes. P1, P2 and P4 are decided and are here
-for the record, with what the review made them say; P3, P5, P6 and P8 are open, each with its options and a
-recommendation; P9 is open and asked (inbox Q480); P7 and P10 to P12 are for information.
+for the record, with what the review made them say; P3, P5, P6 and P8 were put to the owner, each with its options
+and a recommendation, and P9 as inbox Q480: **the owner decided all five on 2026-12-06 (Q480, Q481), each as
+recommended; section 17's A6 to A8 have the answers**; P7 and P10 to P12 are for information.
 
 **P1. The window, a fixed order among a text's pieces, and one score for an owner's pieces of a text.** *Decided by
 the owner (Q469; Q475, whose second sentence P9 asks about).* Of the window, what was observed and no general promise:
@@ -898,7 +900,8 @@ stored 2-byte vectors and the query's vector as SV.R15 converts it. The benchmar
 their order for 40 more (`benchmark-index-prefix.md`, section 7). Five sentences of `CONTRACT.md` change (`:188`,
 `:190`, `:192` twice, `:342`; section 13).
 
-**P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Open.* Today a purge
+**P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Decided by the owner as
+recommended (Q481; section 17, A8).* Today a purge
 removes a session's vectors at its commit, with its rows. In a `text` space a vector belongs to an owner's text,
 and the vectors of the texts that only the purged session had are erased by the maintenance.
 
@@ -911,7 +914,8 @@ and the vectors of the texts that only the purged session had are erased by the 
 text that its owner already has is discarded. The question that Q469 answered had named about 15 % fewer
 characters embedded at a change as a benefit: **this unit does not give it** (section 11).
 
-**P5. The one-way step, and what guards it.** *Open.* Once a start has registered a `text` space, and so on a
+**P5. The one-way step, and what guards it.** *Decided by the owner: G2 (Q481; section 17, A6).* Once a start has
+registered a `text` space, and so on a
 new database from its first start, a release before this unit must not be started on the database. What it
 would do depends on its guards and on the state of the change (SV.R23's table, read and not yet observed): it
 is refused at its start (its index over the search rows invalid, at any size of the table, or missing on a table
@@ -928,7 +932,8 @@ start with this unit waits for open reads of three tables, up to its statement t
 Recommended: **G2**, if it can go into U7's release, which is not finished (SV.R23): it is the least that turns the
 silent case into a refusal. G1 where the owner wants the same for later steps too. Otherwise G0 with the backup.
 
-**P6. A return to a space registered before this unit.** *Open.* [U7] 7.2 lets an operator return the service to
+**P6. A return to a space registered before this unit.** *Decided by the owner as recommended (Q481; section 17,
+A8).* [U7] 7.2 lets an operator return the service to
 the earlier manifest; the sessions that the change had replaced are then embedded again.
 
 | | (a) The space keeps its form (as specified; recommended) | (b) Two forms inside one space |
@@ -945,8 +950,8 @@ that many owners hold.
 
 | | The consequence | Its figure | What would remove it, and what is asked |
 |---|---|---|---|
-| P8 | **A search that sees a small share of the pieces near its query costs more than today's.** Each piece that fails the reader's predicate costs its reference's and its search row's probes first, where today's scan has the row at hand. A search under a narrow filter is such. | On the stand-in (section 9; its predicate is one probe), by a round's totals: **2.7 to 3.1 times today's time with a fiftieth of the sessions visible** (a statement's median 1.1 s against 0.4 s, the slowest 2.1 s), 1.09 to 1.24 times with all or half [X M2]. Ratios of totals, not of a query or of the service. | *Open.* The option measured beside it, on the stand-in too: the reference's index carries what the predicate reads of the piece, so that it is decided before the search row is read. With it the totals were **2.1 to 2.4 times today's at a fiftieth visible** and 1.20 to 1.28 times at half [X M2]: about a third of the added time goes, the rest stays. That the service's answers are the same with it was not measured; it is not specified, and in the service it is more than was measured (section 11). (a) The unit as specified, and the remedy decided when the building unit's rehearsal has timed the leg with SV.R15's conversion and the service's own predicate on the archive (section 12): recommended. (b) The option specified and built with the unit. |
-| P9 | **All owners' entries are in the space's one index: what does the owner's sentence in Q475 ask of a search?** "Nothing of one owner's search, purge or publication depends on another owner's content." As specified no vector is shared between owners, and an owner's publication, purge and erasure touch no row of another's (SV.R28); but which pieces a search's scan reaches, and its time, depend on other owners' entries, as today (2.5; `CONTRACT.md:192`). One text that many owners hold is the sharpest case: each has an entry of its own, of equal or nearly equal value, and the short scan can return for that text. | With one text of 330 owners the smallest reproduction returned the group alone in 30 of 40 builds [X M1]: one reproduction, in which the reader saw every owner's piece, and no number of owners below which it cannot occur (the finding's figure for rows of one vector is about 320). The team's database has one owner [M 41]. **The owner decided Q475 before this was reproduced.** | *Open, and asked: inbox Q480 (2026-12-06 02:50 UTC), not answered.* The four options as asked follow the table; the coordinator recommended 1 or 3. The specified form, option 1, is the working form until the answer. |
+| P8 | **A search that sees a small share of the pieces near its query costs more than today's.** Each piece that fails the reader's predicate costs its reference's and its search row's probes first, where today's scan has the row at hand. A search under a narrow filter is such. | On the stand-in (section 9; its predicate is one probe), by a round's totals: **2.7 to 3.1 times today's time with a fiftieth of the sessions visible** (a statement's median 1.1 s against 0.4 s, the slowest 2.1 s), 1.09 to 1.24 times with all or half [X M2]. Ratios of totals, not of a query or of the service. | *Decided by the owner: (a) (Q481; section 17, A8).* The option measured beside it, on the stand-in too: the reference's index carries what the predicate reads of the piece, so that it is decided before the search row is read. With it the totals were **2.1 to 2.4 times today's at a fiftieth visible** and 1.20 to 1.28 times at half [X M2]: about a third of the added time goes, the rest stays. That the service's answers are the same with it was not measured; it is not specified, and in the service it is more than was measured (section 11). (a) The unit as specified, and the remedy decided when the building unit's rehearsal has timed the leg with SV.R15's conversion and the service's own predicate on the archive (section 12): recommended. (b) The option specified and built with the unit. |
+| P9 | **All owners' entries are in the space's one index: what does the owner's sentence in Q475 ask of a search?** "Nothing of one owner's search, purge or publication depends on another owner's content." As specified no vector is shared between owners, and an owner's publication, purge and erasure touch no row of another's (SV.R28); but which pieces a search's scan reaches, and its time, depend on other owners' entries, as today (2.5; `CONTRACT.md:192`). One text that many owners hold is the sharpest case: each has an entry of its own, of equal or nearly equal value, and the short scan can return for that text. | With one text of 330 owners the smallest reproduction returned the group alone in 30 of 40 builds [X M1]: one reproduction, in which the reader saw every owner's piece, and no number of owners below which it cannot occur (the finding's figure for rows of one vector is about 320). The team's database has one owner [M 41]. **The owner decided Q475 before this was reproduced.** | *Asked as inbox Q480 (2026-12-06 02:50 UTC) and decided by the owner at 10:19 UTC: option 3 of the list below (option 1 now, option 2 as a later unit if a deployment with many owners needs it); section 17, A7.* The four options as asked follow the table; the coordinator had recommended 1 or 3. |
 | P10 | **The archive's vectors take more than the outline computed.** | 21.2 GiB at 768 dimensions (8.6 GiB at 256) with an owner's id of 36 characters, where a vector row is four to a page; about 19 GiB with an id of at most 22 bytes [X M6]; both computed from the sample, neither a measured size of the archive. The outline had computed 17.5 GiB without the owner in the row. | Nothing is asked. Either figure is about half of what [U7] 8.4 has for 4-byte vectors in both tables with their index (17.0 GiB twice and about 10 GiB). **No decision depends on the id's length, so no reading of it is requested.** |
 | P11 | **A session's owner can no longer be changed in the database** (SV.R28): an update that changes `ch_sources.owner` is refused by a trigger; one that names the column with its own value is not. No statement of the service makes either today. | none | *The coordinator's ruling.* A transfer of a session between owners would be a unit of its own (SV.R28 says what it needs). |
 | P12 | **The emptied tables and the index of a left `text` space stay** (SV.R22): this unit drops none, and they are not to be dropped by hand (SV.R27). | none: what they occupy once emptied was not measured | *For information.* Reclaiming them is a later unit's, with the two sequences it must solve (section 11); nothing needs it before a second change of the model. |
@@ -997,3 +1002,112 @@ first pass closed. No review follows: each is settled by narrowing, by removal o
 | new: M2 and M3 | The measured legs cast the saved query vector directly, where SV.R15 scales and then rounds; they keyed a text by its stored vector's digest | Said at section 9's head and wherever M2 or M3 is cited; the building unit's rehearsal measures the specified leg before a figure is called the unit's | section 9 (head, M2 to M4); SV.R10, SV.R13, SV.R15; sections 0, 1, 11, 12; P1, P8 |
 | new: P1 and M7 | P1 gave M7's count, which is of the nearest stored vector under another key, as an observation of two vectors of one text | M7's count is said as the stand-in's, with what it counted; the coordinator's measurement on the texts themselves is beside it [A] | section 9 (M7); P1 |
 | recorded, not blocking | What C1, C2 and C4 show; the longest batch's headroom under the wait; S5's and E6's cases; SV.R15's case; M2's ratios and one median; M3's, M4's and M6's figures; P1, P3, P5, P8, P9 and P11 | Each is said as what it is | SV.R6, SV.R15, SV.R28, SV.R29 (3, 4, 6); section 9; N17; E6, S5; sections 11, 12, 15 |
+
+## 17. Amendments after the build plan (the coordinator's, 2026-12-06)
+
+The build's plan (`docs/drafts/20261205-0030-embedding-models/sv1-build-plan.md`, unit SV1, part A) read this
+document against the code as it is on `main` after the model-change unit landed whole (`1936d9ca7`) and found
+nineteen places where the two differ (its F1 to F19) and six questions. The rulings are the campaign's
+(`unit-SV1-rulings.md`); what they change of this document's letter is here. No requirement's purpose changes. The
+owner answered Q480 and Q481 on 2026-12-06 at 10:19 and 10:20 UTC: A6 to A8 are those answers.
+
+**A1. Where a space's form is read (SV.R1, SV.R21; the plan's F2, F3).** SV.R1's "for the configured space once,
+in the start's transaction" is replaced. **Every transaction whose statements depend on a space's form reads the
+form from the space's row, by the space's key, in that transaction.** A transaction that already reads that row
+takes the form from the same statement: a semantic or hybrid search and an Archive operand in such a mode read the
+configured space's row where they verify its descriptor (`IndexProfiles.semantic`), so a search sends no statement
+more than today. A publication's batch, a retirement's unit (SV.R16) and an erasing unit read it in their own
+transaction. No value of it is kept in the process. A generation whose profile has no row of the registry is
+retired as `piece`: it has no table and so no reference. **The start** reads the configured space's form twice:
+before its migrations, behind a read of the catalogue (a database without `ch_embedding_spaces`, or without the
+column, has the form `piece` for a space that has a row, and for a space without a row the form that the
+registration will write), for U7.R7's gate, which is asked for a `piece` space alone; and again after the
+registration, for what it creates. The two agree, or the start fails `internal`.
+*Why.* The objects that build the statements exist before a start has run (`Main.scala:136-142`), and a pool of the
+test tree never starts. The form of a registered space never changes, so a read in each transaction is exact, and
+it needs no state of the process that a start would have to set.
+
+**A2. What a start creates for a `text` space (SV.R21; the plan's F13, F18).** "creates what SV.R2 names and does
+not find" is replaced. For the configured space of the form `text`, after the registration:
+
+| The five objects of SV.R2 (the vector table, its index, the reference table, its index, its trigger) | The start |
+|---|---|
+| none exists | creates the five, in its first transaction. The tables are empty: nothing is scanned or built over rows |
+| all five exist, both indexes valid | creates nothing and asks for no lock of them (each is found by a read of the catalogue in the start's schema; no `CREATE … IF NOT EXISTS` is executed) |
+| an index of the two is missing or invalid, its table exists | is refused, `migration-required`, with the statement of the operator's concurrent build, as U7.R7 has it for a `piece` space's index. Nothing is created |
+| a table or the trigger is missing, another of the five exists | is refused, `internal`, with a fixed text that names the space. Nothing is created |
+
+*Why.* The five are created in one transaction, so a state with some of them is a hand's work or a concurrent
+build that failed. An index built inside a start would run under the start's statement timeout over a filled
+table. A reference table made again empty would leave every vector of the space without a reference, and a missing
+trigger would leave the erasure's queue without its rows (SV.R18): each silently. *Fails without it:*
+`TextFormStartTest`, a case for each row of the table; the plan's negative case N14 for a row deleted by hand.
+
+**A3. What an earlier release does (SV.R23; the plan's F4).** The table's rows 5 to 8 were written against the
+model-change unit at `5ed4f60bb`. That unit landed whole: row 5's guard is in no build, the reader's guard is
+`IndexProfiles.scala:104-119` on `main`, and the hybrid row is of two statements. Until the build's native run has
+observed it, the table is the plan's (its section 3), which reads each row at `1936d9ca7`, the last build before the
+unit. The coordinator writes SV.R23's table again from what that run sees, with each row marked observed or read.
+
+**A4. The on-demand checks (SV.R27; the plan's F11).** "The tools are changed only where a suite runs them" is
+replaced for two of them. The ANN budget check (`chronicle/scripts/ann-budget.py`) plants its archive and its
+crowding rows in both forms and is run on both, with the slice that makes every new space `text`: the archive that
+is deployed stays `piece` until its first change, and every space registered from the unit on is `text`. Legs B and
+H of the upload harness (`chronicle/scripts/upload-bounds.py`) state the form `piece`, plant it, and keep guarding
+it. **Owed before a rollout that performs a change into a `text` space:** the `text` form of leg H's accounting
+(it expects an update of `ch_chunks` for each superseded piece, where a `text` space deletes a reference), run once
+on the tree to be rolled out.
+
+**A5. The migration's number (SV.R21).** 042. The next free number after U7's 040 goes to the migration of
+Chronicle's Models view (the tables of the models' readings), which lands first. A start applies its migrations by
+the list in `PostgresLifecycle`, and the numbers of a database need not be contiguous.
+
+**A6. How the unit reaches `main`, and the guard before it (SV.R23; P5; the owner's answer Q481, point 2).** The
+unit lands whole, in one landing: until its last change of production code no start registers a `text` space (the
+plan's order: the registration is its slice 7), and no build between "before the unit" and "the unit" is on
+`main`, so "a release before this unit" is one thing. **The guard is P5's G2, decided by the owner**: "the check in
+an earlier release". It is a unit of its own (SVG) that reaches `main` before this one: at its start, after the
+start lock and before any gate or migration, a release looks in its own schema whether `ch_embedding_spaces` has
+the column `vector_form` and, if so, whether a row has a form that the release does not know (it knows `piece`); if
+one has, the start is refused, `migration-required`, with the forms found, and nothing was changed. This unit adds
+`text` to the forms that the gate knows, in the place that owns a vector's stored form (`StoredVector`), where its
+start learns to serve the form; the gate itself stays, for a form of a still later release.
+**What the guard does not cover, as the owner was told with the question:** a release older than the gate. On a
+deployment, the release that is rolled back to must be one that has the gate; so a release that has the gate is
+rolled out before a release that has this unit, or the rule "no release before this unit after a `text` space is
+registered" rests on the operations text and the backup alone for that deployment (P5's G0). The operations text
+says which (SV.R27).
+
+**A7. One index for a space, every owner's entries in it (section 1; SV.R9 to SV.R15; the owner's answer Q480).**
+Decided: "Option 1 now, and option 2 as a later unit of its own if a deployment with many owners needs it. The
+stored rows already carry their owner, so that unit would build indexes and convert no stored vector." So the
+specified form stands as written: one vector for each distinct text of an owner, all owners' entries in one index
+for the space. The sentence of Q475 is read as section 1 has it: no vector is used across owners; an owner's
+publication, purge and erasure read and lock that owner's rows alone; a search returns, ranks and counts only
+pieces that the reader may see. **Stated limits of this form, not defects of the unit:** the approximate scan
+passes other owners' entries, which spend its budget, so its reach and its time are shared between owners as they
+are today; a text that more than about 320 owners each hold can bring the short window back for a search that
+arrives there (section 9's measurement on synthetic vectors). **On record as a later unit, built only when a
+deployment with many owners needs it:** one index for each owner in a space. It builds indexes over the rows this
+unit stores, which carry their owner, and converts no stored vector; what a search then costs for a reader who
+sees the sessions of many owners is not known and is that unit's to measure.
+
+**A8. The three other points put to the owner (section 15's P3, P6 and P8; the owner's answer Q481).** Decided: "All
+four as recommended: erased by the next maintenance pass; the check in an earlier release; an earlier space keeps
+its form on a return; the narrow-filter remedy decided after the build's rehearsal." So, each as this document
+already specifies it:
+- **A purged session's last vectors are erased by the next maintenance pass** (SV.R17 to SV.R20, SV.R29), not in
+  the purge's transaction. From the purge's commit on no statement returns the vector; what stays until the pass
+  is a row of the owner's id, the text's key and the vector. No time is promised: the pass can be put off, and an
+  erasing unit is passed over for as long as the same owner's batches outlast its wait (SV.R29's rows 4 to 6). A
+  publication of the same text by the same owner before the pass keeps the vector. The contract's sentence on a
+  purged source's stored content is weakened accordingly (SV.R27).
+- **An earlier space keeps its form on a return** (SV.R1, SV.R22): the sessions that a return embeds again under a
+  `piece` space are written as that space's other rows are, 4-byte vectors in rows, against the letter of Q439 for
+  those rows alone. No space holds two forms.
+- **The narrow-filter remedy is decided after the build's rehearsal** (P8; SV.R13's figures of section 9's M2): the
+  unit builds
+  the search statement as specified, the rehearsal times a leg under the service's real predicate on the archive
+  with a fiftieth of the sessions visible, and the figures go to the owner with the remedy that was prepared
+  (2.06 to 2.40 times today's on the stand-in) before a change is first performed. Nothing of a remedy is built
+  with the unit.

@@ -153,7 +153,7 @@ final class EmbeddingHoldTest extends munit.FunSuite {
       standby(file) { server =>
         assertEquals(manifestLines(server),List(ManifestEvent.Kept(other.id).line))
         List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
-          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
+          assertEquals(total(server.search(token,"archive",mode)),Left(("embedding-change","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
         }
         assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
         assert(!server.lines.exists(_.startsWith("embedding service reports another manifest")),"the restarted process holds nothing")
