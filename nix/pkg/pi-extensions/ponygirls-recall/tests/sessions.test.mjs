@@ -233,7 +233,7 @@ test('an answer of another form than the adapter reads is unreadable, and no hit
   // Members that another version of the tool adds are passed over.
   const plain = (await asked({})).result;
   const more = (await asked({}, changed(WHOLE, details => {
-    details.ownAmongMatches = true; details.state.passes = 3; details.state.unread.sessions = 0;
+    details.ownAmong = true; details.state.passes = 3; details.state.unread.sessions = 0;
     for (const hit of details.hits) { hit.rank = 1; hit.session.sizeOnDisk = 5; hit.more = null; }
   }))).result;
   assert.deepEqual(more, plain);
