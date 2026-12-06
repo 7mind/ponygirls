@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import type { SearchIndex } from '@ponygirls/pi-search';
+import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, nodeGraphFiles, type EmbeddingConfiguration, type EmbeddingService, type SearchIndex } from '@ponygirls/pi-search';
+import { GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding, type Embedding, type EmbeddingPorts } from '../src/embedding.ts';
 import { partDocuments } from '../src/engine.ts';
 import { Indexer, LIMITS, TIMES, type Clock, type Control, type IndexerOptions, type IndexerPorts, type Limits, type PassResult, type Step, type Times } from '../src/indexer.ts';
 import { groupOf } from '../src/keys.ts';
@@ -156,6 +157,19 @@ export const RUNNING: Pick<Control, 'stopped'> = { stopped: () => false };
 /** Git is not asked in tests whose subject is not the project: a directory is its own project. */
 export const OWN_DIRECTORY = (directory: string): string => directory;
 
+/** The conversation's embedding as the worker's process makes it, but for what a test brings: the service that
+ *  the settings name (none unless the test names one), the clocks, and the signal of a stop. */
+export function embeddingOf(index: SessionIndex, root: string, brought: Partial<Pick<EmbeddingPorts, 'configured' | 'service' | 'save' | 'clocks' | 'halted' | 'files'>>): Embedding {
+  return conversationEmbedding({
+    configured: brought.configured ?? (() => Promise.resolve(null)),
+    service: brought.service ?? ((_configuration: EmbeddingConfiguration): EmbeddingService => { throw new Error('no embedding service is configured in this test'); }),
+    conversation: index.conversation, read: index.read, graphDirectory: join(root, GRAPH_DIRECTORY),
+    save: brought.save ?? { afterVectors: GRAPH_SAVE_AFTER_VECTORS, intervalMilliseconds: GRAPH_SAVE_INTERVAL_MILLISECONDS },
+    budget: STEP_BUDGET, clocks: brought.clocks ?? { wall: Date, work: performance }, files: brought.files ?? nodeGraphFiles(),
+    halted: brought.halted ?? new AbortController().signal,
+  });
+}
+
 export interface Bench { readonly index: SessionIndex; readonly indexer: Indexer; readonly steps: Step[]; pass(setting: Setting): Promise<PassResult>; close(): void }
 
 export interface BenchOptions {
@@ -169,6 +183,8 @@ export interface BenchOptions {
   readonly resolveProject?: (directory: string) => string;
   readonly observe?: (step: Step) => void;
   readonly breathe?: () => Promise<void>;
+  /** What the conversation's embedding is given; without it no embedding service is configured. */
+  readonly embedding?: Parameters<typeof embeddingOf>[2];
 }
 
 /** Opens the index under `root` with a worker of its own on it. The worker has not taken the lease yet. */
@@ -178,6 +194,7 @@ export function bench(options: BenchOptions): Bench {
   const steps: Step[] = [];
   const ports: IndexerPorts = {
     catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction,
+    embedding: embeddingOf(index, options.root, options.embedding ?? {}),
     clock: options.clock ?? new ManualClock(1_000_000),
     resolveProject: options.resolveProject ?? OWN_DIRECTORY,
     observe: (step) => { steps.push(step); options.observe?.(step); },
