@@ -88,7 +88,10 @@ match in the activity index only; the two are never ranked together.
   text is. The beginning of the first prompt is given only as it reads back from the index, like an excerpt: a
   file that was replaced, or whose first prompt changed, has none. "This session" is the file of the session
   that asks, by the file's device and number, not by the session's id, which a second file may carry.
-- Beside the hits: how many sessions match. For `words` the count is exact. For `literal` a candidate is one of
+- Beside the hits: how many sessions match. Where the session that asks is one of them, on this page or
+  another, the line of the count says so ("13 sessions match, this session among them."; "1 session matches
+  (this session)."), so that the other sessions are one fewer; for a literal that ended "at least" it says so
+  only where that session was found. In the data it is `ownAmong`. For `words` the count is exact. For `literal` a candidate is one of
   three things: its text holds the literal, or lacks it, or could not be read back (its line changed since it
   was indexed), which says neither. The answer counts the candidates that were not compared because the time
   for comparing was over (all of them, also those in sessions that are hits), those that could not be read
@@ -129,7 +132,7 @@ not reached within the time gives no hit and says so; it is neither given nor re
 
 **`list`**: the sessions that the filters leave, newest first by the time of the last entry read (by the start
 where no entry had a time; then by the file's id): id, name or first prompt, start, last entry, size, project,
-origin.
+origin. The line of the count says where the session that asks is one of them, as in `find` (`ownAmong`).
 
 **`read`**: the entries of one session file before a place and from it on, each way within 6,000 bytes of shown
 text (`READ_BYTES_EACH_WAY`): entries are taken until the next would pass the bound, and the first entry of a way
@@ -379,7 +382,8 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 ## What a caller has
 
 - The tool's parts: `recallTool`, `requestOf` (`src/tool.ts`), `ask` (`src/asking.ts`), `find`, `list`, `read`
-  (`src/asked.ts`), `answerText` (`src/answer-text.ts`); a call's `details` is the answer as data (`src/question.ts`).
+  (`src/asked.ts`), `answerText` (`src/answer-text.ts`); a call's `details` is the answer as data (`src/question.ts`); of `find` and of `list` it has `ownAmong`, whether
+  the session that asks is one of those counted.
 - `startWorker({ root, agentDirectory, setting })` → `{ pid, exited, setSetting(setting), stop() }`
   (`src/worker-host.ts`).
 - `openSessionIndex(root, redaction)` → `{ catalogue, conversation, activity, built(), read(key), close() }`
@@ -418,5 +422,7 @@ process; `find` against a plain scan of fixture files for every combination of m
 `read`, also after a pass that was stopped halfway; pages while the index changes, a worker's batch committed
 between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
 changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
-end with it; the tool's texts; real sessions of Pi with the switch off and on, and with a worker that cannot work. The trial on a host's real session files is
+end with it; the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
+real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
+in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
