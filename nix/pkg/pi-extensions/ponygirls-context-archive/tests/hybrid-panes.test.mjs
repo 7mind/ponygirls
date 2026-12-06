@@ -634,6 +634,18 @@ test("nothing of the embedding service is shown but its host name: no port, path
   for (const secret of NEVER_SHOWN) assert.equal(text.includes(secret), false, secret);
   assert.deepEqual(instance.notifications, []);
   instance.shutdown();
+
+  // An address with credentials in it is refused by the engine's reader; the reason that the panes show holds nothing of the address.
+  writeFileSync(join(directory, SEARCH_SETTINGS_FILE), SERVICE.replaceAll(`https://${HOST}`, `https://USERNAME7:USERSECRET@${HOST}`));
+  const reading = await systemHybridPanes(directory).embedding();
+  assert.equal(reading.kind, "refused");
+  const refusing = tuiInstance(archivedSession(), SWITCHED_ON(switchedPorts().semantic.ports), systemHybridPanes(directory));
+  const settings = await refusing.settings();
+  const refused = [settings.text(), ...Object.values(await refusing.facts())].join("\n");
+  await refusing.close(settings.showing);
+  assert.ok(refused.includes(`Its settings are refused (${reading.reason})`) && refused.includes(`settings refused · ${reading.reason}`), "the refusal is shown in both panes");
+  for (const secret of [...NEVER_SHOWN, "USERSECRET", "USERNAME7", HOST]) assert.equal(refused.includes(secret), false, secret);
+  refusing.shutdown();
 });
 
 test("a fault of the new pane code stays in the pane: a reading or a write that throws is said there, and the handlers, the tool and the session go on", async (t) => {
