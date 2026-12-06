@@ -17,8 +17,8 @@ with a status for every source that gave none.
 
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
 section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
-([below](#the-pane-recall)), and Blabber as a source a fourth. Reading a hit through `recall` itself is a later
-unit.
+([below](#the-pane-recall)), Blabber as a source a fourth, and the local index of Pi sessions as a source a fifth
+([below](#the-session-index)). Reading a hit through `recall` itself is a later unit.
 
 ## The tool
 
@@ -139,7 +139,7 @@ Sources without hits:
 
 A source is one module that exports one `RecallSource` (`src/source.ts`), named in the list `SOURCES` of
 `src/sources.ts`, whose order is the order of the groups: the records of what was decided and learnt first, then
-what happened, then files and chat. Adding a source is adding the module and its name in that list; no
+what happened (the sessions of this host before the archived transcripts), then files and chat. Adding a source is adding the module and its name in that list; no
 extension of a source is changed. The contract:
 
 | Member | What it says |
@@ -175,6 +175,71 @@ as the Historian's on a query by words; either way the source is not called.
 Each adapter reads the text of its tool's answer and checks its form, down to what its read call is made of:
 an offset below 0, a revision below 1 or a digest that is not 64 lowercase hexadecimal digits is no coordinate
 that the tool's `read` takes. An answer in another form, or in another mode than the one asked, is `unreadable`.
+
+### The session index
+
+The third local source: the index of this host's Pi session files, through the tool `session_recall` of
+`../ponygirls-session-index/`, action `find`. Its id is `sessions`, its label `Session index`, and its group stands
+after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) imports nothing of that extension.
+
+| | `sessions` |
+|---|---|
+| Without a mode, `lexical` | the tool's `words`: every word of the query within one passage. It has no operators: a quote and a minus are no words, and a word after a minus must be there like any other |
+| `literal` | the tool's `literal`: the exact text, case-sensitive |
+| `semantic`, `hybrid` | not offered: it matches words and exact text, not meaning. The source is not applicable, and no other mode is put in the place of the chosen one |
+| `scope` | passed as it is: `project` is the project of the session's working directory as the tool itself tells it (it asks Git), subagents' sessions included; `all` every project of the host |
+| `after`, `before` | passed as they were written: the tool reads the forms that `recall` takes, on a session's start, `after` with its instant and `before` without. The heading says what the tool was asked for |
+| `limit` | passed; the first page only, without a view |
+| Query | what the tool refuses is not sent, and the source is not applicable with the bound: by words more than 1,024 UTF-16 units, no word at all (no run of letters or digits), a word of more than 255 bytes in lower case; an exact text of fewer than 3 characters, more than 1,024 units, or with half of a character pair |
+| Its tool is offered | while the session index is switched on for the session; switched off, the tool is registered hidden and the source is *unavailable* |
+| A hit | one a session: `session <id>`, then in brackets what marks it (`this session`, that it has no read line and why, a subagent's session and of which), the kind of the passage and whether it matched in the conversation or in the activity only, the start, and the name (or the beginning of the first prompt) and the project, the project first where every project was searched. The excerpt is the tool's |
+| A hit is read with | `read` with the session's id and the hit's `place`, which shows the passage in its place. A hit whose passage the tool can no longer read from the session file (it gives no excerpt) has no read line: a read at its place would show what stands there now, not what matched |
+| Counts | the sessions that match, where the tool says the count is exact; else none (`of an uncounted number`) |
+
+- **It reads the result's `details`**, in which the tool gives its answer as data, and never the text of an
+  answer. Members it does not know are passed over; an answer of another form (another `kind`, a count that is no
+  number, a place that is not a hit's, an id that is no text) is `unreadable`, and no hit is made of it.
+- **What the tool says of its own answer is the group's note**, in the tool's figures: how many candidates of an
+  exact text were not compared or could not be read back, and whether all of them are in sessions that are hits
+  (then the count is exact and no session is missing; further passages of those sessions are not known) or some
+  are in sessions that are no hit (then the count is "at least"); that the session that asks is one of the
+  sessions counted (`ownAmong`); a search that the tool ended before the page was full; an index that is not
+  built, has not read session files (how many, how many bytes), has not indexed the activity of sessions, or is
+  removing what it holds of some. The clauses stand in one order, since the layout cuts a long note at its end:
+  first that the index is not built, which changes what every hit means; then that the search was ended; then
+  the count that is not exact with its candidates; then how far the index is; last that this session is counted.
+  The hits of such an answer are shown: the tool gives them as hits. With no hit the source is `empty` with the
+  same note, so "empty" beside "the index has not read 31 session files yet" is not "nothing found".
+- **A question that the tool ended at its own bound is the source's `timed out`**; a refusal and any other error
+  are its failure, with the tool's reason. Neither has hits. An answer whose search the tool ended before it gave
+  a single hit of the page is `timed out` as well. Its reason is made of the same clauses as a note, in the same
+  order, with the count said also where it is exact (`the tool ended the search within its time before it gave a
+  hit; 4 sessions match; …`): it is neither "nothing found" nor a group without a hit. An error result has no
+  `details`: of its text the
+  adapter reads whether it begins as the tool begins the answer of a question it ended (`Not answered: the
+  question did not end within`), and otherwise hands the text on as the reason. This is the one place where a
+  text of the tool decides anything; if the tool words it otherwise one day, such an answer is a failure with that
+  wording as its reason.
+- **The bound.** A local source has 5 s (`LOCAL_SOURCE_BOUND_MS`); the tool starts a process for each question
+  and ends it after 4 s (`QUESTION_BOUND_MILLISECONDS` of the session index). Measured in the fixture session of
+  the recording, on this repository's build host: a question that the tool ended came back after 4,001 ms, which
+  leaves 999 ms of the 5 s; an ordinary question took 216 to 297 ms and a refused one 222 to 238 ms, most of it
+  the start of the question's process (the durations are in the fixture, a case each). `recall`'s bound was not changed. Where a host is so loaded that the
+  tool's answer of an ended question takes a second more, the source is `timed out` by `recall`'s own bound
+  instead, with `recall`'s reason; the status is the same.
+- **This session is among the sessions.** The index reads the file of the session that asks, a few seconds behind:
+  an earlier call of `recall` or of `session_recall` with the same words is a tool call of this session and
+  matches in the activity. The tool marks such a hit, and its line begins `session <id> (this session)`.
+- **A session's own texts cannot write the answer's lines.** A name, a first prompt, a project path, a start, an
+  id and an excerpt pass the layout's one-line bounds like every source's texts, and in a hit's line each text of
+  the session's file is a quoted text (an id and a start stand bare where they are of the form pi writes), so
+  that a project path `/srv/a; named "x"` or an id `abc (this session)` reads as a path and an id. The name is cut
+  at 60 characters at its end and the project at 60 at its beginning, so that what follows is still said. Every
+  line end of the Unicode Standard becomes a space in such a text, U+0085 too, which the language does not count
+  as white space; in a read line's JSON the three that JSON leaves as they are (U+0085, U+2028, U+2029) are
+  written as escapes, for every source. A read line names the id whole, whatever its length up to 1,024
+  characters of its JSON (`SESSIONS_LONGEST_ID_JSON`: pi's own ids have 36; with seven sources answering a group
+  has about 1,600 characters); a hit of a session with a longer id is shown without a read line and says so.
 
 ### The three remote sources
 
@@ -284,7 +349,7 @@ services' own documents and were not recorded.
 are made by the on-demand leg:
 
 ```bash
-nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber]
+nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber] [sessions]
 ```
 
 For each service it builds that service's server from this repository (`.#<service>.nativeArtifact`), starts it on
@@ -308,6 +373,22 @@ against the tool's schema, and its project by the server (`invalid`). The other 
 services' own terms: the servers answer `unavailable` and `search-unavailable`, their errors for what they did not
 expect. The cases beside them, of exactly 2,048 units, are answered; that pair is what the bound of 2,048 rests on,
 with the services' code (`RetrievalUnit.MaxQueryLength`).
+
+`sessions` needs no server and no database. Its script (`tests/real/sessions.mjs`) writes session files as pi
+writes them (`tests/sessions-files.mjs`: nine sessions, of the asking session's project and of another, one of
+them a subagent's, one that matches in a tool call only, one whose id has 129 characters), switches the session index on for the account of the
+run, starts a session of Pi with the extension of this checkout, waits until the extension's own worker has read
+the files (asked through the tool), and records the outcome of each case's call with its `details` and how long it
+took, and every hit's read call. A line of each of two files is changed in place after it was indexed: for a
+count "at least", for a hit whose passage can no longer be read, and for an exact count beside a candidate that
+cannot be read. One case makes the question's own call of Git never return (a `git` of the run first in `PATH` for that
+call), so that the tool ends the question at its bound: that is the recorded answer of an ended question and its
+duration. Three more sessions record an index that is behind (24 files of 4 MB beside the nine, asked while the
+worker reads), a session that finds its own earlier call, and a session with the index switched off (the tool as
+registered there, and the answer of `recall`). The cases are `tests/sessions-cases.mjs`. Two states of an answer
+need the tool's clock to end a comparison or a ranking part of the way, which a session cannot arrange: candidates
+not compared beside an exact count, and a search ended before its first hit. They are tested on a recorded answer
+with those members set, as the session index's own tests produce them (`exactness.test.ts`, `find.test.ts`).
 
 Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster included, and is removed when the
 run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
@@ -376,7 +457,8 @@ program.
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
 - `session.test.mjs`: real Pi with the three real extensions and a scripted model; every call there leaves
-  `sources` out, so each is put to all six, and the three remote ones and Blabber answer as not installed.
+  `sources` out, so each is put to all seven, and the three remote ones, Blabber and the session index answer as
+  not installed.
 - `remote.test.mjs`: the three remote sources: the call each makes of every mode, scope and date; generated
   queries of the dialects' own characters, with Manure's expressions read by that repository's own parser
   (`manure/manure/query.py`); the recorded answers of the real tools and their read calls; answers of other
@@ -386,4 +468,10 @@ program.
   and real Pi with the context archive, `recall` and the Blabber extension on the in-memory service of Blabber's
   contract suite: one call that both answer; the modes cold and warm; the tool hidden, offered before its attach
   is confirmed, and attached; a change of room.
+- `sessions.test.mjs`: the recorded answers of the real `session_recall` and their read calls; every row of the
+  mapping; the queries that are not sent, each at its bound; every state the tool says of its answer; an ended
+  question, refusals and errors; answers of other forms; a hit's line, and the answer's lines and bound against
+  session texts of any length and shape; availability; the constants of the two bounds and the recorded
+  durations; and real Pi with the session index and `recall`, switched on (the worker indexes the fixture, one
+  `recall` has the group, each read line is called against the real tool, the pane has its row) and switched off.
 - `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.

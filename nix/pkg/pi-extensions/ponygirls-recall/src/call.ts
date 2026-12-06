@@ -65,9 +65,11 @@ type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-
 export type SourceResult = { readonly id: string; readonly title: string } & ((Asked & AskedOutcome) | UnaskedOutcome);
 export type SourceStatus = SourceResult['status'];
 
+/** White space, and U+0085, the one line end of the Unicode Standard that the language does not count as white space. */
+const WHITE_SPACE = /[\s\u0085]+/g;
 /** The beginning of a text, in one line, without parting a surrogate pair. */
 export function beginning(text: string, most: number): string {
-  const line = text.replace(/\s+/g, ' ').trim();
+  const line = text.replace(WHITE_SPACE, ' ').trim();
   if (line.length <= most) return line;
   let end = most - 1;
   const before = line.codePointAt(end - 1);
@@ -164,6 +166,8 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       if (settled || overdue()) return;
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
+      // The tool's own bound ended the search: the nested call has ended by itself, and there is nothing to abort.
+      else if (reading.kind === 'timed-out') settle({ status: 'timed-out', reason: beginning(reading.reason, REASON_MAX_CHARS) }, asked);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
       else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
       // A source that returns more than was asked for is cut to what was asked.
