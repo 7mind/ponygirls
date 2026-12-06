@@ -65,7 +65,11 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
   * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
   * retargeted and then failed in a later phase is told by the next start that succeeds. */
-final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) extends ArchiveLifecycle {
+  // `startupPlaceIndexBytes`: the bound of the index of a list's place (Database.placeIndex). Named here for the cases
+  // that state the index; the start does nothing with it yet.
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,startupSearchIndexBytes,Database.startupPlaceIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
