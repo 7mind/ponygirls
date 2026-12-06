@@ -154,7 +154,7 @@ test('a part whose text can no longer be read back is not embedded, and an answe
         assert.deepEqual(bench.index.catalogue.embedding(), { complete: true, unembedded: 1, countedAt: 1_000_000, failure: null });
         const answer = await ranked({ bench, corpus, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 1_000_000 + 7_200_000 } }, 'golf hotel marked delta', ALL, FIRST);
         assert.ok(answer.kind === 'ranked');
-        assert.ok(linesOf(answer).includes('1 passage of the whole conversation, of every session and not only of those asked about, had no vector 2 h ago, and cannot be embedded: their text can no longer be read from the session files. They are ranked by their words only.'));
+        assert.ok(linesOf(answer).includes('1 passage of the whole conversation, of every session and not only of those asked about, had no vector 2 h ago, and cannot be embedded: their text can no longer be read from the session files, or is more than the embedding service takes. They are ranked by their words only.'));
         assert.deepEqual([answer.hits[0]!.excerpt, answer.hits[0]!.kind], [null, null], 'the passage is found by the words that were indexed, and its text is not given');
       } finally {
         bench.close();
