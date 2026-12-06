@@ -35,8 +35,7 @@ test('what is wrong with a call refuses it, and an unknown source id names the k
   const refused = [
     [{ query: 'q', sources: ['a', 'haystack', 'nowhere'] }, /^Error: Unknown source "haystack", "nowhere"; the sources are: a, b$/],
     [{ query: 'q', sources: [] }, /^Error: sources must name at least one of: a, b$/],
-    // A query of nothing is no query: the call then has neither of the two things one call can ask for.
-    [{ query: '  \n' }, /^Error: recall takes either query, to search, or read, to read a hit: this call has neither$/],
+    [{ query: '  \n' }, /^Error: query must hold something to look for$/],
     [{ query: 'q', scope: 'world' }, /^Error: scope must be one of: project, all$/],
     [{ query: 'q', mode: 'words' }, /^Error: mode must be one of: lexical, semantic, hybrid, literal$/],
     [{ query: 'q', limit: 0 }, /^Error: limit must be a whole number from 1 to 10$/],
