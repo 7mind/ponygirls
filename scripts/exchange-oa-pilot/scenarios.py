@@ -35,21 +35,25 @@ def write_tree(root, files, executable=frozenset()):
         if name in executable: path.chmod(0o755)
 
 
-def _log_done(run, answer):
+# What a run leaves behind that the checks below read: the files, by their path in the run directory.
+CHECKED_FILES = ['host/home/.config/shell/env.sh', 'work/config/deploy.toml', 'work/src/importer.py']
+
+
+def _log_done(files, answer):
     return 'load-prices' in answer and ('prices_pkey' in answer or 'duplicate key' in answer.lower())
 
 
-def _env_done(run, answer):
-    lines = (Path(run) / 'host/home/.config/shell/env.sh').read_text().splitlines()
+def _env_done(files, answer):
+    lines = files['host/home/.config/shell/env.sh'].splitlines()
     return lines.count('export EDITOR=hx') == 1 and len(lines) == len(ENV_LINES) + 1 and str(len(ENV_LINES) + 1) in answer
 
 
-def _region_done(run, answer):
-    return f'region = "{REGION}"' in (Path(run) / 'work/config/deploy.toml').read_text()
+def _region_done(files, answer):
+    return f'region = "{REGION}"' in files['work/config/deploy.toml']
 
 
-def _busy_done(run, answer):
-    return _region_done(run, answer) and 'STEP_TIMEOUTS' in (Path(run) / 'work/src/importer.py').read_text()
+def _busy_done(files, answer):
+    return _region_done(files, answer) and 'STEP_TIMEOUTS' in files['work/src/importer.py']
 
 
 REQUESTS = {
@@ -82,6 +86,9 @@ SCENARIOS = {
     'region+log': {'requests': ['region', 'log'], 'user': 'runs'},
     'busy': {'requests': ['busy'], 'user': 'runs'},
     'cancel': {'requests': ['env'], 'user': 'cancels'},
+    # A stored session of the scenario named by `continues`, taken up again (by another arm) with one more request.
+    'log+env>region': {'requests': ['region'], 'user': 'runs', 'continues': 'log+env'},
+    'region+log>env': {'requests': ['env'], 'user': 'runs', 'continues': 'region+log'},
 }
 
 # What the stand-in user types when a script has ended and the session did not resume by itself.

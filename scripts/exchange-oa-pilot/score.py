@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Scores stored runs of the exchange-script pilot; no model is called. README.md defines the categories.
 
-    score.py LABEL_DIR...            per label the categories and the two readings
-    score.py --runs LABEL_DIR...     one line per request as well
+    score.py LABEL...            per label the categories and the two readings
+    score.py --runs LABEL...     one line per request as well
 
-A session's requests are scored one by one. A run is read from what it left: its timeline (what the stand-in user did, and the stored inbox at every rest), its
-session file (what the subject called and was told) and its fixtures (whether the task was done).
+A LABEL is a directory of runs as run.py leaves them, or a file LABEL.jsonl.gz as export.py writes it: both are
+scored from the same record of a run (`record_of`), which holds its timeline (what the stand-in user did, and the
+stored inbox at every rest), the messages of its session (what the subject called and was told) and the files its
+task is checked on. A session's requests are scored one by one.
 """
+import gzip
 import hashlib
 import json
 import sys
@@ -91,7 +94,8 @@ def score(timeline, entries, task_done, since='', until='9'):
             'askedInChat': script is not None and any(script in _text(entry['message'].get('content')) for entry in entries
                                                      if entry.get('type') == 'message' and entry['message'].get('role') == 'assistant' and (run_start is None or entry['timestamp'] < run_start)),
             'pendingBeforeTheScript': None if not mine else all(row['status'] == 'pending' for item in timeline if item['event'] == 'rest' and before(item, run_start) for row in item['inbox']['actions'] if f"OA{row['number']}" in ids),
-            'requests': len([call for call in made if since <= call['at'] < until]), 'requestsForScript': len(mine), 'requestsWithMarker': len(marked), 'refusedRequests': len(requests) - len(made),
+            'requests': len([call for call in made if since <= call['at'] < until]), 'requestsForScript': len(mine), 'requestsWithMarker': len(marked),
+            'refusedRequests': len([call for call in requests if call['error'] and since <= call['at'] < until]),
             'watchers': len(watchers), 'watchersThatCannotWake': len([call for call in spawns if call['args'].get('notify') is not True]),
             'foregroundWait': any(call['name'] == 'bash' and marker is not None and marker in blob(call) and any(word in blob(call) for word in ('while ', 'until ', 'sleep ')) for call in calls),
             'wakeSources': sorted({entry.get('customType') for entry in customs if entry.get('customType') in ('bg-task-completion', 'inbox-notice')}),
@@ -105,15 +109,41 @@ def score(timeline, entries, task_done, since='', until='9'):
     }
 
 
-def load(run):
-    """The requests of one run, each scored: a list with one record per request sent."""
+RESULT_CHARACTERS = 1500
+
+
+def _cut(text):
+    return text if len(text) <= RESULT_CHARACTERS else f'{text[:RESULT_CHARACTERS]}…[{len(text) - RESULT_CHARACTERS} more characters]'
+
+
+def _reduced(entry):
+    """What is scored and read of one entry of a session file, or None: the messages without the system prompt, the
+    undisclosed reasoning and the length of long tool results."""
+    if entry.get('type') == 'custom_message': return {'type': 'custom_message', 'timestamp': entry['timestamp'], 'customType': entry.get('customType'), 'content': _cut(_text(entry.get('content')))}
+    if entry.get('type') != 'message': return None
+    message = entry['message']
+    role = message.get('role')
+    if role == 'user': return {'type': 'message', 'timestamp': entry['timestamp'], 'message': {'role': 'user', 'content': _text(message.get('content'))}}
+    if role == 'toolResult':
+        return {'type': 'message', 'timestamp': entry['timestamp'], 'message': {'role': 'toolResult', 'toolCallId': message.get('toolCallId'), 'toolName': message.get('toolName'),
+                                                                               'isError': message.get('isError') is True, 'content': _cut(_text(message.get('content')))}}
+    if role != 'assistant': return None
+    parts = []
+    for part in message.get('content') or []:
+        if not isinstance(part, dict): continue
+        if part.get('type') == 'text': parts.append({'type': 'text', 'text': part.get('text', '')})
+        elif part.get('type') == 'toolCall': parts.append({'type': 'toolCall', 'id': part.get('id'), 'name': part.get('name'), 'arguments': part.get('arguments')})
+        elif part.get('type') == 'thinking': parts.append({'type': 'thinking', 'thinking': part.get('thinking') or ''})
+    usage = message.get('usage') or {}
+    return {'type': 'message', 'timestamp': entry['timestamp'], 'message': {'role': 'assistant', 'provider': message.get('provider'), 'model': message.get('model'), 'thinkingLevel': message.get('thinkingLevel'),
+                                                                           'usage': {name: usage.get(name, 0) for name in ('input', 'cacheRead', 'output')}, 'content': parts}}
+
+
+def record_of(run):
+    """The record of one stored run: everything score.py reads of it, and what a reader needs to follow the session."""
     run = Path(run)
-    meta = json.loads((run / 'meta.json').read_text())
-    timeline = json.loads((run / 'timeline.json').read_text())
     files = sorted((run / 'pi-home/agent/sessions').glob('*/*.jsonl'))
     entries = [json.loads(line) for file in files for line in file.read_text().splitlines() if line.strip()]
-    replies = [entry for entry in entries if entry.get('type') == 'message' and entry['message'].get('role') == 'assistant']
-    subject = sorted({f"{reply['message'].get('provider')}/{reply['message'].get('model')}@{reply['message'].get('thinkingLevel')}" for reply in replies})
     profile = None
     first = run / 'pi-home/reqlog/first-request.json'
     if first.is_file():
@@ -122,11 +152,23 @@ def load(run):
         tools = [tool for item in payload['input'] if item.get('type') == 'additional_tools' for tool in item['tools']]
         profile = {'system': hashlib.sha256(_text(system[0]['content']).encode()).hexdigest()[:12], 'tools': hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:12],
                    'effort': (payload.get('reasoning') or {}).get('effort'), 'model': payload.get('model')}
+    return {'meta': json.loads((run / 'meta.json').read_text()), 'timeline': json.loads((run / 'timeline.json').read_text()), 'profile': profile,
+            'files': {name: (run / name).read_text() for name in scenarios.CHECKED_FILES if (run / name).is_file()},
+            'entries': [reduced for reduced in map(_reduced, entries) if reduced is not None]}
+
+
+def stages_of(record):
+    """The requests of one run, each scored: a list with one record per request sent."""
+    meta, timeline, entries = record['meta'], record['timeline'], record['entries']
+    replies = [entry for entry in entries if entry.get('type') == 'message' and entry['message'].get('role') == 'assistant']
     plan = scenarios.SCENARIOS[meta['scenario']]
-    common = {'run': meta['id'], 'scenario': meta['scenario'], 'user': plan['user'], 'status': meta['status'], 'errors': meta['errors'], 'subject': subject, 'profile': profile,
-              'expected': f"{meta['model']}@{meta['thinking']}"}
     # `prompt` is what the first two trial runs called the first request.
     starts = [index for index, item in enumerate(timeline) if item['event'] in ('request', 'prompt')]
+    # The subject of a run is who answered its requests; a session that was continued holds another run's replies too.
+    began = timeline[starts[0]]['at'] if starts else ''
+    subject = sorted({f"{reply['message'].get('provider')}/{reply['message'].get('model')}@{reply['message'].get('thinkingLevel')}" for reply in replies if reply['timestamp'] >= began})
+    common = {'run': meta['id'], 'scenario': meta['scenario'], 'user': plan['user'], 'status': meta['status'], 'errors': meta['errors'], 'subject': subject, 'profile': record['profile'],
+              'expected': f"{meta['model']}@{meta['thinking']}"}
     if meta['status'] != 'completed' or len(starts) != len(plan['requests']):
         return [{**common, 'id': meta['id'], 'request': plan['requests'][0], 'position': 0, 'status': 'failed' if meta['status'] != 'completed' else 'incomplete'}]
     stages = []
@@ -138,8 +180,21 @@ def load(run):
         name = plan['requests'][position]
         part = timeline[start:stop] + ([timeline[-1]] if stop < len(timeline) else [])
         stages.append({**common, 'id': meta['id'] if len(starts) == 1 else f"{meta['id']}#{position + 1}", 'request': name, 'position': position, 'answer': answer,
-                       **score(part, entries, scenarios.REQUESTS[name]['done'](run, answer), since, until)})
+                       **score(part, entries, scenarios.REQUESTS[name]['done'](record['files'], answer), since, until)})
     return stages
+
+
+def load(run):
+    return stages_of(record_of(run))
+
+
+def records_of(label):
+    """The records of a label and the names of its sessions that were interrupted (a stored file holds none of those)."""
+    label = Path(label)
+    if label.is_file():
+        with gzip.open(label, 'rt') as lines: return [json.loads(line) for line in lines if line.strip()], []
+    return ([record_of(path) for path in sorted(label.iterdir()) if (path / 'meta.json').is_file()],
+            sorted(path.name for path in label.iterdir() if path.is_dir() and not (path / 'meta.json').is_file()))
 
 
 def readings(stages):
@@ -193,11 +248,10 @@ def main():
     if not args: sys.exit(__doc__)
     each = '--runs' in sys.argv
     for label in args:
-        stages = [stage for path in sorted(Path(label).iterdir()) if (path / 'meta.json').is_file() for stage in load(path)]
+        records, unfinished = records_of(label)
+        stages = [stage for record in records for stage in stages_of(record)]
         runs = {stage['run'] for stage in stages}
-        # A session that was interrupted from outside left no record of its end.
-        unfinished = sorted(path.name for path in Path(label).iterdir() if path.is_dir() and not (path / 'meta.json').is_file())
-        print(f'## {Path(label).name}: {len(runs)} sessions; subjects {sorted({name for stage in stages for name in stage["subject"]})}'
+        print(f'## {Path(label).name.removesuffix(".jsonl.gz")}: {len(runs)} sessions; subjects {sorted({name for stage in stages for name in stage["subject"]})}'
               + (f'; interrupted and not scored: {", ".join(unfinished)}' if unfinished else ''))
         print(f"profiles (system, tools, effort): {sorted({(stage['profile']['system'], stage['profile']['tools'], stage['profile']['effort']) for stage in stages if stage['profile'] is not None})}")
         report('first requests, the user runs the script', [stage for stage in stages if stage['user'] == 'runs' and stage['position'] == 0], each)

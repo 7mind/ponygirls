@@ -62,8 +62,9 @@ def _which(name):
     raise RuntimeError(f'{name} is not on PATH')
 
 
-def subject_command(host, run, model, thinking, extensions):
-    """argv and environment of the subject: `llm-sandbox ... -- pi --mode rpc`, started in the workspace."""
+def subject_command(host, run, model, thinking, extensions, resume=False):
+    """argv and environment of the subject: `llm-sandbox ... -- pi --mode rpc`, started in the workspace; with
+    `resume`, Pi takes up the session that the run directory already holds for the workspace."""
     run = Path(run)
     path = ':'.join([host['sandboxBin'], host['profileBin'], '/usr/local/bin', '/usr/bin', '/bin'])
     env = {'HOME': HOME, 'USER': USER, 'LOGNAME': USER, 'SHELL': '/bin/bash', 'PATH': path, 'TERM': 'xterm-256color'}
@@ -71,6 +72,7 @@ def subject_command(host, run, model, thinking, extensions):
         if name in os.environ: env[name] = os.environ[name]
     pi = [host['pi'], '--mode', 'rpc', '--no-mcp', '--append-system-prompt', host['sandboxNote'], '--model', model, '--thinking', thinking]
     for extension in extensions: pi += ['-e', extension]
+    if resume: pi.append('--continue')
     argv = [
         host['llmSandbox'], '--ro', '/lib', '--ro', '/lib64',
         '--bind', f"{run / 'work'},{WORKSPACE}",
