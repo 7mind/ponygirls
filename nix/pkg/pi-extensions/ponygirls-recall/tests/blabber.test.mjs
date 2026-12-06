@@ -228,7 +228,7 @@ test('the texts a model reads name Blabber where the other sources are, and say 
   assert.ok(tool.description.includes("blabber (the messages of the chat rooms of this session's account, in the modes its server serves)"), tool.description);
   assert.ok(tool.description.includes('and, where a call can be named that reads that record, a line "read:" with a tool and its arguments'), tool.description);
   assert.equal(tool.parameters.properties.sources.description, 'Ask only these sources, of: haystack, historian, chronicle, archive, manure, blabber (default: every one)');
-  assert.equal(BLABBER.offered, 'the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)');
+  assert.equal(BLABBER.offered, 'the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)');
   assert.deepEqual([BLABBER.abilities.project, BLABBER.abilities.dates, BLABBER.place, BLABBER.tools], [false, false, 'remote', ['blabber']]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['blabber'] }), ['blabber']);
 });
@@ -339,7 +339,7 @@ test('real Pi with both extensions, modes: a tool that has not read its server\'
     // Before its extension is enabled the tool is withdrawn, and the source says so in Blabber's words.
     const hidden = await ask(f, 'hidden', null);
     assert.deepEqual(hidden.details.silent, [{ id: 'blabber', title: 'Blabber', status: 'unavailable',
-      reason: 'its tool blabber is withdrawn: the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)' }], label);
+      reason: 'its tool blabber is withdrawn: the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)' }], label);
     await f.command(`enable ${ROOM}`);
     await f.post(ROOM, DISTINCTIVE);
     // Cold: the tool lists lexical; hybrid is not applicable, and no call is made.
