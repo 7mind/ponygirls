@@ -238,7 +238,7 @@ export function statusFacts(state: PaneState): { readonly state: FactsState; rea
     const waiting = left(reading);
     first.push({ label: 'Indexes', value: indexes },
       { label: 'Indexed', value: [{ text: `${formatCount(filesRead(reading))} of ${sessionFiles(reading.files)}`, ...(reading.progress.unread.files === 0 ? {} : { state: 'running' as const }) },
-        { text: `${formatBytes(textIndexed(reading, state.setting))} of text` }] },
+        { text: `${formatBytes(textIndexed(reading, state.setting))} of text counted for this setting` }] },
       { label: 'Waiting', value: waiting.length === 0 ? [{ text: 'nothing' }] : waiting });
   } else first.push({ label: 'Indexes', value: indexes });
   const attention = failed.length > 0 || faulty !== null;

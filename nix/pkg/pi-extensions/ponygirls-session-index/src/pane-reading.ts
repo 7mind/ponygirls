@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readCatalogue, type Failure, type Lease, type Progress, type TextCounts } from './catalogue.ts';
-import { LEASE_EXPIRY_MILLISECONDS } from './indexer.ts';
+import { LEASE_EXPIRY_MILLISECONDS, type Clock } from './indexer.ts';
 import type { Origin, Setting } from './setting.ts';
 
 // What the two panes read of an index, when they open: its catalogue and the size of its files. It runs in a
@@ -13,7 +13,7 @@ export interface ReadingAsked { readonly root: string; readonly setting: Setting
 
 /** The catalogue of one moment, and the directory just after. */
 export interface IndexReading {
-  /** The clock of the reading process when it read: the ages of the lease and of the failure are counted from it. */
+  /** The clock when the catalogue was read: the ages of the lease and of the failure are counted from it. */
   readonly at: number;
   /** The session files that have a row. */
   readonly files: number;
@@ -49,7 +49,8 @@ function bytesUnder(directory: string): number {
   return bytes;
 }
 
-export function readIndex(asked: ReadingAsked): IndexRead {
+/** Reads the index under the asked root. `clock` is the one the workers of the index write their times by. */
+export function readIndex(asked: ReadingAsked, clock: Clock): IndexRead {
   const catalogue = readCatalogue(asked.root);
   if (catalogue === null) return { kind: 'none' };
   try {
@@ -61,7 +62,7 @@ export function readIndex(asked: ReadingAsked): IndexRead {
         text: { main: catalogue.textSeen('main'), subagent: catalogue.textSeen('subagent') },
       };
     });
-    const at = Date.now();
+    const at = clock.now();
     return { kind: 'read', reading: { at, ...read, leaseExpired: read.lease !== null && at - read.lease.renewed >= LEASE_EXPIRY_MILLISECONDS, diskBytes: bytesUnder(asked.root) } };
   } finally {
     catalogue.close();
