@@ -91,7 +91,8 @@ answered here. A query whose words no chunk holds is answered with an empty page
 word is answered as `words` answers it.
 
 **Scope** restricts these searches, inside SQLite, to the documents whose keys it lists (`keys`) or to the
-documents of the groups it names (`groups`, below). An `unnarrowed` answer stays `unnarrowed` under a scope.
+documents of the groups it names (`groups`, below). An `unnarrowed` answer stays `unnarrowed` under a scope of keys,
+and under groups that have a document.
 
 **Groups.** A document can name one group: `put({ key, digest, text, group })`, a string within the bounds of a key
 (`name-not-storable` otherwise). A `put` without `group` says the document belongs to none. A `put` of a key with
@@ -103,9 +104,12 @@ document in the group that put names.
 exact: the answer is the answer of the same call without a scope with the documents of other groups and of no group
 left out, in the same order and with the same scores; `total` and a page's `limit` count what is left. The scores
 are still those of the whole index. An empty set, and names that no document has, give the empty answer
-(`{ hits: [], total: 0 }`, `{ kind: 'narrowed', keys: ∅ }`); an offset above 0 is then refused as beyond any other
-total. The filter asks each match for its group and reads no list of keys, so a search narrowed to groups does
-the work of the same search without a scope and returns less (Limits, below).
+(`{ hits: [], total: 0 }`, `{ kind: 'narrowed', keys: ∅ }`), also for a literal that the index cannot narrow; an
+offset above 0 is then refused as beyond any other total. Where a document belongs to one of the groups, a literal
+that the index cannot narrow is `unnarrowed` as under any scope. The filter asks each match for its group and reads
+no list of keys, so a search narrowed to groups does the work of the same search without a scope and returns less.
+What it adds is the set of the names given, which each statement of a call reads once (two for a word search), so
+that part grows with the names (Limits, below).
 
 `removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
 call removes whole documents, in the order they were put, until those removed had 32 chunks together
@@ -168,7 +172,10 @@ fails.
 
 **An index made before a document could name a group** (the engine up to commit `3ff457ff8`) gains the groups when
 it is opened and loses nothing: its table of documents gets one column, a table of group names and an index over
-the documents that have a group are added, no version changes, and every document of it has no group. A process of
+the documents that have a group are added, no version changes, and every document of it has no group. That first
+opening, unlike every later one, takes the write lock: it waits up to five seconds for another connection's write
+transaction, fails with SQLite's error if that does not end, and reads the table of documents once to make the
+index. A process of
 that earlier engine goes on working on an index that this one has opened, beside it or after it: it reads every
 document, grouped or not, and answers as this engine answers without a scope. What it writes it writes as it always
 did, so a document that it puts, or replaces with another text, has no group afterwards, also where the document
@@ -396,15 +403,18 @@ above U+FFFF are among its characters).
   search is not faster than its matches allow: a pair of very frequent words took 1.2 s narrowed to that one group
   and 1.8 s without a scope (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`,
   "The index by group").
-- **How long `removeGroup` holds the write lock.** One call deletes the rows of at most 32 chunks and their
-  documents, a document of more chunks whole; what takes the time is FTS5, which merges its segments while it
-  commits deletions, in bursts. Measured on the same index for a group of 111,000 documents with 171,000 chunks:
-  5,093 calls and 342 s together; a call took 1.2 ms at the median, 104 ms at the 90th percentile and 1.1 s at the
-  99th, the longest 1.3 s, and none came near the 5 s that another writer waits. With 64 chunks a call the longest
+- **How long `removeGroup` holds the write lock.** One call removes whole documents until those removed had 32
+  chunks together: at most 31 chunks and then all the chunks of one more document, however many that document has.
+  What takes the time is FTS5, which merges its segments while it commits deletions, in bursts. Measured on the same
+  index (in memory-backed storage, on a busy host; not on a disk) for a group of 111,000 documents with 171,000
+  chunks: 5,093 calls and 342 s together; a call took 1.2 ms at the median, 104 ms at the 90th percentile and 1.1 s
+  at the 99th, the longest 1.3 s; none took the 5 s that another writer waits. With 64 chunks a call the longest
   was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that index held the lock for 142 ms at the
-  median and 0.8 s at the longest. A single document of very many chunks is removed in one call, as `remove`
-  removes it, and holds the lock for as long as that takes. A caller that needs the lock between two calls gets
-  it: each call is its own transaction.
+  median and 0.8 s at the longest. A document of very many chunks holds the lock for as long as its `remove` would.
+  Each call is its own transaction, so the lock is free between two calls, but SQLite keeps no queue for it: a
+  caller that calls again at once leaves another connection's writer a gap of microseconds, and that writer, which
+  looks for the lock every few milliseconds, can miss every gap and fail after its 5 s. A caller that removes a
+  large group beside other writers waits between its calls.
 - A group is kept by name while a document names it. A name that no document has any more (its last document was
   removed, replaced or given another group) may stay in the table of names until `removeGroup` of that name;
   nothing can be seen of it.
@@ -424,9 +434,10 @@ exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vecto
 runs a copy of the sources from which the addon cannot be resolved.
 
 `tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
-documents left out, on every page. `tests/landed.test.ts` runs the store as it was before a document could name a
-group beside the present one, on one index; its sources are in `tests/landed-3ff457ff8/`, copied byte for byte from
-that commit and run as the tests run the present sources (it is not a package built by the flake).
+documents left out, on every page. `tests/landed.test.ts` runs the package as it was before a document could name a
+group beside the present sources, on one index, through that package's entry point. The flake builds it from
+`tests/landed-3ff457ff8/`, which holds what the package was built from at that commit, copied byte for byte, and
+gives the check its path (`PI_SEARCH_LANDED`); without it the test fails.
 
 ## The embedding client
 

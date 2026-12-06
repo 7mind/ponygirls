@@ -429,6 +429,12 @@ if (options.groups && performance.now() < deadline && perFile.size > 0) {
   const [medianFile] = bySize[Math.floor(bySize.length / 2)];
   reportScope('one session of median size', new Set([String(medianFile)]), keysOfFile(medianFile), (without) => without, 'the call without a scope');
 
+  // Every group of the index: the same documents as without a scope, so what is measured is the set of the names.
+  const everyGroup = { kind: 'groups', groups: new Set([...perFile.keys()].map(String)) };
+  console.log(`   every group of the index: ${everyGroup.groups.size} names, every document; what a narrowed call costs more here is the names`);
+  reportCompared('words, queries of the whole index', lastQueries.wordQueries, everyGroup, wordsCall, (without) => 3 * without + 10);
+  reportCompared('literalCandidates, queries of the whole index', lastQueries.literals, everyGroup, literalCall, (without) => 3 * without + 10);
+
   // The removal of the group with the most documents, call by call.
   const [largestFile, largestPlaces] = bySize[bySize.length - 1];
   const before = index.counts();
