@@ -8,6 +8,10 @@ import { CHECKING_SHARE, type Answer, type EntryShown, type Found, type Hit, typ
 const MILLISECONDS = 1_000;
 const KIND_NAMES = { user: 'user', assistant: 'assistant', summary: 'summary', thinking: 'thinking', call: 'tool call', result: 'tool result' } as const;
 const quoted = (text: string): string => JSON.stringify(text);
+const TAB = '\t';
+/** An excerpt as a quoted string in one line: a line break stands as `\n`; a tab stays a tab, so that an exact
+ *  text with spaces and tabs is there as it was asked. */
+const quotedExcerpt = (text: string): string => `"${text.split(TAB).map((piece) => JSON.stringify(piece).slice(1, -1)).join(TAB)}"`;
 const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
 /** What is missing of the index, a line each; none where the answer is whole. */
@@ -28,7 +32,7 @@ function sessionLine(session: SessionShown): string {
 
 function hitLines(hit: Hit, at: number): string[] {
   const where = hit.body === 'conversation' ? 'in the conversation' : 'in the activity only';
-  const passage = hit.excerpt === null ? 'its text can no longer be read from the session file' : `${hit.kind === null ? '' : `${KIND_NAMES[hit.kind]}: `}${quoted(hit.excerpt)}`;
+  const passage = hit.excerpt === null ? 'its text can no longer be read from the session file' : `${hit.kind === null ? '' : `${KIND_NAMES[hit.kind]}: `}${quotedExcerpt(hit.excerpt)}`;
   const more = hit.more === null ? 'more parts of the session that match were not counted'
     : `more parts of the session that match: ${hit.more.conversation} in the conversation, ${hit.more.activity} in the activity`;
   return [`${at}. ${sessionLine(hit.session)}`, `   matches ${where}; ${passage}`, `   ${more}; read takes session ${quoted(hit.session.session)} and place ${quoted(hit.place)}`];
@@ -76,6 +80,7 @@ function entryLines(entry: EntryShown): string[] {
 function readText(read: ReadOut): string[] {
   const lines = stateLines(read.state);
   lines.push(sessionLine(read.session));
+  if (read.passageGone) lines.push('The passage of that hit is no longer in the session file as it was indexed: nothing is marked, and what follows is the session\'s text at that place as it is now.');
   lines.push(read.earlier === null ? 'The session begins here.' : `Earlier entries: read with place ${quoted(read.earlier)} and direction "before".`);
   for (const entry of read.entries) lines.push(...entryLines(entry));
   lines.push(read.later === null ? 'The session, as far as it is written, ends here.' : `Later entries: read with place ${quoted(read.later)} and direction "after".`);
