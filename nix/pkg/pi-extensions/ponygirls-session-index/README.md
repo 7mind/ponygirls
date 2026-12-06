@@ -80,7 +80,10 @@ match in the activity index only; the two are never ranked together.
 - A hit says the session's id, its name or the beginning of its first prompt, its start, its project, whether it
   is a subagent's and of which session, whether it is this session; the kind of the passage; an excerpt of at
   most 300 characters read back through `read(key)`, so it is the redacted text that was indexed, or the hit
-  says that its text can no longer be read; how many more parts of the session match, in each index; and the
+  says that its text can no longer be read. By words the excerpt is one line, each run of white space one
+  space. By an exact text it is as written, so that it holds the literal as it was asked: spaces and tabs are
+  themselves, and in the one line of a hit a line break stands as `\n`; a literal longer than the excerpt is
+  shown from its beginning. Then: how many more parts of the session match, in each index; and the
   place that `read` takes, which names the part and where in it the passage is. The name is redacted as every
   text is. The beginning of the first prompt is given only as it reads back from the index, like an excerpt: a
   file that was replaced, or whose first prompt changed, has none. "This session" is the file of the session
@@ -95,12 +98,14 @@ match in the activity index only; the two are never ranked together.
   every candidate of its session was compared and read.
 - A session that is a hit in the activity only, and has a candidate in the conversation that could not be read
   back, may match in the conversation too: the answer says that a candidate could not be read, not which.
-- **One state of each index a question.** `find` reads the catalogue first (the files that the filters leave,
-  and what the index has not read), then each of the two indices in one read transaction, both begun before
-  anything is searched: the count, the order and the parts counted are of the same state, whatever the worker
-  writes meanwhile, and what the catalogue said was read is in that state, since the worker writes a part
-  before it notes that it read so far. The session files are read beside it; what no longer fits (a line that
-  changed) is the unreadable text above.
+- **What an answer claims, and the order of its reads.** A question reads how far the index is first (what is
+  built, what is not read yet), then the session files that the filters leave, and only then the two indices,
+  each in one read transaction begun before anything is searched. The worker registers a file, puts its parts
+  into an index and then notes in the catalogue that it read so far. So what the answer says was read is in
+  what it searched; where the worker went on meanwhile, the answer may hold more than it says is there, never
+  less. Within the indices the count, the order and the parts counted are of one state. `list` and `read` keep
+  the same order. The session files are read beside it; what no longer fits (a line that changed) is the
+  unreadable text above.
 - **What a `find` costs**, with M the chunks of the whole index that match the query and N the session files:
   the filter reads the catalogue's N rows and names the files it leaves to the engine with each call. `words`:
   two statements that each visit the M matches once, unranked; then, for a page, at most one ranked call a
@@ -134,7 +139,11 @@ arguments, tool results), redacted; a tool result is cut at 1,000 bytes, any oth
 8 parts, each cut said with what it left out, before and after. At a hit's place the part of the hit is taken
 first, from a quarter of its share before the passage, whatever stands before it in the entry (the twelfth
 block of an assistant message, a passage far down a tool result), and is marked as the passage asked for; then
-the parts after it and those before it, within the same bounds. Entries without such a part are passed over.
+the parts after it and those before it, within the same bounds. A hit's place is a key of the index, and it is
+read back as one before anything is marked: where the line changed since it was indexed, `read` marks nothing,
+says that the passage of that hit is no longer in the session file as it was indexed, and shows the session's
+text at that place as it is now; where no entry begins there any more, it says so and shows nothing. Entries
+without such a part are passed over.
 The answer gives the places from which `direction` `before` and `after` read on, or says that the session begins
 or ends there. The file is read as the worker reads it: read-only, cut at line feeds, to its last line feed; a
 file that was replaced since it was indexed is refused. Without a place, the session is read from its beginning;
@@ -406,7 +415,8 @@ files grow, and a worker killed with SIGKILL after each of its steps; changes ot
 a controlled clock and with two processes; the three settings and every change between two; the catalogue's
 counts against a count by other code; a stop during removal, a failing pass and an emptied index; the worker's
 process; `find` against a plain scan of fixture files for every combination of mode and filter; `list` and
-`read`; pages while the index changes, candidates that cannot be read back, names and first prompts, the bounds
-of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
+`read`, also after a pass that was stopped halfway; pages while the index changes, a worker's batch committed
+between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
+changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
 end with it; the tool's texts; real sessions of Pi with the switch off and on, and with a worker that cannot work. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.

@@ -51,7 +51,9 @@ function foundText(found: Found, offset: number, bound: number): string[] {
   else if (found.unchecked + found.unreadable > 0) lines.push('All of these candidates are in sessions that are hits: no session is missing.');
   found.hits.forEach((hit, at) => lines.push(...hitLines(hit, offset + at + 1)));
   if (found.hits.length === 0 && found.sessions > 0 && !found.cut) lines.push('No hit at this offset.');
-  if (offset + found.hits.length < found.sessions || !found.exact) lines.push(`The next page: offset ${offset + found.hits.length} with view ${quoted(found.view)}.`);
+  // A next page where more may come: sessions beyond this page, or what the clock left unsearched. Texts that
+  // cannot be read back are no more readable on a next page.
+  if (offset + found.hits.length < found.sessions || found.cut || (!found.exact && found.unchecked > 0)) lines.push(`The next page: offset ${offset + found.hits.length} with view ${quoted(found.view)}.`);
   return lines;
 }
 

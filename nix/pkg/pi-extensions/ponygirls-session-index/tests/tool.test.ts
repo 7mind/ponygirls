@@ -99,7 +99,7 @@ test('the text of an answer: the first line of recall, what the index lacks, wha
   assert.deepEqual(decided.slice(1, 4), ['1 session matches.', '2 candidates of the index were not compared with the text: the comparing was ended after 3 s, the time a question has for it of its 4 s.', 'All of these candidates are in sessions that are hits: no session is missing.']);
   const unreadable = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 0, exact: false, unreadable: 1, undecided: 1 } }, 0, QUESTION_BOUND_MILLISECONDS).split('\n');
   assert.deepEqual(unreadable.slice(1), ['At least 0 sessions match: what was not compared is said below.', 'The text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.',
-    '1 of these candidates is in sessions that are no hit: sessions may be missing.', 'The next page: offset 0 with view "f00d".']);
+    '1 of these candidates is in sessions that are no hit: sessions may be missing.'], 'no next page is offered for texts that cannot be read');
   assert.deepEqual(answerText({ kind: 'timed-out', bound: 4_000 }, 0, QUESTION_BOUND_MILLISECONDS).split('\n'), [RECALL_FIRST_LINE,
     'Not answered: the question did not end within 4 s and was ended; nothing of its result is given. A narrower question ends sooner: rarer words, scope "project", one session, or after and before.']);
   assert.equal(answerText({ kind: 'answered', answer: { kind: 'refused', reason: 'the query has no word' } }, 0, QUESTION_BOUND_MILLISECONDS), `${RECALL_FIRST_LINE}\nNot answered: the query has no word.`);
