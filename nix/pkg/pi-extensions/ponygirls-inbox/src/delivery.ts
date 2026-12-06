@@ -190,6 +190,7 @@ function changeText(item: InboxItem, previous: ItemVersion | undefined): string 
   }
   if (item.status === "pending" && item.revision > 1) return "reopened; previous report withdrawn";
   if (item.status === "dismissed") return "dismissed; not performed, not approval";
+  if (item.closedOnMarker) return "closed on its completion marker; nobody reported it";
   if (item.status === "done") {
     if (previous === undefined) return "reported done";
     if (previous.status === "done") return "report revised";
