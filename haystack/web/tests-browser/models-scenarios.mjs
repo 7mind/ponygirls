@@ -60,16 +60,20 @@ const SEARCH_ALLOWANCE_MS = 2500;
  * the host's 1-minute load as a figure beside it. Where a part of the scenario's own is over its allowance, the
  * failure says nothing of the view. It is no product deadline, and nothing else in the leg waits for it.
  *
- * What the scenario establishes inside it, and all it establishes: after its baseline read of the view the real
- * server's loop wrote at a real minute boundary of the server's clock, and the page showed it, as a recorded point
- * with a call that the baseline read did not list (a minute that is not among the baseline's recorded points, or is
- * there with fewer calls) and a higher Calls figure. A point that the baseline read lists cannot satisfy it. What it
- * does not establish: which call the new point counts, and whether the boundary came before or after the scenario's
- * own search. A call of the leg that the recorder held at the baseline read is written at the first boundary after
- * it, and a loop that wakes a little late at a boundary takes a call made just after it into the minute before. The
- * scenario's search is there so that there is a call to write. That a query through the server is recorded as a call
- * of its minute is the first case of `PostgresModelsMountTest`
- * (haystack/server/src/test/scala/haystack/ModelsMountTest.scala).
+ * What the scenario observes inside it: a later reading of the view lists a recorded point with a call that the
+ * baseline reading did not list (a minute that is not among the baseline's recorded points, or is there with fewer
+ * calls), and a higher Calls figure, with the index line of the leg's records. A point that the baseline reading
+ * lists with as many calls cannot satisfy it. What that is taken to show, on a host whose clock does not step back
+ * between the two readings: the server's loop wrote a row of its readings after the server had read the store for
+ * the baseline reading, at a real boundary of its clock, and the page showed it. What it does not establish: which
+ * call the new point counts; whether the boundary came before or after the scenario's own search (a call of the leg
+ * that the recorder holds at the baseline reading is written at the first boundary after it, and a loop that wakes a
+ * little late at a boundary takes a call made just after it into the minute before); that the write came after the
+ * page had shown the baseline; and anything on a host whose clock steps back. The plane answers the rows up to the
+ * minute in progress by the server's clock (`ModelsPlane`), so after a step back a later reading can list a row that
+ * was written before the baseline reading, and the check can pass on it. The scenario's search is there so that
+ * there is a call to write. That a query through the server is recorded as a call of its minute is the first case of
+ * `PostgresModelsMountTest` (haystack/server/src/test/scala/haystack/ModelsMountTest.scala).
  *
  * Whatever stalls, a wait for the page or a read of it that takes no timeout of its own, the scenario ends at this
  * bound (`bounded`), as a failure in its own words made of what it had noted until then: nothing is read of the page
@@ -358,7 +362,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
   });
 
   // Last: it waits for a minute boundary of the real clock.
-  await check("Models, what the server's loop writes at a real minute boundary, shown on the page: the card of the declared model; then, after the scenario's baseline read of the view and one search by meaning of its own, a reading of the view lists in the hour's history a recorded point with a call that the baseline read did not list, with a higher Calls figure than at the baseline read, a Latency chart of the hour that is drawn and not empty, and the index line of every record of the leg embedded with this model, within one bound of 90 s from the page's opening (which call the new point counts, and whether its boundary came before or after the scenario's search, is not established here)", async () => {
+  await check("Models, the view read again on the real server until it lists a new recorded point: the card of the declared model; then, after the scenario's baseline reading of the view and one search by meaning of its own, a later reading lists in the hour's history a recorded point with a call that the baseline reading did not list, with a higher Calls figure, a Latency chart of the hour that is drawn and not empty, and the index line of every record of the leg embedded with this model, within one bound of 90 s from the page's opening (on a host whose clock does not step back between the readings this is taken as a row that the server's loop wrote after the server had read the store for the baseline; which call the point counts, whether its boundary came before or after the search, and that the write came after the page had shown the baseline are not established)", async () => {
     const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view: "server" });
     // The bound begins here: the servers are ready and the page is open.
     const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
@@ -379,25 +383,33 @@ export async function modelsScenarios({ check, browser, password, configured, le
     const exceeds = (part) => part.allowed !== null && part.ms > part.allowed;
     const measured = (part) => `${seconds(part.ms)} s${part.allowed === null ? "" : ` of ${seconds(part.allowed)} s allowed`}`;
     const listed = (reading) => reading === null ? "nothing read yet" : `Calls ${reading.calls}, the recorded points ${JSON.stringify([...reading.points])}, the index line ${JSON.stringify(reading.index)}`;
-    /** The scenario's failure at its bound, from what it had noted until then: what was measured, and no cause. */
+    /**
+     * The scenario's failure at its bound, from what it had noted until then: what was measured, and no cause. It is
+     * in one of five states, and the first sentence says which: the baseline read has not ended; no reading after the
+     * search has ended; the last reading that ended lists no new point; it lists one beside another index line; it
+     * lists one beside the expected index line, and what has not ended are the checks after it.
+     */
     const late = () => {
       const now = Date.now();
+      const both = seen.last !== null && seen.fresh.length > 0 && indexed(seen.last);
       const missing = seen.before === null ? "the baseline read has not ended"
         : seen.last === null ? "no reading after the scenario's search has ended"
         : seen.fresh.length === 0 ? "the last reading that ended lists no recorded point with a call that the baseline read did not list: the loop's write had not shown at that reading"
-        : `the last reading that ended lists a recorded point with a call that the baseline read did not list (${seen.fresh.join(", ")}), and its index line is not ${JSON.stringify(all)}: the loop's reading of the index had not shown at that reading`;
+        : !both ? `the last reading that ended lists a recorded point with a call that the baseline read did not list (${seen.fresh.join(", ")}), and its index line is not ${JSON.stringify(all)}: the loop's reading of the index had not shown at that reading`
+        : `the last reading that ended lists a recorded point with a call that the baseline read did not list (${seen.fresh.join(", ")}) and the expected index line, and the checks after that reading have not ended`;
       const readings = seen.ended.filter((part) => part.name.startsWith("reading "));
       const ended = seen.ended.filter((part) => part.allowed !== null && !readings.includes(part)).map((part) => `${part.name} took ${measured(part)}`);
       if (readings.length > 0) ended.push(`${readings.length} readings after the search ended, the longest in ${measured(readings.reduce((longest, part) => part.ms > longest.ms ? part : longest))}`);
       const under = seen.under === null ? null : { ...seen.under, ms: now - seen.under.began };
       const overdue = [...seen.ended.filter(exceeds).map((part) => part.name), ...(under !== null && exceeds(under) ? [`${under.name} (not ended)`] : [])];
       const boundary = seen.searched === null ? null : (minuteOf(seen.searched) + 1) * MINUTE_MS;
-      const passed = boundary === null ? "" : now < boundary ? " The first minute boundary after the search has not come."
+      // Said while something of the loop's has not shown: once a reading has the point and the index line it is beside the matter.
+      const passed = boundary === null || both ? "" : now < boundary ? " The first minute boundary after the search has not come."
         : ` ${seconds(now - boundary)} s have passed since the first minute boundary after the search, where the terms allow the loop's probe and write and the readings ${seconds(BUDGET.probe + BUDGET.write + BUDGET.shown)} s.`;
       return `within ${RECORDED_POINT_MS / 1000} s of the page's opening ${missing} (the bound's terms come to ${BUDGET_MS / 1000} s). `
         + `Ended: ${ended.length === 0 ? "no step" : ended.join("; ")}. `
         + `Under way at the bound: ${under === null ? "no step" : `${under.name}, for ${measured(under)} so far, not ended`}. `
-        + (overdue.length > 0 ? `Over its allowance: ${overdue.join(", ")}. A part of the scenario's own that is over its allowance says nothing of the view.` : "Every step of the scenario's own was within its allowance, the one under way too: what the loop was to write did not show to the page.")
+        + (overdue.length > 0 ? `Over its allowance: ${overdue.join(", ")}. A part of the scenario's own that is over its allowance says nothing of the view.` : "No step of the scenario's own is over an allowance.")
         + passed
         + ` The host's 1-minute load is ${loadAverage()}. At the baseline read: ${listed(seen.before)}. At the last reading that ended: ${listed(seen.last)}`;
     };
@@ -440,9 +452,9 @@ export async function modelsScenarios({ check, browser, password, configured, le
         return reading;
       });
       seen.before = before;
-      /** The recorded points with a call that a reading lists and the baseline read did not: a minute that is not
-       * among the baseline's recorded points, or is there with fewer calls. Such a point was written after the
-       * baseline read; of which minute it is, and whose calls it counts, is not asked. */
+      /** The recorded points with a call that a reading lists and the baseline reading did not: a minute that is not
+       * among the baseline's recorded points, or is there with fewer calls. It compares two listings of the page and
+       * nothing else: what that is taken to show, and on which host, stands beside RECORDED_POINT_MS. */
       const fresh = (reading) => [...reading.points].filter(([minute, calls]) => calls > (before.points.get(minute) ?? 0)).map(([minute]) => minute);
 
       // The scenario's own search, through the server. Its reason: it embeds one text, so the recorder holds a call
