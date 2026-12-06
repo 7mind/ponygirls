@@ -691,19 +691,20 @@ operation of `blabber.api`: the contract, its route table, the response shapes t
 and the contract suite do not know them, and no client but the dashboard asks them. Blabber gives the plane its own
 admission, its own refusals and what it measured (`http.Http`, `blabber.ServingModels`).
 
-- **Who reads.** Every signed-in person, and nobody else: a browser session, admitted as every route admits its
-  caller (the version header where one is sent, exactly one allowed `Host`, at most one allowed `Origin`, one
-  credential; "API"). A request without a credential is `unauthorized`; a bearer token, configured or issued, an
-  agent session's among them, is `forbidden` ("this operation needs a browser session"), as on `join` and on the live
-  socket; a token beside a session cookie is `unauthorized`. All of that is decided before anything of the readings
-  is read. The request needs no `X-Account-Actor`, and the route does not read one. The answer waits for the store,
-  so the caller is checked again when the plane has answered, whatever it answered: a session that ended meanwhile is
-  `unauthorized`, whatever was read and also where the read failed. An answer renews the session's cookie as every
-  answer does and names the account and the session in the request log (`route` `models`); a refusal does neither.
-  Another path or method under `/api/models/` is `not-found`, a query string `invalid`, a store that failed or an
-  answer that failed otherwise `unavailable` (503 with `Retry-After`), the second with one line `blabber: models
-  plane: …` of fixed text. No read is paced (posts alone are): an open view asks the summary every 30 s and a history
-  every minute (1 h), five minutes (24 h) or hour (7 d, 30 d).
+- **Who reads.** Every signed-in person, and nobody else: a browser session, admitted as every route admits its caller
+  (the version header where one is sent, exactly one allowed `Host`, at most one allowed `Origin`, one credential;
+  "API"). A request without a credential is `unauthorized`; a bearer token that authenticates, configured or issued,
+  an agent session's among them, is `forbidden` ("this operation needs a browser session"), as on `join` and on the
+  live socket, and one that does not (unknown, of a disabled account, revoked) is `unauthorized`; a token beside a
+  session cookie is `unauthorized`. All of that is decided before anything of the readings is read. The request needs
+  no `X-Account-Actor`, and the route does not read one. The answer waits for the store, so the caller is checked
+  again when the plane has answered, whatever it answered: a session that ended meanwhile is `unauthorized`, whatever
+  was read and also where the read failed. An answer renews the session's cookie as every answer does and names the
+  account and the session in the request log (`route` `models`); a refusal does neither. Another path or method under
+  `/api/models/` is `not-found`, a query string `invalid`, a store that failed or an answer that failed otherwise
+  `unavailable` (503 with `Retry-After`), the second with one line `blabber: models plane: …` of fixed text. No read
+  is paced (posts alone are): an open view asks the summary every 30 s and a history every minute (1 h), five minutes
+  (24 h) or hour (7 d, 30 d).
 - **Whose figures.** The whole service's, the same for every reader: the counts of the index include the messages of
   rooms the reader is no member of and direct messages between others, as numbers and nothing else, and every
   signed-in person reads the texts of the manifest (its model, revision, two prefixes and details) as the embedding
@@ -719,8 +720,11 @@ admission, its own refusals and what it measured (`http.Http`, `blabber.ServingM
   other loops while the pool is open. Its writes and its probe of the index run on the pool's background admission,
   as the worker's units do, and the view's reads on the request admission. Nothing of them is exclusive: each is a
   transaction of its own on one connection of its admission, takes no lock of a chat transaction (the readings' own
-  tables, the record of manifests, and the probe's one `SELECT` of the index), and the loop holds one connection at a
-  time, a probe for at most 5 s. So a request waits for the loop only where they share an admission and it is full:
+  tables, the record of manifests, and the probe's one `SELECT` of the index), and the loop asks for one unit at a
+  time. The probe's 5 s is the bound of its one statement once it has a connection; the loop waits 5 s for the probe
+  on its own clock and then goes on without waiting for the probe's transaction to unwind, so a late probe can
+  still hold a connection while the loop's write takes another. So a request waits for the loop only where they
+  share an admission and it is full:
   a pool without background connections (`database.limits.backgroundConnections` 0, or both keys omitted with
   `maxConnections` below 8) has one admission, and with one background connection the worker, retention and the
   live hints' reads wait while the loop holds it. A minute that the store does not take
@@ -745,15 +749,17 @@ admission, its own refusals and what it measured (`http.Http`, `blabber.ServingM
   manifest the page has no index line until that server's loop has written its first reading, at its first minute
   boundary, and keeps beside the earlier model what the index held under it.
 - **Without an endpoint** a server records nothing and has no loop; the view says "Not configured: word search only",
-  and its answers read nothing. Readings of an earlier time with an endpoint then stay until a server with one
-  expires them: at most two days of minutes and thirty days of hours.
+  and its answers read nothing. Readings of an earlier time with an endpoint then stay as they are: only a server
+  with the embedding block runs the expiry, which keeps minutes from the start of the UTC day two days back and
+  hours from the start of the UTC day thirty days back.
 - **Where it is kept.** In PostgreSQL, in the shared library's three tables `pony_retrieval_model_*` (its fifth
-  migration, which `migrate` applies), under the namespace `blabber`: minutes for two days, settled hours for thirty,
-  and for each adoption the last reading of the index under it, which is kept. The loop keeps both retentions;
-  nothing is configured and no option of the Home Manager module exists for it. **On ClickHouse a server has no
-  Models view**: the readings' store for that engine is not built, so there is no recorder, no loop and no route
-  (the path is `not-found`, whoever asks), the dashboard offers no entry "Models", and the server says at its start
-  `blabber: models view: not on this store`.
+  migration, which `migrate` applies), under the namespace `blabber`: minutes from the start of the UTC day two days
+  back, settled hours from the start of the UTC day thirty days back, and for each adoption the last reading of the
+  index under it, which is kept. The loop of a server with the embedding block runs that expiry; nothing is configured
+  and no option of the Home Manager module exists for it. **On ClickHouse a server has no Models view**: the readings'
+  store for that engine is not built, so there is no recorder, no loop and no route (the path is `not-found`, whoever
+  asks), the dashboard offers no entry "Models", and the server says at its start `blabber: models view: not on this
+  store`.
 - **The dashboard** asks `GET /api/models/v1` once for each signed-in workspace of the page: only `not-found` means
   that the server has no view, and then neither the entry nor the outlet is rendered and a fragment `#models` is
   replaced by `#/rooms`, as any fragment that is no route. Any other outcome offers the entry in the user menu, and
