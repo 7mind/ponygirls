@@ -104,8 +104,8 @@ exact: the answer is the answer of the same call without a scope with the docume
 left out, in the same order and with the same scores; `total` and a page's `limit` count what is left. The scores
 are still those of the whole index. An empty set, and names that no document has, give the empty answer
 (`{ hits: [], total: 0 }`, `{ kind: 'narrowed', keys: ∅ }`); an offset above 0 is then refused as beyond any other
-total. The filter is one comparison a match and no list of keys, so it costs what the search without a scope
-costs, or less (Limits, below).
+total. The filter asks each match for its group and reads no list of keys, so a search narrowed to groups does
+the work of the same search without a scope and returns less (Limits, below).
 
 `removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
 call removes whole documents, in the order they were put, until those removed had 32 chunks together
@@ -387,6 +387,27 @@ above U+FFFF are among its characters).
 - A text of a script without spaces (Chinese, Japanese, Thai) is one word from punctuation to punctuation; the
   literal leg is the one that finds a term inside it.
 - Deleted entries of the FTS5 tables are removed by FTS5's own merges; nothing here compacts the database.
+- **A search narrowed to groups costs what it costs without a scope.** Measured on an index of 2,048 MB of session
+  text (1.03 million documents in 2,123 groups, 1.78 million chunks; a busy host; medians of 30 queries asked six
+  times): narrowed to the 10 groups of the largest project (341,000 documents) `words` took 14 and 29 ms where it
+  took 14 and 32 ms without a scope, and `literalCandidates` 19 and 36 ms where it took 19 and 35 ms; the same
+  project as a scope of its 341,000 keys took 645 ms and 348 ms. Narrowed to one group of 176 documents `words`
+  took 14 and 30 ms against 29 and 33 ms, and `literalCandidates` 18 and 31 ms against 18 and 31 ms. A narrowed
+  search is not faster than its matches allow: a pair of very frequent words took 1.2 s narrowed to that one group
+  and 1.8 s without a scope (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`,
+  "The index by group").
+- **How long `removeGroup` holds the write lock.** One call deletes the rows of at most 32 chunks and their
+  documents, a document of more chunks whole; what takes the time is FTS5, which merges its segments while it
+  commits deletions, in bursts. Measured on the same index for a group of 111,000 documents with 171,000 chunks:
+  5,093 calls and 342 s together; a call took 1.2 ms at the median, 104 ms at the 90th percentile and 1.1 s at the
+  99th, the longest 1.3 s, and none came near the 5 s that another writer waits. With 64 chunks a call the longest
+  was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that index held the lock for 142 ms at the
+  median and 0.8 s at the longest. A single document of very many chunks is removed in one call, as `remove`
+  removes it, and holds the lock for as long as that takes. A caller that needs the lock between two calls gets
+  it: each call is its own transaction.
+- A group is kept by name while a document names it. A name that no document has any more (its last document was
+  removed, replaced or given another group) may stay in the table of names until `removeGroup` of that name;
+  nothing can be seen of it.
 - Nothing here asserts a time. On 35 million characters of this repository's sources, `put` took about ten seconds
   in memory.
 
@@ -401,6 +422,11 @@ out themselves. The tests of the graph run the real addon, which the check links
 seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
 exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
 runs a copy of the sources from which the addon cannot be resolved.
+
+`tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
+documents left out, on every page. `tests/landed.test.ts` runs the store as it was before a document could name a
+group beside the present one, on one index; its sources are in `tests/landed-3ff457ff8/`, copied byte for byte from
+that commit and run as the tests run the present sources (it is not a package built by the flake).
 
 ## The embedding client
 
