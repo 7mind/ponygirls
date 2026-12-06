@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { MAX_PAGE_LIMIT, WriteInsideRead, dropVectorSpace, openSearchIndex, openVectors, vectorSpaces, type Page, type SearchIndex } from '../src/index.ts';
+import { MAX_PAGE_LIMIT, ReadBodyNotSynchronous, SearchRefusal, WriteInsideRead, dropVectorSpace, openSearchIndex, openVectors, vectorSpaces, type Page, type SearchIndex } from '../src/index.ts';
 import { EVERYWHERE, places, withIndex } from './support.ts';
 
 const FIRST: Page = { limit: MAX_PAGE_LIMIT, offset: 0 };
@@ -29,13 +29,13 @@ function putThree(index: SearchIndex): void {
 }
 
 /** Runs `body` with three connections to one index in a directory. */
-function withConnections(body: (first: SearchIndex, second: SearchIndex, third: SearchIndex) => void): void {
+async function withConnections(body: (first: SearchIndex, second: SearchIndex, third: SearchIndex) => void | Promise<void>): Promise<void> {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'pi-search-read-')));
   const connections: SearchIndex[] = [];
   try {
     for (let number = 0; number < 3; number++) connections.push(openSearchIndex({ directory: join(base, 'index') }));
     const [first, second, third] = connections as [SearchIndex, SearchIndex, SearchIndex];
-    body(first, second, third);
+    await body(first, second, third);
   } finally {
     for (const connection of connections) connection.close();
     rmSync(base, { recursive: true, force: true });
@@ -85,6 +85,41 @@ test('read: two connections inside read at the same time hold each its own state
   assert.deepEqual(observed(first), observed(third));
 }));
 
+test('read: a body that returns a promise is refused, by the type and when it is run: the read ends when its body returns', async () => withConnections(async (first, second) => {
+  first.put({ key: 'doc', digest: 'v1', text: 'the first text' });
+  let letGo: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { letGo = resolve; });
+  const seen: (string | null)[] = [];
+  let later: Promise<void> = Promise.resolve();
+  // An asynchronous body is no body of a read: the compiler refuses it, and so does the call.
+  assert.throws(() => {
+    // @ts-expect-error a body that returns a promise is not accepted
+    first.read(async () => {
+      seen.push(first.digestOf('doc'));
+      later = gate.then(() => { seen.push(first.digestOf('doc')); });
+      await later;
+    });
+  }, ReadBodyNotSynchronous);
+  // The read has ended with the refusal: the connection writes again, and what the body does later is outside it.
+  second.put({ key: 'doc', digest: 'v2', text: 'the second text' });
+  first.put({ key: 'new', digest: 'd', text: 'word' });
+  letGo();
+  await later;
+  assert.deepEqual(seen, ['v1', 'v2']);
+  // A promise that fails later, and a thing that is no promise but can be awaited, are refused alike.
+  assert.throws(() => {
+    // @ts-expect-error a body that returns a promise is not accepted
+    first.read(async () => { throw new RangeError('the body failed after its read was refused'); });
+  }, ReadBodyNotSynchronous);
+  // (The type knows a promise by its shape; a thing with a `then` of another shape is refused when it is run.)
+  assert.throws(() => first.read(() => ({ then: (resolve: (value: number) => void) => resolve(1) })), ReadBodyNotSynchronous);
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  // What is no promise is returned as it is, a function and an object with a member `then` that is none included.
+  const plain = { then: 'a text' };
+  assert.equal(first.read(() => plain), plain);
+  assert.equal(first.read(() => first.counts().documents), 2);
+}));
+
 for (const place of places()) {
   test(`${place.name}: a call that writes inside read is refused and writes nothing, and the read goes on`, () => withIndex(place, (index) => {
     putThree(index);
@@ -109,7 +144,17 @@ for (const place of places()) {
       // Also in a read inside a read, and after it has ended.
       index.read(() => assert.throws(() => index.remove('one'), WriteInsideRead));
       assert.throws(() => index.remove('one'), WriteInsideRead);
+      // A member that writes is refused before it looks at what it was given: also a call that would have
+      // written nothing, or would have been refused for its key.
+      for (const key of ['\u0000', 'unpaired \ud800', 'not indexed', 'k'.repeat(2000)]) {
+        assert.throws(() => index.remove(key), WriteInsideRead, JSON.stringify(key.slice(0, 20)));
+        assert.throws(() => index.put({ key, digest: 'first', text: 'a text' }), WriteInsideRead, JSON.stringify(key.slice(0, 20)));
+      }
+      assert.throws(() => index.put({ key: 'one', digest: 'first', text: 'the digest that is held' }), WriteInsideRead);
     });
+    // Outside a read those calls are what they were: nothing is removed, and a key that cannot be stored is refused.
+    for (const key of ['\u0000', 'unpaired \ud800', 'not indexed', 'k'.repeat(2000)]) assert.equal(index.remove(key), false);
+    assert.throws(() => index.put({ key: '\u0000', digest: 'first', text: 'a text' }), SearchRefusal);
     assert.deepEqual(observed(index), before);
     assert.deepEqual(vectorSpaces(index), [{ space: SPACE, vectors: 1 }]);
     // Outside a read every one of them writes.
