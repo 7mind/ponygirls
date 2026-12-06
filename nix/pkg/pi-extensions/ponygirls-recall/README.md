@@ -48,13 +48,17 @@ the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1
    reason. A mode that was not chosen is the source's own, and its heading says so.
 3. **Every source that is left is called at once, each once**, under its bound of time: 5 s for a local source,
    15 s for a remote one, 20 s for the whole call (`LOCAL_SOURCE_BOUND_MS`, `REMOTE_SOURCE_BOUND_MS`,
-   `CALL_BOUND_MS`). A source's time counts from the start of the call, also where pi runs tools one after
-   another. At a bound the source is *timed out* and its nested call's signal is aborted. Nothing is retried,
-   and what completed is kept.
+   `CALL_BOUND_MS`). At a bound the source is *timed out* and its nested call's signal is aborted. An answer
+   that comes at or after a bound is a timeout too, also when the timer of the bound ran late because a source
+   held the event loop. Nothing is retried, and what completed is kept. A source's time counts from the start
+   of the call: where pi runs tools one after another, a source that waits behind a slow one can run out of its
+   time without having been started (that mode was not tried). A source's synchronous code is not interrupted:
+   while it holds the event loop the call cannot answer, and answers when it returns.
 4. **A source's failure is that source's status**: an error result of its tool (a refusal, a call that a hook
    blocked), an error thrown on the way, and an answer that the adapter does not know, which is reported with
    the beginning of the raw answer and not guessed at. A reason is one line of at most 300 characters.
-5. The caller's signal ends every nested call and the call itself, which then is an error and counts nothing.
+5. The caller's signal ends every nested call and the call itself, which then is an error and counts nothing;
+   no source is called once it has fired.
 
 A nested call that does not end when its signal is aborted goes on inside pi after `recall` has answered; what
 it returns then is dropped.
@@ -126,8 +130,9 @@ extension of a source is changed. The contract:
 | `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it |
 | `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match and whether the source searched everything; or a failure; or `unreadable` |
 
-The core, not the adapter, keeps the rules: it reads `abilities` and never asks a source for a mode, a date or a
-query length that it did not declare, so an adapter's `plan` sees only queries that its source can apply.
+The core keeps the rules that `abilities` state: it never asks a source for a mode, a date or a query length
+that the source did not declare. A bound that holds in some of a source's modes only is refused by its `plan`,
+as the Historian's on a query by words; either way the source is not called.
 
 ### The two sources of this unit
 
@@ -142,13 +147,14 @@ query length that it did not declare, so an adapter's `plan` sees only queries t
 | `semantic` | not offered | not offered |
 | `scope` | this project's journal whatever the scope; under `all` the heading says so | this session's branch whatever the scope; under `all` the heading says so |
 | Dates | cannot apply | cannot apply |
-| Query | no bound | at most 128 UTF-16 units |
+| Query | at most 1,024 UTF-16 units by words and in `hybrid` (the engine's bound); a literal has no bound | at most 128 UTF-16 units |
 | Hits a call | `limit` | `limit`, at most the 8 of the tool's page |
 | Its tool is offered | while the Historian is on for the session or the project's journal has an episode | while the archive is on for the session or the branch has archives |
 | A hit is read with | `read` with the hit's `episodeId`, its `revision` and, for a claim, `offset` = `readOffset` | `read` with the hit's `entryId`, `sha256` and `offset` = `readOffset` |
 
-Each adapter reads the text of its tool's answer and checks its form; an answer in another form, or in another
-mode than the one asked, is `unreadable`.
+Each adapter reads the text of its tool's answer and checks its form, down to what its read call is made of:
+an offset below 0, a revision below 1 or a digest that is not 64 lowercase hexadecimal digits is no coordinate
+that the tool's `read` takes. An answer in another form, or in another mode than the one asked, is `unreadable`.
 
 ## Statistics
 
