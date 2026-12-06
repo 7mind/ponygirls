@@ -59,3 +59,71 @@ The reset of the test tree's stores is not in the plan; without it the readings 
 
 **Not established in this slice.** That an earlier release starts beside the three tables and row 41 was read, not
 run (the plan's section 2: each read of `ch_schema_migrations` asks for one number of its own).
+
+## Slice 2: the marks (P1 to P4), with S2
+
+**What a call is, in Chronicle.** One request that a model client (the embedder, the annotator, the MCP test model)
+hands to `ModelHttp`, with the client's own acceptance of the answer. So an answer that the client refuses after the
+exchange is a failed call (the plan's correction of P2 and P3), and what a client refuses of its input before it
+has a request to hand over (the embedder's two bounds, `Models.scala:196-197`; the bounds of the annotator's request;
+an MCP test's `mcp-context-limit`) is no call: nothing was asked of a model, and the live table ("Right now") counts
+none there either. The hold that refuses a request before its slot is a call (the plan's section 6).
+
+**Built.**
+- `S/ModelMarks.scala` (new, P4). `ModelCall`: the four marks a request tells (`queued`, `started`, `left`,
+  `answered` with what the answer reported of its tokens). `ModelMarks(embeddings, annotations)`: `embedding(purpose,
+  texts, bytes)(request)` and `annotation(purpose)(request)` run a client's call between its marks and tell `ended`
+  once, as the caller is told (`guaranteeCase`): completed, cancelled, or failed under `ModelMarks.name(error)`, one of
+  the eleven. `ModelMarks.of(recorder)` is the process's. Every mark is guarded here as well as in the shared recorder;
+  a recorder that gives no marks leaves the call unmarked. No mark takes an owner.
+- `S/Models.scala`: `ModelHttp` carries `marks` (a fifth constructor parameter; the constructor for untyped statuses
+  takes it too); `post`, `postDecoded` and `postGuarded` take the call's marks as their first parameter (`:90-103`);
+  `admitted` (`:106-117`, P1) tells `queued` before the slot of the purpose, and inside the slot `started` and, as a
+  finalizer, `left`; `exchanged` (`:134-135`) tells `answered` before the answer is decoded. `OpenAIEmbedder.embed`
+  (`:188-205`, P2) opens the call with the inputs and their bytes, measured once for the bound and the size, and
+  decodes the vectors inside it.
+- `S/ProblemPassageHttp.scala:56-57`, `S/McpTestModel.scala:164-166` (P3): each opens its call around its request; the
+  MCP reply is decoded inside the call.
+- `S/plugins/ChroniclePlugin.scala:38-40`: the process's one `ModelRecorder` on the system's monotonic clock, and
+  `ModelMarks.of` it; `ModelHttp` is wired with them by its constructor.
+- The table of names (`ModelMarks.name`): a failure with a code (a `DomainError`, which is how every failure of a
+  request leaves `ModelHttp`, or a `RetrievalError`) is counted under the name of that code, cut at its first `/`:
+  `model-output/truncated`, `model-output/refusal` and `model-output/unknown-tool` are `model-output`. Every other
+  code (`stale-claim`, `mcp-approval-required`) and every failure without a code is `other`. So a response beyond its
+  byte bound and an answer that is no JSON are `model-output` in Chronicle: `ModelHttp` raises both as a
+  `ModelRejection` of that code (`Models.scala:140-141`), which is what the caller is told; the names
+  `model-response-bound` and `model-json` stay empty here.
+- Tokens: what Chronicle's own reading of `usage` gives (`ProviderUsage.parse`, the reading of "Right now"): an
+  embedding call the prompt's, an annotation call both or none. It takes a whole number in any spelling (`13.0`),
+  where the shared client's reading takes digits only: a provider that writes its counts so is counted here and not
+  by the three other services.
+
+**Failed first** (`E/s2-failfirst.log`: the vectors and the MCP reply decoded outside the call, as when the end is
+told where the request ends, and the marks unguarded): `ModelMarksTest`, 3 failed of 6. The embedder's case:
+`"embedding/documents/completed" -> 2` for 1, `"input_tokens" -> 26` for 13, no `failed/model-output`: the refused
+answer was a completed call with its tokens. The MCP model's case likewise. The case of the marks:
+`java.lang.IllegalStateException: a mark that throws` in the place of the vectors.
+
+**Runs** (`E/s2-pass.log`, one cluster): `ModelMarksTest` 6 cases; with it `InProcessModelAccountingTest` 8,
+`LoopbackModelAccountingTest` 6, `EmbeddingGuardRequestTest` 5, `ModelGraphTest` 1, `ModelHttpTest` 6,
+`McpTestModelTest` 9, `ProblemPassageHttpTest` 20, `DummyPassageWorkerTest` 10, `PostgresPassageWorkerTest` 11,
+`ProviderHoldDummyTest` 52, `ProviderHoldPostgresTest` 57, `ProviderBackoffClassificationTest` 3,
+`OwnerIndexingJobsTest` 8, `EmbeddingHoldTest` 4, `TimingDefaultsTest` 7, `McpSearchGuidanceTest` 10,
+`AnnotationContinuationDummyTest` 14: 237 cases, 0 failed.
+`E/s2-transport.log`: `ModelTransportTest` 3 and `ModelTransportBodyGapTest` 1 (their four calls of `post` changed),
+0 failed.
+
+**Existing suites.** No assertion was changed or removed. Fourteen constructions of `ModelHttp` (in seven files)
+gained `ModelFixtures.marks`, the marks of a recorder that nothing drains, and fourteen direct calls of `post` and
+`postGuarded` (in six files) gained `ModelFixtures.unmarked`, a request's marks that count nothing; four of those
+lines hold an assertion, whose expected value is as it was. `ModelFixtures` has the two values.
+
+**Differences from the plan.**
+- The plan's P1 to P3 name the places; the shape is this slice's: the request's three entries take the call's marks
+  as a parameter (the caller that tells the end and `admitted` that tells the slot's marks need one object, and
+  `ModelCallContext` is a key of the live table, so it cannot carry it), and a fourth mark, `answered`, brings the
+  answer's usage to the end, since the annotator's caller sees the decoded answer and not its JSON.
+- S2's "a hold is `model-identity`" is held for both places of the guard: the request refused when it begins (told
+  its end alone: no wait is observed) and the answer refused for its stamp (a call that held a slot).
+- Added to S2: a cancelled call, and that a call which waits for the slot of its purpose is not in flight (the most
+  in flight is the purpose's slots: `left` is told before the slot is free).
