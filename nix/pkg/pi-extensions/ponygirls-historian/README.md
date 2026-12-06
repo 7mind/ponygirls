@@ -31,10 +31,7 @@ journal. It does not receive other roots' raw histories. Redaction is best
 effort, not universal secret detection. Do not enable for data that may not be
 sent to the selected provider. A changed model, in any scope or as the managed
 default, is used from the next attempt. Thinking is explicit:
-`off|minimal|low|medium|high|xhigh`. The level is passed to the provider as Pi
-passes it for any request: `off` sends no reasoning setting, so a model that
-reasons by default with its provider keeps doing so, and a provider may refuse
-a level that the model does not have.
+`off|minimal|low|medium|high|xhigh`.
 
 Reading is a second disclosure, and it does not depend on capture. While Historian
 is on, and also while it is off in a project whose journal has an episode, the
@@ -713,6 +710,21 @@ is not bounded by characters. A request that takes longer than 600 seconds is ca
 The pinned Codex adapter does **not** send an output limit on the wire. For it the
 600-second deadline and the answer's character bound are the operative safeguards.
 
+A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit` or
+`context-capacity` on a batch of more than one event did not fit: the next attempt follows at once with at most half
+as many events. That failure has its receipt and the status line `Batch limit: K of 48 events (an answer did not fit)`;
+it is not counted in the streak, sets no error and is not notified. Every committed batch doubles the limit again, up
+to 48, and applied settings restore it. With a single event such a failure counts like any other.
+
+Any other failed attempt, a `deadline` or a validated answer whose commit the journal rejects among them, is retried
+after 10 seconds, a second one in a row after 20 seconds, and from the third on every 10 minutes, for as long as
+evidence is pending and Historian is on. A validated and committed attempt, applied settings or a pass that finds
+Historian off end the streak with its error and its wait. A failure is notified when it starts a streak or differs
+from the failure before it; a repeated one updates the status only. The status text reads
+`failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message of the last failure. An
+attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the storage error, applied
+settings do not resume, and a restart of the session does.
+
 ## The contract with the model
 
 Objective v3 keeps the model's part small: it reads plain text, writes plain text, and the
@@ -721,11 +733,18 @@ journal's bookkeeping is done in code. Every model gets the same request.
 **What the model reads.** The recent episodes come first, each as a line
 `E1 | kind | status | title` with its claims indented under it; then the coverage gaps; then
 the batch, each event as a line `e1 | time | actor` with the recorded message indented under
-it. A string of the record is written as it is, so a command or a pattern can be copied
-character for character without unescaping. Only lines that Historian writes begin at the left
-margin: after every line end that recorded content holds, whatever character makes it, the
-indentation follows. The journal's identities (episode ids, revision numbers, evidence refs and
-digests, native session and entry ids) are not shown.
+it. A string of a message is written as it is, so a command or a pattern can be copied
+character for character without unescaping. Recorded content never begins a line at the left
+margin, where only Historian's own lines begin: inside a recorded string every line end,
+whatever character makes it, is followed by the indentation (an empty line stays empty), and in
+a title, a time, an actor or a key it becomes a blank. The journal's identities (episode ids,
+revision numbers, evidence refs and digests, native session and entry ids) are not shown.
+
+Two kinds of event are shown instead as their JSON text on one line, with JSON's escapes, after
+the name `message as JSON:`. One is an event whose text was cut at capture because it was longer
+than 48,000 characters; its gap says so. The other is a message that nests arrays and objects
+deeper than 16 levels, whose indentation would otherwise grow with every level. Of 12,304 events
+of real sessions looked at on 6 December 2026, 8 had been cut and the deepest had 8 levels.
 
 **What the model writes.** One item on a line:
 
@@ -745,9 +764,11 @@ An entry is an `EPISODE` line (`new`, or the id of an episode of the request) an
 to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `OBSERVATION`,
 `OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
 colon and a statement of one line. `STATUS` is required. `TITLE` and `KIND` are required for a
-new episode; an update that omits them keeps the episode's. An answer without entries is the
-word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters in a title and
-8,000 in a statement.
+new episode; an update that omits them keeps the episode's (a stored title that redaction made
+longer than the bound is kept as far as the bound). An answer without entries is the word
+`NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters in a title and 8,000
+in a statement. A line of the answer ends at every character that ends a line for some reader:
+line feed, carriage return, vertical tab, form feed, next line, line and paragraph separator.
 
 **What code derives.**
 - The episode's identity and the revision that an update expects: those of the episode that
@@ -760,15 +781,25 @@ word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters
   user) and `reported` otherwise. The model is not asked to tell observed from reported: the
   events that it cites decide.
 
-**What is refused.** Nothing is repaired or skipped. An answer with a line outside this form,
-an unknown id, a claim without evidence, a missing or repeated field or an entry without claims
-is refused whole as `invalid-proposals`, and the batch is tried again. The status names the rule:
-`empty-answer`, `unknown-line`, `outside-entry` (a field or a claim before the first `EPISODE`
-line), `missing-field`, `duplicate-field`, `missing-evidence`, `invalid-evidence-reference`,
-`too-few-items` (an entry without claims), `too-many-items`, `invalid-text`, `invalid-choice`
-(an unknown episode id, kind or status) and `duplicate-episode`. Citation instructions require
-literal sources and matching action results; this validation still cannot prove that the cited
-events entail the statement.
+**What is refused.** An answer with a line outside this form, an unknown id, a claim without
+evidence, a missing or repeated field or an entry without claims is refused whole as
+`invalid-proposals`, and the batch is tried again; no part of it is repaired or skipped. The
+status names the rule: `empty-answer`, `unknown-line`, `outside-entry` (a field or a claim
+before the first `EPISODE` line), `missing-field`, `duplicate-field`, `missing-evidence`,
+`invalid-evidence-reference`, `too-few-items` (an entry without claims), `too-many-items`,
+`invalid-text`, `invalid-choice` (an unknown episode id, kind or status) and
+`duplicate-episode`. Four things are read as they stand, not refused: blanks around a line, a
+field name without its colon (`EPISODE new`), ids separated by blanks instead of commas, and an
+id that a claim gives twice.
+
+**What this does not establish.**
+- That the cited events entail the statement. Citation instructions require literal sources and
+  matching action results; the validation checks that the cited events exist.
+- That an `observed` claim rests on an observation of the thing itself. It rests on what a tool
+  returned, also when the tool relays what someone wrote: a file, a recalled journal entry, the
+  report of a subagent.
+- That the answer is complete. An answer that a provider cut short and reported as complete is
+  accepted when the lines received form whole entries.
 
 **Why not JSON, and why no schema is enforced.** A JSON answer needs every double quote and
 backslash of a quoted command escaped, inside three levels of brackets. Measured on 6 December
@@ -778,21 +809,6 @@ constrained decoding), a model that wrote an unescaped quote closed the string t
 grammar closed the rest, and the claim was cut without any error, in 15 of 51 answers that
 validated. In lines there is nothing to escape, and an answer outside the contract is always a
 visible failure.
-
-A batch holds at most 48 events. An attempt that fails as `output-truncated`, `output-limit` or
-`context-capacity` on a batch of more than one event did not fit: the next attempt follows at once with at most half
-as many events. That failure has its receipt and the status line `Batch limit: K of 48 events (an answer did not fit)`;
-it is not counted in the streak, sets no error and is not notified. Every committed batch doubles the limit again, up
-to 48, and applied settings restore it. With a single event such a failure counts like any other.
-
-Any other failed attempt, a `deadline` or a validated answer whose commit the journal rejects among them, is retried
-after 10 seconds, a second one in a row after 20 seconds, and from the third on every 10 minutes, for as long as
-evidence is pending and Historian is on. A validated and committed attempt, applied settings or a pass that finds
-Historian off end the streak with its error and its wait. A failure is notified when it starts a streak or differs
-from the failure before it; a repeated one updates the status only. The status text reads
-`failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message of the last failure. An
-attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the storage error, applied
-settings do not resume, and a restart of the session does.
 
 ## Evidence and limitations
 

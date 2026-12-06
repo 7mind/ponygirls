@@ -26,8 +26,9 @@ function sectionAndBasis(type: ClaimType, cited: readonly Evidence[]): { section
   return { section: type, basis: cited.some(isToolOutput) ? 'observed' : 'reported' };
 }
 
-// Every character that a reader may take for the end of a line ends one here, so that recorded content cannot put
-// text at the left margin, where only the lines written by this module begin.
+// Every character that a reader may take for the end of a line ends one here, in what is written and in what is read:
+// recorded content cannot put text at the left margin, where only the lines written by this module begin, and a line of
+// an answer holds nothing that would end it for another reader.
 const LINE_END = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/u;
 const oneLine = (value: string): string => value.split(LINE_END).join(' ');
 /**
@@ -49,9 +50,29 @@ function dump(prefix: string, value: unknown, indent: string, lines: string[]): 
     Object.entries(value).forEach(([key, member], i) => dump(`${inline && i === 0 ? prefix : indent}${oneLine(key)}: `, member, `${indent}  `, lines));
   } else lines.push(`${prefix}${JSON.stringify(value)}`);
 }
-/** The text of an event is the JSON of its message, cut when it was too long: a cut one is shown as the text it is. */
-function recorded(e: Evidence): unknown {
-  try { return JSON.parse(e.text); } catch { return e.text; }
+/** How deep a recorded message may nest and still be shown as indented text. The deepest of 12,304 events of real sessions had 8 levels. */
+export const MAX_SHOWN_DEPTH = 16;
+const AS_JSON = 'message as JSON';
+/** The deepest nesting of arrays and objects in a JSON text, also in one that was cut. Brackets inside a string are content. */
+function nesting(json: string): number {
+  let deepest = 0, depth = 0, quoted = false;
+  for (let i = 0; i < json.length; i++) {
+    const c = json[i];
+    if (quoted) { if (c === '\\') i++; else if (c === '"') quoted = false; }
+    else if (c === '"') quoted = true;
+    else if (c === '{' || c === '[') deepest = Math.max(deepest, ++depth);
+    else if (c === '}' || c === ']') depth--;
+  }
+  return deepest;
+}
+/**
+ * The message of an event, or null when it cannot be shown as indented text. The text of an event is the JSON of its
+ * message. One that was cut for its length is not JSON any more, and one that nests deeper than the bound would be
+ * written with an indentation that grows with every level: both are shown as the JSON text they are, under a name that says so.
+ */
+function recorded(e: Evidence): { readonly message: unknown } | null {
+  if (nesting(e.text) > MAX_SHOWN_DEPTH) return null;
+  try { return { message: JSON.parse(e.text) }; } catch { return null; }
 }
 const CONTENT = '  ';
 /** The user message of a request: the recent episodes, the gaps of the capture and the batch, under the names of `h`. */
@@ -68,7 +89,8 @@ export function requestText(batch: Batch, h: Handles): string {
   lines.push('', 'EVIDENCE');
   for (const [id, e] of h.evidence) {
     lines.push(`${id} | ${oneLine(e.at)} | ${oneLine(e.actor)}`);
-    dump(CONTENT, recorded(e), CONTENT, lines);
+    const shown = recorded(e);
+    if (shown === null) dump(`${CONTENT}${AS_JSON}: `, e.text, `${CONTENT}  `, lines); else dump(CONTENT, shown.message, CONTENT, lines);
     for (const gap of e.gaps) dump(`${CONTENT}gap: `, gap, `${CONTENT}  `, lines);
   }
   return lines.join('\n');
@@ -76,8 +98,9 @@ export function requestText(batch: Batch, h: Handles): string {
 
 const HEADER = /^(EPISODE|TITLE|KIND|STATUS)(?:\s*:\s*|\s+|$)(.*)$/u;
 const TYPES = CLAIM_TYPES.map(type => type.toUpperCase()).join('|');
-// Between two ids there is a comma or blanks, as alternatives: two optional runs of blanks side by side would make a
-// long run of blanks cost its length squared.
+// Each pattern reads a line in time linear in its length. Between two ids there is a comma or blanks, as alternatives:
+// two optional runs of blanks side by side would make a long run cost its length squared. And "." matches every
+// character of a line, because every character that it does not match has ended the line: the rest of a line never fails.
 const CLAIM = new RegExp(String.raw`^(${TYPES})\s+(e\d+(?:(?:\s*,\s*|\s+)e\d+)*)\s*:\s*(.*)$`, 'u');
 const UNCITED = new RegExp(String.raw`^(?:${TYPES})\s*:`, 'u');
 interface Entry { readonly line: number; readonly episode: string; title?: string; kind?: EpisodeKind; status?: EpisodeStatus; readonly claims: Claim[] }
@@ -89,7 +112,7 @@ interface Entry { readonly line: number; readonly episode: string; title?: strin
 export function parseAnswer(answer: string, h: Handles): Proposal[] {
   const refuse = (rule: ResponseValidationRule, line: number): never => { throw new ProposalValidationError(rule, line); };
   const entries: Entry[] = []; let nothing = false;
-  answer.split(/\r?\n/u).forEach((raw, index) => {
+  answer.split(LINE_END).forEach((raw, index) => {
     const line = raw.trim(); const n = index + 1;
     if (line === '') return;
     if (nothing || (line === NOTHING && entries.length > 0)) refuse('unknown-line', n);
@@ -121,9 +144,10 @@ export function parseAnswer(answer: string, h: Handles): Proposal[] {
   });
   if (!nothing && entries.length === 0) refuse('empty-answer', 1);
   return entries.map(entry => {
-    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated.
+    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated. A stored
+    // title can be longer than the bound, because redaction at its commit lengthened it: it is kept as far as the bound.
     const existing = h.episodes.get(entry.episode);
-    const title = entry.title ?? existing?.title ?? refuse('missing-field', entry.line);
+    const title = entry.title ?? existing?.title.slice(0, MAX_TITLE_CHARS) ?? refuse('missing-field', entry.line);
     const kind = entry.kind ?? existing?.kind ?? refuse('missing-field', entry.line);
     const status = entry.status ?? refuse('missing-field', entry.line);
     if (entry.claims.length === 0) refuse('too-few-items', entry.line);
