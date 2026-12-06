@@ -1041,7 +1041,7 @@ Test tree:
    `ClaimOrderMigrationTest` at `claim order reseed rows=2 bulk=0 fresh=2`. The fill's assertions stand behind
    those; they were seen to fail against the fill alone under the earlier rule (by hand, below). The cases of
    U7.R24, U7.R30 and U7.R14 pass on the code of slices S4 and S5 and need nothing more of it: they were seen to
-   fail against the mutations M29 and T8, by hand.
+   fail against the mutations M29 and T8, and U7.R14's against the first half of T4, by hand.
 4. **A read through two links can be told only for a decision without a content hash.** With one, step 4 of
    U7.R11 finds the first run's decision by its content hash under the first profile, verifies it and records the
    same reference. So the window that is two links back is stored without a content hash in both cases (window 2
@@ -1226,6 +1226,7 @@ removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The
   | M29 on both stores (the walk of the runs that a run continues ends after the first link) | the two new cases of `EmbeddingSpaceJobContract`, in memory and on PostgreSQL: the third space's (the annotation model is asked for `s128`, window 2) and the return's (asked for `s64`, window 1) | every other case of `EmbeddingSpaceJob…`, `EmbeddingPartRetirement…`, `PublishedDecision…` and `EmbeddingSpaceStart…`, both legs each |
   | T8 on both stores (a head published under the deployment's profile gets a job) | the return's case of `EmbeddingSpaceStartContract` (S3) and the new return's case of `EmbeddingSpaceJobContract`, in memory and on PostgreSQL, each where the job of the session that was not replaced is compared | the other cases of those four suites, and both `EmbeddingSpaceSearch…` suites |
   | the fill alone under the rule of before the slice (the reseed unchanged) | the three cases of U7.R15, each at its assertion of the fill | `ArchiveLifecycleDummyTest`, `ArchiveLifecyclePostgresTest` |
+  | T4's first half on both stores (a job that the start ends keeps its run), on `803e2fa64`, 03:14 | the new case of U7.R14 in `EmbeddingPartRetirementContract`, in memory and on PostgreSQL, where the first run's five parts are to be gone after the first start; and the two cases of E1's pass that S3 and S5 built | the other cases of both legs (22 and 45) |
 
 - **Part B, the reset**: before it (02:03 to 02:05 and 02:21 to 02:23) and after it (02:24 to 02:27), the table
   above. Then, with the reset (02:28 to 02:35): `ClaimOrderTest` 7 and `HttpTest` 3, each an sbt run of its own in
