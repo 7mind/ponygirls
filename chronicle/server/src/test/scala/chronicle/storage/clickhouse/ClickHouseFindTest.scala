@@ -20,7 +20,7 @@ private[clickhouse] final class MeasuredWire(inner: Wire) extends Wire {
   def sent: List[Sent] = record.asScala.toList
   def send(request: WireRequest): WireAnswer = {
     val name = ClickHouseFixture.named(request)
-    if (ending.contains(name)) { ending = None; WireAnswer(500, Some("159"), None, None, "Code: 159. DB::Exception: Timeout exceeded: elapsed 5.0 seconds, maximum: 5. (TIMEOUT_EXCEEDED)".getBytes(UTF_8)) }
+    if (ending.contains(name)) { ending = None; WireAnswer(500, Some("159"), None, request.query.toMap.get("query_id"), "Code: 159. DB::Exception: Timeout exceeded: elapsed 5.0 seconds, maximum: 5. (TIMEOUT_EXCEEDED)".getBytes(UTF_8)) }
     else {
       val answer = inner.send(request)
       val read = answer.summary.flatMap(text => io.circe.parser.parse(text).toOption).flatMap(_.hcursor.get[String]("read_bytes").toOption).flatMap(_.toLongOption).getOrElse(0L)
@@ -42,6 +42,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
   protected def adapter: StoreAdapter = ClickHouseAdapter
   private def view(revision: Int): ContentView = ContentView(revision, None)
+  /** The engine's statement after each statement of the storage's own: the recorded floor against the unit's head. */
+  private val floor = ClickHouseFixture.Floor
   private def measured(fixture: ClickHouseFixture): (ClickHouseStorage, MeasuredWire) = {
     var wire: MeasuredWire = null
     val engine = fixture.over(inner => { wire = new MeasuredWire(inner); wire })
@@ -123,8 +125,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     val result = storage.searchSessionMessages("a", id, view(1), "NEEDLE", None, 100, found.budget)
     assertEquals(result.hits, List(MessageSearchHit("m0", 0), MessageSearchHit("big", 1), MessageSearchHit(escaped, 2), MessageSearchHit("m3", 3)))
     assertEquals(found.charges, List(viewCharge(1, None), locators(result.hits)))
-    assertEquals(found.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", "statement: find"), List("statement: ids of a page")))
-    val sent = wire.sent.takeRight(5)
+    assertEquals(found.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", floor, "statement: find", floor), List("statement: ids of a page", floor)))
+    val sent = wire.sent.takeRight(8)
     val scan = sent.find(_.name == "statement: find").get
     assert(scan.read >= 2L * half && scan.answered < 1024, s"the statement of Find read ${scan.read} bytes and answered ${scan.answered}")
     println(s"chronicle-clickhouse find: a message of ${bytes(giant)} bytes among four: the statement read ${scan.read} bytes and answered ${scan.answered}; the read's ${sent.size} statements answered ${sent.map(_.answered).sum} bytes")
@@ -134,26 +136,26 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((one.hits, paged.charges.last), (List(MessageSearchHit("m0", 0)), locators(result.hits.take(2))))
     // A budget one byte short of the locators: nothing is answered, and no id travelled.
     val short = statements(wire)(assertEquals(intercept[DomainError](storage.searchSessionMessages("a", id, view(1), "needle", None, 100, limited(found.charges.sum - 1))).code, "read-budget"))
-    assertEquals(short.map(_.name).last, "statement: find")
+    assertEquals(short.map(_.name).takeRight(2), List("statement: find", floor))
     // The context of the needle in the giant message, 64 bytes a side.
     val start = bytes("x" * half + " é ")
     val around = new Marked(wire)
     val excerpt = storage.readMessageContext("a", id, view(1), Span("big", start, start + 6), 64, 64, around.budget)
     assertEquals(excerpt.excerpts.map(part => (part.source, part.role, part.text)), List((PassageSourceSpan("big", 1, start - 64, start + 70), "assistant", new String(giant.getBytes(UTF_8).slice(start - 64, start + 70), UTF_8))))
     assertEquals((excerpt.previous, excerpt.next), (Some(Span("big", start - 64, start - 64)), Some(Span("big", start + 70, start + 70))))
-    assertEquals(around.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", "statement: the anchor's message"), List("statement: costs of excerpts"), List("statement: excerpts")))
+    assertEquals(around.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", floor, "statement: the anchor's message", floor), List("statement: costs of excerpts", floor), List("statement: excerpts", floor)))
     assertEquals((around.charges.head, around.charges.last, around.charges.size), (viewCharge(1, None), excerpts(excerpt), 3))
-    val cut = wire.sent.takeRight(6)
+    val cut = wire.sent.takeRight(10)
     assert(cut.map(_.answered).sum < 2048, s"the context of a giant message was answered in ${cut.map(_.answered).sum} bytes")
     println(s"chronicle-clickhouse context: 64 bytes a side in a message of ${bytes(giant)} bytes: ${cut.size} statements answered ${cut.map(_.answered).sum} bytes and read ${cut.map(_.read).sum}")
     val refused = statements(wire)(assertEquals(intercept[DomainError](storage.readMessageContext("a", id, view(1), Span("big", start, start + 6), 64, 64, limited(around.charges.sum - 1))).code, "read-budget"))
-    assertEquals(refused.map(_.name).last, "statement: costs of excerpts")
+    assertEquals(refused.map(_.name).takeRight(2), List("statement: costs of excerpts", floor))
     // An anchor at the giant message's end goes on in the next messages: an id and a text that the measure escapes.
     val end = bytes(giant)
     val beyond = new Marked(wire)
     val beside = storage.readMessageContext("a", id, view(1), Span("big", end, end), 0, 2048, beyond.budget)
     assertEquals(beside.excerpts.map(part => (part.source.messageId, part.role, part.text)), List(("big", "assistant", ""), (escaped, "user", "needle\twith an id to escape"), ("m3", "assistant", "omega needle")))
-    assertEquals(beyond.statements.drop(1), List(List("statement: extent of a revision", "statement: the anchor's message"), List("statement: messages beside the anchor"), List("statement: costs of excerpts"), List("statement: excerpts")))
+    assertEquals(beyond.statements.drop(1), List(List("statement: extent of a revision", floor, "statement: the anchor's message", floor), List("statement: messages beside the anchor", floor), List("statement: costs of excerpts", floor), List("statement: excerpts", floor)))
     assertEquals(beyond.charges.last, excerpts(beside))
     // A cut inside a scalar of the giant message is no anchor; nor is one beyond its end.
     assertEquals(intercept[DomainError](storage.readMessageContext("a", id, view(1), Span("big", half + 2, half + 3), 0, 0)).code, "invalid")
@@ -162,7 +164,7 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     val heavy = storage.ingest("a", revision(identity(), 0, (0 until 101).map(index => ("\u20ac" * 250 + f"$index%06d") -> "needle").toList)).sessionId
     List(ReadBudget.unrestricted, limited(10000000)).foreach { budget =>
       val over = statements(wire)(assertEquals(intercept[DomainError](storage.searchSessionMessages("a", heavy, view(1), "needle", None, 100, budget)).code, "read-budget"))
-      assertEquals(over.map(_.name).last, "statement: find")
+      assertEquals(over.map(_.name).takeRight(2), List("statement: find", floor))
       assert(over.map(_.answered).sum < 8192)
     }
     assertEquals(storage.searchSessionMessages("a", heavy, view(1), "needle", None, 50).hits.map(_.position), (0 until 50).toList, "a page whose locators fit is answered")
@@ -214,15 +216,16 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       assertEquals(ofLarge.map(_.name), expected, s"$what, under a large envelope")
       assert(math.abs(ofLarge.map(_.answered).sum - of.map(_.answered).sum) < 256, s"$what: a large envelope's answers")
     }
-    val find = source ++ List(extent, "statement: find")
-    val (anchor, last) = ("statement: the anchor's message", List("statement: costs of excerpts", "statement: excerpts"))
-    cost("searchSessionMessages, a page of 6 hits among 300 messages", find :+ "statement: ids of a page", List(engines, engines, own, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "NEEDLE", None, 100).hits.size, 6))
-    cost("searchSessionMessages, a page of 2 and its lookahead, admitted", find :+ "statement: ids of a page", List(engines, engines, own, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "needle", None, 2, limited(1000000)).hits.size, 2))
-    cost("searchSessionMessages, no message matches", find, List(engines, engines, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "absent", None, 100).hits, Nil))
-    cost("readMessageContext, the anchor alone", source ++ List(extent, anchor) ++ last, List(engines, engines, own, own, own, own))(of => storage.readMessageContext("a", of, view(1), Span("m7", 0, 7), 0, 0))
-    cost("readMessageContext, 64 bytes a side within the anchor's message", source ++ List(extent, anchor) ++ last, List(engines, engines, own, own, own, own))(of =>
+    // The engine's statement follows each statement of the storage's own, under the engine's own bound.
+    val find = source ++ List(extent, floor, "statement: find", floor)
+    val (anchor, last) = ("statement: the anchor's message", List("statement: costs of excerpts", floor, "statement: excerpts", floor))
+    cost("searchSessionMessages, a page of 6 hits among 300 messages", find ++ List("statement: ids of a page", floor), List(engines, engines, own, engines, own, engines, own, engines))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "NEEDLE", None, 100).hits.size, 6))
+    cost("searchSessionMessages, a page of 2 and its lookahead, admitted", find ++ List("statement: ids of a page", floor), List(engines, engines, own, engines, own, engines, own, engines))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "needle", None, 2, limited(1000000)).hits.size, 2))
+    cost("searchSessionMessages, no message matches", find, List(engines, engines, own, engines, own, engines))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "absent", None, 100).hits, Nil))
+    cost("readMessageContext, the anchor alone", source ++ List(extent, floor, anchor, floor) ++ last, List(engines, engines, own, engines, own, engines, own, engines, own, engines))(of => storage.readMessageContext("a", of, view(1), Span("m7", 0, 7), 0, 0))
+    cost("readMessageContext, 64 bytes a side within the anchor's message", source ++ List(extent, floor, anchor, floor) ++ last, List(engines, engines, own, engines, own, engines, own, engines, own, engines))(of =>
       assertEquals(storage.readMessageContext("a", of, view(1), Span("m7", 500, 507), 64, 64).excerpts.size, 1))
-    cost("readMessageContext, 2048 bytes a side across four messages", source ++ List(extent, anchor, "statement: messages beside the anchor") ++ last, List(engines, engines, own, own, own, own, own))(of =>
+    cost("readMessageContext, 2048 bytes a side across four messages", source ++ List(extent, floor, anchor, floor, "statement: messages beside the anchor", floor) ++ last, List(engines, engines, own, engines, own, engines, own, engines, own, engines, own, engines))(of =>
       assertEquals(storage.readMessageContext("a", of, view(1), Span("m7", 0, 7), 2048, 2048).excerpts.size, 4))
     // A statement that the server ended at its bound: `deadline`, as PostgreSQL's adapters answer theirs.
     val (found, around) = (() => storage.searchSessionMessages("a", id, view(1), "needle", None, 100), () => storage.readMessageContext("a", id, view(1), Span("m7", 0, 7), 2048, 2048))

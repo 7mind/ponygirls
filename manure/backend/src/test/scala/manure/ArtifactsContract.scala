@@ -958,20 +958,113 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     if leg.memory then
       assertEquals(BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
   }
-  test("a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict, whatever the class, as it answers every recovery, and leaves the artifact publishing; a later finish completes it") { run { f => failing(f).flatMap { (faults,service) =>
+  test("a finish that finds the artifact publishing and whose recovery the store fails fails with the store's failure, whatever the class, and leaves the artifact publishing; a later finish completes it and answers the conflict") { run { f => failing(f).flatMap { (faults,service) =>
     StoreFaults.classes.traverse_ { cause => for
       a <- staged(f)
       // The unit that marks it ready is refused: publishing, with its tree published.
       _ <- faults.fail("metadata",cause,FaultPoint.Refused,2)
       _ <- raises(cause,service.finish(f.identity,a.id))
-      // The recovering finish: its lookup, then the recovery's unit, which the store fails as well.
+      // The recovering finish: its lookup, then the recovery's unit, which the store fails as well. The finish fails
+      // with what the store raised, and not with a conflict (owner decision Q354).
       _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
-      _ <- fails("state-conflict",service.finish(f.identity,a.id))
+      _ <- raises(cause,service.finish(f.identity,a.id))
       left <- stored(f,a.id)
       _ <- fails("state-conflict",service.finish(f.identity,a.id))
       done <- service.finish(f.identity,a.id)
       _ <- IO(assertEquals((left,done.state),(Option(UploadState.Publishing),UploadState.Ready),cause.getMessage))
     yield () }
+  }}}
+
+  // ---- The three answers of a finish that finds its artifact publishing (slice M-R1, owner decision Q354). ----
+
+  /** An upload with all its bytes that a publication marked `publishing` and left there: its tree is still staged. */
+  private def leftPublishing(f: BackendFixture): IO[Artifact] = for
+    a <- staged(f)
+    publishing = a.copy(state=UploadState.Publishing)
+    _ <- f.metadata.transaction(_.put(publishing))
+  yield publishing
+  /** The payloads of the fixture, failing the next publication of a staged tree with `error` when a case says so. */
+  private final class FailingPublication(underlying: Payloads) extends Payloads:
+    @volatile var next = Option.empty[Throwable]
+    export underlying.{publish as _,*}
+    def publish(a: Artifact,fault: String => Unit): Unit = next match
+      case Some(error) => next = None; throw error
+      case None => underlying.publish(a,fault)
+  test("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is neither the store's nor its admission's or a defect; the store's failure when the recovery failed with one, also behind a lost answer, and the admission's refusal when the admission refused the recovery's unit; the finish made again completes the artifact") { run { f => Semaphore[IO](1L).flatMap { gate =>
+    val faults = new StoreFaults
+    val payloads = new FailingPublication(f.payloads)
+    val service = new Artifacts(faults.metadata(f.metadata),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    /** The recovering finish, and the state it left: the recovery publishes the staged tree and then marks it ready. */
+    def recovering(a: Artifact): IO[(Either[Throwable,Artifact],Option[UploadState],Boolean)] = for
+      answer <- service.finish(f.identity,a.id).attempt
+      state <- stored(f,a.id)
+    yield (answer,state,live(f,a.id))
+    def conflict(answer: Either[Throwable,Artifact]): Boolean = answer.left.exists { case e: DomainError => e.code == "state-conflict"; case _ => false }
+    for
+      // The recovery succeeded: the conflict is real. This finish completed another publication's work.
+      succeeded <- leftPublishing(f).flatMap(recovering)
+      _ <- IO { assert(conflict(succeeded._1),succeeded._1.toString); assertEquals((succeeded._2,succeeded._3),(Option(UploadState.Ready),true)) }
+      // The recovery failed, and not for the store's sake: the conflict, as it always was, and the artifact is left.
+      others = Vector[(String,Throwable)]("a file error" -> new java.io.IOException("the tree cannot be published"),
+        "a refusal that is not the store's" -> DomainError("unavailable"),"a defect" -> new IllegalStateException("a defect"),
+        "a refusal of the runtime that is no admission's" -> ponygirls.runtime.RuntimeFailure("credential-file"))
+      _ <- others.traverse_ { (name,error) => for
+        a <- leftPublishing(f)
+        _ <- IO { payloads.next = Some(error) }
+        failed <- recovering(a)
+        again <- recovering(a)
+        done <- service.finish(f.identity,a.id)
+        _ <- IO {
+          assert(conflict(failed._1),s"$name: ${failed._1}")
+          assertEquals((failed._2,failed._3),(Option(UploadState.Publishing),false),name)
+          assert(conflict(again._1),s"$name, the finish made again: ${again._1}")
+          assertEquals((again._2,done.state),(Option(UploadState.Ready),UploadState.Ready),name)
+        }
+      yield () }
+      // The store refused the recovery's unit, or its admission did before the unit began (owner decision Q373):
+      // the failure, as it was raised. Nothing of the unit exists.
+      admission = Vector("admission-full","admission-timeout","runtime-closed").map(code => ponygirls.runtime.RuntimeFailure(code))
+      _ <- (StoreFaults.classes ++ admission).traverse_ { cause => for
+        a <- leftPublishing(f)
+        _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
+        refused <- recovering(a)
+        again <- recovering(a)
+        done <- service.finish(f.identity,a.id)
+        _ <- IO {
+          assertEquals((refused._1.left.toOption,refused._2,refused._3),(Option[Throwable](cause),Option(UploadState.Publishing),true),cause.getMessage)
+          assert(conflict(again._1),s"${cause.getMessage}, the finish made again: ${again._1}")
+          assertEquals((again._2,done.state),(Option(UploadState.Ready),UploadState.Ready),cause.getMessage)
+        }
+      yield () }
+      // The recovery's unit kept its work and the store's answer was lost: the same failure, and the artifact is
+      // ready, as the unit left it. The finish made again answers it.
+      a <- leftPublishing(f)
+      _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,1)
+      lost <- recovering(a)
+      done <- service.finish(f.identity,a.id)
+      _ <- IO {
+        assertEquals((lost._1.left.toOption,lost._2,lost._3),(Option[Throwable](StoreFaults.unknown),Option(UploadState.Ready),true))
+        assertEquals(done.state,UploadState.Ready)
+      }
+    yield ()
+  }}}
+  test("a recovering finish has the wiring's word on what a failure of the store is: it fails with a failure of the type the wiring names for its store as with one of the four classes, and answers the conflict for the same failure where no wiring named it") { run { f => Gate.single.flatMap { gate =>
+    val faults = new StoreFaults
+    val own = new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
+    val wired = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,manure.plugins.StorageWiring.laterParts(_ => ()))
+    val unwired = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,LaterParts.classified)
+    for
+      a <- leftPublishing(f)
+      _ <- faults.fail("metadata",own,FaultPoint.Refused,1)
+      _ <- raises(own,wired.finish(f.identity,a.id))
+      between <- stored(f,a.id)
+      _ <- faults.fail("metadata",own,FaultPoint.Refused,1)
+      _ <- fails("state-conflict",unwired.finish(f.identity,a.id))
+      after <- stored(f,a.id)
+      _ <- fails("state-conflict",wired.finish(f.identity,a.id))
+      done <- wired.finish(f.identity,a.id)
+      _ <- IO(assertEquals((between,after,done.state),(Option(UploadState.Publishing),Option(UploadState.Publishing),UploadState.Ready)))
+    yield ()
   }}}
   test("the limits against a store's bound on what one unit of work changes: the defaults fit the bound of the design, and a limit that lets one artifact's receipts, one artifact's grants or one manifest pass it is refused config") {
     val limits = Limits()

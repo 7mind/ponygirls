@@ -141,6 +141,39 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
+  // Real time against the server's clock, with horizons of seconds: the engine's collection pass removes what is older
+  // than four seconds, and the chunks of a stage that no row names once the stage is eight seconds old.
+  test("a collection pass in the middle of the store's work: the items' search and the recorded writes answer as before it, what no unit can read is gone, and commits go on") {
+    run(ClickHouseStorageAdapter.collecting(2.seconds, 4.seconds).use { case (db, store) =>
+      val words = Vector("word1", "changed1", "changed2", "word3", "word6", "absent")
+      for {
+        storage <- started(store)
+        _ <- (1 to 6).toVector.traverse_(i => storage.items.commit(op(s"p:item$i", 0, doc(title = s"word$i")), Alice, Now))
+        // New revisions of two items: their earlier rows and heads are superseded, and their earlier chunks named by nothing.
+        _ <- storage.items.commit(op("p:item1", 1, doc(title = "changed1")), Alice, Now)
+        _ <- storage.items.commit(op("p:item2", 1, doc(title = "changed2")), Alice, Now)
+        before <- words.traverse(found(storage, _))
+        written <- store.recordedWrites
+        held <- chunks(db)
+        _ <- IO.sleep(8500.millis)
+        done <- store.engine.collect(ClickHouseStorage.index(None, IndexingPolicy.defaults).tables)
+        after <- words.traverse(found(storage, _))
+        again <- store.recordedWrites
+        left <- chunks(db)
+        _ <- storage.items.commit(op("p:item3", 1, doc(title = "changed3")), Alice, Now)
+        _ <- storage.items.commit(op("p:item7", 0, doc(title = "word7")), Alice, Now)
+        later <- Vector("changed3", "word7", "word3").traverse(found(storage, _))
+      } yield {
+        assertEquals(before, Vector(Nil, List("p:item1"), List("p:item2"), List("p:item3"), List("p:item6"), Nil))
+        assertEquals((after, again), (before, written))
+        assertEquals((done.ended, done.unfinished, done.floorAfter > 0), (Nil, Nil, true))
+        assert(done.superseded.getOrElse(HaystackKinds.Item, 0L) >= 2 && done.superseded.getOrElse(SourceRows, 0L) >= 2, done.line)
+        assertEquals(held - left, done.staged.getOrElse("retrieval_chunks", 0L), done.line)
+        assertEquals(later, Vector(List("p:item3"), List("p:item7"), Nil))
+      }
+    })
+  }
+
   test("an unknown value set is refused before the store is read: no statement is sent") {
     one { (store, wire) =>
       val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
@@ -398,11 +431,12 @@ final class ClickHouseItemsTest extends ContractSuite {
         sent <- IO(wire.sent.drop(before._2))
         counts <- IO(wire.counts.zip(before._1).map(_ - _))
         after <- (heads(db), slot(db), written(db, at)).tupled
-        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages, of
-        // which the first reads the store's layout row before its items and the other two do not.
-        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ first(read(32, 33, 32)) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
-        _ = assertEquals(sent.size, 4 + 1 + 5 * 3, "one statement for the start and five for each of three pages")
-        _ = assertEquals(counts, Vector(4 + 1 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
+        // The tables of the engine and of a lexical index, each made where it is not there, and the engine's read of
+        // what collection recorded in the store, by which it would refuse one it cannot keep; then the three pages.
+        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ Vector("SELECT groupArray(n1) AS floors, groupArray(n2) ") ++ first(read(32, 33, 32)) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++
+          read(128, 4, 4) ++ asked(4))
+        _ = assertEquals(sent.size, 4 + 1 + 1 + 5 * 3, "the engine's read of the recorded floor, one statement for the start and five for each of three pages")
+        _ = assertEquals(counts, Vector(4 + 1 + 1 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
         _ = assertEquals(wire.readsOf(Set(SourceRows, PublicationRows, JobRows)).drop(before._3).map(_._2), Vector(32L, 32L, 64L, 64L, 4L, 4L).map(Observed.Read.Range(_)))
         _ = assertEquals(after, (held, at, Vector.empty))
         _ = assertEquals(held.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
@@ -587,7 +621,7 @@ final class ClickHouseItemsTest extends ContractSuite {
         before <- IO(wire.sent.size)
         refused <- storage.initializeProjection.attempt
         _ = assertEquals((unfinished, refused), (Left(Fault("config", StoreImport.UnfinishedText)), Left(Fault("config", StoreImport.UnfinishedText))))
-        _ = assertEquals(wire.sent.drop(before), Vector.fill(4)(Observed.Created) ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)))
+        _ = assertEquals(wire.sent.drop(before), Vector.fill(4)(Observed.Created) ++ Vector("SELECT groupArray(n1) AS floors, groupArray(n2) ") ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)))
         _ <- target.completeImport(1L)
         // The import wrote nothing of the index: no source has a row, and nothing is staged.
         _ <- (heads(db), chunks(db)).tupled.map(assertEquals(_, (Map.empty[String, (String, String)], 0L)))
@@ -610,7 +644,7 @@ final class ClickHouseItemsTest extends ContractSuite {
         counts <- IO(wire.counts.zip(counted._1).map(_ - _))
         after <- heads(db)
         // The layout's row of the completed import is read by the first page's unit, once, and refuses nothing.
-        _ = assertEquals((sent.take(6), sent.count(_ == Observed.key(HaystackKinds.Store))), (Vector.fill(4)(Observed.Created) ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)), 1))
+        _ = assertEquals((sent.take(7), sent.count(_ == Observed.key(HaystackKinds.Store))), (Vector.fill(4)(Observed.Created) ++ Vector("SELECT groupArray(n1) AS floors, groupArray(n2) ") ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)), 1))
         // The page of 32 is held; then 32 and 6 items are projected, in two units.
         _ = assertEquals((counts(1), counts(2), sent.count(_ == Observed.Staged)), (3, 2, count - 32))
         _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (revised.contains(i)) 2 else 1)).toMap)

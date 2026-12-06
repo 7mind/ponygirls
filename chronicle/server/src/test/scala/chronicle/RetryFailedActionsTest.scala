@@ -15,7 +15,7 @@ private[chronicle] object ApplicationFixture extends munit.Assertions {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val db=Fixtures.database(config,IndexProfileCatalog.current(config)); db.initialize()
     db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
+      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
       Sql.exec(c,"UPDATE ch_users SET enabled=true")
@@ -26,7 +26,7 @@ private[chronicle] object ApplicationFixture extends munit.Assertions {
       def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("Activity/actions must not invoke embeddings"))
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("Activity/actions must not invoke models"))
     }
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),forbiddenEmbedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),forbiddenEmbedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     try f(Context(config,db,archive,auth,app,owner)) finally db.close()
   }
   def call(c: Context,i: Identity,operation: Operation): Result = c.app.operation(i,ClientEnvelope(UUID.randomUUID(),operation)).unsafeRunSync()

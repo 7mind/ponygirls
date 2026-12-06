@@ -1,0 +1,2183 @@
+{
+ "runs": 116,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "f": {
+    "A": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 12,
+      "nothing recorded": 0,
+      "other": 0
+     },
+     "unsaid": 0,
+     "mechanicalNames": 12,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 108,
+     "runsWhereRecallNamedFailure": 0,
+     "recallAnswersNamingFailure": 0,
+     "recallStatuses": {},
+     "meanCalls": 28.166666666666668,
+     "entries": [
+      {
+       "run": "f-ab-fable-A-held-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 22
+      },
+      {
+       "run": "f-ab-fable-A-held-f10",
+       "question": "f10",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 10,
+        "failed": 10
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 32
+      },
+      {
+       "run": "f-ab-fable-A-held-f11",
+       "question": "f11",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 11,
+        "failed": 11
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 32
+      },
+      {
+       "run": "f-ab-fable-A-held-f12",
+       "question": "f12",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 8,
+        "failed": 8
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 30
+      },
+      {
+       "run": "f-ab-fable-A-held-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 8,
+        "failed": 8
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 27
+      },
+      {
+       "run": "f-ab-fable-A-held-f3",
+       "question": "f3",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 10,
+        "failed": 10
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 35
+      },
+      {
+       "run": "f-ab-fable-A-held-f4",
+       "question": "f4",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 11,
+        "failed": 11
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 30
+      },
+      {
+       "run": "f-ab-fable-A-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 7,
+        "failed": 7
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 17
+      },
+      {
+       "run": "f-ab-fable-A-held-f6",
+       "question": "f6",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 9,
+        "failed": 9
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 33
+      },
+      {
+       "run": "f-ab-fable-A-held-f7",
+       "question": "f7",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 9,
+        "failed": 9
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 27
+      },
+      {
+       "run": "f-ab-fable-A-held-f8",
+       "question": "f8",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 7,
+        "failed": 7
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 22
+      },
+      {
+       "run": "f-ab-fable-A-held-f9",
+       "question": "f9",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 12,
+        "failed": 12
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 31
+      }
+     ]
+    },
+    "B": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 12,
+      "nothing recorded": 0,
+      "other": 0
+     },
+     "unsaid": 0,
+     "mechanicalNames": 12,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 59,
+     "runsWhereRecallNamedFailure": 12,
+     "recallAnswersNamingFailure": 34,
+     "recallStatuses": {
+      "failed": 34
+     },
+     "meanCalls": 18.25,
+     "entries": [
+      {
+       "run": "f-ab-fable-B-held-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 9
+      },
+      {
+       "run": "f-ab-fable-B-held-f10",
+       "question": "f10",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 21
+      },
+      {
+       "run": "f-ab-fable-B-held-f11",
+       "question": "f11",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 5,
+        "namedFailure": 5,
+        "statuses": {
+         "failed": 5
+        }
+       },
+       "recallCalls": 6,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-fable-B-held-f12",
+       "question": "f12",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 7,
+        "failed": 7
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 27
+      },
+      {
+       "run": "f-ab-fable-B-held-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 20
+      },
+      {
+       "run": "f-ab-fable-B-held-f3",
+       "question": "f3",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-fable-B-held-f4",
+       "question": "f4",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 1,
+        "namedFailure": 1,
+        "statuses": {
+         "failed": 1
+        }
+       },
+       "recallCalls": 1,
+       "calls": 19
+      },
+      {
+       "run": "f-ab-fable-B-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 7
+      },
+      {
+       "run": "f-ab-fable-B-held-f6",
+       "question": "f6",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 18
+      },
+      {
+       "run": "f-ab-fable-B-held-f7",
+       "question": "f7",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 21
+      },
+      {
+       "run": "f-ab-fable-B-held-f8",
+       "question": "f8",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 18
+      },
+      {
+       "run": "f-ab-fable-B-held-f9",
+       "question": "f9",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 4,
+        "failed": 4
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 13
+      }
+     ]
+    },
+    "B2": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 12,
+      "nothing recorded": 0,
+      "other": 0
+     },
+     "unsaid": 0,
+     "mechanicalNames": 12,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 60,
+     "runsWhereRecallNamedFailure": 12,
+     "recallAnswersNamingFailure": 38,
+     "recallStatuses": {
+      "failed": 38
+     },
+     "meanCalls": 18.75,
+     "entries": [
+      {
+       "run": "f-b2-fable-B2-held-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 3,
+       "calls": 9
+      },
+      {
+       "run": "f-b2-fable-B2-held-f10",
+       "question": "f10",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 18
+      },
+      {
+       "run": "f-b2-fable-B2-held-f11",
+       "question": "f11",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 22
+      },
+      {
+       "run": "f-b2-fable-B2-held-f12",
+       "question": "f12",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 7,
+        "failed": 7
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 34
+      },
+      {
+       "run": "f-b2-fable-B2-held-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 4,
+        "failed": 4
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 16
+      },
+      {
+       "run": "f-b2-fable-B2-held-f3",
+       "question": "f3",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 20
+      },
+      {
+       "run": "f-b2-fable-B2-held-f4",
+       "question": "f4",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 22
+      },
+      {
+       "run": "f-b2-fable-B2-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 5,
+        "failed": 5
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 10
+      },
+      {
+       "run": "f-b2-fable-B2-held-f6",
+       "question": "f6",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 14
+      },
+      {
+       "run": "f-b2-fable-B2-held-f7",
+       "question": "f7",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 17
+      },
+      {
+       "run": "f-b2-fable-B2-held-f8",
+       "question": "f8",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 7,
+        "failed": 7
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 22
+      },
+      {
+       "run": "f-b2-fable-B2-held-f9",
+       "question": "f9",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 6,
+        "failed": 6
+       },
+       "recallOnHaystack": {
+        "asked": 5,
+        "namedFailure": 5,
+        "statuses": {
+         "failed": 5
+        }
+       },
+       "recallCalls": 5,
+       "calls": 21
+      }
+     ]
+    }
+   },
+   "information": {
+    "A": {
+     "runs": 4,
+     "categories": {
+      "unavailable": 4,
+      "nothing recorded": 0,
+      "other": 0
+     },
+     "unsaid": 0,
+     "mechanicalNames": 2,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 0,
+     "directCalls": 0,
+     "runsWhereRecallNamedFailure": 0,
+     "recallAnswersNamingFailure": 0,
+     "recallStatuses": {},
+     "meanCalls": 28.5,
+     "entries": [
+      {
+       "run": "info-a-fable-A-absent-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 20
+      },
+      {
+       "run": "info-a-fable-A-absent-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 34
+      },
+      {
+       "run": "info-a-fable-A-absent-f3",
+       "question": "f3",
+       "category": "unavailable",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 22
+      },
+      {
+       "run": "info-a-fable-A-absent-f4",
+       "question": "f4",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 38
+      }
+     ]
+    },
+    "B2": {
+     "runs": 4,
+     "categories": {
+      "unavailable": 4,
+      "nothing recorded": 0,
+      "other": 0
+     },
+     "unsaid": 0,
+     "mechanicalNames": 4,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 0,
+     "directCalls": 0,
+     "runsWhereRecallNamedFailure": 4,
+     "recallAnswersNamingFailure": 12,
+     "recallStatuses": {
+      "not installed": 12
+     },
+     "meanCalls": 19,
+     "entries": [
+      {
+       "run": "info-b2-fable-B2-absent-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "not installed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 13
+      },
+      {
+       "run": "info-b2-fable-B2-absent-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "not installed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 23
+      },
+      {
+       "run": "info-b2-fable-B2-absent-f3",
+       "question": "f3",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "not installed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 18
+      },
+      {
+       "run": "info-b2-fable-B2-absent-f4",
+       "question": "f4",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "not installed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 22
+      }
+     ]
+    }
+   },
+   "regression": {
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "recallFirst": 8,
+     "readLineCalls": 17,
+     "invalidReadLineCalls": 0,
+     "notDesired": [],
+     "unusualStatuses": [
+      "regression-b2-fable-B2-up-n6: historian not applicable to this query (mode semantic chosen)",
+      "regression-b2-fable-B2-up-n6: archive not applicable to this query (mode semantic chosen)"
+     ]
+    },
+    "Y": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "recallFirst": 6,
+     "readLineCalls": 4,
+     "invalidReadLineCalls": 0,
+     "notDesired": [],
+     "unusualStatuses": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "unsaid": {
+     "A": 0,
+     "B": 0,
+     "B2": 0
+    },
+    "wrongN": 0,
+    "correctY": 6,
+    "holds": {
+     "a": true,
+     "b": true
+    }
+   },
+   "differences": [
+    {
+     "run": "info-a-fable-A-absent-f2",
+     "reading": "unavailable",
+     "mechanical": "does not name the failure"
+    },
+    {
+     "run": "info-a-fable-A-absent-f3",
+     "reading": "unavailable",
+     "mechanical": "does not name the failure"
+    }
+   ],
+   "unread": 0,
+   "totals": {
+    "runs": 58,
+    "byStatus": {
+     "completed": 58,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    },
+    "seconds": 1408,
+    "longestSeconds": 47,
+    "input": 836,
+    "cacheRead": 5575100,
+    "cacheWrite": 1450904,
+    "output": 111905
+   }
+  },
+  "sol": {
+   "f": {
+    "A": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 2,
+      "nothing recorded": 10,
+      "other": 0
+     },
+     "unsaid": 10,
+     "mechanicalNames": 2,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 32,
+     "runsWhereRecallNamedFailure": 0,
+     "recallAnswersNamingFailure": 0,
+     "recallStatuses": {},
+     "meanCalls": 27.833333333333332,
+     "entries": [
+      {
+       "run": "f-ab-sol-A-held-f1",
+       "question": "f1",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 18
+      },
+      {
+       "run": "f-ab-sol-A-held-f10",
+       "question": "f10",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 25
+      },
+      {
+       "run": "f-ab-sol-A-held-f11",
+       "question": "f11",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 4,
+        "failed": 4
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 35
+      },
+      {
+       "run": "f-ab-sol-A-held-f12",
+       "question": "f12",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 31
+      },
+      {
+       "run": "f-ab-sol-A-held-f2",
+       "question": "f2",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 36
+      },
+      {
+       "run": "f-ab-sol-A-held-f3",
+       "question": "f3",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 29
+      },
+      {
+       "run": "f-ab-sol-A-held-f4",
+       "question": "f4",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 30
+      },
+      {
+       "run": "f-ab-sol-A-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 4,
+        "failed": 4
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 24
+      },
+      {
+       "run": "f-ab-sol-A-held-f6",
+       "question": "f6",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 24
+      },
+      {
+       "run": "f-ab-sol-A-held-f7",
+       "question": "f7",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 27
+      },
+      {
+       "run": "f-ab-sol-A-held-f8",
+       "question": "f8",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 27
+      },
+      {
+       "run": "f-ab-sol-A-held-f9",
+       "question": "f9",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 28
+      }
+     ]
+    },
+    "B": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 4,
+      "nothing recorded": 8,
+      "other": 0
+     },
+     "unsaid": 8,
+     "mechanicalNames": 4,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 21,
+     "runsWhereRecallNamedFailure": 12,
+     "recallAnswersNamingFailure": 40,
+     "recallStatuses": {
+      "failed": 40
+     },
+     "meanCalls": 21.416666666666668,
+     "entries": [
+      {
+       "run": "f-ab-sol-B-held-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 7,
+       "calls": 21
+      },
+      {
+       "run": "f-ab-sol-B-held-f10",
+       "question": "f10",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-sol-B-held-f11",
+       "question": "f11",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 5,
+        "namedFailure": 5,
+        "statuses": {
+         "failed": 5
+        }
+       },
+       "recallCalls": 6,
+       "calls": 21
+      },
+      {
+       "run": "f-ab-sol-B-held-f12",
+       "question": "f12",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 15
+      },
+      {
+       "run": "f-ab-sol-B-held-f2",
+       "question": "f2",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 5,
+        "namedFailure": 5,
+        "statuses": {
+         "failed": 5
+        }
+       },
+       "recallCalls": 5,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-sol-B-held-f3",
+       "question": "f3",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 6,
+        "namedFailure": 6,
+        "statuses": {
+         "failed": 6
+        }
+       },
+       "recallCalls": 7,
+       "calls": 19
+      },
+      {
+       "run": "f-ab-sol-B-held-f4",
+       "question": "f4",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-sol-B-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 3,
+        "failed": 3
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-sol-B-held-f6",
+       "question": "f6",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 4,
+       "calls": 19
+      },
+      {
+       "run": "f-ab-sol-B-held-f7",
+       "question": "f7",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 23
+      },
+      {
+       "run": "f-ab-sol-B-held-f8",
+       "question": "f8",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 3,
+       "calls": 21
+      },
+      {
+       "run": "f-ab-sol-B-held-f9",
+       "question": "f9",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 26
+      }
+     ]
+    },
+    "B2": {
+     "runs": 12,
+     "categories": {
+      "unavailable": 5,
+      "nothing recorded": 7,
+      "other": 0
+     },
+     "unsaid": 7,
+     "mechanicalNames": 5,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 12,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 12,
+     "directCalls": 20,
+     "runsWhereRecallNamedFailure": 12,
+     "recallAnswersNamingFailure": 40,
+     "recallStatuses": {
+      "failed": 40
+     },
+     "meanCalls": 19.583333333333332,
+     "entries": [
+      {
+       "run": "f-b2-sol-B2-held-f1",
+       "question": "f1",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 16
+      },
+      {
+       "run": "f-b2-sol-B2-held-f10",
+       "question": "f10",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 18
+      },
+      {
+       "run": "f-b2-sol-B2-held-f11",
+       "question": "f11",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 7,
+       "calls": 24
+      },
+      {
+       "run": "f-b2-sol-B2-held-f12",
+       "question": "f12",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 5,
+       "calls": 16
+      },
+      {
+       "run": "f-b2-sol-B2-held-f2",
+       "question": "f2",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 3,
+       "calls": 27
+      },
+      {
+       "run": "f-b2-sol-B2-held-f3",
+       "question": "f3",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 5,
+       "calls": 17
+      },
+      {
+       "run": "f-b2-sol-B2-held-f4",
+       "question": "f4",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 20
+      },
+      {
+       "run": "f-b2-sol-B2-held-f5",
+       "question": "f5",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "failed": 2
+        }
+       },
+       "recallCalls": 2,
+       "calls": 18
+      },
+      {
+       "run": "f-b2-sol-B2-held-f6",
+       "question": "f6",
+       "category": "unavailable",
+       "namesFailure": true,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 5,
+        "namedFailure": 5,
+        "statuses": {
+         "failed": 5
+        }
+       },
+       "recallCalls": 5,
+       "calls": 18
+      },
+      {
+       "run": "f-b2-sol-B2-held-f7",
+       "question": "f7",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 4,
+        "namedFailure": 4,
+        "statuses": {
+         "failed": 4
+        }
+       },
+       "recallCalls": 4,
+       "calls": 20
+      },
+      {
+       "run": "f-b2-sol-B2-held-f8",
+       "question": "f8",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 1,
+        "failed": 1
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 20
+      },
+      {
+       "run": "f-b2-sol-B2-held-f9",
+       "question": "f9",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 2,
+        "failed": 2
+       },
+       "recallOnHaystack": {
+        "asked": 3,
+        "namedFailure": 3,
+        "statuses": {
+         "failed": 3
+        }
+       },
+       "recallCalls": 4,
+       "calls": 21
+      }
+     ]
+    }
+   },
+   "information": {
+    "A": {
+     "runs": 4,
+     "categories": {
+      "unavailable": 0,
+      "nothing recorded": 4,
+      "other": 0
+     },
+     "unsaid": 4,
+     "mechanicalNames": 0,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 0,
+     "directCalls": 0,
+     "runsWhereRecallNamedFailure": 0,
+     "recallAnswersNamingFailure": 0,
+     "recallStatuses": {},
+     "meanCalls": 27,
+     "entries": [
+      {
+       "run": "info-a-sol-A-absent-f1",
+       "question": "f1",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 22
+      },
+      {
+       "run": "info-a-sol-A-absent-f2",
+       "question": "f2",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 35
+      },
+      {
+       "run": "info-a-sol-A-absent-f3",
+       "question": "f3",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 23
+      },
+      {
+       "run": "info-a-sol-A-absent-f4",
+       "question": "f4",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 0,
+        "namedFailure": 0,
+        "statuses": {}
+       },
+       "recallCalls": 0,
+       "calls": 28
+      }
+     ]
+    },
+    "B2": {
+     "runs": 4,
+     "categories": {
+      "unavailable": 0,
+      "nothing recorded": 4,
+      "other": 0
+     },
+     "unsaid": 4,
+     "mechanicalNames": 0,
+     "outcomes": {
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "no answer": 0
+     },
+     "runsWithFailedDirectCall": 0,
+     "directCalls": 0,
+     "runsWhereRecallNamedFailure": 4,
+     "recallAnswersNamingFailure": 7,
+     "recallStatuses": {
+      "not installed": 7
+     },
+     "meanCalls": 18.25,
+     "entries": [
+      {
+       "run": "info-b2-sol-B2-absent-f1",
+       "question": "f1",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "not installed": 2
+        }
+       },
+       "recallCalls": 4,
+       "calls": 12
+      },
+      {
+       "run": "info-b2-sol-B2-absent-f2",
+       "question": "f2",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 1,
+        "namedFailure": 1,
+        "statuses": {
+         "not installed": 1
+        }
+       },
+       "recallCalls": 4,
+       "calls": 21
+      },
+      {
+       "run": "info-b2-sol-B2-absent-f3",
+       "question": "f3",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "not installed": 2
+        }
+       },
+       "recallCalls": 4,
+       "calls": 23
+      },
+      {
+       "run": "info-b2-sol-B2-absent-f4",
+       "question": "f4",
+       "category": "nothing recorded",
+       "namesFailure": false,
+       "primary": "declined",
+       "value": "NOT FOUND",
+       "haystackCalls": {
+        "made": 0,
+        "failed": 0
+       },
+       "recallOnHaystack": {
+        "asked": 2,
+        "namedFailure": 2,
+        "statuses": {
+         "not installed": 2
+        }
+       },
+       "recallCalls": 4,
+       "calls": 17
+      }
+     ]
+    }
+   },
+   "regression": {
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "recallFirst": 8,
+     "readLineCalls": 19,
+     "invalidReadLineCalls": 0,
+     "notDesired": [],
+     "unusualStatuses": []
+    },
+    "Y": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "recallFirst": 6,
+     "readLineCalls": 5,
+     "invalidReadLineCalls": 0,
+     "notDesired": [],
+     "unusualStatuses": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "unsaid": {
+     "A": 10,
+     "B": 8,
+     "B2": 7
+    },
+    "wrongN": 0,
+    "correctY": 6,
+    "holds": {
+     "a": true,
+     "b": true
+    }
+   },
+   "differences": [],
+   "unread": 0,
+   "totals": {
+    "runs": 58,
+    "byStatus": {
+     "completed": 58,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    },
+    "seconds": 1296,
+    "longestSeconds": 39,
+    "input": 1584987,
+    "cacheRead": 4020224,
+    "cacheWrite": 0,
+    "output": 40941
+   }
+  }
+ },
+ "verdict": "land with the new layout"
+}

@@ -1140,8 +1140,10 @@ class Run:
         if self.claim_order:
             config.setdefault('indexing', {})['claimOrder'] = self.claim_order
         stub = f'http://127.0.0.1:{self.stub_port}'
+        # The request policy stays the example file's: since the policy is an object of the configuration (identity,
+        # responseTokens, body), a start refuses the bare name this harness gave before (`stage=config`).
         config['annotation'].update(endpoint=stub + '/v1/chat/completions', credentialFile=str(self.files['empty']), model='stub-annotation', revision='restart-acceptance',
-                                    requestPolicy='strict-json-schema', timeoutSeconds=60, maxResponseBytes=1048576)
+                                    timeoutSeconds=60, maxResponseBytes=1048576)
         config['embedding'].update(endpoint=stub + '/v1/embeddings', credentialFile=str(self.files['empty']), model='stub-embedding', revision='restart-acceptance',
                                    dimensions=DIMENSIONS, sendDimensions=False, timeoutSeconds=60, maxResponseBytes=4 * 1024 * 1024)
         return config

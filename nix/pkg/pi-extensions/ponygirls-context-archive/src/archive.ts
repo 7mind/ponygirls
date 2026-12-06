@@ -33,6 +33,13 @@ export const DEFAULT_POLICY: Readonly<ArchivePolicy> = {
 };
 
 type InputField = { block: number; field: "command" | "content" };
+
+/**
+ * Compatibility, added on 2026-12-06 (unit R6b): the search results of the tool `blabber` that were written before
+ * that tool set `guarded` in its details. This is the only place where the archive names another extension's tool. It
+ * may go when no session file written before that date is resumed any more.
+ */
+const GUARDED_BEFORE_THE_MARKER = { tool: "blabber", action: "search" } as const;
 export interface ArchiveRecord {
   version: 1;
   entryId: string;
@@ -196,6 +203,16 @@ function verifiedPayload({ record, source }: Archive, verifier: Verifier): strin
 }
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/**
+ * Whether a tool result holds text that a tool's extension may withhold from a provider: its own (`details.guarded` is
+ * true) or other tools' (`details.forwarded` is a non-empty list). Such a result stays in the context, where that
+ * extension can withhold it: in the archive it would be found again without the guard.
+ */
+function guardedResult(toolName: string, details: unknown): boolean {
+  if (!object(details)) return false;
+  if (details.guarded === true || (Array.isArray(details.forwarded) && details.forwarded.length > 0)) return true;
+  return toolName === GUARDED_BEFORE_THE_MARKER.tool && details.action === GUARDED_BEFORE_THE_MARKER.action;
 }
 function parseRecord(value: unknown): ArchiveRecord {
   if (!object(value) || value.version !== 1 || typeof value.entryId !== "string" ||
@@ -706,7 +723,9 @@ export function planArchiveWith(verifier: Verifier, branch: SessionEntry[], proj
     for (const index of group.resultIndexes) {
       const source = projection[index].sourceEntry;
       if (source.type !== "message" || source.message.role !== "toolResult") throw new Error("Archive group lost result source");
-      if (source.message.toolName !== RECALL_TOOL && json(source.message.content).length >= policy.minPayloadChars) candidates.push({ source, selection: { kind: "result" } });
+      if (source.message.toolName !== RECALL_TOOL && !guardedResult(source.message.toolName, source.message.details) && json(source.message.content).length >= policy.minPayloadChars) {
+        candidates.push({ source, selection: { kind: "result" } });
+      }
     }
   }
   const entries: SessionBoundaryDraft[] = [];

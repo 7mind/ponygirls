@@ -24,11 +24,12 @@ object ChroniclePlugin extends PluginDef {
   make[ModelsMount].from { (models: ServingModels) => ModelsMount.Mounted(models): ModelsMount }
   make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
-  make[Auth]
+  make[Auth].from { (db: Database,config: Config,jobs: JobBudget,clock: java.time.Clock) => new Auth(db,config,jobs,clock) }
   make[RevisionLayoutPolicy].fromValue(RevisionLayoutPolicy.production)
   make[PostgresArchive]
   make[SessionArchive].from[PostgresArchive]
   make[SessionReads].from { (archive: PostgresArchive) => archive }
+  make[RawStore].from { (archive: PostgresArchive) => archive }
   make[SearchIndex].from[PostgresSearch]
   make[ArchiveIndex].from[PostgresArchiveIndex]
   make[SemanticLegBudget].fromValue(SemanticLegBudget.production)
@@ -53,7 +54,7 @@ object ChroniclePlugin extends PluginDef {
   make[Embedder].from[OpenAIEmbedder]
   make[Worker.FailureBackoff].fromValue(Worker.FailureBackoff.production)
   make[Worker.Leases].fromValue(Worker.Leases.production)
-  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,logger: logstage.IzLogger) => WorkerArchive(new PostgresArchive(db.background,config,layout,logger)) }
+  make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger) => WorkerArchive(new PostgresArchive(db.background,config,layout,raws,logger)) }
   make[Worker].from { (archive: WorkerArchive,annotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,
       admission: ModelAdmission,logger: logstage.IzLogger,backoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases) =>
     new Worker(archive.archive,annotator,embedder,config,profiles,admission,logger,backoff,snapshots,leases)

@@ -67,6 +67,125 @@ final class ProfileSuite extends ServerSuite {
     }
   }
 
+  // Collection (the Chronicle design's 3.5). A pass removes rows by ALTER … DELETE alone, which rewrites parts: no row is
+  // ever masked, so `apply_deleted_mask` shapes no answer and is not sent (slice X1a's experiment D: the counts with
+  // the mask off were the counts with it on before, while and after such a delete; a lightweight DELETE masks rows).
+  // A delete is sent with its own `mutations_sync` and the two settings of where its condition is evaluated.
+  store.test("apply_deleted_mask = 0 and the settings of how a delete is sent, in a session of the server: a pass removes what it removes without them, and the engine's reads are the same before and after") { db =>
+    val log = new Planted(db)
+    log.unit(Planted.put("item", "a", "a1"), Planted.put("item", "b", "b1"), Planted.put("item", "c", "c1"))
+    log.unit(Planted.put("item", "a", "a2"), Planted.gone("item", "c"))
+    val wire = session(db, "apply_deleted_mask" -> "0", "mutations_sync" -> "2", "mutations_execute_subqueries_on_initiator" -> "1", "mutations_execute_nondeterministic_on_initiator" -> "1",
+      "lightweight_delete_mode" -> "'lightweight_update'", "validate_mutation_query" -> "0")
+    def seen(engine: ClickHouseEngine): IO[(Option[String], Option[Row], Vector[(String, String)], Vector[(String, String, Long)], Found)] = engine.read(unit =>
+      (unit.get("item", "a").map(_.body), unit.get("item", "c"), unit.range(all("item")).map(found => found.key -> found.body),
+        unit.select(Listing)(found => (found.text("key"), found.text("body"), found.whole("n1"))), unit.getAll(Vector("item" -> "a", "item" -> "c"), Vector(all("item")))))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        before <- seen(engine)
+        done <- engine.collect(Nil)
+        after <- seen(engine)
+      } yield {
+        assertEquals((before._1, before._2, before._3), (Some("a2"), None, Vector("a" -> "a2", "b" -> "b1")))
+        assertEquals(after, before)
+        assertEquals((done.floorAfter, done.superseded, done.tombstones, done.headers, done.ended), (2L, Map("item" -> 2L), Map("item" -> 1L), 1L, Nil))
+        assertEquals(Planted.held(db), Vector((2L, "item", "a", false), (1L, "item", "b", false)))
+        // No row is masked: the table holds with the mask off what it holds with it on.
+        assertEquals(db.rows("SELECT count() AS rows, countIf(_row_exists = 0) AS masked FROM control SETTINGS apply_deleted_mask = 0").map(found => (found.whole("rows"), found.whole("masked"))),
+          Vector((db.rows("SELECT count() AS rows FROM control").head.whole("rows"), 0L)))
+      }
+    })
+  }
+
+  // The floor's check in a read's own statement (owner decision Q317) rests on two things of the server: one statement
+  // reads its rows and the floor from one set of parts, and a row is gone for a read only when a delete has replaced
+  // its part. A profile can change both. With `apply_mutations_on_fly` the server applies a delete it has taken and
+  // not yet written to what a statement reads, where the delete's condition is a plain one, and fails every read of
+  // the table while a delete with a subquery waits (code 36; slice X8's probe p02). The reads that carry the check
+  // send both settings; this session sets them otherwise, beside a delete of a pass that the server holds back.
+  store.test("apply_mutations_on_fly = 1 and enable_shared_storage_snapshot_in_query = 0 in a session of the server: beside a delete that the server has taken and not applied, the reads that carry the floor's check are answered as without them") { db =>
+    val log = new Planted(db)
+    log.unit(Planted.put("item", "a", "a1"), Planted.put("item", "b", "b1"), Planted.put("item", "c", "c1"))
+    log.unit(Planted.put("item", "a", "a2"), Planted.gone("item", "c"))
+    val wire = session(db, "apply_mutations_on_fly" -> "1", "enable_shared_storage_snapshot_in_query" -> "0")
+    def reads(unit: ReadView): (Option[String], Option[Row], Vector[(String, String)], Found) =
+      (unit.get("item", "a").map(_.body), unit.get("item", "c"), unit.range(all("item")).map(found => found.key -> found.body), unit.getAll(Vector("item" -> "a", "item" -> "c"), Vector(all("item"))))
+    def waiting: Long = db.rows("SELECT count() AS deletes FROM system.mutations WHERE database = currentDatabase() AND table = 'control' AND NOT is_done").head.whole("deletes")
+    run((Engines.engine(db, Engines.Units), Engines.over(db, Engines.Units, wire, Pace.system)).tupled.use { (plain, engine) =>
+      for {
+        expected <- plain.read(reads)
+        seen <- engine.read { unit =>
+          // The unit is open; the delete of the superseded versions at floor 2 is taken by the server and held back.
+          db.command("SYSTEM STOP MERGES control")
+          ServerSuite.done(db.direct.execute(Collecting.deleteSuperseded(2, Collecting.Bucket(0, 1))))
+          try (waiting, reads(unit), waiting) finally db.command("SYSTEM START MERGES control")
+        }
+        _ <- IO.blocking(while (waiting > 0) Thread.sleep(20))
+        after <- engine.read(reads)
+      } yield {
+        assertEquals((seen._1, seen._3), (1L, 1L), "the delete was not held back while the unit read: the case showed nothing")
+        assertEquals((expected._1, expected._2, expected._3), (Some("a2"), None, Vector("a" -> "a2", "b" -> "b1")))
+        assertEquals((seen._2, after), (expected, expected))
+        assertEquals(Planted.held(db), Vector((2L, "item", "a", false), (1L, "item", "b", false), (2L, "item", "c", true)))
+      }
+    })
+  }
+
+  // The second review of slice X8, its third round (`read-shapes-still-inherit-on-the-fly-mutations`). The reads that
+  // carry the floor's check sent `apply_mutations_on_fly = 0`; the engine's other reads took the profile's value, and
+  // under a profile that turns it on the server failed each of them with code 36 while a delete with a subquery
+  // waited, at a head that nothing was wrong with: the opening read of a unit, before any checked read was reached;
+  // an adapter's statement; a staged read beside a delete of its staged table; the read-back of a block; a start's
+  // read of the recorded floor. The setting travels with every read of the engine's tables now. And with the block of
+  // a unit, since the server judges a block by a read of `control` (its check of the head): the commit of this case
+  // was answered code 36 there, and its unit stayed in doubt until the case's bound.
+  store.test("apply_mutations_on_fly = 1 in a session of the server: beside deletes with a subquery that the server has taken and not applied, of `control` and of a staged table, every read of the engine is answered as without it: the opening read of a unit, an adapter's statement, a staged read, the read-back of a block, the stage floor where a stage is recorded, and a start's read of the recorded floor") { db =>
+    val chunks = StagedTable("chunks", List(StagedColumn.Text("body")), List(StageNames.s1("head")))
+    val named = Stage.id(now(db), "named")
+    val log = new Planted(db)
+    log.unit(Planted.put("item", "a", "a1"), Planted.put("item", "b", "b1"), Change.Put(Row("head", "h", "", Columns.empty.copy(s1 = named))))
+    log.unit(Planted.put("item", "a", "a2"))
+    val wire = session(db, "apply_mutations_on_fly" -> "1", "enable_shared_storage_snapshot_in_query" -> "0")
+    def waiting(table: String): Long = db.rows(s"SELECT count() AS deletes FROM system.mutations WHERE database = currentDatabase() AND table = '$table' AND NOT is_done").head.whole("deletes")
+    /** A unit opened now: its head, an adapter's statement over a declared table, and the rows of the stage that a row names. */
+    def reads(engine: ClickHouseEngine): IO[(Long, Vector[(String, String)], Vector[Long])] =
+      engine.read(unit => (unit.head, unit.select(Listing)(found => found.text("key") -> found.text("body")), unit.staged(chunks, "ns", "source", named, 0L, 10).map(_.ordinal)))
+    val engines = (Engines.engine(db, Engines.Units).evalTap(_.createTables(List(chunks))), Engines.over(db, Engines.Units, wire, Pace.system).evalTap(_.createTables(List(chunks)))).tupled
+    run(engines.use { (plain, engine) =>
+      for {
+        _ <- IO.blocking(db.command(s"INSERT INTO chunks SELECT 'ns', 'source', '$named', number, 'b' FROM numbers(3)"))
+        expected <- reads(plain)
+        // The deletes of a pass at floor 2, of `control` and of the staged table, are taken by the server and held back.
+        held <- IO.blocking {
+          List("control", "chunks").foreach(table => db.command(s"SYSTEM STOP MERGES $table"))
+          ServerSuite.done(db.direct.execute(Collecting.deleteSuperseded(2, Collecting.Bucket(0, 1))))
+          ServerSuite.done(db.direct.execute(Collecting.deleteUnnamed(chunks, Stage.before(now(db) + 1), Collecting.Bucket(0, 1))))
+          (waiting("control"), waiting("chunks"))
+        }
+        outcome <- (for {
+          seen <- reads(engine)
+          written <- Engines.code(engine.write(_.put(row("item", "c", "c1"))))
+          recorded <- Engines.code(engine.write { unit =>
+            val stage = unit.staging.open(chunks, "ns", "other")
+            stage.insert(List(StagedRow(0, List(StagedValue.Text("b")))))
+            unit.put(Row("head", "o", "", Columns.empty.copy(s1 = unit.record(stage))))
+          })
+          started <- Engines.code(engine.createTables(List(chunks)))
+          after <- reads(engine)
+          still <- IO.blocking((waiting("control"), waiting("chunks")))
+        } yield (seen, written, recorded, started, after, still)).attempt
+        _ <- IO.blocking(List("control", "chunks").foreach(table => db.command(s"SYSTEM START MERGES $table")))
+      } yield {
+        val (seen, written, recorded, started, after, still) = outcome.fold(throw _, identity)
+        assertEquals((held, still), ((1L, 1L), (1L, 1L)), "the deletes were not held back while the units ran: the case showed nothing")
+        assertEquals(expected, (2L, Vector("a" -> "a2", "b" -> "b1"), Vector(0L, 1L, 2L)))
+        assertEquals(seen, expected, "a unit opened while the deletes wait: its opening read, an adapter's statement, a staged read")
+        assertEquals((written, recorded, started), (Right(()), Right(()), Right(())), "a unit that commits, a unit that records a stage, a start")
+        assertEquals(after, (4L, Vector("a" -> "a2", "b" -> "b1", "c" -> "c1"), Vector(0L, 1L, 2L)))
+      }
+    })
+  }
+
   // Several reads in one statement (ReadView.getAll): its answer is one row of aggregates and arrays, which each of
   // these settings would leave out, reshape or cut for a statement that did not send its own value.
   private val Asked = Vector("item" -> "a", "item" -> "c", "item" -> "none")

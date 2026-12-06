@@ -16,7 +16,7 @@ class CollectorProgressHttpTest extends munit.FunSuite {
     EmberClientBuilder.default[IO].build.use { client =>
       val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client) }
       ChronicleInjector().produceGet[RuntimeServices](module).use { s => for {
-        _ <- IO.blocking { s.database.initialize(); s.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_collector_progress,ch_tokens,ch_mutations CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile); () }) }
+        _ <- IO.blocking { s.database.initialize(); s.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_collector_progress,ponygirls_account_tokens,ch_mutations CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile); () }) }
         ws <- WebSocketBuilder2[IO]
         _ <- s.http.accountPlane.use(plane => IO.defer {
           val auth=new Auth(s.database,c)

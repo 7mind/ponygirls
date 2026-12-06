@@ -12,7 +12,7 @@ import { MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, RECALL_TOOL as ARCHIVE_RECALL } f
 import { ARCHIVE, ARCHIVE_LONGEST_QUERY, ARCHIVE_PAGE_HITS, ARCHIVE_TOOL } from '../src/archive.ts';
 import { HISTORIAN, HISTORIAN_FIRST_LINE, HISTORIAN_LONGEST_WORD_QUERY, HISTORIAN_TOOL } from '../src/historian.ts';
 import { MAX_LIMIT } from '../src/tool.ts';
-import { ARCHIVED_NOTES, archivableHistory, archive, archivedNote, journalOf, realSession, scratch } from './fixtures.mjs';
+import { ARCHIVED_NOTES, archivableHistory, archive, archivedNote, journalOf, localSources, realSession, scratch } from './fixtures.mjs';
 
 const collapsed = text => text.replace(/\s+/g, ' ').trim();
 /** The journal of the fixture: two episodes, the first revised, so that its latest revision is the second. */
@@ -43,7 +43,7 @@ test('real tools in a real session: every mode both sources have answers through
     { id: 'literal', name: 'recall', arguments: { query: 'KESTREL', mode: 'literal', limit: 10 } },
     { id: 'title', name: 'recall', arguments: { query: 'rollout', mode: 'literal', sources: ['historian'] } },
   ];
-  const [own, lexical, literal, title] = (await f.turn(calls)).map(message => { assert.equal(message.isError, false, message.content[0].text); return message.details; });
+  const [own, lexical, literal, title] = (await f.turn(calls.map(localSources))).map(message => { assert.equal(message.isError, false, message.content[0].text); return message.details; });
   const nested = id => f.seen.filter(call => call.parent === id).map(call => [call.tool, call.input]);
 
   // What each source was asked: its own mode where none was chosen, the chosen one under its own name otherwise.
@@ -116,7 +116,7 @@ test('real tools in a real session: the bounds of the archive are kept, and what
     { id: 'dated', name: 'recall', arguments: { query: 'gateway', after: '2026-12-01' } },
     { id: 'all', name: 'recall', arguments: { query: 'gateway restarted', scope: 'all', limit: 1 } },
     { id: 'punctuation', name: 'recall', arguments: { query: '?!' } },
-  ])).map(message => { assert.equal(message.isError, false, message.content[0].text); return message.details; });
+  ].map(localSources))).map(message => { assert.equal(message.isError, false, message.content[0].text); return message.details; });
   const silent = answer => answer.silent.map(source => [source.id, source.status, source.reason]);
 
   assert.deepEqual(silent(fits), [
@@ -165,7 +165,7 @@ test("real tools in a real session: the Historian's bound on a query by words is
     { id: 'tool-fits', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'words', query: fits } },
     { id: 'tool-long', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'words', query: tooLong } },
     { id: 'tool-literal', name: HISTORIAN_TOOL, arguments: { action: 'find', mode: 'literal', query: tooLong } },
-  ]);
+  ].map(localSources));
   const historian = id => { const message = results.find(each => each.toolCallId === id); assert.equal(message.isError, false); return message.details.silent.find(source => source.id === 'historian'); };
   const searched = mode => ({ id: 'historian', title: 'Historian', status: 'empty', reason: `mode ${mode}, searched this project's journal` });
   const refused = mode => ({ id: 'historian', title: 'Historian', status: 'not-applicable',

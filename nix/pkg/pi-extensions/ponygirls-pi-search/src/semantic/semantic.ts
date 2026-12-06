@@ -503,6 +503,7 @@ class IndexSemanticSearch implements SemanticSearch {
   private async searched(mode: 'semantic' | 'hybrid', query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage> {
     this.requireOpen();
     if (signal.aborted) refuse({ kind: 'cancelled' });
+    if (scope.kind === 'groups') refuse({ kind: 'scope-of-groups' });
     if (this.#service === null) refuse({ kind: 'not-configured' });
     const bound = this.#bound;
     if (bound !== null) this.refuseHeld(bound);

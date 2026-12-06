@@ -155,7 +155,7 @@ in
         MANURE_CACHE_DIR = cacheDir;
       };
       smind.hm.dev.llm.yolo.validatedSessionVariables.MANURE_TOKEN_FILE = defaultFile;
-      smind.hm.dev.llm.yolo.extraReadWritePaths = lib.optional (cacheDir != null) cacheDir;
+      smind.hm.dev.llm.yolo.mounts = lib.optional (cacheDir != null) { path = cacheDir; access = "rw"; };
       # Host pre-start hook provisions the effective cache dir before
       # entry; sandbox guard fail-closes if the bind is still unavailable
       # (host mkdir only warns, bind then skips). [R4]

@@ -23,8 +23,12 @@ import scala.util.Using
 /** One pool per process, wired (restart-robustness spec §5, §7 D7-D9): Chronicle's background admission behind the
   * publication gate with the renewal permit (deviation A), the server's Worker on the background admission, and the
   * answers of REST, WS and MCP while the database is unavailable. PostgreSQL only: the pool is its subject, and the HTTP
-  * layer is built on Auth and Application, which are built on Database until slice F5. */
+  * layer is built on Auth and Application, which are built on Database until slice F5.
+  *
+  * And the sessions of a start (spec §3 and §9, case 6): the start probe's and the pool's, and no other, counted where
+  * the server's own stages reach the database through a relay ([[SessionRelay]]). */
 final class PoolWiringTest extends munit.FunSuite {
+  import IdentityCases.{awaited,command,declared,declaredFile,json,manifest,readToken,reported,reportedFile,scenario,serving,standby,written}
   override val munitTimeout=120.seconds
   private val embedder=new Embedder {
     def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
@@ -222,7 +226,7 @@ final class PoolWiringTest extends munit.FunSuite {
       }
       val db=Database.withRuntime(config,IndexProfileCatalog.current(config),BlockingJdbcDatabase.withConnectionFactory(config.jdbcConfig,factory))
       try {
-        db.transaction(c => Sql.exec(c,"TRUNCATE ch_collector_progress,ch_tokens,ch_mutations CASCADE"))
+        db.transaction(c => Sql.exec(c,"TRUNCATE ch_collector_progress,ponygirls_account_tokens,ch_mutations CASCADE"))
         val auth=new Auth(db,config)
         val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get
@@ -317,6 +321,53 @@ final class PoolWiringTest extends munit.FunSuite {
           }
         })).unsafeRunSync()
       } finally db.close()
+    }
+  }
+
+  /** The database's own count of the sessions that are open through `relay`: its sessions of the server's role whose
+    * client port is one of the relay's. */
+  private def sessions(store: PostgresStore,relay: SessionRelay): Int = relay.ports match {
+    case Nil => 0
+    case ports => store.db.transaction(c => Sql.one(c,s"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename=? AND client_port IN (${ports.mkString(",")})",store.config.databaseUser)(_.getInt(1)).get)
+  }
+
+  test("a serving start opens the start probe's session and its pool's, and no other (restart-robustness spec §3 and §9, case 6): as serve and as serve-standby, with a declared and with a reported identity, 1 + P connections, of which P are open while it serves, each a session of the database, and none once it has stopped") {
+    // Production's sizing, as D7: P = 10 of 12 connections, the numbers of the acceptance's case 6.
+    scenario(config => config.copy(databaseLimits=config.databaseLimits.copy(maxConnections=12))) { (config,store,stub) =>
+      val pool=config.databasePool.connections
+      assertEquals((config.databasePool.fixed,pool),(true,10))
+      stub.serve(manifest(config))
+      val token=readToken(store.db,config,"a")
+      val starts=for { mode <- List("serve","serve-standby"); kind <- List("declared","reported") } yield (mode,kind)
+      val observed=starts.map { (mode,kind) => Using.resource(new SessionRelay(store)) { relay =>
+        val relayed=config.copy(jdbcUrl=relay.url)
+        val file=if(kind=="declared") declaredFile(relayed) else reportedFile(relayed,stub)
+        def serves(server: IdentityCases.Running): (Int,Int,Int) = {
+          // The pool is full: P connections are open, each a session of the database, and the start probe's is closed.
+          awaited(s"$mode, $kind: the pool is full: accepted=${relay.accepted} open=${relay.open} sessions=${sessions(store,relay)}")(relay.accepted>pool && relay.open==pool && sessions(store,relay)==pool)
+          assertEquals(server.search(token,"archive",SearchMode.Lexical).map(_.total),Right(0),s"$mode, $kind: the server answers through its pool")
+          (relay.accepted,relay.open,sessions(store,relay))
+        }
+        val (accepted,open,counted)=if(mode=="serve") serving(file)(serves) else standby(file)(serves)
+        awaited(s"$mode, $kind: the stopped server left ${relay.open} connections open")(relay.open==0)
+        (mode,kind,accepted,open,counted,relay.accepted)
+      } }
+      assertEquals(observed,starts.map((mode,kind) => (mode,kind,1+pool,pool,pool,1+pool)))
+    }
+  }
+
+  test("a one-shot command opens the start probe's session and one connection of its pool, and no other: migrate and reseed-claim-order, with a declared and with a reported identity, 2 connections each, and none is open when the command has returned") {
+    scenario(identity) { (config,store,stub) =>
+      stub.serve(manifest(config))
+      val commands=for { name <- List("migrate","reseed-claim-order"); kind <- List("declared","reported") } yield (name,kind)
+      val observed=commands.map { (name,kind) => Using.resource(new SessionRelay(store)) { relay =>
+        val relayed=config.copy(jdbcUrl=relay.url)
+        val (exit,_,lines)=written(json(relayed,if(kind=="declared") declared(relayed) else reported(relayed,stub.manifestUrl)))(path => command(name,path))
+        assertEquals(exit,0,s"$name, $kind: $lines")
+        awaited(s"$name, $kind: the command left ${relay.open} connections open")(relay.open==0)
+        (name,kind,relay.accepted)
+      } }
+      assertEquals(observed,commands.map((name,kind) => (name,kind,2)))
     }
   }
 

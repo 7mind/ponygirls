@@ -77,11 +77,14 @@ test('find leaves nothing out and adds nothing: with the index empty, half fille
   assert.ok(hits > 400, `the queries find something: ${hits} hits`);
   assert.equal(documentsIn(journal.searchDirectory), 0);
 
-  // Half filled: each call looks at the newest 15 episodes and then its time is spent.
+  // Half filled: the first call puts the newest 15 episodes and then its time is spent; after it the clock leaves a
+  // call no time to put another.
   const step = 100 / 16;
   assert.equal(episodesACall(step), 15);
-  const half = toolOn(t, journal, watchedPorts(steppingClock(step)).ports);
+  const halfClock = steppingClock(step);
+  const half = toolOn(t, journal, watchedPorts(halfClock).ports);
   assert.equal(await unindexed(half), 25);
+  halfClock.step = 1000;
   assert.equal(await equalsTheReferences(half, latest, queries, 20), hits);
   assert.equal(await unindexed(half), 25);
   // In smaller pages, a few of the queries: a page begins where the one before ended.
@@ -233,7 +236,7 @@ test('a find that is reading the index keeps no other session from reading it or
   // While the first session's question is open on its connection, a second session asks and a third puts a new revision.
   let inside = false;
   one.before = name => {
-    if (name !== 'words' || inside) return;
+    if (name !== 'wordKeys' || inside) return;
     inside = true;
     const read = toolTwo.search.find(journal.store.latest(), 'words', 'gateway', 0, 5);
     assert.deepEqual([read.total, read.unindexed], [1, 0], 'the second session read the index');
@@ -251,12 +254,13 @@ test('a find that is reading the index keeps no other session from reading it or
 test('a failure of the index in the middle of a session leaves find with the journal, and the index closed', async t => {
   const journal = journalIn(t, scratch(t, 'recall-midway'), PROJECT);
   const episode = journal.begin('session-a', 'Midway', ['a claim about the gateway']);
-  for (const broken of ['digestOf', 'put', 'read', 'words', 'literalCandidates']) {
+  for (const broken of ['digests', 'digestOf', 'put', 'read', 'wordKeys', 'literalCandidates']) {
     const watch = watchedPorts(steppingClock(0));
     const tool = toolOn(t, journal, watch.ports);
     if (broken !== 'put') assert.equal((await tool.details({ action: 'find', query: 'gateway' })).unindexed, 0);
     watch.failure = name => name === broken ? new Error(`SYNTHETIC_INDEX_FAILURE at ${name}`) : null;
-    if (broken === 'put') journal.revise('session-a', journal.store.latest()[0], 'Midway', ['a claim about the gateway']);
+    // A put, and the digest that is asked before it, come with a revision that the index does not hold.
+    if (broken === 'put' || broken === 'digestOf') journal.revise('session-a', journal.store.latest()[0], 'Midway', ['a claim about the gateway']);
     // The mode that makes the broken call goes first; after it the session has no index for either.
     for (const mode of broken === 'literalCandidates' ? ['literal', 'words'] : ['words', 'literal']) {
       const found = await tool.details({ action: 'find', mode, query: 'gateway' });

@@ -3,10 +3,11 @@ import chronicle.api.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.UUID
-/** `rawArchive`: the whole-file read of GetRaw, which is on no port yet (the raw reads get theirs with the raw stream).
-  * `db`: for the two transactions in which a browser's credential is read again (the credentials get their port with
-  * the accounts); the epochs are read through `epochs`. */
-final class Application(archive: SessionReads,rawArchive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,db: Database,epochs: AccessEpochs,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
+/** `rawArchive`: the raw files' port ([[RawStore]]), whose whole-file read is GetRaw's; the windows of a raw download
+  * are read through the same port by the raw stream. A browser's credential is read again, in the two context reads,
+  * through `auth` (Auth.currentBrowser: each re-check a unit of the account units that only reads); the epochs are
+  * read through `epochs`. */
+final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,epochs: AccessEpochs,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
   def collectorProgress(i: Identity,r: CollectorProgressUpdate): CollectorProgressAck = collectors.update(i,r)
   private val emptyFilter = SearchFilter(None,None,None,None,Nil)
   def operationVersion(i: Identity,e: ClientEnvelope,version: String): IO[Result] = {
@@ -24,7 +25,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
         i.requireScope(Scope.Read)
         archivePlan(uid,q).flatMap { (parsed,values) => IO.blocking(Result.Archive(archiveIndex.browse(uid,q,parsed,values))) }
       case request: Operation.ArchiveSearch =>
-        contextReadAccess(i,IO.blocking(db.transaction(c => auth.currentBrowser(c,i)))).flatMap(access => read(access,request))
+        contextReadAccess(i,IO.blocking(auth.currentBrowser(i))).flatMap(access => read(access,request))
       case Operation.ExpressionHints(q) => i.requireScope(Scope.Read); IO.blocking(Result.ExpressionHints(hints.hints(uid,q)))
       case Operation.ModelUsage() => usage.read(i).map(Result.ModelUsage.apply)
       case Operation.GetPassages(id,view,offset,limit) => i.requireScope(Scope.Read); IO.blocking(Result.Passages(archive.passages(uid,id,offset,limit,Some(view))))
@@ -34,7 +35,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.ActivityClaimOrderSummary() => i.requireScope(Scope.Read); IO.blocking(Result.ActivityClaimOrderSummary(activityIndex.claimOrderSummary(i.user)))
       case Operation.ActivityClaimOrderJobs(q) => i.requireScope(Scope.Read); IO.blocking(Result.ActivityClaimOrderJobs(activityIndex.claimOrderJobs(uid,q)))
       case request: Operation.ReadMessageContext =>
-        contextReadAccess(i,IO.blocking(db.transaction(c => auth.currentBrowser(c,i)))).flatMap(access => read(access,request))
+        contextReadAccess(i,IO.blocking(auth.currentBrowser(i))).flatMap(access => read(access,request))
       case Operation.LocateMessage(id,view,messageId) => i.requireScope(Scope.Read); IO.blocking(Result.LocatedMessage(archive.locateMessage(uid,id,view,messageId)))
       case Operation.GetSession(_,_) | Operation.GetChunks(_,_,_,_) | Operation.GetMessages(_,_,_,_) | Operation.SearchSessionMessages(_,_,_,_,_) => read(ReadAccess.current(i),e.operation)
       case Operation.GetRaw(id,revision) => i.requireScope(Scope.Read); i.requireScope(Scope.Raw); IO.blocking(Result.Raw(rawArchive.raw(uid,id,revision)))

@@ -55,7 +55,7 @@ yolo --copy-sessions codex:work:personal
 
 ### Feature suppression and activation
 
-- `--disable=TAG` — Exclude prompt fragments and pre-start hooks carrying `TAG`. Repeatable and comma-separated, matching Linux `yolo` parsing.
+- `--disable=TAG` — Exclude configured path grants, prompt fragments, and pre-start hooks carrying `TAG`. Repeatable and comma-separated, matching Linux `yolo` parsing.
 - `--enable=TAG` — Turn on a feature that is off by default. Repeatable and comma-separated, matching Linux `yolo` parsing; `--disable=TAG` wins over `--enable=TAG` for the same tag. Opt-in tags: `codex-config` (see "Codex — file-based credentials").
 
 ```bash
@@ -141,7 +141,7 @@ Read-write access is granted only to:
 - **`~/.cache`** — cache directory shared across profiles.
 - **integration-contributed paths** — read-only/read-write grants appended through the generic yolo path options.
 - **This profile's configuration directories** (when a named profile is active) — only the active profile's `~/.config/yolo/<name>/claude`, `~/.config/yolo/<name>/codex`, `~/.config/yolo/<name>/pi` directories are accessible; sibling profiles are explicitly denied.
-- **Declarative and `--rw` paths** — exact paths configured through `extraReadWritePaths` or supplied per invocation.
+- **Declarative and `--rw` paths** — exact paths configured in `yolo.mounts` with `access = "rw"` or supplied per invocation.
 
 Read-only access is granted to system files required to run the agent:
 
@@ -150,8 +150,8 @@ Read-only access is granted to system files required to run the agent:
 - `~/.config/git`, `~/.gitconfig`, `~/.config/jj` (version control configuration).
 - `~/.nix-profile`, `~/.config/nix`, `~/.local/share/nix` (Nix configuration).
 - `~/.config/gh` (GitHub CLI configuration).
-- `~/.config/direnv`, `~/.local/share/direnv`, and `~/.direnvrc` (from the pinned upstream base profile). The base profile also grants `~/.config/mcp`; yolo denies it, since no sandboxed agent reads it (pi uses its own `mcp.json` shared asset). An explicit `--ro` or `extraReadOnlyPaths` grant re-enables it.
-- Declarative `extraReadOnlyPaths` and per-invocation `--ro` paths.
+- `~/.config/direnv`, `~/.local/share/direnv`, and `~/.direnvrc` (from the pinned upstream base profile). The base profile also grants `~/.config/mcp`; yolo denies it, since no sandboxed agent reads it (pi uses its own `mcp.json` shared asset). An explicit `--ro` or declarative read grant re-enables it.
+- Declarative `smind.hm.dev.llm.yolo.mounts` entries with `access = "ro"` and per-invocation `--ro` paths. These add read access; they do not revoke an independent write grant. See [filesystem grants](../../../README.md#filesystem-grants-smindhmdevllmyolomounts) for optional agent instructions.
 - The canonical runtime target of a configured Podman/Docker Unix socket. The
   launcher resolves the stable symlink but does not grant access to it.
 - System configuration: `/etc`, `/var`, `/System`, and essential service files.
@@ -249,8 +249,8 @@ When an agent runs under `yolo-darwin`:
 
 ### Remaining platform-specific gaps
 
-**Remaining runtime integration proposal:** keep `extraDevicePaths` as a
-Linux-specific interface rather than translating `/dev` and PipeWire paths.
+Device mounts (`access = "device"`) are Linux-specific; yolo does not
+translate `/dev` or PipeWire device access to a Seatbelt grant.
 Filesystem-backed devices can use ad-hoc `--ro`/`--rw` grants; audio or devices
 that require Mach or IOKit permissions should add a tagged policy fragment only
 after live Seatbelt denial probes identify the required operations.

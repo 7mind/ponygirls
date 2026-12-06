@@ -83,6 +83,95 @@ final class PoolSuite extends FunSuite {
     val limits = config.limits.copy(maxConnections = 1, connectTimeout = connectTimeout)
     new JdbcTransactionEngine(config.copy(limits = limits), factory, JdbcPoolSizing.compatible(limits), watchdog, nanoTime, trace)
   }
+  /** A relay on loopback between a pool and PostgreSQL that loses one look of the pool. Of the first connection it
+    * accepts it holds back the first statement whose text is `statement` (a simple Query or an extended Parse; the empty
+    * text is the driver's empty statement, by which the pool validates a connection) and everything after it: the
+    * statement never reaches the server, so only the client's own bound ends its wait. `held` is set when the relay holds
+    * that statement back, `cut` when the client then ends that connection. The frontend messages of that connection are
+    * told apart by the protocol's own lengths, whatever the socket's reads return; every other byte passes at once.
+    * Closing it closes every socket and waits until its threads have ended, also when the closer is interrupted: nothing
+    * of the relay outlives it. */
+  private final class HeldLook(config: JdbcConfig, statement: String) extends AutoCloseable {
+    private val target = java.net.URI.create(config.jdbcUrl.stripPrefix("jdbc:"))
+    private val port = if (target.getPort < 0) 5432 else target.getPort
+    private val listener = new java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+    private val sockets = new ConcurrentLinkedQueue[java.net.Socket]
+    private val workers = new ConcurrentLinkedQueue[Thread]
+    private var closing = false
+    val accepted = new AtomicInteger
+    val held = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val cut = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val relayed: JdbcConfig = config.copy(jdbcUrl = s"jdbc:postgresql://127.0.0.1:${listener.getLocalPort}${target.getPath}")
+    private def quietly(close: => Unit): Unit = try close catch { case _: java.io.IOException => () }
+    /** A socket is kept from before it connects, and a thread started, only while the relay is open: `close` finds both. */
+    private def kept(socket: java.net.Socket): java.net.Socket = synchronized {
+      if (closing) { quietly(socket.close()); throw new java.io.IOException("the relay is closing") }
+      sockets.add(socket); socket
+    }
+    private def started(work: => Unit): Unit = synchronized { if (!closing) { workers.add(Thread.ofPlatform().daemon().start(() => work)); () } }
+    /** The text of a simple Query (`Q`: the text) or of an extended Parse (`P`: the statement's name, then the text). */
+    private def text(kind: Char, body: Array[Byte]): Option[String] = {
+      def string(from: Int): String = new String(body, from, body.indexOf(0.toByte, from) - from, java.nio.charset.StandardCharsets.UTF_8)
+      kind match { case 'Q' => Some(string(0)); case 'P' => Some(string(body.indexOf(0.toByte) + 1)); case _ => None }
+    }
+    /** Everything `from` sends, as it comes; the end of either side ends both. */
+    private def passed(from: java.net.Socket, to: java.net.Socket): Unit =
+      try { from.getInputStream.transferTo(to.getOutputStream); () } catch { case _: java.io.IOException => () } finally { quietly(to.close()); quietly(from.close()) }
+    /** The first connection, client to server, a frontend message at a time: a length before the start-up message (the
+      * requests for SSL and GSS, then the start-up message itself, protocol 3), a type and a length after it. Each is
+      * passed on whole, until the statement. */
+    private def watched(client: java.net.Socket, server: java.net.Socket): Unit = try {
+      val in = new java.io.DataInputStream(client.getInputStream)
+      val out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(server.getOutputStream))
+      var typed = false
+      while (!held.get) {
+        val kind = if (typed) in.readUnsignedByte() else 0
+        val length = in.readInt()
+        if (length < 4 || length > (1 << 20)) throw new java.io.IOException("not a frontend message")
+        val body = new Array[Byte](length - 4)
+        in.readFully(body)
+        if (typed && text(kind.toChar, body).contains(statement)) held.set(true)
+        else {
+          if (typed) out.writeByte(kind) else typed = length >= 8 && java.nio.ByteBuffer.wrap(body).getInt >>> 16 == 3
+          out.writeInt(length); out.write(body); out.flush()
+        }
+      }
+      // Held back: nothing more of this connection reaches the server. Its client ends it when its own bound ends its wait.
+      try while (in.read() >= 0) () catch { case _: java.io.IOException => () }
+      if (!synchronized(closing)) cut.set(true)
+    } catch { case _: java.io.IOException => () } finally { quietly(server.close()); quietly(client.close()) }
+    // Started last: it uses everything above.
+    private val acceptor = Thread.ofPlatform().daemon().start { () =>
+      try while (true) {
+        val client = kept(listener.accept())
+        val server = kept(new java.net.Socket())
+        try {
+          server.connect(new java.net.InetSocketAddress(target.getHost, port))
+          val first = accepted.incrementAndGet() == 1
+          started(if (first) watched(client, server) else passed(client, server))
+          started(passed(server, client))
+        } catch { case _: java.io.IOException => quietly(client.close()); quietly(server.close()) }
+      } catch { case _: java.io.IOException => () }
+    }
+    /** From here on no socket is kept and no thread started. Closing the sockets ends every read, write and connect; the
+      * joins are not cut short by an interrupt of the closer, which is restored after them. The bound only keeps a broken
+      * run from hanging. */
+    def close(): Unit = {
+      synchronized { closing = true }
+      quietly(listener.close())
+      sockets.forEach(socket => quietly(socket.close()))
+      val threads = acceptor :: workers.asScala.toList
+      val bound = System.nanoTime() + 10.seconds.toNanos
+      var interrupted = Thread.interrupted()
+      threads.foreach { thread =>
+        var waiting = true
+        while (waiting) try { thread.join(math.max(1L, TimeUnit.NANOSECONDS.toMillis(bound - System.nanoTime()))); waiting = false }
+          catch { case _: InterruptedException => interrupted = true }
+      }
+      if (interrupted) Thread.currentThread().interrupt()
+      assert(!threads.exists(_.isAlive), "a thread of the relay outlives it")
+    }
+  }
   /** Waits (no fixed time) until `condition` holds; the bound only keeps a broken run from hanging. */
   private def eventually(what: String)(condition: => Boolean): Unit = {
     val bound = System.nanoTime() + 10.seconds.toNanos
@@ -507,6 +596,32 @@ final class PoolSuite extends FunSuite {
     Using.resource(BlockingJdbcDatabase.service(config, sizing, 0))(db => assertEquals(db.transaction(c => integer(c, "SELECT 1")), 1))
   } }
 
+  // The pool looks at the first connection it ever makes (an empty statement, then SHOW TRANSACTION ISOLATION LEVEL)
+  // under its validation bound V (1 s at this budget, as in production). A relay holds one of the two back: the driver's
+  // read times out, the driver closes the connection, and the look is lost. Nothing else is held: the database answers at
+  // once. The only wait on real time is that bound's.
+  List("" -> "first look (the empty statement)", "SHOW TRANSACTION ISOLATION LEVEL" -> "second look (the default isolation)").foreach { (statement, look) =>
+  test(s"a pool whose $look at its first connection is cut serves on the connections it makes afterwards") { configured { config =>
+    Using.resource(new HeldLook(config, statement)) { relay =>
+      val factory = new Counting()
+      Using.resource(engine(relay.relayed, 8.seconds, factory)) { pool =>
+        // The first try has the cut look inside its budget: whether it is served on a second connection or ends
+        // `connection-unavailable` is not what is asserted here.
+        val first = scala.util.Try(pool.transaction(c => integer(c, "SELECT 1")))
+        // The look was lost: the relay held that statement of the pool's first connection back, the driver gave the
+        // connection up, and the pool's first physical connection is closed.
+        eventually(s"the relay holds back the $look of the pool's first connection")(relay.held.get)
+        eventually("the driver gives up the connection whose look is held back")(relay.cut.get)
+        val lost = factory.physical.asScala.head
+        eventually("the pool's first physical connection is closed")(lost.isClosed)
+        // From here on nothing is held. A pool that can still be used serves this, on a connection made after the cut.
+        val later = scala.util.Try(pool.transaction(c => (integer(c, "SELECT 1"), c.unwrap(classOf[org.postgresql.jdbc.PgConnection]) eq lost)))
+        assertEquals(later.toEither.left.map(_.toString), Right((1, false)), s"the first try: $first; logins: ${factory.logins.get}; through the relay: ${relay.accepted.get}")
+      }
+    }
+  }}
+  }
+
   test("D10 a compatible pool opens no connection before its first transaction") { configured { config =>
     val factory = new Counting()
     Using.resource(BlockingJdbcDatabase.withConnectionFactory(config, factory)) { db =>
@@ -846,6 +961,26 @@ final class PoolSuite extends FunSuite {
       execute(admin, "DROP TABLE m1_rows")
     }
     trace.floors()
+  } }
+
+  test("M1 a unit whose statement failed (its callback caught the error) and that returns past D ends deadline-expired as every unit past D, not 25P02: D is asked before the transaction's state (owner decision Q397); no ROLLBACK, evicted") { configured { base =>
+    val config = m1(base)
+    // The callback moves the engine's clock past D before it returns; the watch never fires.
+    val skew = new java.util.concurrent.atomic.AtomicLong(0); val rollbacks = new AtomicInteger
+    val counted = new Counting((_, c) => proxy(classOf[Connection], c) { (m, a) => if (m.getName == "rollback" && a.isEmpty) rollbacks.incrementAndGet(); None })
+    Using.resources(plain(config), engine(config, 8.seconds, counted, never, () => System.nanoTime() + skew.get)) { (admin, pool) =>
+      execute(admin, "DROP TABLE IF EXISTS m1_failed; CREATE TABLE m1_failed(id int PRIMARY KEY); INSERT INTO m1_failed VALUES (1)")
+      val used = new AtomicInteger; val refused = new AtomicReference[String]()
+      val failure = intercept[JdbcFailure](pool.transactionWithin(Deadline.now + within) { c =>
+        used.set(pid(c)); execute(c, "INSERT INTO m1_failed VALUES (2)")
+        try execute(c, "INSERT INTO m1_failed VALUES (1)") catch { case e: java.sql.SQLException => refused.set(e.getSQLState) }
+        skew.set((within + 1.second).toNanos)
+      })
+      skew.set(0)
+      assertEquals((refused.get, failure, rollbacks.get, integer(admin, "SELECT count(*)::int FROM m1_failed")), ("23505", JdbcFailure("deadline-expired", None), 0, 1))
+      assertNotEquals(pool.transaction(pid), used.get, "evicted")
+      execute(admin, "DROP TABLE m1_failed")
+    }
   } }
 
   test("M1 T4b-i after a restart the stale pooled connections fail their resets at once and are evicted; the try then takes the next new login") { configured { base =>

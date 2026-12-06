@@ -19,11 +19,12 @@ import cats.effect.IO
   * fail a unit because another writer committed first: `unit-too-long`, `unit-too-large` and `conflict-with-writer`
   * (`ponygirls.storage.StorageFailure`), after each of which nothing of the unit exists. Any other failure of the
   * store leaves the outcome unknown, the whole unit or nothing; `outcome-unknown` is the code of a store that knows
-  * it could not tell. No caller makes a failed unit again in place: a request is answered `503`, with `Retry-After`
-  * at the routes and at the sign-in route (the other routes of the account plane answer it without, as they did;
-  * a file whose second unit fails had its head answered already, and its body ends there); an operation of several
-  * units is left in the state its crash window defines, a pass of the sweeper ends, a start ends with one line that
-  * carries the failure's code.
+  * it could not tell. No caller makes a failed unit again in place: a request is answered `503` with `Retry-After`,
+  * at every route, the account plane's included, and whichever of its units failed (a file route opens its file in
+  * its last unit and answers when that has ended, so that unit's failure is its answer too); a finish that finds
+  * its artifact `publishing` and whose recovery the store fails is answered so as well, and not with a conflict; an
+  * operation of several units is left in the state its crash window defines, a pass of the sweeper ends, a start
+  * ends with one line that carries the failure's code.
   */
 trait Metadata:
   /** A unit of work that may write: `body` runs once, over a view that reads and writes. */

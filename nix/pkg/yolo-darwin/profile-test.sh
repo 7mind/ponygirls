@@ -20,6 +20,7 @@ export YOLO_JQ="$_jq_path"
 YOLO_SQLITE="$(command -v sqlite3)" || { echo "profile-test.sh: sqlite3 must be on PATH" >&2; exit 1; }
 export YOLO_SQLITE
 export YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh"
+export YOLO_MOUNT_HELPERS="$SCRIPT_DIR/../yolo/mounts.sh"
 
 FAILURES=0
 TESTS_RUN=0
@@ -88,11 +89,11 @@ awk '/^yolo_exec_agent\(\) \{/{exit} {print}' "$SCRIPT" > "$PREFIX"
 
 render_profile() {
   (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" bash -c \
-    'source "$1" cmd true; _render_yolo_rules "$2" "$3"' _ "$PREFIX" "$@")
+    'source "$1" cmd true; prepare_path_grants && _render_yolo_rules "$2" "$3"' _ "$PREFIX" "$@")
 }
 render_profile_cli() {
   (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" bash -c \
-    'p="$1"; shift; source "$p" "$@"; _render_yolo_rules "$PROFILE" "$PWD"' _ "$PREFIX" "$@")
+    'p="$1"; shift; source "$p" "$@"; prepare_path_grants && _render_yolo_rules "$PROFILE" "$PWD"' _ "$PREFIX" "$@")
 }
 dump_state() {
   (cd "$PROJECT_DIR" && HOME="$FAKE_HOME" bash -c '
@@ -224,11 +225,10 @@ sock.bind(sys.argv[1])
 sock.close()
 PY
 ln -s "$PODMAN_SOCKET_TARGET" "$PODMAN_SOCKET_LINK"
-RENDERED_PATHS="$(
-  YOLO_EXTRA_RO_PATHS="$DECL_RO"$'\n'"$SSH_LINK" \
-  YOLO_EXTRA_RW_PATHS="$DECL_RW" \
-    render_profile_cli --profile foo --ro "$CLI_RO" --rw "$CLI_RW" cmd true
-)"
+DECL_MOUNTS="$($_jq_path -nc --arg ro "$DECL_RO" --arg ssh "$SSH_LINK" --arg rw "$DECL_RW" \
+  '[{path:$ro,access:"ro",tags:[]},{path:$ssh,access:"ro",tags:[]},{path:$rw,access:"rw",tags:[]}]')"
+RENDERED_PATHS="$(YOLO_MOUNTS_JSON="$DECL_MOUNTS" \
+  render_profile_cli --profile foo --ro "$CLI_RO" --rw "$CLI_RW" cmd true)"
 assert_contains "declarative read-only path receives only read operations" "$RENDERED_PATHS" \
   $'(allow file-read* file-read-metadata\n    (literal "'"$DECL_RO"$'")\n    (subpath "'"$DECL_RO"$'"))'
 assert_contains "CLI read-only path receives only read operations" "$RENDERED_PATHS" \

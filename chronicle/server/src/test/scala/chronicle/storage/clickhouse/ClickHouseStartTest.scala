@@ -83,16 +83,21 @@ final class ClickHouseStartTest extends munit.FunSuite {
     costs.foreach((operation, statements) => println(s"chronicle-clickhouse cost: $operation: ${statements.size}: ${statements.mkString(", ")}"))
     val unit = List("opening read", "several reads")
     val block = List("block", "read-back")
+    // Two reads of the engine after the tables' statements, each named here by the head of its text. The tables'
+    // definitions, once for an engine: it verifies the tables it starts on. And what collection recorded in the
+    // store (the recorded floor), the last statement of every `createTables`.
+    val definitions = List("SELECT groupArray(name) AS names, groupArray(create_table_qu")
+    val recorded = List("SELECT groupArray(n1) AS floors, groupArray(n2) AS horizons,")
     assertEquals(costs.toMap, Map(
       // The first unit of an engine registers its writer before it opens.
-      "start, empty store" -> (creates ++ List("registration") ++ unit ++ block),
-      "start, laid out, same declaration" -> (creates ++ unit),
-      "start, laid out, one user changed" -> (creates ++ unit ++ block),
+      "start, empty store" -> (creates ++ definitions ++ recorded ++ List("registration") ++ unit ++ block),
+      "start, laid out, same declaration" -> (creates ++ recorded ++ unit),
+      "start, laid out, one user changed" -> (creates ++ recorded ++ unit ++ block),
       "security" -> List("opening read", "key of ch.epoch"),
       "indexing" -> List("opening read", "key of ch.epoch"),
       "a user enabled" -> (unit ++ block),
       "a user enabled that is enabled" -> unit,
-      "start, laid out, same declaration, another engine" -> (creates ++ List("registration", "opening read", "chain page", "several reads"))))
+      "start, laid out, same declaration, another engine" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page", "several reads"))))
   }}
 
   test("a store of another layout is refused migration-required before any other row of it is read, and nothing is written: one that holds the layout's row alone and one this release laid out") { ClickHouseFixture { fixture =>

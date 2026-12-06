@@ -4,7 +4,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.{Base64, Locale}
-import ponygirls.clickhouse.{Columns, Row, StagedColumn, StagedTable}
+import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable}
 import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks}
 
 /** The name space of the index in the service's one `control` table and in its database.
@@ -16,7 +16,11 @@ import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, Retrieval
   * namespace are in the order the port gives ids ("Order": the base64url form of their UTF-8 bytes).
   *
   * Staged tables. Their names begin with `retrieval_`; a row carries the namespace and the source in the same two
-  * forms, so a table serves every namespace of the database.
+  * forms, so a table serves every namespace of the database. Each declares which rows name its stages, for the
+  * engine's collection pass, which removes the rows of a stage that no row names any more: every place where a row of
+  * the index holds a stage id is in one of the declarations below, and a row that comes to hold one elsewhere must
+  * be added to them, or its staged rows are removed as nobody's. The index writes a stage id where it records the
+  * stage, or copies it from a row it read in the same unit (a publication from the `accepted` rows and the source).
   */
 private[clickhouse] object Names {
   val Source = "retrieval.source"
@@ -28,14 +32,20 @@ private[clickhouse] object Names {
   /** The layout of a namespace's rows: its number ([[ClickHouseRetrieval.Layout]]), under the namespace's key. */
   val Layout = "retrieval.layout"
 
-  /** A head's chunks as queries by words read them: the text index is over `words`. */
+  /** A head's chunks as queries by words read them: the text index is over `words`. Named by a source that is not
+    * parked (`s1`), by a source's `indexed` (the chunks an index without account control reads by words) and by a
+    * publication (`s1`). A parked source's `s1` names a stage of [[Parked]]: declared here as well, which costs
+    * nothing, since a stage id is of one table. */
   val Chunks: StagedTable = StagedTable("retrieval_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.SearchableText("words")))
-  /** The chunks of a head that is parked: kept, and in no index. */
+    StagedColumn.SearchableText("words")), List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
+  /** The chunks of a head that is parked: kept, and in no index. Named by a parked source (`s1`). */
   val Parked: StagedTable = StagedTable("retrieval_parked", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.Text("words")))
-  /** The accepted vectors of one dimension. No vector index: under a scope the server would not use it (design 2.6). */
-  def vectors(dimensions: Int): StagedTable = StagedTable(s"retrieval_vectors_$dimensions", List(StagedColumn.Vector("embedding", dimensions)))
+    StagedColumn.Text("words")), List(StageNames.s1(Source)))
+  /** The accepted vectors of one dimension. No vector index: under a scope the server would not use it (design 2.6).
+    * Named by the `accepted` row of the `accept` that staged them (the `stage` of its body) and by the publication
+    * built from those rows (`a1`). */
+  def vectors(dimensions: Int): StagedTable = StagedTable(s"retrieval_vectors_$dimensions", List(StagedColumn.Vector("embedding", dimensions)),
+    List(StageNames.bodyField(Accepted, "stage"), StageNames.a1(Publication)))
 
   def base64(text: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(UTF_8))
   def text(base64: String): String = new String(Base64.getUrlDecoder.decode(base64), UTF_8)
