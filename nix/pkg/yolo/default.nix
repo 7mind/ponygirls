@@ -6,9 +6,7 @@
   podmanSocketPath ? null,
   podmanSocketUri ? null,
   vmStateDirectory ? null,
-  extraReadOnlyPaths ? [ ],
-  extraReadWritePaths ? [ ],
-  extraDevicePaths ? [ ],
+  mountsJson ? "[]",
   managedConfigHome ? null,
   piSharedAssets ? [ ],
   allowTmuxWindowQuery ? false,
@@ -26,6 +24,7 @@
 let
   yoloScript = ./yolo.sh;
   customPromptScript = pkgs.writeText "yolo-custom-prompt.sh" (builtins.readFile ./custom-prompt.sh);
+  mountPromptEntrypoint = pkgs.writeShellScript "yolo-mount-prompt" (builtins.readFile ./mounts-linux-prompt.sh);
 
   clipboardProxy = pkgs.callPackage ./clipboard-proxy/default.nix { };
 
@@ -50,22 +49,7 @@ let
   vmExports = lib.optionalString (vmStateDirectory != null) ''
     export YOLO_VM_STATE_DIR=${lib.escapeShellArg vmStateDirectory}
   '';
-  # Newline-joined path lists: paths cannot contain newlines, so this is
-  # unambiguous and survives shell quoting. yolo.sh splits on newline.
   joinPaths = paths: lib.concatStringsSep "\n" paths;
-  extraRoExports = lib.optionalString (extraReadOnlyPaths != [ ]) ''
-    export YOLO_EXTRA_RO_PATHS=${lib.escapeShellArg (joinPaths extraReadOnlyPaths)}
-  '';
-  extraRwExports = lib.optionalString (extraReadWritePaths != [ ]) ''
-    export YOLO_EXTRA_RW_PATHS=${lib.escapeShellArg (joinPaths extraReadWritePaths)}
-  '';
-  # Device records, one TAB-separated `path<TAB>tags-csv` line per entry (paths
-  # and tags contain no tab or newline). yolo.sh splits on newline then tab, and
-  # drops a record if any of its tags is in the `--disable=<tag>` set.
-  devLines = map (d: "${d.path}\t${lib.concatStringsSep "," d.tags}") extraDevicePaths;
-  extraDevExports = lib.optionalString (extraDevicePaths != [ ]) ''
-    export YOLO_EXTRA_DEV_PATHS=${lib.escapeShellArg (lib.concatStringsSep "\n" devLines)}
-  '';
   # Secret session variables: ENV_VAR -> host secret-file path. Serialized as
   # one newline-joined NAME=path line per entry (paths cannot contain newlines).
   # yolo.sh reads each file's content on the host into a single 0600 NAME=VALUE
@@ -145,6 +129,11 @@ pkgs.writeShellScriptBin "yolo" ''
   export YOLO_TASKSET="${pkgs.util-linux}/bin/taskset"
   export YOLO_SQLITE="${pkgs.sqlite}/bin/sqlite3"
   export YOLO_CUSTOM_PROMPT="${customPromptScript}"
+  export YOLO_MOUNT_HELPERS=${./mounts.sh}
+  export YOLO_MOUNT_PROMPT_ENTRYPOINT=${mountPromptEntrypoint}
+  export YOLO_MOUNT_STAT=${pkgs.coreutils}/bin/stat
+  export YOLO_MOUNT_FINDMNT=${pkgs.util-linux}/bin/findmnt
+  export YOLO_MOUNTS_JSON=${lib.escapeShellArg mountsJson}
   export YOLO_MANAGED_CONFIG_HOME=${lib.escapeShellArg (if managedConfigHome == null then "" else managedConfigHome)}
   export YOLO_CLIPBOARD_PROXY="${clipboardProxy}/bin/yolo-clipboard-proxy"
   export YOLO_CLIPBOARD_SHIM_DIR="${clipboardProxy}/tmux-shim"
@@ -152,9 +141,6 @@ pkgs.writeShellScriptBin "yolo" ''
   export YOLO_ALLOW_TMUX_WINDOW_QUERY=${if allowTmuxWindowQuery then "1" else "0"}
   ${podmanExports}
   ${vmExports}
-  ${extraRoExports}
-  ${extraRwExports}
-  ${extraDevExports}
   ${piSharedAssetsExports}
   ${secretVarsExports}
   ${validatedVarsExports}

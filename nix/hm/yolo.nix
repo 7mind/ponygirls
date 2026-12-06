@@ -13,7 +13,7 @@
 # rootless-Podman socket, ssh key, prompt extensions) is surfaced as
 # `smind.hm.dev.llm.*` options the consumer wires from its own NixOS config —
 # GPU passthrough is no longer built in, and plain read-only binds (e.g. an
-# ollama models dir) go through extraReadOnlyPaths.
+# Ollama model directory) go through yolo.mounts.
 #
 # Runtime tag gating (both wrappers): `--disable=<tag>` drops a default-on
 # feature and `--enable=<tag>` turns on a default-off one, with --disable
@@ -49,10 +49,12 @@ let
   tuiTmux = pkgs.callPackage ../pkg/tui-tmux/default.nix { };
   cfg = config.smind.hm.dev.llm;
 
-  # SSH key for remote worker machines: made available read-only (folded into
-  # the read-only path set below) and announced via a prompt fragment —
-  # replacing the old dedicated YOLO_LLM_SSH_KEY_PATH env + bind. null disables.
   sshKeySet = cfg.llmSshKeyPath != null;
+  mountsJson = builtins.toJSON (map (mount: { inherit (mount) path access tags instruction; }) cfg.yolo.mounts);
+  mountPath = lib.types.addCheck lib.types.str (path:
+    lib.hasPrefix "/" path && !(lib.hasSuffix "/" path) && !(lib.hasInfix "//" path)
+    && builtins.match "[^[:cntrl:]]+" path != null
+    && builtins.all (part: part != "." && part != "..") (lib.splitString "/" path));
 
   # Prompt extensions (Idea 1) as a JSON array of { target, tags, prompt },
   # Nix-`when`-filtered and in declaration order. yolo.sh composes each agent's
@@ -314,11 +316,7 @@ let
     podmanSocketPath = cfg.podman.socketPath;
     podmanSocketUri = cfg.podman.socketUri;
     vmStateDirectory = if cfg.yolo.vm.enable then cfg.yolo.vm.stateDirectory else null;
-    # The remote-worker SSH key is just another read-only bind.
-    extraReadOnlyPaths = cfg.yolo.extraReadOnlyPaths ++ lib.optional sshKeySet cfg.llmSshKeyPath;
-    extraReadWritePaths = cfg.yolo.extraReadWritePaths;
-    # Device paths bound with device access (bwrap --dev-bind), e.g. GPU nodes.
-    extraDevicePaths = cfg.yolo.extraDevicePaths;
+    inherit mountsJson;
     piSharedAssets = cfg.yolo.piSharedAssets;
     allowTmuxWindowQuery = cfg.yolo.allowTmuxWindowQuery;
     # Extra packages exposed ONLY inside the sandbox (not the host profile);
@@ -396,67 +394,43 @@ in
       '';
     };
 
-    smind.hm.dev.llm.yolo.extraReadOnlyPaths = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = ''
-        Extra host paths to expose read-only inside the yolo sandbox: Linux
-        creates read-only bind mounts and Darwin appends exact Seatbelt grants.
-        Paths that do not exist on the host are silently skipped. Use this for
-        per-host bulk storage (e.g. `/srv/nvme`).
-      '';
-    };
-
-    smind.hm.dev.llm.yolo.extraReadWritePaths = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = ''
-        Extra host paths to expose read-write inside the yolo sandbox: Linux
-        creates bind mounts and Darwin appends exact Seatbelt grants. Same
-        skip-on-missing semantics as `extraReadOnlyPaths`.
-      '';
-    };
-
-    smind.hm.dev.llm.yolo.extraDevicePaths = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
+    smind.hm.dev.llm.yolo.mounts = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule ({ config, ... }: {
         options = {
           path = lib.mkOption {
-            type = lib.types.str;
-            description = "Host device path to bind (file or directory).";
+            type = lib.types.addCheck mountPath (path: config.access != "device" || !(lib.hasInfix "," path));
+            description = "An absolute, normalized host path (other than /), exposed at the same sandbox path. Linux device paths cannot contain commas.";
+          };
+          access = lib.mkOption {
+            type = lib.types.enum [ "ro" "rw" "device" ];
+            description = "Read-only, read-write, or Linux device access. Device declarations are skipped on macOS.";
           };
           tags = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [ ];
-            example = [ "gpu" "amd" ];
-            description = ''
-              Suppression tags (e.g. `[ "gpu" "amd" ]`). The runtime
-              `yolo --disable=<tag>` flag drops every device (and prompt
-              fragment) carrying that tag, so tag a device with both its broad
-              feature ("gpu") and any finer label ("amd") you may want to target.
-            '';
+            description = "Skip this mount and its instruction if any tag is selected by yolo --disable.";
+          };
+          instruction = lib.mkOption {
+            type = lib.types.nullOr lib.types.lines;
+            default = null;
+            description = "Optional usage instructions appended to the Claude and Pi prompts when this launch applies the grant. Use trusted text, not secrets.";
           };
         };
-      });
+      }));
       default = [ ];
       example = lib.literalExpression ''
-        [
-          { path = "/dev/dri"; tags = [ "gpu" ]; }
-          { path = "/dev/kfd"; tags = [ "gpu" "amd" ]; }
-        ]
+        [{
+          path = "/srv/agent-scratch";
+          access = "rw";
+          tags = [ "scratch" ];
+          instruction = "Use for disposable build intermediates. Keep deliverables in the worktree.";
+        }]
       '';
       description = ''
-        Linux host device paths bound into the sandbox WITH device access
-        (bwrap `--dev-bind`) — e.g. GPU render nodes for compute passthrough.
-        Darwin needs capability-specific Seatbelt rules instead. Each entry
-        is `{ path; tags ? []; }`; a directory `path` exposes every device node
-        under it (so `/dev/dri` covers all render nodes). A device is dropped at
-        launch if any of its `tags` is in the `yolo --disable=<tag>` set (e.g.
-        `--disable=gpu`). Missing paths are skipped. GPU passthrough is no longer
-        built in: wire the device paths here, the non-device GPU bits
-        (`/run/opengl-driver`, `/sys`) via
-        {option}`smind.hm.dev.llm.yolo.extraReadOnlyPaths`, and the GPU
-        availability note (tagged the same, so `--disable=gpu` hides it too) via
-        {option}`smind.hm.dev.llm.yolo.promptExtensions`.
+        Additional filesystem grants, merged across Home Manager modules. Existing
+        paths are exposed at launch; missing paths are skipped, not created.
+        Regular entries are applied in list order, before CLI grants.
+        On Linux, device entries stay in the earlier device passthrough phase.
       '';
     };
 
@@ -531,11 +505,10 @@ in
             default = [ ];
             example = [ "gpu" ];
             description = ''
-              Suppression tags. The fragment is dropped at launch if any tag is
-              in the `yolo --disable=<tag>` set — the same namespace as
-              {option}`smind.hm.dev.llm.yolo.extraDevicePaths` tags, so tagging
-              the GPU note `[ "gpu" ]` makes `--disable=gpu` hide the note along
-              with the GPU device binds.
+              Suppression tags. A fragment is dropped at launch if any tag is
+              in the `yolo --disable=<tag>` set. This is the same namespace as
+              {option}`smind.hm.dev.llm.yolo.mounts` tags. For guidance specific
+              to one path, attach an instruction directly to its grant.
             '';
           };
           when = lib.mkOption {
@@ -860,6 +833,11 @@ in
         }
       ];
 
+      smind.hm.dev.llm.yolo.mounts = lib.mkBefore (lib.optional sshKeySet {
+        path = cfg.llmSshKeyPath;
+        access = "ro";
+      });
+
       # Forge tokens ride the generic secret transport under their resolved
       # env-var names (per-key merge with any plain secretSessionVariables).
       smind.hm.dev.llm.yolo.secretSessionVariables = lib.mkMerge (
@@ -956,8 +934,7 @@ in
           claude-code-sandbox = inputs.claude-code-sandbox.packages.${system}.default;
           podmanSocketPath = cfg.podman.socketPath;
           podmanSocketUri = cfg.podman.socketUri;
-          extraReadOnlyPaths = cfg.yolo.extraReadOnlyPaths ++ lib.optional sshKeySet cfg.llmSshKeyPath;
-          extraReadWritePaths = cfg.yolo.extraReadWritePaths;
+          inherit mountsJson;
           piSharedAssets = cfg.yolo.piSharedAssets;
           allowTmuxWindowQuery = cfg.yolo.allowTmuxWindowQuery;
           sandboxPackages = cfg.yolo.packages ++ [ tuiTmux ] ++ lib.optional codegraphSet cfg.yolo.codegraph;

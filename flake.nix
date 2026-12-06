@@ -891,6 +891,7 @@
             cd yolo
             export YOLO_RUNTIME_TOKEN_HELPER=${import ./nix/lib/runtime-token.nix { inherit pkgs; }}
             bash llm-sandbox-test.sh
+            bash mounts-test.sh linux
             python3 cowboy-ride-test.py -v
             bash profile-test.sh
             bash resource-limits-test.sh
@@ -922,10 +923,15 @@
             chmod -R u+w yolo yolo-darwin
             export YOLO_RUNTIME_TOKEN_HELPER=${import ./nix/lib/runtime-token.nix { inherit pkgs; }}
             bash yolo-darwin/profile-test.sh
+            bash yolo/mounts-test.sh darwin
             touch $out
           '';
           yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
             inherit pkgs nixpkgs;
+          };
+          yolo-mounts-eval = import ./nix/tests/yolo-mounts-eval.nix {
+            inherit pkgs nixpkgs;
+            yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
           };
           yolo-forge-tokens-eval = import ./nix/tests/yolo-forge-tokens-eval.nix {
             inherit pkgs nixpkgs;
