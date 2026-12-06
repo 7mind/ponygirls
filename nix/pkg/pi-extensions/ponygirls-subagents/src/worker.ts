@@ -1019,7 +1019,7 @@ async function installOriginalEndBareWrapper(session: WorkerSession): Promise<vo
   }
   const compat = await loadCompat();
   if (typeof compat.createAssistantMessageEventStream !== "function") {
-    throw new Error(`MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const createStream = compat.createAssistantMessageEventStream;
   const endBareWrapper: StreamFn = function (
@@ -1145,7 +1145,7 @@ async function installOriginalEndWithResultWrapper(session: WorkerSession, raw: 
   }
   const compat = await loadCompat();
   if (typeof compat.createAssistantMessageEventStream !== "function") {
-    throw new Error(`MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const preGuardOriginal: StreamFn = agent.streamFunction;
   let armed = true;
@@ -1237,7 +1237,7 @@ async function installOriginalFaultWrapper(session: WorkerSession): Promise<void
   };
 }
 
-async function decorateProviderGuard(
+export async function decorateProviderGuard(
   session: WorkerSession,
   admitted: { provider: string; id: string; thinkingLevel: string },
   parentProvider: ParentModelProvider | null,
@@ -1249,7 +1249,7 @@ async function decorateProviderGuard(
   const compat = await loadCompat();
   const createStream = compat.createAssistantMessageEventStream;
   if (typeof createStream !== "function") {
-    throw new Error(`MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const guard: StreamFn = async function (
     this: unknown,
