@@ -12,7 +12,8 @@ export const HAYSTACK_LONGEST_QUERY = 2_048;
 const KEY_PART_MAX_UNITS = 256;
 const KEY_PART_MAX_BYTES = 1_024;
 const UNRESERVED = /^[A-Za-z0-9._~-]$/;
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+// A byte order mark at the beginning of a part is a character of the part, as it is to the service.
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** A part of a key as the service writes one: unreserved characters as they are, every other byte of its UTF-8 as %XX. */
 function encodeKeyPart(part: string): string {

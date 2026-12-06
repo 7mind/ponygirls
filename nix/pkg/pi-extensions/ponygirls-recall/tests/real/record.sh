@@ -50,6 +50,7 @@ for service in "$@"; do
   clients=""
   [[ "$service" != manure ]] || clients=$(build manure-clients)
   printf 'record.sh: recording %s\n' "$service" >&2
-  env "RECALL_REAL_${service^^}_SERVER=$server" "RECALL_REAL_MANURE_CLIENTS=$clients" \
+  # The scripts keep their files under XDG_RUNTIME_DIR: for them that is the run's directory, which the trap removes.
+  env "XDG_RUNTIME_DIR=$run" "RECALL_REAL_${service^^}_SERVER=$server" "RECALL_REAL_MANURE_CLIENTS=$clients" \
     "$tools/bin/with-service-postgres" "--child-timeout-seconds=$service_timeout_s" node "$here/$service.mjs"
 done

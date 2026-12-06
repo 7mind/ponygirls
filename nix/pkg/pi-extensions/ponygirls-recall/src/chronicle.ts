@@ -39,7 +39,7 @@ const answer = Type.Object({ Search: Type.Object({ result: Type.Object({
   countScope: Type.Union([Type.Literal('ExactMatches'), Type.Literal('CandidateWindow')]),
 }) }) });
 
-/** A date, or a date and a time with its zone, as recall takes one and as the service writes a session's start. */
+/** A date, or a date and a time with its zone, as recall takes one. */
 const INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt](\d{2}:\d{2})(?::(\d{2}))?(?:\.(\d*))?([Zz]|[+-]\d{2}:\d{2}))?$/;
 interface Instant { readonly second: bigint; readonly digits: string }
 /** The whole second of an instant since the epoch, and the digits of its fraction; null for a text of another form. */
@@ -54,12 +54,6 @@ function instantOf(value: string): Instant | null {
 function microsecondFrom(at: Instant): bigint {
   const micros = BigInt(at.digits.slice(0, FRACTION_DIGITS).padEnd(FRACTION_DIGITS, '0'));
   return at.second * MICROS_A_SECOND + micros + (/[1-9]/.test(at.digits.slice(FRACTION_DIGITS)) ? MICROSECOND : 0n);
-}
-/** The microsecond the service places a session's start at: the fraction to the nearest microsecond, a half to the even one, by its own arithmetic. */
-function microsecondOfStart(at: Instant): bigint {
-  const scaled = at.digits === '' ? 0 : Number.parseFloat(`0.${at.digits}`) * 1_000_000;
-  const nearest = Math.round(scaled);
-  return at.second * MICROS_A_SECOND + BigInt(Math.abs(scaled % 1) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest);
 }
 /** A microsecond as the instant the tool takes: UTC, with all six digits. Null outside the years 0001 to 9999, which the service does not place. */
 function instantText(microsecond: bigint): string | null {
@@ -81,15 +75,12 @@ function boundsOf(query: SourceQuery): Bounds | null {
   return { from: after === null ? null : microsecondFrom(after), to: before === null ? null : microsecondFrom(before) - MICROSECOND };
 }
 
-/** Whether a hit is what was asked for: of the project, and started within the bounds. A start that cannot be placed is not known to be. */
-function asked(found: Static<typeof hit>, query: SourceQuery, bounds: Bounds): boolean {
-  const { project, startedAt } = found.session.metadata;
-  if (query.scope === 'project' && project !== query.project.directory) return false;
-  if (bounds.from === null && bounds.to === null) return true;
-  const start = startedAt === null ? null : instantOf(startedAt);
-  if (start === null) return false;
-  const at = microsecondOfStart(start);
-  return (bounds.from === null || at >= bounds.from) && (bounds.to === null || at <= bounds.to);
+/**
+ * Whether a hit is of the project that was asked for. Its start is not held against the dates: how a start is placed
+ * in time is the service's, and a hit shows the start as the service wrote it.
+ */
+function asked(found: Static<typeof hit>, query: SourceQuery): boolean {
+  return query.scope !== 'project' || found.session.metadata.project === query.project.directory;
 }
 /** Whether the tool's read takes a span as its anchor. */
 function anchors(at: Static<typeof span>): boolean {
@@ -100,11 +91,10 @@ function read(body: string, query: SourceQuery): SourceReading {
   let parsed: unknown;
   try { parsed = JSON.parse(body); }
   catch { return { kind: 'unreadable' }; }
-  const bounds = boundsOf(query);
-  if (!Check(answer, parsed) || bounds === null) return { kind: 'unreadable' };
+  if (!Check(answer, parsed)) return { kind: 'unreadable' };
   const { hits, total, countScope } = parsed.Search.result;
-  // A hit outside what was asked for, or one whose passage no read can be anchored at, is another form of answer.
-  if (hits.some(found => !asked(found, query, bounds) || !anchors(found.chunks[0].spans[0]))) return { kind: 'unreadable' };
+  // A hit of another project, or one whose passage no read can be anchored at, is another form of answer.
+  if (hits.some(found => !asked(found, query) || !anchors(found.chunks[0].spans[0]))) return { kind: 'unreadable' };
   return {
     kind: 'hits', partial: null,
     // Of a ranking the server counts the candidates it ranked, not what matches.
@@ -145,8 +135,9 @@ export const CHRONICLE: RecallSource = {
         ...(after === null ? {} : { after }), ...(before === null ? {} : { before }),
         limit: query.limit,
       } },
+      // The dates are what the service was asked for; recall does not hold the hits against them.
       searched: `the indexed sessions ${query.scope === 'project' ? `whose project is ${directory}` : 'of every project'}` +
-        `${after === null ? '' : `, started from ${after} on`}${before === null ? '' : `, started up to ${before}`}`,
+        (after === null && before === null ? '' : `, asked for sessions that started ${after === null ? '' : `from ${after} `}${before === null ? 'on' : `${after === null ? 'up ' : ''}to ${before}`}`),
     };
   },
   read(outcome, query) {
