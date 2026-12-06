@@ -369,7 +369,9 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     assert.deepEqual(content === null ? [existsSync(target), null] : [readFileSync(target, "utf8"), statSync(target).mtimeMs], [content === null ? false : content, targetBefore]);
     assert.deepEqual(readdirSync(store), content === null ? [] : ["switch.json"], "nothing was written beside the target");
     await instance.close(settings.showing);
-    assert.match((await instance.facts()).Hybrid, / · set by the host's configuration$/);
+    // The status pane says whose the switch is, and does not say that the settings pane switches on what it cannot write.
+    assert.equal((await instance.facts()).Hybrid, `${said.kind === "on" ? "on · the embedding has not begun in this session" : said.kind === "off" ? "off"
+      : `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${said.reason}`} · set by the host's configuration`);
     instance.shutdown();
   }
 
