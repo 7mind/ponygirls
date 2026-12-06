@@ -23,7 +23,9 @@ test('a request names events and episodes in order and shows none of the journal
   const text = requestText(batch, named);
   assert.deepEqual(text.split('\n').filter(line => /^\S/u.test(line)), ['EPISODES', 'E1 | investigation | ongoing | Amber rows', 'COVERAGE GAPS', '(none)', 'EVIDENCE',
     `e1 | ${asked.at} | root`, `e2 | ${issued.at} | root`, `e3 | ${returned.at} | root`]);
-  assert.ok(text.includes('  observation: The count was unknown.\n  hypothesis: The parser may skip rows.\n  decision: Count again.\n'));
+  // The claims of an episode are shown under the type names that an answer uses: a model continues what it is shown.
+  assert.ok(text.includes('  OBSERVATION: The count was unknown.\n  HYPOTHESIS: The parser may skip rows.\n  DECISION: Count again.\n'));
+  assert.doesNotMatch(text.split('\nCOVERAGE GAPS\n')[0], /^ {2}(?:objective|procedure|observation|outcome|hypothesis|learning|decision):/mu);
   for (const hidden of [existing.episodeId, existing.owner, 'f'.repeat(64), asked.ref, asked.digest, returned.ref, returned.digest, 'session', 'asked', 'revision']) assert.ok(!text.includes(hidden), hidden);
   assert.deepEqual([...named.evidence.keys()], ['e1', 'e2', 'e3']); assert.deepEqual([...named.episodes.keys()], ['E1']);
   assert.equal(requestText({ ...batch, gaps: ['Capture began late'] }, handles(batch, [])).split('\nEVIDENCE\n')[0], 'EPISODES\n(none)\n\nCOVERAGE GAPS\n  Capture began late\n');
@@ -153,13 +155,29 @@ test('a line is read in time linear in its length, whatever it holds', () => {
   assert.ok(performance.now() - started < 5000);
 });
 
+test('the type of a claim is read in any case: on real batches a model often writes it as it reads prose', () => {
+  const upper = parseAnswer(ANSWER, named);
+  for (const recase of [word => word.toLowerCase(), word => word[0] + word.slice(1).toLowerCase()]) {
+    const answer = ANSWER.replace(/^(OBSERVATION|OBJECTIVE|HYPOTHESIS|DECISION|PROCEDURE)(?= e\d)/gmu, recase);
+    assert.notEqual(answer, ANSWER); assert.deepEqual(parseAnswer(answer, named), upper);
+  }
+  // Only the letters of the seven names, in either case: a letter that merely folds to one of them (the long s) makes another word.
+  for (const word of ['OB\u017FERVATION', 'ob\u017Fervation', 'DECI\u017FION']) {
+    refused(ANSWER.replace('OBJECTIVE e1: Count the amber rows.', `${word} e1: Count the amber rows.`), 'unknown-line', 3);
+    refused(ANSWER.replace('OBJECTIVE e1: Count the amber rows.', `${word}: Count the amber rows.`), 'unknown-line', 3);
+  }
+  // The fields of an entry keep their case, and a claim still names its evidence.
+  refused(ANSWER.replace('EPISODE: E1', 'episode: E1'), 'unknown-line', 1);
+  refused(ANSWER.replace('STATUS: succeeded', 'status: succeeded'), 'unknown-line', 5);
+  refused(ANSWER.replace('OBJECTIVE e1: Count the amber rows.', 'objective: Count the amber rows.'), 'missing-evidence', 3);
+});
 test('an answer outside the contract is refused whole, with the rule and the line', () => {
   const entryOf = lines => ['EPISODE: new', 'TITLE: T', 'KIND: blocker', ...lines, 'STATUS: blocked'].join('\n');
   refused('', 'empty-answer', 1); refused(' \n\n', 'empty-answer', 1);
   refused('Here is the journal:\nNOTHING', 'unknown-line', 1); refused('```\nNOTHING\n```', 'unknown-line', 1);
   refused('NOTHING\nNOTHING', 'unknown-line', 2); refused(`NOTHING\n${ANSWER}`, 'unknown-line', 2); refused(`${ANSWER}NOTHING`, 'unknown-line', 13);
   refused(`${ANSWER}END`, 'unknown-line', 13); refused(ANSWER.replace('OBJECTIVE e1', 'CORRECTION e1'), 'unknown-line', 3);
-  refused(ANSWER.replace('OBJECTIVE e1', 'objective e1'), 'unknown-line', 3); refused(ANSWER.replace('OBJECTIVE e1', 'OBJECTIVE e1-e3'), 'unknown-line', 3);
+  refused(ANSWER.replace('OBJECTIVE e1', 'correction e1'), 'unknown-line', 3); refused(ANSWER.replace('OBJECTIVE e1', 'OBJECTIVE e1-e3'), 'unknown-line', 3);
   refused(ANSWER.replace('rows.\n', 'rows\nand more.\n'), 'unknown-line', 4, named);
   // The name of a field is a word of its own.
   for (const [written, glued] of [['EPISODE: E1', 'EPISODEE1'], ['STATUS: succeeded', 'STATUSsucceeded'], ['TITLE  A', 'TITLEA'], ['KIND discovery', 'KINDdiscovery']]) {
