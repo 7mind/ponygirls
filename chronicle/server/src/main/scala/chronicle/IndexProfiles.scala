@@ -143,10 +143,10 @@ object IndexProfiles {
     Archive(counted(_._1),counted(_._2))
   }
   /** Whether a session of the archive is pending under `deployment` ([[archive]]'s class, U7.R19): the state in which
-    * a reader of every session is refused a search by meaning ([[semantic]]), and in which the Models view says that
-    * the archive is being embedded again. One statement from the unfinished jobs of the deployment's profile, which
-    * ends at the first pending session. It is true again when an owner retries a failed job of a session that is
-    * published under another embedding space. */
+    * a reader of every session is refused a search by meaning ([[semantic]]), and in which the Models view of a
+    * process whose identity is not held says that the archive is being embedded again ([[ServingModels]]). One
+    * statement from the unfinished jobs of the deployment's profile, which ends at the first pending session. It is
+    * true again when an owner retries a failed job of a session that is published under another embedding space. */
   def rebuilding(c: Connection,indexingDefaultEnabled: Boolean,deployment: IndexProfile): Boolean =
     Sql.one(c,s"""SELECT EXISTS(SELECT 1 FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id AND s.revision=j.revision AND NOT s.tombstone
       JOIN ch_users u ON u.id=s.owner AND u.enabled JOIN ch_owner_targets t ON t.owner=s.owner AND t.profile=j.profile

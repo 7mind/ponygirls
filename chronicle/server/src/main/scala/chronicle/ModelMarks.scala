@@ -38,10 +38,13 @@ trait ModelCall {
   * the end is told here, once, when the call is over for its caller and as that caller is told: completed, with the
   * sizes of an embedding request and the tokens the answer reported; cancelled; or failed under one of the eleven
   * names ([[ModelMarks.name]]). One call is failed that its caller is told nothing of yet: the call whose client told
-  * that the answer it hands on is one its caller refuses (`ModelCall.refused`), under the name of that refusal. The
-  * tokens of an answer that Chronicle refused, in the client or after it, are in no sum: a failed call has none. A
-  * hold of the embedding identity that refuses a request before its slot is a failed call that was told its end
-  * alone.
+  * that the answer it hands on is one its caller refuses (`ModelCall.refused`), under the name of that refusal. A
+  * failed call has no tokens: those of an answer that its client's decoder refused, and of a reply of the MCP test's
+  * model that the run refuses for a tool call's id of an earlier round, are in no sum. Nothing else that the caller
+  * of a client does with an answer it was given is told here: an annotation answer that the indexing job rejects in
+  * its own bookkeeping afterwards ([[Worker]]'s `keep`: a boundary stop that it does not keep) is a completed call,
+  * with its tokens, and the request the job then makes is another call. A hold of the embedding identity that
+  * refuses a request before its slot is a failed call that was told its end alone.
   *
   * '''A mark never fails a call and is never waited for beyond its own update''': one that throws is lost, and a
   * recorder that gives no marks for a call leaves that call unmarked. Nothing a mark does changes what a caller is
