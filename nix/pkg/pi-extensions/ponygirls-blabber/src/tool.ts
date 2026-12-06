@@ -288,60 +288,20 @@ export function parseSearchMark(details: unknown): SearchMark | null {
 }
 
 /**
- * A part of another tool's result that says it is text of a result of this tool: one member of that result's
- * `details.forwarded` (README, "Search results that another tool forwards"). `details` are this tool's own, as the
- * search returned them; `block` is the index of the content block that holds the text.
+ * The searches of this tool whose text another tool's result says it holds: the members of that result's
+ * `details.forwarded` that name this tool (README, "Search results that another tool forwards"), each as the
+ * membership its own details record; null for a member whose details are not those of a search of this version. None
+ * for details of any other shape.
  */
-export interface ForwardedSearch {
-  /** The membership the search was made under; null where the details are not those of a search of this version. */
-  mark: SearchMark | null;
-  /** Null where the part names no whole number. */
-  block: number | null;
-  /** The SHA-256 of the block's text as the forwarding tool wrote it, in hexadecimal; null where the part gives none. */
-  sha256: string | null;
-}
-
-/** The parts of a result's details that forward text of this tool; none for details of any other shape. */
-export function parseForwardedSearches(details: unknown): ForwardedSearch[] {
+export function parseForwardedSearches(details: unknown): (SearchMark | null)[] {
   if (typeof details !== "object" || details === null || Array.isArray(details)) return [];
   const forwarded = (details as Record<string, unknown>).forwarded;
   if (!Array.isArray(forwarded)) return [];
-  return forwarded.flatMap((part: unknown): ForwardedSearch[] => {
+  return forwarded.flatMap((part: unknown): (SearchMark | null)[] => {
     if (typeof part !== "object" || part === null || Array.isArray(part)) return [];
     const value = part as Record<string, unknown>;
-    if (value.tool !== TOOL_NAME) return [];
-    return [{
-      mark: parseSearchMark(value.details), block: typeof value.block === "number" && Number.isInteger(value.block) ? value.block : null,
-      sha256: typeof value.sha256 === "string" && SHA256_HEX.test(value.sha256) ? value.sha256 : null,
-    }];
+    return value.tool === TOOL_NAME ? [parseSearchMark(value.details)] : [];
   });
-}
-
-const SHA256_HEX = /^[0-9a-f]{64}$/;
-
-/**
- * The content of a result with the text of `parts` withheld. A part's block is known by its text, whose digest the
- * part gives: the block the part names where that block still is that text, else any block that is (a later edit of
- * the context may have moved it). The other blocks stay. Where a part's text cannot be found (the content was
- * rewritten, the part gives no digest, or the content is no list of blocks), the whole content is withheld: the text
- * may be anywhere in it. Never throws: a throw would send the request as it was.
- */
-export function withholdForwarded(content: unknown, parts: readonly ForwardedSearch[]): unknown[] {
-  const withheld = { type: "text" as const, text: SEARCH_WITHHELD };
-  if (!Array.isArray(content)) return [withheld];
-  const digests = content.map((part: unknown): string | null => {
-    if (typeof part !== "object" || part === null) return null;
-    const block = part as Record<string, unknown>;
-    return block.type === "text" && typeof block.text === "string" ? createHash("sha256").update(block.text, "utf8").digest("hex") : null;
-  });
-  const hidden = new Set<number>();
-  for (const part of parts) {
-    if (part.sha256 === null) return [withheld];
-    const found = part.block !== null && digests[part.block] === part.sha256 ? [part.block] : digests.flatMap((digest, index) => (digest === part.sha256 ? [index] : []));
-    if (found.length === 0) return [withheld];
-    for (const index of found) hidden.add(index);
-  }
-  return content.map((part: unknown, index) => (hidden.has(index) ? withheld : part));
 }
 
 /** What the model is given in place of a search's result made under another membership than the session's now. */

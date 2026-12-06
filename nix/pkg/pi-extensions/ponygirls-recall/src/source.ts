@@ -74,7 +74,7 @@ export interface ToolOutcome {
 /**
  * Whose result a reading's text came from, where that tool's extension guards what the result holds: it may withhold
  * the text from a later request to a provider. `details` are the result's own, unchanged: what that extension reads
- * to decide. The answer then keeps the source's text in a content block of its own and names it in its `details`.
+ * to decide. The answer names it in its own `details`, and that extension then withholds the answer as a whole.
  */
 export interface ForwardedFrom { readonly tool: string; readonly details: unknown }
 
