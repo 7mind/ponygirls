@@ -85,6 +85,9 @@ final class OwnerProfilesPostgresTest extends OwnerProfileContract(PostgresAdapt
 private[chronicle] object OwnerProfilePostgres extends munit.Assertions {
   def withDatabase(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit =
     PostgresAdapter.database(Fixtures.config())(store => f(store.config,store.db,store.postgres,store.catalog))
+  /** [[withDatabase]] with the configured embedding space registered in `form` (SV.R26). */
+  def withDatabase(form: SpaceForm)(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit =
+    PostgresAdapter.database(Fixtures.config(),form)(store => f(store.config,store.db,store.postgres,store.catalog))
 }
 final class OwnerProfilePostgresTest extends munit.FunSuite {
   private def applyPlan(db: Database,owner: String): OwnerReindexOutcome = {

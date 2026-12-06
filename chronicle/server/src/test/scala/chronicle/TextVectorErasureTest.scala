@@ -164,6 +164,21 @@ final class TextVectorErasureTest extends munit.FunSuite {
     // A pass with nothing queued erases nothing and logs nothing.
     maintenance(f).deletePurged.unsafeRunSync(); maintenance(f).retire.unsafeRunSync()
     assertEquals(erasures(f).size,1)
+    // Two owners' rows in the queue, the other owner's before its own: a unit takes its own owner's first rows, in
+    // the order of their ids and no more than its bound, and takes no row and no vector of the other owner.
+    f.db.transaction { c =>
+      val each="(VALUES('x',2),('y',3)) AS o(owner,texts),generate_series(1,o.texts) i"
+      Sql.exec(c,s"INSERT INTO ${space.vectors}(owner,text_key,embedding) SELECT o.owner,sha256(convert_to('planted '||o.owner||' '||i,'UTF8')),'[1,0,0]'::${space.parameter} FROM $each")
+      Sql.exec(c,s"INSERT INTO ch_text_erasures(space,owner,text_key) SELECT ?,o.owner,sha256(convert_to('planted '||o.owner||' '||i,'UTF8')) FROM $each ORDER BY o.owner,i",space.space)
+    }
+    def planted(owner: String,ordinals: Range): List[String] = ordinals.toList.map(ordinal => StoredVector.key(s"planted $owner $ordinal"))
+    assertEquals(queue(f).map(row => (row._2,row._3)),planted("x",1 to 2).map("x" -> _)++planted("y",1 to 3).map("y" -> _))
+    assertEquals(unit(f.db,space,"y",2,5.seconds),TextVectorErasure.Taken(2,2,0))
+    assertEquals((keys(f,space,"x"),keys(f,space,"y"),queue(f).map(row => (row._2,row._3))),(planted("x",1 to 2).toSet,planted("y",3 to 3).toSet,planted("x",1 to 2).map("x" -> _)++planted("y",3 to 3).map("y" -> _)))
+    // The pass takes the rest, of both owners.
+    maintenance(f).deletePurged.unsafeRunSync()
+    assertEquals((keys(f,space,"x"),keys(f,space,"y"),queue(f)),(Set.empty[String],Set.empty[String],Nil))
+    assertEquals(erasures(f).drop(1),List(s"text vectors erased space=${space.space} owners=2 erased=3 referred=0 passedOver=0"))
   }}
 
   test("N5, SV.R29: beside a batch that has stored its vectors and not yet its references, a unit of its owner gives up when its wait has run out and not before, having erased nothing and left the owner's keys queued; a pass counts the owner passed over and goes on; the batch commits; the next pass erases none of its vectors") { text { (f,space) =>
@@ -310,7 +325,7 @@ final class TextVectorErasureTest extends munit.FunSuite {
     assertEquals((keys(f,space,"a").size,references,f.db.transaction(TextVectorInvariant.broken)),(many,many,Nil))
   }}
 
-  test("SV.R19: a unit is one transaction that fails as a whole: one made to fail after its deletions leaves the queue and the vectors as they were; a unit on a connection of another isolation level is refused internal before it asks for its lock; a queue row of a space that is not of the form text fails the unit") { text { (f,space) =>
+  test("SV.R19: a unit is one transaction that fails as a whole: one made to fail after its deletions leaves the queue and the vectors as they were, and the pass's step fails with it; a unit on a connection of another isolation level is refused internal before it asks for its lock; a queue row of a space that is not of the form text fails the unit") { text { (f,space) =>
     val session=published(f,"a",0 until 5)
     f.store.purge(session)
     val (stored,queued)=(vectors(f,space),queue(f))
@@ -330,6 +345,18 @@ final class TextVectorErasureTest extends munit.FunSuite {
     // Another isolation level: refused before any statement, so no lock is asked for and nothing is read.
     val refused=intercept[DomainError](f.db.maintenance.transaction { c => c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); TextVectorErasure.unit(c,space.space,"a",1000,5.seconds) })
     assertEquals((refused.code,vectors(f,space),queue(f)),("internal",stored,queued))
+    // A queue row that names a space which is not of the form text is an invariant violated, and nothing is erased.
+    f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_text_erasures(space,owner,text_key) VALUES('no-such-space','a',decode(?,'hex'))",finding(0)))
+    val unknown=intercept[DomainError](f.db.maintenance.transaction(TextVectorErasure.unit(_,"no-such-space","a",1000,5.seconds)))
+    assertEquals((unknown.code,vectors(f,space)),("internal",stored))
+    f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_text_erasures WHERE space='no-such-space'"))
+    assertEquals((queue(f),f.db.transaction(TextVectorInvariant.broken)),(queued,Nil))
+  }}
+
+  test("SV.R19, SV.R29: a unit decides on what is committed when its statement runs, and never on a snapshot older than its lock: after a statement on its connection and a batch that then commits references to queued vectors, a unit on a connection of REPEATABLE READ is refused internal, and not by the foreign key that would fail it; on a connection of READ COMMITTED the same course keeps the vectors that the batch referred to, erases the others and commits") { text { (f,space) =>
+    val session=published(f,"a",0 until 5)
+    f.store.purge(session)
+    val queued=queue(f)
     // A snapshot older than the lock would not see a reference that was committed before the lock was granted. The
     // fixture runs a statement on the unit's connection, and a batch then writes references to two of the queued
     // vectors and commits. On a connection of REPEATABLE READ the unit is refused, `internal`, and not by the foreign
@@ -353,11 +380,6 @@ final class TextVectorErasureTest extends munit.FunSuite {
     }
     assertEquals(kept,TextVectorErasure.Taken(5,2,3))
     assertEquals((keys(f,space,"a"),queue(f),search(f,"a",1).headOption,search(f,"a",2).headOption),(findings(0 until 3),Nil,Some(again -> 1.0),Some(later -> 1.0)))
-    // A queue row that names a space which is not of the form text is an invariant violated, and nothing is erased.
-    f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_text_erasures(space,owner,text_key) VALUES('no-such-space','a',decode(?,'hex'))",finding(0)))
-    val unknown=intercept[DomainError](f.db.maintenance.transaction(TextVectorErasure.unit(_,"no-such-space","a",1000,5.seconds)))
-    assertEquals((unknown.code,keys(f,space,"a")),("internal",findings(0 until 3)))
-    f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_text_erasures WHERE space='no-such-space'"))
     assertEquals(f.db.transaction(TextVectorInvariant.broken),Nil)
   }}
 

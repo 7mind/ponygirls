@@ -1192,4 +1192,6 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 final class ArchiveDummyTest extends ArchiveContract(MemoryAdapter)
 final class ArchivePostgresTest extends ArchiveContract(PostgresAdapter)
+/** The same cases on a space of the form `text` (SV.R26: the purge's legs), on PostgreSQL. */
+final class ArchivePostgresTextTest extends ArchiveContract(new PostgresFormAdapter(SpaceForm.Text))
 final class ArchiveClickHouseTest extends ArchiveContract(chronicle.storage.clickhouse.ClickHouseAdapter)

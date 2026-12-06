@@ -323,4 +323,66 @@ final class StartLockOrderTest extends munit.FunSuite {
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
     assertEquals(obtained.toMap,pinned.toMap)
   }}
+
+  // Slice 6. A maintenance pass is six steps, each a chain of transactions that the release before the forms had.
+  // The erasure of a text space's unreferenced vectors is added to two of them as transactions of its own, before
+  // and between the others: a read of the queue, and an erasing unit for each owner that has rows there. So no
+  // statement stands in a transaction that existed, and each of those names the tables that a start locks as it
+  // named them at `f906b4eb2` (and, where it reads a form, the registry, as the cases above have it). The erasure's
+  // own transactions have no order of that release to keep, and name none of the tables that a start locks at every
+  // start: the read names the queue alone; a unit asks for its owner's lock while it has named no relation, then
+  // reads the registry of the spaces, which only the first application of migration 042 locks, then names the
+  // queue and its space's two tables, which a start locks only in the transaction that creates them.
+  /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
+    * did not retire, a purged session, and an abandoned staged generation. */
+  private def worked(f: Archive): Unit = {
+    val session=f.first("a",twoPassages(200,100)); drain(f.switching)
+    f.revise("a",session,twoPassages(260,100)); drain(f.switching)
+    val replaced=f.first("a",steady(6)); drain(f.rootSwitching)
+    f.republish("a",replaced,f.rootSwitching)
+    val gone=f.first("b",steady(6)); drain(f.worker); f.store.purge(gone)
+    val (_,_,staged)=stopped(f,"c")
+    f.db.transaction(PassageStorage.abandon(_,staged))
+  }
+  /** The steps of a pass in their order, each with the orders in which its transactions first named the tables that a
+    * start locks at `f906b4eb2`, by the same course and the same recording there (the unit's build log names its
+    * output). */
+  private val steps: List[(String,PostgresMaintenance => cats.effect.IO[Unit],Set[List[String]])] = List(
+    ("pruneCandidates",_.pruneCandidates,Set(List("ch_epochs"))),
+    ("deletePurged",_.deletePurged,Set(List("ch_epochs","ch_sources"),List("ch_epoch_fragments"),List("ch_epoch_fragments","ch_epoch_records"),List("ch_epoch_fragments","ch_epoch_records","ch_epoch_raw"),
+      List("ch_epoch_fragments","ch_epoch_records","ch_epoch_raw","ch_epoch_messages"),List("ch_epoch_fragments","ch_epoch_records","ch_epoch_raw","ch_epoch_messages","ch_epochs"))),
+    ("sweepUploads",_.sweepUploads,Set(List("ch_uploads"))),
+    ("tune",_.tune,Set(Nil)),
+    ("sweepStaged",_.sweepStaged,Set(List("ch_jobs"),Nil,List("ch_chunks"),List("ch_chunks","ch_generations"))),
+    ("retire",_.retire,Set(Nil,List("ch_sources","ch_generations"),List("ch_sources","ch_chunks","ch_search_chunks","ch_generations","ch_lineage_segments"),
+      List("ch_chunks","ch_search_chunks","ch_sources","ch_generations","ch_lineage_segments"),List("ch_index_checkpoints","ch_jobs","ch_sources","ch_index_checkpoint_refs"))))
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock") { reading(form) { (store,db,transactions) =>
+    val f=new Archive(store)
+    worked(f)
+    transactions.taken()
+    val pass=new PostgresMaintenance(db.maintenance,logstage.IzLogger())
+    val units=steps.map { (name,step,pinned) =>
+      step(pass).unsafeRunSync()
+      val (erasing,had)=transactions.taken().partition(_.exists(_.contains("ch_text_erasures")))
+      val orders=had.map(StartLocks.named)
+      val known=pinned.flatten
+      assertEquals(orders.map(_.filter(known)).toSet,pinned,s"$name: the order of the tables that its transactions named at f906b4eb2, of ${orders.distinct.mkString("; ")}")
+      assertEquals(orders.flatMap(_.filterNot(known)).distinct.filterNot(registry.contains),Nil,s"$name: the tables beside those of f906b4eb2 and the registry that a read of a form adds")
+      // The erasure's own: a read of the queue where the step erases, and no transaction of it anywhere else.
+      val (read,asking)=erasing.partition(sent => !sent.exists(_.contains("pg_advisory_xact_lock(hashtextextended")))
+      assertEquals(read.size,if(name=="deletePurged" || name=="retire") 1 else 0,s"$name: the reads of the queue")
+      read.foreach(sent => assertEquals(StartLocks.named(sent),Nil,s"$name: the read of the queue"))
+      asking.foreach { sent =>
+        assertEquals(StartLocks.named(sent),List("ch_embedding_spaces"),s"$name: an erasing unit")
+        val asked=sent.indexWhere(_.contains("pg_advisory_xact_lock(hashtextextended"))
+        assertEquals(sent.take(asked).filter(_.contains("ch_")),Nil,s"$name: an erasing unit names no relation before it has asked for its owner's lock")
+        assertEquals(sent.drop(asked+1).filter(_.contains("ch_")).map(_.contains("ch_embedding_spaces")).take(1),List(true),s"$name: the unit's first relation after the lock is the registry of the spaces")
+      }
+      name -> asking.size
+    }
+    // A space of the form piece queues nothing, and no unit runs. On one of the form text the purge's keys meet
+    // the first erasure of the pass, and those of the removed staged generation and of the retirements its second.
+    assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
+  }}
 }

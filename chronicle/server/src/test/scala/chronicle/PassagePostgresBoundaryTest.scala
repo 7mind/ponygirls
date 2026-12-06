@@ -4,7 +4,10 @@ import chronicle.api.*
 import java.util.UUID
 import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
 
-class PassagePostgresBoundaryTest extends munit.FunSuite {
+class PassagePostgresBoundaryTest extends PassagePostgresBoundaryCases(SpaceForm.Piece)
+/** The same cases on a space of the form `text` (SV.R26: the purge's legs). */
+class PassagePostgresBoundaryTextTest extends PassagePostgresBoundaryCases(SpaceForm.Text)
+abstract class PassagePostgresBoundaryCases(form: SpaceForm) extends munit.FunSuite {
   import ProblemPublicationFixtures.*
   private def transition(db: Database): Unit = {
     val service=new PostgresOwnerReindex(db); val plan=service.preview("a")
@@ -24,7 +27,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
       Sql.rows(c,"SELECT to_jsonb(m)::text FROM ch_reindex_members m WHERE session_id=? ORDER BY request_id",id)(_.getString(1))
   }
   List("ch_problem_passages","ch_problem_spans","ch_problem_pieces").foreach { table =>
-    test(s"Effectual GoodCommunication: lease expiry during $table persistence leaves no artifact a reader reaches and preserves prior publication") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
+    test(s"Effectual GoodCommunication: lease expiry during $table persistence leaves no artifact a reader reaches and preserves prior publication") { OwnerProfilePostgres.withDatabase(form) { (config,db,archive,catalog) =>
       val receipt=archive.ingest("a",request(List("A original"))); val prior=claim(archive,catalog,300)
       val old=Chunk(UUID.randomUUID(),receipt.sessionId,"prior publication","old",List("old-tag"),Nil,0.0)
       TestPublications.stored(db,prior,List(IndexedChunk(old,vector)))
@@ -44,7 +47,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
       } finally db.transaction { c => Sql.exec(c,s"DROP TRIGGER ch_test_slow_problem ON $table"); Sql.exec(c,"DROP FUNCTION ch_test_slow_problem()") }
     }}
   }
-  test("Effectual GoodCommunication: SQL failure after passage metadata insertion leaves no artifact a reader reaches and permits the same valid claim to retry") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
+  test("Effectual GoodCommunication: SQL failure after passage metadata insertion leaves no artifact a reader reaches and permits the same valid claim to retry") { OwnerProfilePostgres.withDatabase(form) { (config,db,archive,catalog) =>
     transition(db); val receipt=archive.ingest("a",request(List("A🙂"))); val current=claim(archive,catalog,300); val publication=oneProblem(current)
     db.transaction { c =>
       Sql.exec(c,"CREATE FUNCTION ch_test_reject_span() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'synthetic span rejection'; END$$")
@@ -57,7 +60,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
     } finally db.transaction { c => Sql.exec(c,"DROP TRIGGER ch_test_reject_span ON ch_problem_spans"); Sql.exec(c,"DROP FUNCTION ch_test_reject_span()") }
     assert(archive.publishProblems(current,publication)); assertEquals(archive.passages("a",receipt.sessionId,0,100,None).total,1L)
   }}
-  test("BG GoodCommunication: passage pages use metadata only and require no privilege to fetch snapshot or message payload columns") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
+  test("BG GoodCommunication: passage pages use metadata only and require no privilege to fetch snapshot or message payload columns") { OwnerProfilePostgres.withDatabase(form) { (config,db,archive,catalog) =>
     transition(db); val receipt=archive.ingest("a",request(List.fill(160)("A🙂"))); val current=claim(archive,catalog,300)
     assert(archive.publishProblems(current,oneProblem(current)))
     val view=archive.session("a",receipt.sessionId).view; val expected=archive.passages("a",receipt.sessionId,0,100,Some(view))
@@ -77,7 +80,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
       intercept[StorageFailure](reader.headSnapshot("a",receipt.sessionId))
     } finally db.transaction { c => Sql.exec(c,s"DROP OWNED BY $role"); Sql.exec(c,s"DROP ROLE $role") }
   }}
-  test("Effectual GoodCommunication: purge cascades problem metadata/spans/links together with generations and chunks") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
+  test("Effectual GoodCommunication: purge cascades problem metadata/spans/links together with generations and chunks") { OwnerProfilePostgres.withDatabase(form) { (config,db,archive,catalog) =>
     transition(db); val receipt=archive.ingest("a",request(List("A🙂BαA"))); val current=claim(archive,catalog,300)
     assert(archive.publishProblems(current,topics(current)))
     val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
@@ -87,7 +90,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
         assertEquals(Sql.one(c,s"SELECT count(*) FROM $table")(_.getLong(1)).get,0L))
     }
   }}
-  test("BG GoodCommunication: one repeatable-read metadata page keeps authorization and data on the same snapshot, while the next page rechecks revocation") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
+  test("BG GoodCommunication: one repeatable-read metadata page keeps authorization and data on the same snapshot, while the next page rechecks revocation") { OwnerProfilePostgres.withDatabase(form) { (config,db,archive,catalog) =>
     transition(db); val receipt=archive.ingest("a",request(List("A🙂"))); val current=claim(archive,catalog,300)
     assert(archive.publishProblems(current,oneProblem(current)))
     val view=archive.session("a",receipt.sessionId).view; val group=UUID.randomUUID()

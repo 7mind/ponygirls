@@ -238,3 +238,6 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
 }
 final class SearchMaintenanceDummyTest extends SearchMaintenanceContract(MemoryAdapter)
 final class SearchMaintenancePostgresTest extends SearchMaintenanceContract(PostgresAdapter)
+/** The same cases on a space of the form `text` (SV.R26): the steps of a pass beside searches of a space whose
+  * vectors are an owner's texts', on PostgreSQL. */
+final class SearchMaintenancePostgresTextTest extends SearchMaintenanceContract(new PostgresFormAdapter(SpaceForm.Text))
