@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex, type SessionIndex } from '../src/session-index.ts';
 import type { Origin } from '../src/setting.ts';
-import { STOP_GRACE_MILLISECONDS, WORKER_HEAP_MEGABYTES, startWorker } from '../src/worker-host.ts';
+import { STOP_GRACE_MILLISECONDS, WORKER_ENVIRONMENT, WORKER_HEAP_MEGABYTES, startWorker } from '../src/worker-host.ts';
 import { WORKER_PRIORITY } from '../src/worker-process.ts';
 import { Corpus, Random, append, entries, expectedDocuments, header, stateOf, withScratch, write } from './support.ts';
 
@@ -41,6 +41,7 @@ test('the constants of the process: the lowest priority, a heap of 512 MB, ten s
   assert.equal(WORKER_PRIORITY, constants.priority.PRIORITY_LOW);
   assert.equal(WORKER_HEAP_MEGABYTES, 512);
   assert.equal(STOP_GRACE_MILLISECONDS, 10_000);
+  assert.deepEqual(WORKER_ENVIRONMENT, ['PATH', 'HOME', 'XDG_CONFIG_HOME']);
 });
 
 test('a started worker indexes in a process of its own at the lowest priority, follows a change of the setting and of the files, and gives the lease back when told to stop', async () => {
