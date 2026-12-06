@@ -307,7 +307,7 @@ panes are never opened reads, writes and asks nothing for them.
   session (<kind>)` that the service changed its identity, and `failed · <reason> · mode hybrid is refused in this
   session` that the semantic half failed. Where the saved switch and the session differ it reads
   `off in this session · on after /reload and in new sessions`, or `on in this session · … · off after /reload and
-  in new sessions`. `· set by the host's configuration` stands at the end where the path is a link.
+  in new sessions`. `· set by the host's configuration or by hand` stands at the end where the path is a link.
 - `Embedding`, only while the switch is on in the file or in the session: what `search-defaults.json` holds when
   the pane opens. It reads `<host>`, or `not configured · programs.pi.search.embedding names one`, or
   `settings refused · <reason>`. A session that has read the file already works with that reading,
