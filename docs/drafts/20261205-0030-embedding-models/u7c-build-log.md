@@ -121,7 +121,7 @@ but the start's own two statements.
 | `publishedAtHead` | `:91` | the last condition of `heads`: published under the destination's profile at its head, by the profile's id alone |
 | `heads(scope: String)` | `:99-105` | `heads` of the statement with a scope after its last condition: `""` for the start |
 | `carried`, `rowState`, `rowHeads` | `:114-116` | ruling D1's three parts: the condition of a carried failure, the `CASE` of the row's state, and the `FROM … WHERE` of `made` |
-| `statement` | `:141-187` | composed of them; private as before |
+| `statement` | `:141-181` | composed of them; private as before (the lines corrected at S10: the text ends at `:181`) |
 | `retarget` | `:204`, `:208` | `selection(Destination.registered)`; nothing else changed |
 
 All but `statement` are `private[chronicle]` or public as `selection` was, for the count's module in the same
@@ -779,16 +779,132 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
 | `20261206T150139Z-s9-run-a.log` | run (a) | status 0 |
 | `s9/run-b.stdout`, `s9/run-b.stderr` | run (b) | status 0 |
 
+## Slice S10: the merge of `main`, the texts, the end's runs (CC.R19, CC.R20; rulings D8, D9)
+
+### What was built, and where
+
+- **The merge** (D8): `54d2e743c`, `main` at `b96d03b19`, without a conflict. Of Chronicle it brought unit U7t's
+  operations text (four commits; `chronicle/docs/operations.md`, two lines of `chronicle/CONTRACT.md`) and
+  **nothing of the server**: landings 12 and 13 were not on `main`, and neither was another session's correction
+  of the start's read of the saved adoption. So the command's calls are as S7 left them, there was nothing to tell
+  the coordinator of them, and the lines that this log cites in `Main.scala`, `PostgresLifecycle.scala` and
+  `EmbeddingChangeCount.scala` stand.
+- **The texts**, in `chronicle/docs/operations.md`, section "A change of the embedding model (migration 040)":
+  - precondition 1 no longer says "not built": it names the command, says with which executable and beside what
+    it runs, that only a `complete` output is a count and that `faulty` above 0 is resolved before a change, and
+    points to the new part;
+  - a new part **"The count before a change (precondition 1)"**, between the list of the preconditions and "The
+    order of a change": what the command reads and leaves; the executable and the database (migration 033, and no
+    start of this release); beside a serving process and not beside a start; the two orders and when the count is
+    taken again; the arguments; the lines, with a run's output and a table for the first line, for `unselected`
+    and for the numbers of an owner's line; what is counted apart (four numbers, and what the sum does not hold);
+    what `complete` means, `incomplete`, and the line of a failed command; a stop (D9); the profile ids of model
+    identity v1, the script, its statement for the members and what the operator compares; how long a count
+    takes (CC.R20, from S9);
+  - step 2 of "The order of a change" (the count, and before the first start where that start would retarget);
+  - one sentence of "The two job errors of a change" ("Which sessions": the numbers that count the class).
+- **Every printed line in the texts is copied from a run of the native executable** (the one of S9), on the
+  trial's database of 22 sessions on this unit's `/tmp` cluster; the script `/tmp/u7c-scratch/texts.py` read the
+  lines from the runs' files and wrote them into the text. The runs are in the evidence directory's `texts/`:
+
+  | Files (`texts/`) | The run | What it gave |
+  |---|---|---|
+  | `unknown.*`, `pending.*` | the generated rows, with their own configuration and with one of another embedding space (`config-second.json`) | `counted=new-space … identity=kept` and `counted=pending … identity=adopted`; 17 verified, 4 nothingExpected, 1 carriedFailed; `complete`, status 0 |
+  | `plant.sql`, `planted.*`, `candidates.*` | four states planted by SQL (an own decision with another input hash; one more without its content key; a decision deleted; an output hash that is not the value's), then with two candidates | `unmatched=3 unmatchedAbsent=1 unmatchedOwn=2 unmatchedOwnKeyed=1`, `faulty=1`, `faulty code=internal sessions=1`; `candidates=2` and both candidates' lines with 0. **The text's example is `candidates.stdout`** |
+  | `invalid.*`, `twice.*` | a candidate that is no id; one given twice | the line of a failed command with `code=invalid`, status 1 |
+  | `empty.*` | a database without a schema | `code=migration-required` with the message, status 1 |
+  | `incomplete.*` | a lock held on `ch_index_checkpoints` for the run, the lock timeout 500 ms | `notWalked=17 notWalkedLock=17`, `incomplete: 5 of 22 sessions walked in 9 s`, status 1 |
+  | `unit-statement.*` | the same lock, the statement timeout 300 ms | `notWalkedTimeout=21`, `incomplete: 1 of 22`, status 1 |
+  | `list-lock.*`, `list-statement.*` | a lock held on `ch_owner_targets`, so that the list's unit waits | the line of a failed command with `code=jdbc-55P03` and with `code=jdbc-57014`, `message="database-unavailable"`, status 1 |
+  | `atdestination.*` | after a change by the generator's check `jobs`, one owner's target put back by SQL | `counted=pending … owners=1`, `atDestinationOwners=1 atDestinationPublished=21`, and the line `not classified` |
+  | `stop-term-list.out`, `stop-int-list.out`, `stop-term-unit.out` (`stop.py`) | SIGTERM and SIGINT while the list's unit waited for a lock; SIGTERM while a session's unit waited | the process ended when the wait ended (6.7 s, 7.0 s, 6.7 s after the signal) with status 143, 130, 143; nothing printed after the signal (in the third, the two first lines had been printed before it) |
+  | `script.*`, `registry.sql`, `registry.out` | the script for the members of the trial's registry rows and two invented addresses | its `v2-profile` and `v2-space` are the ids that the statement returned |
+  | `gone.*` | a database that does not answer | `chronicle failure stage=database-wait code=jdbc-08001 …`: the command's wait, as every command's (not in the text) |
+- **D9 as built and as the text has it:** "A stop (SIGINT, SIGTERM) takes effect when the transaction in hand has
+  ended: the session in hand is classed, or the list read, and the process ends with status 130 or 143 and prints
+  nothing more, no line of an owner, no total and no last line."
+- **CC.R20's sentence in the text:** the native command took 26 minutes for 13,067 sessions and 106,709 windows
+  (508 sessions a minute), with at most 93 MiB; the JVM 13 minutes; the longest unit 8.9 s on the JVM and about 17
+  s natively by the ratio, inferred.
+- **The test tree** (not the texts): `SentStatements.unordered` and its use in the one case of
+  `PublishedDecisionPostgresTest` that this unit added at S0 ("CC.N13, beyond its letter"); below.
+
+### A pin that failed once on an unchanged tree, and its correction
+
+- **What failed.** In the first run of the count's and U7's suites on the merged tree
+  (`20261206T161357Z-s10-count-u7.log`: 14 suites, 1 case failed), the case "CC.N13, beyond its letter" of
+  `PublishedDecisionPostgresTest`: "statement 23 of 37 differs from the pinned list". The texts were equal; one
+  bound parameter differed: `text:{<content hash of the input under the destination's profile>,<content hash of
+  the input under the earlier profile>}`, where the pinned list has the two in the other order. Run again alone,
+  the suite passed (`20261206T161917Z-s10-pin-again.log`), as it had in every run since S0.
+- **Why.** `PublishedDecisions.byContent` (U7's code, unchanged by this unit) reads the registered profiles of the
+  claim's annotation identity by a statement without an ORDER BY (`PublishedDecisions.scala:243-244`) and binds a
+  content hash for each in the order of the rows (`:251`). That order is the heap's. The fixtures reset the
+  registry by DELETE (`PostgresAdapter.scala:126`), so where a row lands depends on what earlier cases left in the
+  page and on when an autovacuum cleaned it. The order is no property of the code, and the statement's answer
+  does not depend on it (`= ANY(…)`); the pin held it by accident.
+- **The correction** (`4b5fc1923`): `SentStatements.unordered` puts the elements of an array literal of roles
+  into the order of their texts, and that one case compares both the sent and the pinned list so. The pinned file
+  `window-decision-unpublished.json` is unchanged, byte for byte. Seen to hold both ways, each by a change of the
+  pinned file made by hand and reverted byte for byte (its SHA-256 before and after): with the two elements in
+  the other order the case passes (`20261206T162105Z-s10-pin-other-order.log`), and with a wrong element in the
+  first one's place it fails at statement 23 (`20261206T162138Z-s10-pin-wrong-element.log`).
+- **What it does not touch.** CC.N13's own pin (`job-attempt.json`, 230 executions) binds no array, and CC.N12's
+  two texts have no parameter in them. No assertion of a case that existed before this unit changed (CC.R15): the
+  case is this unit's own.
+
+### What differs from the plan, and from the specification's letter
+
+- **CC.R19, "under the first precondition".** The command's whole account is a part of its own right after the
+  list of the preconditions, and precondition 1 states the rule and points to it, as the section's other
+  preconditions point to theirs.
+- **"`faulty` above 0 is resolved before a change", and the count names no session** (CC.R13). The text says both.
+  How an operator finds the session of a `faulty` or of a `notWalked` number, the specification does not say, and
+  the text does not invent it: **open for the coordinator.**
+- **"A session not walked on every run is reported to the owner"** (CC.R4's table): in the operations text "owner"
+  is an archive's owner, so the text says "is reported before a change is decided".
+- **`noJobPublished`**: the text has CC.R12's exception ("unless a job of its head was under way before the
+  start, which the count does not read").
+- **The annotation address's hash**: the text says where a database may still hold it (a registered profile of a
+  retired policy with a descriptor of the v1 form, **[M 48]**), as a general sentence; this unit read no such row.
+- **A candidate that verifies a decision was run on the JVM only** (the suite's cases CC.N9 and CC.N16): the
+  native runs had candidates that match nothing.
+- **The native executable was not built a second time.** After the merge and the texts the artifact's store path
+  evaluates to the one of S9 (`nix eval --raw .#chronicle.nativeArtifact.outPath` at `4b5fc1923`:
+  `/nix/store/1b3aq4i8kp74ggf4f5vabyvwc77wiv44-chronicle-native-development-artifact-0.1.0`): the merge and what
+  followed changed no file that the artifact is built from. By ruling D7 the executable of S9 serves the end's
+  run. **It is not an executable of a tree with landings 12 and 13**, which were not on `main`.
+- **The end's native run** (the brief's "Runs"): a fresh trial database of 22 sessions (`…-end-generate.log`), the
+  command by the native executable and by the JVM (`sbt 'run count-embedding-change …'` at `4b5fc1923`, a clean
+  tree), once with the rows' own configuration and once with one of another embedding space:
+
+  | Destination | Native (`end/native-*.stdout`, status 0) | JVM (`end/jvm-*.stdout`; `…-end-jvm-*.log`, status 0) |
+  |---|---|---|
+  | unknown | `counted=new-space … identity=kept … owners=3 sessions=22`; 17 verified, 4 nothingExpected, 1 carriedFailed; `embedding change count complete: 22 of 22 sessions walked in 2 s` | the same 8 lines (`end/diff-unknown.txt` is empty, the seconds apart) |
+  | pending | `counted=pending profile=3d4a08eb… identity=adopted … owners=3 sessions=22`; the same classes; `complete: 22 of 22 sessions walked in 2 s` | the same 8 lines (`end/diff-pending.txt` is empty) |
+
+### What failed first
+
+- The pin, above. `jvm-count.sh` refused its first start at a load of 67.38 and was started again below 55.
+
+### Runs
+
+| Log (evidence directory) | What | Result |
+|---|---|---|
+| `20261206T161357Z-s10-count-u7.log` | count, ids and U7's twelve suites on the merged tree | 14 suites, 186 cases, **1 failed** (the pin, above) |
+| `20261206T161917Z-s10-pin-again.log` | `PublishedDecisionPostgresTest`, the tree unchanged | 18 cases, none failed |
+| `20261206T162105Z-s10-pin-other-order.log`, `20261206T162138Z-s10-pin-wrong-element.log` | the corrected case with the pinned array in the other order, and with a wrong element | 18 cases, none failed; 1 failed, as it must |
+| `20261206T162224Z-s10-count-u7.log` | count, ids and U7's twelve suites at `4b5fc1923` | 14 suites, 186 cases, none failed |
+| `20261206T162445Z-s10-fast.log` | `chronicle/scripts/test-fast.sh` at `4b5fc1923` | 86 suites, 1,010 cases, none failed; status 0 |
+| `20261206T162839Z-end-jvm-unknown.log`, `20261206T162851Z-end-jvm-pending.log` | the JVM's command for the end's comparison | status 0 each |
+
 ## Where the build stands (kept current at every commit)
 
-- Committed and run: S0 to S9. **S10 is in hand**: `main` is merged (`54d2e743c`, `main` at `b96d03b19`: of
-  Chronicle it brought unit U7t's operations text and nothing of the server, so the correction of the start's read
-  of the saved adoption is not there and the command's calls are as S7 left them); the texts are written
-  (`chronicle/docs/operations.md`: precondition 1, the new part "The count before a change (precondition 1)", step
-  2 of the order, one sentence of "The two job errors of a change"), each printed line copied from a run of the
-  native executable of S9 on the trial's database (the evidence directory's `texts/`).
-- Still to do of S10: the count's suites, U7's and the fast list on the merged tree; this log's section; then, on
-  the coordinator's word, the whole lane once, and the native artifact evaluated again with the small native run
-  beside the JVM's lines. The coordinator holds native builds and timed runs from 15:37 UTC until a further message.
-- This unit's `/tmp` cluster is `/tmp/u7c-pg.PgZn5Z` (`cluster.sh stop` removes it); it holds the suites' database,
-  the trial's (`u7c_trial`) and an empty one (`u7c_empty`).
+- Committed and run: S0 to S10, but for the whole lane (`chronicle/scripts/test.sh backend`, once), which waits
+  for the coordinator's word. The native executable needs no second build (its store path is unchanged), and the
+  end's native run is made.
+- `main` is merged at `b96d03b19`. Landings 12 and 13 and the correction of the start's read of the saved
+  adoption were not there; if they land before this unit does, the merge is made again and the command's calls
+  follow what the correction left.
+- Then the unit's report, and this unit's `/tmp` cluster is stopped and removed (`/tmp/u7c-pg.PgZn5Z`:
+  `cluster.sh stop`). The scratch cluster of the measurement is removed already.
