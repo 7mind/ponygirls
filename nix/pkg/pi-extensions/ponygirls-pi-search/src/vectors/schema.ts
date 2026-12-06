@@ -44,3 +44,15 @@ export const LIVE_CHUNK = `
   CROSS JOIN chunk c ON c.document = d.id AND c.start = v.start AND c.length = v.length
 `;
 export const LIVE_VECTORS = `FROM vector v ${LIVE_CHUNK}`;
+
+/** The rows of the groups that a JSON array names. A name that is no group's names none. */
+export const GROUPS_NAMED = 'SELECT g.id FROM document_group g WHERE g.name IN (SELECT value FROM json_each(?))';
+/** The live vectors of a space under the groups named, found from the groups: the documents of each group, their
+ *  chunks, and the vector of each chunk. It reads no vector of another group, where `LIVE_VECTORS` under a filter
+ *  reads them all. */
+export const LIVE_VECTORS_OF_GROUPS = `
+  FROM document d
+  CROSS JOIN chunk c ON c.document = d.id
+  CROSS JOIN vector v ON v.space = ? AND v.key = d.key AND v.start = c.start AND v.length = c.length AND v.digest = d.digest
+  WHERE d.document_group IN (${GROUPS_NAMED})
+`;

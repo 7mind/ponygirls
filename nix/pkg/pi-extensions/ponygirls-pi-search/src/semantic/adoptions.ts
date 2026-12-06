@@ -16,6 +16,18 @@ function adoptionOf(row: Row): RecordedAdoption {
   return { space: text(row, 'space'), manifest: text(row, 'manifest'), adoptedAt };
 }
 
+const SELECT_LAST = `SELECT space, manifest, adopted_at FROM ${TABLE} ORDER BY id DESC LIMIT 1`;
+
+/** The adoption that the index made last, read without writing: null before the first, and for an index that
+ *  has no table of adoptions yet. */
+export function lastAdoptionOf(store: Store): RecordedAdoption | null {
+  return store.reading(() => {
+    if (store.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(TABLE) === undefined) return null;
+    const row = store.database.prepare(SELECT_LAST).get();
+    return row === undefined ? null : adoptionOf(row);
+  });
+}
+
 /** The adoptions of one index. An index made before there were adoptions gains their table here. */
 export class Adoptions {
   private readonly store: Store;
@@ -27,7 +39,7 @@ export class Adoptions {
     // Read first: opening must not wait for another connection's write transaction where the table is there.
     const held = store.reading(() => store.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(TABLE) !== undefined);
     if (!held) store.writing(() => store.database.exec(SCHEMA));
-    this.selectLast = store.database.prepare(`SELECT space, manifest, adopted_at FROM ${TABLE} ORDER BY id DESC LIMIT 1`);
+    this.selectLast = store.database.prepare(SELECT_LAST);
     this.insert = store.database.prepare(`INSERT INTO ${TABLE}(space, manifest, adopted_at) VALUES(?, ?, ?)`);
   }
 

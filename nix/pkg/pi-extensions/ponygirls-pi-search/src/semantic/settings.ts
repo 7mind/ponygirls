@@ -24,3 +24,9 @@ export const RECIPROCAL_RANK_CONSTANT = 60;
  *  attempt (`RetrievalUnit.RetryBase`, `RetryCap`): the same service is asked there. */
 export const BACKOFF_FIRST_MILLISECONDS = 2_000;
 export const BACKOFF_MAX_MILLISECONDS = 300_000;
+
+/** The policy of the one process that writes a graph, for a consumer that has no reason for another: the graph is
+ *  saved once it has taken in as many vectors as a search of the graph weighs, which a reader ranks exactly in
+ *  about the time of such a search, and at most once a minute, because a save writes the whole graph. */
+export const GRAPH_SAVE_AFTER_VECTORS = 1_024;
+export const GRAPH_SAVE_INTERVAL_MILLISECONDS = 60_000;
