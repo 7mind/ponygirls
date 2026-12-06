@@ -434,7 +434,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *  - No relation after `matched` joins. A step scans `matched` (or `whole`); whether a row's session is
     *    unfinished is asked of a hashed set of their ids (`IN` inside a CASE, which is never made a join; the
     *    planner hashes the set while its estimate of the unfinished sessions, 40 bytes each, fits the hash memory:
-    *    3.3 million of them under the service's 64 MB of `work_mem`, 209,715 under PostgreSQL's default 4 MB).
+    *    3.3 million of them under a `work_mem` of 64 MB, 209,715 under PostgreSQL's default of 4 MB).
     *    The sessions with fewer than K in `head` are found by grouping the corpus and `head` together.
     *  - Which branch runs is decided as the statement runs: each is gated by a scalar subquery of `many` (a
     *    one-time filter of the plan; a branch that is not taken is not executed).
