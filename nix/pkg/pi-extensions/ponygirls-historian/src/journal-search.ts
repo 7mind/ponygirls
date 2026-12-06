@@ -1,4 +1,4 @@
-import { MAX_CHUNK_BYTES, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, openSearchIndex, parts, runs, words, type SearchIndex, type WordPage } from '@ponygirls/pi-search';
+import { MAX_CHUNK_BYTES, MAX_PAGE_LIMIT, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, fold, openSearchIndex, parts, runs, spaced, words, type SearchIndex } from '@ponygirls/pi-search';
 import type { Revision } from './model.ts';
 
 /** The index of a project's journal lives in the directory of this name beside the journal. */
@@ -26,7 +26,7 @@ export const SYSTEM_SEARCH_PORTS: SearchPorts = {
 
 /** One text of a latest revision that is searched: the episode's title (`claim` null) or the claim at a position from 0. */
 export interface SearchedText { readonly revision: Revision; readonly claim: number | null; readonly key: string; readonly text: string }
-/** A text that holds what was asked, and where in it an excerpt begins: at the literal, or at the first word asked for. */
+/** A text that holds what was asked, and where in it that begins: the literal, or the first word that the query asks for. */
 export interface Found { readonly text: SearchedText; readonly at: number }
 export interface FoundPage {
   readonly found: readonly Found[];
@@ -47,7 +47,7 @@ function claimKey(episodeId: string, position: number): string { return `claim $
 /** The digest of every document of an episode names the revision they were made from. */
 function revisionDigest(revision: Revision): string { return `${DOCUMENT_SCHEME}:${revision.revision}`; }
 
-/** The engine ranks chunks, each by its own words. Only a text of one chunk is found by the index whenever it holds every word. */
+/** The engine finds chunks, each by its own words. Only a text of one chunk is found by the index whenever it holds every word. */
 function oneChunk(text: string): boolean { return Buffer.byteLength(text, UTF8) <= MAX_CHUNK_BYTES; }
 
 /** What one run of word characters of a query asks for: its words, or its parts where they are other words. */
@@ -70,17 +70,48 @@ function holds(text: string, asked: readonly RunForms[]): boolean {
   const held = new Set([...words(text), ...parts(text)].filter(withinLimit));
   return asked.every(run => run.words.every(word => held.has(word)) || (run.parts !== null && run.parts.every(part => held.has(part))));
 }
-/** Where the first run of word characters of a text begins that has a word the query asks for; 0 where none is told apart. */
+/** A text derived from a source text, with the unit of the source that each of its UTF-16 units begins at. */
+interface Derived { readonly text: string; readonly starts: readonly number[] }
+/** The spaced form. `spaced` only ever puts a space between two word characters, so a unit that is not the source's next one is such a space. */
+function spacedForm(source: Derived): Derived {
+  const text = spaced(source.text);
+  const starts: number[] = [];
+  let at = 0;
+  for (let unit = 0; unit < text.length; unit++) starts.push(source.starts[text.charCodeAt(unit) === source.text.charCodeAt(at) ? at++ : at]);
+  return { text, starts };
+}
+/** The fold, taken of the whole text as the index takes it. A code point folds to as many units within a text as alone: its neighbours only decide which small sigma a capital one becomes. */
+function foldedForm(source: Derived): Derived {
+  const text = fold(source.text);
+  const starts: number[] = [];
+  let at = 0;
+  for (const point of source.text) {
+    for (let units = fold(point).length; units > 0; units--) starts.push(source.starts[at]);
+    at += point.length;
+  }
+  if (starts.length !== text.length) throw new Error('The fold of a text is not the folds of its code points');
+  return { text, starts };
+}
+/** Where in the source the words of a derived text begin that the query asks for. */
+function askedStarts(derived: Derived, wanted: ReadonlySet<string>): number[] {
+  const found: number[] = [];
+  let from = 0;
+  for (const word of runs(derived.text)) {
+    // Only characters that belong to no word stand between two runs, so the next place of a run's text is the run.
+    const at = derived.text.indexOf(word, from);
+    from = at + word.length;
+    if (wanted.has(word)) found.push(derived.starts[at]);
+  }
+  return found;
+}
+/**
+ * Where in a text the first word begins that the query asks for, cut as the index cuts a text: the words of its fold
+ * and the words of the fold of its spaced form. A text that holds the query has such a word.
+ */
 function firstAsked(text: string, asked: readonly RunForms[]): number {
   const wanted = new Set(asked.flatMap(run => [...run.words, ...(run.parts === null ? [] : run.parts)]));
-  let from = 0;
-  for (const run of runs(text)) {
-    // Only characters that belong to no word stand between two runs, so the next place of a run's text is the run.
-    const at = text.indexOf(run, from);
-    if ([...words(run), ...parts(run)].some(word => wanted.has(word))) return at;
-    from = at + run.length;
-  }
-  return 0;
+  const written: Derived = { text, starts: Array.from({ length: text.length }, (_, at) => at) };
+  return Math.min(...askedStarts(foldedForm(written), wanted), ...askedStarts(foldedForm(spacedForm(written)), wanted));
 }
 
 type IndexState = { readonly kind: 'unopened' } | { readonly kind: 'open'; readonly index: SearchIndex } | { readonly kind: 'failed'; readonly reason: string };
@@ -123,26 +154,18 @@ export class JournalSearch {
     return `Recall search index: ${this.state.kind === 'open' ? 'open' : 'not opened in this session'} (${this.directory}).`;
   }
 
-  /** The hits of the index come first, best first; then what was read from the journal, in the journal's order. */
+  /** The index names the texts that can hold every word; each of those, and every text it cannot answer for, is read and held to the word rule. */
   private words(latest: readonly Revision[], query: string, offset: number, limit: number): FoundPage {
     const asked = askedForms(query);
     const texts = latest.flatMap(searchedTexts);
-    const ranked = this.ask(latest, (index, held) => {
-      const places = new Map(texts.filter(text => held.has(text.revision) && oneChunk(text.text)).map(text => [text.key, text]));
-      return { places, page: rankedPage(index, query, new Set(places.keys()), offset, limit) };
+    const narrowed = this.ask(latest, (index, held) => {
+      const scope = new Set(texts.filter(text => held.has(text.revision) && oneChunk(text.text)).map(text => text.key));
+      return { scope, named: namedByWords(index, query, scope) };
     });
-    const read = texts.filter(text => (ranked === null || !ranked.answer.places.has(text.key)) && holds(text.text, asked));
-    const rankedTotal = ranked === null ? 0 : ranked.answer.page.total;
-    const first = ranked === null ? [] : ranked.answer.page.hits.map(hit => {
-      const text = ranked.answer.places.get(hit.key);
-      if (text === undefined) throw new Error('The journal search index answered outside the episodes it was asked for');
-      return text;
-    });
-    const total = rankedTotal + read.length;
-    refuseBeyond(offset, total);
-    const skipped = Math.max(0, offset - rankedTotal);
-    const found = [...first, ...read.slice(skipped, skipped + limit - first.length)].map(text => ({ text, at: firstAsked(text.text, asked) }));
-    return { found, total, unindexed: latest.length - (ranked === null ? 0 : ranked.held.size) };
+    const excluded = (text: SearchedText): boolean => narrowed !== null && narrowed.answer.scope.has(text.key) && !narrowed.answer.named.has(text.key);
+    const matches = texts.filter(text => !excluded(text) && holds(text.text, asked));
+    const found = pageOf(matches, offset, limit).map(text => ({ text, at: firstAsked(text.text, asked) }));
+    return { found, total: matches.length, unindexed: latest.length - (narrowed === null ? 0 : narrowed.held.size) };
   }
 
   /** The index names the texts that can hold the literal; each of those, and every text it does not hold, is read. */
@@ -153,8 +176,7 @@ export class JournalSearch {
     const excluded = (text: SearchedText): boolean =>
       narrowed !== null && narrowed.held.has(text.revision) && narrowed.answer.kind === 'narrowed' && !narrowed.answer.keys.has(text.key);
     const matches = texts.filter(text => !excluded(text)).map(text => ({ text, at: text.text.indexOf(query) })).filter(match => match.at >= 0);
-    refuseBeyond(offset, matches.length);
-    return { found: matches.slice(offset, offset + limit), total: matches.length, unindexed: latest.length - (narrowed === null ? 0 : narrowed.held.size) };
+    return { found: pageOf(matches, offset, limit), total: matches.length, unindexed: latest.length - (narrowed === null ? 0 : narrowed.held.size) };
   }
 
   /**
@@ -175,7 +197,7 @@ export class JournalSearch {
     catch (error) { this.fail(error); return null; }
     try {
       return index.transaction(() => {
-        const held = new Set(latest.filter(revision => index.digestOf(titleKey(revision.episodeId)) === revisionDigest(revision)));
+        const held = new Set(latest.filter(revision => holdsRevision(index, revision)));
         return { held, answer: question(index, held) };
       });
     } catch (error) {
@@ -191,8 +213,8 @@ export class JournalSearch {
     let put = 0;
     for (const revision of latest) {
       if (put === MAX_EPISODES_INDEXED_A_CALL || this.ports.now() - started >= INDEXING_BUDGET_MILLISECONDS) return;
+      if (holdsRevision(index, revision)) continue;
       const digest = revisionDigest(revision);
-      if (index.digestOf(titleKey(revision.episodeId)) === digest) continue;
       index.transaction(() => {
         for (const { key, text } of searchedTexts(revision)) index.put({ key, digest, text });
         // The revision that was held may have had more claims.
@@ -209,16 +231,26 @@ export class JournalSearch {
   }
 }
 
-/** A page of the index's ranking. An offset beyond its hits is no refusal here: what was read from the journal follows them. */
-function rankedPage(index: SearchIndex, query: string, keys: ReadonlySet<string>, offset: number, limit: number): WordPage {
-  try { return index.words(query, { kind: 'keys', keys }, { limit, offset }); }
-  catch (error) {
-    if (error instanceof SearchRefusal && error.reason.kind === 'offset-beyond-total') return { hits: [], total: error.reason.total };
-    throw error;
+/** Whether the index holds a revision: every one of its documents is there under the revision's digest. */
+function holdsRevision(index: SearchIndex, revision: Revision): boolean {
+  const digest = revisionDigest(revision);
+  return searchedTexts(revision).every(({ key }) => index.digestOf(key) === digest);
+}
+
+/** The documents among `keys` that the index finds for a word query: all of them, read in the engine's largest pages. */
+function namedByWords(index: SearchIndex, query: string, keys: ReadonlySet<string>): ReadonlySet<string> {
+  const named = new Set<string>();
+  let read = 0;
+  for (;;) {
+    const page = index.words(query, { kind: 'keys', keys }, { limit: MAX_PAGE_LIMIT, offset: read });
+    for (const hit of page.hits) named.add(hit.key);
+    read += page.hits.length;
+    if (page.hits.length === 0 || read >= page.total) return named;
   }
 }
 
-/** An empty page has one meaning, as in the engine: nothing holds what was asked. */
-function refuseBeyond(offset: number, total: number): void {
-  if (offset > 0 && offset >= total) throw new Error(`find refused: the offset ${offset} is beyond the ${total} hits`);
+/** A page of what was found, in the journal's order. An empty page has one meaning, as in the engine: nothing holds what was asked. */
+function pageOf<T>(matches: readonly T[], offset: number, limit: number): T[] {
+  if (offset > 0 && offset >= matches.length) throw new Error(`find refused: the offset ${offset} is beyond the ${matches.length} hits`);
+  return matches.slice(offset, offset + limit);
 }
