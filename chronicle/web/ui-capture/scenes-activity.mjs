@@ -71,6 +71,17 @@ export function registerActivity(scenario) {
       });
     });
   }
+  scenario('activity-models-states', async ctx => {
+    const variant = variantOf(PRIMARY, 'light');
+    await withScene(ctx, variant, { fixture: seededFixture(fixture => { scripted(fixture); fixture.models = modelsPage('chronicle-models-change'); }) }, async ({ page, shot }) => {
+      await overview(page); await models(page); await section(page, 'Models').locator('[data-notice="change"] .models-progress-line > .muted').waitFor(); await blur(page); await settle(page, 300);
+      await shot('activity', '', 'Models during a change of the embedding model: the notice with its progress and rate in pieces and what the change means for search, the index line, the earlier models', 'sub-navigation Models; the server answers the mockup page of a change', { file: modelsShot('change', variant), full: true });
+    });
+    await withScene(ctx, variant, { fixture: seededFixture(scripted) }, async ({ page, shot }) => {
+      await overview(page); await tab(page, 'Models').click(); await section(page, 'Model usage').getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor(); await blur(page); await settle(page, 300);
+      await shot('activity', '', 'Models on a server without the Models view: no outlet, the live table\'s own section under its title Model usage', 'sub-navigation Models; the server answers the view\'s resource 404', { file: modelsShot('none', variant), full: true });
+    });
+  });
   scenario('activity-states', async ctx => {
     const variant = variantOf(PRIMARY, 'light');
     await withScene(ctx, variant, { fixture: seededFixture(scripted) }, async ({ page, fixture, shot }) => {
@@ -113,10 +124,6 @@ export function registerActivity(scenario) {
       const rebuild = page.getByRole('dialog', { name: 'Rebuild the archive index?', exact: true }); await rebuild.getByRole('checkbox').waitFor(); await settle(page, 300);
       await shot('activity', '', 'Rebuild preview dialog: captured HEADs, replacement jobs, current target and the confirmation checkbox', 'Rebuild archive index', { file: named('rebuild-confirm', variant) });
       await rebuild.getByRole('button', { name: 'Cancel', exact: true }).click();
-    });
-    await withScene(ctx, variant, { fixture: seededFixture(fixture => { scripted(fixture); fixture.models = modelsPage('chronicle-models-change'); }) }, async ({ page, shot }) => {
-      await overview(page); await models(page); await section(page, 'Models').locator('[data-notice="change"] .models-progress-line > .muted').waitFor(); await settle(page, 300);
-      await shot('activity', '', 'Models during a change of the embedding model: the notice with its progress and rate in pieces and what the change means for search, the index line, the earlier models', 'sub-navigation Models; the server answers the mockup page of a change', { file: modelsShot('change', variant), full: true });
     });
     await withScene(ctx, variant, { fixture: seededFixture(scripted) }, async ({ page, fixture, shot }) => {
       await page.evaluate(() => { location.hash = '#/activity/jobs'; }); await rows(page, 'activity-jobs').first().waitFor();
