@@ -55,16 +55,20 @@ Every text passes two sets of rules of this repository, in this order, before it
 handed out; no rule is written here.
 
 1. **The Chronicle collector's policy** (`chronicle/collector/src/privacy.ts`, compiled as it is into
-   `@ponygirls/chronicle-privacy`), without configured field names or literals. In the arguments of a tool call,
-   and in JSON that a text consists of, it replaces the values of the fields `authorization`, `apiKey`/`api_key`,
-   `access_token`, `refresh_token`, `password`, `secret` and `credential` (any case), of a string field `data`,
-   and of the binary and signature fields it lists; in any string it replaces a `data:` URI with a base64 payload
-   and every run of 256 or more characters of the base64 alphabets. A value nested deeper than the 64 levels it
-   walks is not indexed at all; the file's row counts such parts (`unreadableParts`).
-2. **The Historian's `redact`** (`../ponygirls-historian/src/evidence.ts`): what follows `Bearer` or `Basic`; the
-   value assigned with `:` or `=` to a name that ends in `api_key`, `access_token`, `refresh_token`, `token`,
-   `password`, `secret` or `authorization`; a private key between its `BEGIN` and `END` lines; the user and
-   password of an `http` or `https` URL.
+   `@ponygirls/chronicle-privacy`), without configured field names or literals. It walks the arguments of a tool
+   call, and any string that begins with `{` or `[` and is JSON, and replaces there the value of a field named
+   `authorization`, `apiKey`, `api_key`, `access_token`, `refresh_token`, `password`, `secret` or `credential`
+   (in any case), of a field `data` that is a string, and of a field named `base64`, `b64_json`, `bytes`, `blob`,
+   `file_data`, `encrypted_content`, `encrypted_function_args`, `thinkingSignature`, `thoughtSignature`,
+   `textSignature` or `signature`; of a field `gitRemote`, `repository_url`, `remote` or `remote_url` it keeps
+   the URL without its credentials, query and fragment. In every string it replaces a `data:` URI with a base64
+   payload, and every run of 256 or more of the characters `A-Z a-z 0-9 + / _ -`. A value nested deeper than the
+   64 levels it walks is not indexed at all; the file's row counts such parts (`unreadableParts`).
+2. **The Historian's `redact`** (`../ponygirls-historian/src/evidence.ts`), on the text that the first left: what
+   follows `Bearer` or `Basic`; the value assigned with `:` or `=` to a name that is `api_key`, `access_token`,
+   `refresh_token` (each also without, or with `-` for, the `_`), `token`, `password`, `secret` or
+   `authorization`, or that ends in one of them after a `_` or `-`; a private key between its `BEGIN` and `END`
+   lines; the user and password of an `http` or `https` URL.
 
 **Not redacted:** a secret that neither set recognises, for example a token printed bare in a command's output or
 a passphrase in a sentence. It stays in the index and in what is read back, as it stays in the session file. The
@@ -159,7 +163,8 @@ catalogue already calls retired, or whose activity it has first stopped promisin
 opens no file and writes nothing.
 
 **Locks.** Each write transaction is one batch (about a third of a second at 2.8 MB of text a second) or one call
-of the engine's `removeGroup`, which removes documents of 256 chunks. Nothing is held between them. Readers of the
+of the engine's `removeGroup`, which removes the documents of a bounded number of chunks (the engine's
+`REMOVE_GROUP_CHUNKS`). Nothing is held between them. Readers of the
 indices and of the catalogue wait for none of it (WAL).
 
 **A process of its own.** `startWorker` forks `src/worker-process.ts` with a heap of 512 MB

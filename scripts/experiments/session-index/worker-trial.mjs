@@ -221,6 +221,7 @@ const root = join(scratch, 'index');
 const index = openSessionIndex(root, repositoryRedaction());
 const buildStarted = performance.now();
 let worker = startWorker({ root, agentDirectory, setting: SETTING });
+console.log(`   starting the worker took this process ${(performance.now() - buildStarted).toFixed(1)} ms`);
 live.add(worker.pid);
 
 // Until the kill: the worker has listed the files once the unread bytes are known, then they shrink.
