@@ -299,8 +299,10 @@ object SearchPolicy {
     * as [[ArchiveSearchPolicy.configureLexical]] gives the archive's search its own floor: a session that has more
     * keeps what it has, and the session's own value is back when the transaction ends. For a lexical search with a
     * text only. A hybrid search keeps the session's value: there `work_mem` is also what the vector scan's memory is
-    * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change; a hybrid search for a
-    * text of very many matches therefore needs the memory from the role or the database it runs as. The statement's
+    * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change. So a hybrid search for
+    * a text of very many matches reads the lists through the index of a list's place only where its session has
+    * this much from the role or the database it runs as, and is sent the statement that reads every matching row
+    * where it has less ([[PostgresSearch]], `taken`). The statement's
     * one row is read to its end and nothing of it is taken: a read under a budget admits nothing while a result of
     * its transaction is open or was left unread. */
   def configureLists(c: Connection): Unit = {
@@ -776,14 +778,23 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * `manyAbove` hold its words together, or the text has no indexable part. Of its two forms, the one through the
     * index of a list's place where the text has an indexable part and either no phrase or a scope, unless the forms
     * are withheld ([[PlaceForms]]); whether the text has a phrase is the count's second column, PostgreSQL's reading
-    * of the bound text, learned with the count. As [[visibleCount]], which chooses a leg's pass: asked in the read's
-    * transaction and state, and not charged (a number and a flag that never leave the read). */
+    * of the bound text, learned with the count. In hybrid mode a form through the index is taken only where the
+    * session's `work_mem` is at least [[SearchPolicy.minimumListWorkMemory]]: with less, the intersections keep
+    * whole pages and test every list on them again (with 16 MB such a search took 25.9 s where the statement that
+    * reads every matching row took 3.7 s, on a copy of production's size, 2026-12-06), and the search is sent the
+    * statement that reads every matching row. The setting is read, by one statement of its own that reads no
+    * table and is sent only where a form through the index would be taken, and not changed. As [[visibleCount]],
+    * which chooses a leg's pass: asked in the read's transaction and state, and not charged (a number and flags
+    * that never leave the read). */
   private def taken(c: Connection,q: SearchQuery,scoped: Boolean): Ranked = {
     val count=bound(q)
     val (lists,phrase)=Sql.one(c,count.sql,count.args*)(r => (Option(r.getObject(1)).map(_ => r.getLong(1)),r.getBoolean(2))).get
+    // A lexical search has the lists' working memory by now (SearchPolicy.configureLists). A hybrid search has what
+    // its session has, which nothing here changes; with less than that floor it is not sent a form that needs it.
+    def roomy: Boolean = q.mode==SearchMode.Lexical || Sql.one(c,"SELECT pg_size_bytes(current_setting('work_mem'))>=pg_size_bytes(?)",SearchPolicy.minimumListWorkMemory)(_.getBoolean(1)).get
     lists match {
       case Some(held) if held<=ranking.manyAbove => Ranked.Every
-      case Some(_) if ranking.place==PlaceForms.Sent && (scoped || !phrase) => Ranked.Placed
+      case Some(_) if ranking.place==PlaceForms.Sent && (scoped || !phrase) && roomy => Ranked.Placed
       case _ => Ranked.Many
     }
   }
