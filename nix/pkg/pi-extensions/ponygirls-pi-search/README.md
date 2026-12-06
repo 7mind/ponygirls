@@ -108,8 +108,11 @@ are still those of the whole index. An empty set, and names that no document has
 offset above 0 is then refused as beyond any other total. Where a document belongs to one of the groups, a literal
 that the index cannot narrow is `unnarrowed` as under any scope. The filter asks each match for its group and reads
 no list of keys, so a search narrowed to groups does the work of the same search without a scope and returns less.
-What it adds is the set of the names given, which each statement of a call reads once (two for a word search), so
-that part grows with the names (Limits, below).
+For a literal that is the whole of it: the candidates are found first, in the whole index, and then each is asked
+for its group, so the scope saves nothing of the search and costs little. A word search under groups saves the
+scoring and the sorting of the matches outside them. What a scope of groups adds is the set of the names given,
+which each statement of a call reads once (two for a word search), so that part grows with the names (Limits,
+below).
 
 `removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
 call removes whole documents, in the order they were put, until those removed had 32 chunks together
@@ -436,8 +439,19 @@ runs a copy of the sources from which the addon cannot be resolved.
 `tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
 documents left out, on every page. `tests/landed.test.ts` runs the package as it was before a document could name a
 group beside the present sources, on one index, through that package's entry point. The flake builds it from
-`tests/landed-3ff457ff8/`, which holds what the package was built from at that commit, copied byte for byte, and
-gives the check its path (`PI_SEARCH_LANDED`); without it the test fails.
+`tests/landed-3ff457ff8/`, which holds what the package was built from at that commit, copied byte for byte
+(`package.json`, `package.nix`, `tsconfig.build.json`, `src/`), and gives the check its path (`PI_SEARCH_LANDED`);
+without it the test fails. Nothing of the copy is edited. This compares it with the commit, from
+`tests/landed-3ff457ff8/`:
+
+```bash
+for f in package.json package.nix tsconfig.build.json $(find src -name '*.ts'); do
+  git show 3ff457ff8:nix/pkg/pi-extensions/ponygirls-pi-search/$f | cmp - $f
+done
+```
+
+The copy and its test may be deleted when an index written by that version can no longer be met: when no host
+keeps an index directory that an engine without groups wrote, and none runs such an engine.
 
 ## The embedding client
 

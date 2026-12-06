@@ -6,7 +6,8 @@ What the package `@ponygirls/pi-search` is built from, as it was at commit
 builds this directory with its own `package.nix` into a package and gives the engine's check its path
 (`PI_SEARCH_LANDED`); `tests/landed.test.ts` runs that package, through its entry point, beside the present
 sources on one index, to show what each does with an index the other wrote. The flake cannot fetch the commit
-itself: a flake's source has no history. Nothing here is edited; to check it, in this directory:
+itself: a flake's source has no history. Nothing here is edited. The copy and its test may be deleted when an
+index written by that version can no longer be met. To compare the copy with the commit, in this directory:
 
 ```bash
 for f in package.json package.nix tsconfig.build.json $(find src -name '*.ts'); do
