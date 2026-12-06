@@ -29,10 +29,22 @@ object TextVectorErasure {
     * lay on as many pages, each logged whole after a checkpoint. */
   val vectorsPerStatement = 1000
   /** The longest that a unit waits for its owner's lock; a unit that is not granted the lock within it has changed
-    * nothing, and its owner is passed over for this call. Never more than a quarter of the lock timeout of the
-    * unit's own session, which is the deployment's ([[awaiting]]): a batch of the owner that arrives behind a
-    * waiting unit waits for that unit, and must not reach its own lock timeout by that wait alone. */
+    * nothing, and its owner is passed over for this call. It is one of the wait's three bounds ([[awaiting]]): a
+    * unit waits the least of this, of a quarter of the lock timeout of its own session ([[lockTimeoutDivisor]])
+    * and of half of that session's statement timeout ([[statementTimeoutDivisor]]), in whole milliseconds and never
+    * less than one. The session's two timeouts are the deployment's. */
   val vectorLockWait: FiniteDuration = 5.seconds
+  /** A unit waits for its owner's lock at most this part of its session's lock timeout, a quarter: a batch of the
+    * owner that arrives behind a waiting unit waits for that unit, and must not reach its own lock timeout by that
+    * wait alone. */
+  val lockTimeoutDivisor = 4
+  /** A unit waits for its owner's lock at most this part of its session's statement timeout, a half. The request
+    * of the lock is a statement: where the statement timeout ended it, it would end as a cancellation (SQLSTATE
+    * 57014), which is no pass-over and fails the unit, its step and so the pass. The lock timeout must therefore end
+    * the request first (SQLSTATE 55P03), and the other half is its margin. The request is given no longer statement
+    * timeout than its session's, and a cancellation is never taken for a pass-over: an operator's cancellation of
+    * the request ends it by the same SQLSTATE. */
+  val statementTimeoutDivisor = 2
 
   /** What a unit did. */
   sealed trait Outcome
@@ -52,14 +64,20 @@ object TextVectorErasure {
         SELECT next.space,next.owner FROM pairs p CROSS JOIN LATERAL(SELECT q.space,q.owner FROM ch_text_erasures q WHERE (q.space,q.owner)>(p.space,p.owner) ORDER BY q.space,q.owner LIMIT 1) next)
       SELECT space,owner FROM pairs""")(r => (r.getString(1),r.getString(2)))
 
-  /** Bounds the lock waits of the transaction of `c` for the unit's request of its owner's lock: `wait`, or a quarter
-    * of the session's own lock timeout where that is less (a session without a lock timeout has `wait`), and never
-    * less than one millisecond, because a lock timeout of 0 is none. The session's own timeout is the deployment's,
-    * read as `ServerTimeout.tightenTransaction` reads it. Returns the setting as it was, which the unit gives back
-    * once it has the lock. */
+  /** Bounds the lock waits of the transaction of `c` for the unit's request of its owner's lock, by the least of
+    * three: `wait`; a quarter of the session's own lock timeout ([[lockTimeoutDivisor]]); and half of the session's
+    * own statement timeout ([[statementTimeoutDivisor]]). A session without a lock timeout, or without a statement
+    * timeout, has no bound of it. The bound is in whole milliseconds, as PostgreSQL counts a lock timeout, and never
+    * less than one, because a lock timeout of 0 is none: so under a lock timeout below 4 ms the wait is 1 ms, more
+    * than a quarter of it, and under a statement timeout of 1 or 2 ms the statement timeout can end the request
+    * first. The session's own timeouts are the deployment's, read as `ServerTimeout.tightenTransaction` reads them;
+    * the statement timeout is left as it is. Returns the lock timeout as it was, which the unit gives back once it
+    * has the lock. */
   private[chronicle] def awaiting(c: Connection,wait: FiniteDuration): String =
-    Sql.one(c,"""SELECT current_setting('lock_timeout'),set_config('lock_timeout',greatest(1,least(?::bigint,
-      coalesce(nullif((extract(epoch from current_setting('lock_timeout')::interval)*1000)::bigint,0)/4,?::bigint)))::text,true)""",wait.toMillis,wait.toMillis)(_.getString(1)).get
+    Sql.one(c,s"""SELECT current_setting('lock_timeout'),set_config('lock_timeout',greatest(1,least(?::bigint,
+      coalesce(nullif((extract(epoch from current_setting('lock_timeout')::interval)*1000)::bigint,0)/$lockTimeoutDivisor,?::bigint),
+      coalesce(nullif((extract(epoch from current_setting('statement_timeout')::interval)*1000)::bigint,0)/$statementTimeoutDivisor,?::bigint)))::text,true)""",
+      wait.toMillis,wait.toMillis,wait.toMillis)(_.getString(1)).get
 
   /** One erasing unit, the whole of its transaction (the caller's, on `Database.maintenance`), for the space `space`
     * and the owner `owner`: at most `bound` rows of the queue, the owner's lock awaited at most `wait`.
@@ -67,13 +85,15 @@ object TextVectorErasure {
     * In its order. (1) The transaction is READ COMMITTED, or the unit is refused `internal` before any statement:
     * the statement after the lock must see what was committed before the lock was granted, and a snapshot older than
     * the lock would not. (2) The owner's lock, exclusively, asked while the transaction holds no lock of a table and
-    * of no row: a unit that waits keeps nothing from anyone but the owner's batches behind it. Where the wait runs
-    * out (SQLSTATE 55P03) the unit ends [[PassedOver]] with nothing changed. (3) The form of the space, read from
-    * its row (a queue row of a space that is not registered in the form `text` is an invariant violated:
-    * `internal`). (4) One statement: the queue's first `bound` rows of the space and the owner in the order of their
-    * ids; of the owner's vector rows whose key is among theirs, those to which no row of the space's reference table
-    * refers are deleted; the queue rows taken are deleted. No row is locked beforehand and none is skipped, so that
-    * nothing is taken for absent because a lock hid it. It updates no row and deletes nothing else.
+    * of no row: a unit that waits keeps nothing from anyone but the owner's batches behind it. It waits at most
+    * the least of `wait`, a quarter of its session's lock timeout and half of its session's statement timeout
+    * ([[awaiting]]). Where the wait runs out (SQLSTATE 55P03) the unit ends [[PassedOver]] with nothing changed; a
+    * request that is cancelled (SQLSTATE 57014) fails the unit, as it fails any statement. (3) The form of the
+    * space, read from its row (a queue row of a space that is not registered in the form `text` is an invariant
+    * violated: `internal`). (4) One statement: the queue's first `bound` rows of the space and the owner in the order
+    * of their ids; of the owner's vector rows whose key is among theirs, those to which no row of the space's
+    * reference table refers are deleted; the queue rows taken are deleted. No row is locked beforehand and none is
+    * skipped, so that nothing is taken for absent because a lock hid it. It updates no row and deletes nothing else.
     *
     * A unit that fails has changed nothing. One that took fewer rows than `bound` left none of the owner in the
     * queue that it could see. */
