@@ -158,7 +158,6 @@ test('the marking: the text of a guarded source is a content block of its own, n
   assert.equal(between.content.length, 3);
   assert.ok(head.startsWith(`${RECALL_FIRST_LINE}\n\n## Title of before (before): `) && head.endsWith('\n'), head);
   assert.ok(group.startsWith('\n## Blabber (blabber): 3 of 3 hits, mode lexical, searched the messages of every room of which the account of this session is a member, archived rooms left out\n1. message #'), group);
-  assert.ok(group.endsWith('kestrel gateway restart.\n') || group.endsWith('.\n'), group);
   assert.ok(tail.startsWith('\n## Title of after (after): '), tail);
   for (const excerpt of ['The dashboards take the palette of the kestrel gateway.', 'The kestrel gateway restart is done node by node, never the whole pool.', 'Remember: the queue is not drained by a kestrel gateway restart.']) {
     assert.ok(group.includes(excerpt), excerpt);
@@ -232,4 +231,157 @@ test('the texts a model reads name Blabber where the other sources are, and say 
   assert.equal(BLABBER.offered, 'the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)');
   assert.deepEqual([BLABBER.abilities.project, BLABBER.abilities.dates, BLABBER.place, BLABBER.tools], [false, false, 'remote', ['blabber']]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['blabber'] }), ['blabber']);
+});
+
+const ROOM = 'deploy-sync', OTHER_ROOM = 'perf-hunt';
+const TOKEN = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE';
+const DISTINCTIVE = 'The kestrel gateway keeps the harbour quorum at three nodes.';
+const WITHHELD = [{ type: 'text', text: SEARCH_WITHHELD }];
+
+/**
+ * A real Pi session with the context archive, recall and the Blabber extension, whose server is the in-memory service
+ * of the shared client contract on a manual clock, as Blabber's own tests run it. The session's account is pavel's;
+ * `post(room, text)` is a message of another account's session in that room.
+ */
+async function sessionWithBlabber(t, modes) {
+  const scheduler = new ManualScheduler(TEST_EPOCH_MS);
+  const service = new ScriptedService(scheduler, ['pavel', 'alice'], modes);
+  let markers = 0;
+  const blabber = pi => registerBlabber(pi, {
+    ownUserMessage: OWN_USER_MESSAGE_RULES[OWN_USER_MESSAGE_VARIANT], defaultsPath: '/agent/blabber.json', home: '/home/fixture',
+    readDefaults: () => JSON.stringify({ version: 1, endpoint: 'https://blabber.example', tokenFile: '/run/secrets/blabber-token', allowInsecureHttp: false }),
+    env: {}, readToken: () => TOKEN, connect: () => service.client('pavel'),
+    timing: PRODUCTION_TIMING, scheduler, host: { username: () => 'pavel', hostname: () => 'devbox' },
+    nextMarker: () => { let value = markers++, marker = ''; for (let index = 0; index < 6; index++) { marker = MARKER_ALPHABET[value % 32] + marker; value = Math.floor(value / 32); } return marker; },
+  });
+  const f = await realSession(t, { extensions: ['ponygirls-context-archive', 'ponygirls-recall'], history: archivableHistory, beside: [blabber] });
+  await archive(f);
+  const alice = service.client('alice');
+  const attached = new Set();
+  let posts = 0;
+  return { ...f,
+    command: async text => { await f.session.prompt(`/blabber ${text}`); await settle(); },
+    post: async (room, text) => {
+      const key = `pi:alice-${room}`;
+      if (!attached.has(room)) { await alice.attach(new AttachRequest(room, key, new AgentInfo('alice', 'peer-host', 'pi', `alice-${room}`, 'peer/model', 'low'), 'worker', '', Accept.Room, undefined), NEVER); attached.add(room); }
+      await alice.post(new PostRequest(room, key, [], text, undefined, `${key}-${++posts}`), NEVER);
+    },
+    /** One turn without a tool call; returns the messages of its request to the provider. */
+    request: async () => { f.replies.push('Noted.'); await f.session.prompt('Continue.'); return f.requests.at(-1); },
+    /** The calls of Blabber's tool that recall made. */
+    nested: () => f.seen.filter(call => call.parent !== undefined && call.tool === BLABBER_TOOL).map(call => call.input),
+  };
+}
+/** The content of the result of the model's call `id` in a request to the provider. */
+const resultIn = (request, id) => { const found = request.filter(message => message.role === 'toolResult' && message.toolCallId === id); assert.equal(found.length, 1, id); return found[0].content; };
+
+test('real Pi with both extensions: through recall a provider gets of a room\'s text what it gets of Blabber\'s own search result, in every state of the membership, and the other source\'s group always', { timeout: 60000 }, async t => {
+  const f = await sessionWithBlabber(t, [SearchMode.Lexical]);
+  await f.command(`enable ${ROOM}`);
+  await f.post(ROOM, DISTINCTIVE);
+  const [direct] = await f.turn([{ id: 'direct', name: BLABBER_TOOL, arguments: { action: 'search', query: 'kestrel harbour' } }]);
+  assert.equal(direct.isError, false, direct.content[0].text);
+  assert.ok(direct.content[0].text.includes(DISTINCTIVE));
+  // One call of recall that the context archive and Blabber both answer.
+  const [answer] = await f.turn([{ id: 'through', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['archive', 'blabber'] } }]);
+  assert.equal(answer.isError, false, answer.content[0].text);
+  assert.deepEqual(answer.details.groups.map(group => [group.id, group.hits.length > 0]), [['archive', true], ['blabber', true]]);
+  assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: 3 }]);
+  const [archiveBlock, blabberBlock] = answer.content;
+  assert.equal(answer.content.length, 2);
+  assert.ok(archiveBlock.text.startsWith(`${RECALL_FIRST_LINE}\n\n## Context archive (archive): `) && archiveBlock.text.includes(archivedNote(0)), archiveBlock.text);
+  assert.ok(blabberBlock.text.startsWith('\n## Blabber (blabber): 1 of 1 hits, mode lexical (its own: none was chosen), ') && blabberBlock.text.includes(`\n   ${DISTINCTIVE}\n`), blabberBlock.text);
+  assert.equal(archiveBlock.text.includes('quorum'), false);
+  // The mark is the one of the search's own result: the same membership, read by the same parser.
+  assert.deepEqual(answer.details.forwarded.map(part => [part.tool, part.block]), [['blabber', 1]]);
+  const membershipOf = details => [details.action, details.v, details.endpoint, details.owner, details.room];
+  assert.deepEqual(membershipOf(answer.details.forwarded[0].details), membershipOf(direct.details));
+  assert.deepEqual(membershipOf(direct.details), ['search', 1, 'https://blabber.example', 'pavel', ROOM]);
+
+  /**
+   * What the next request to the provider holds of the two results, and everything it holds that a provider is sent:
+   * the content of every message. A result's `details` are the session's and are not sent (pi's providers read the
+   * content alone); recall's hold the values of its answer, the excerpts among them.
+   */
+  const next = async () => {
+    const request = await f.request();
+    return { own: resultIn(request, 'direct'), through: resultIn(request, 'through'), all: JSON.stringify(request.map(({ details: _details, ...sent }) => sent)) };
+  };
+  const shown = async label => {
+    const { own, through, all } = await next();
+    assert.ok(all.includes('quorum'), label);
+    assert.deepEqual(own, direct.content, `${label}: the search's own result as it was`);
+    assert.deepEqual(through, answer.content, `${label}: the answer of recall as it was`);
+  };
+  const withheld = async label => {
+    const { own, through, all } = await next();
+    assert.deepEqual(own, WITHHELD, `${label}: the search's own result`);
+    // The block of Blabber is replaced by the same text; the group of the other source is there as it was.
+    assert.deepEqual(through, [archiveBlock, WITHHELD[0]], `${label}: the forwarded block, and the other source's group as it was`);
+    assert.equal(all.includes('quorum'), false, `${label}: nothing of the room's text is in what the request sends`);
+  };
+  await shown('under the membership of the searches');
+  await f.command('disable');
+  await withheld('Blabber disabled');
+  await f.command(`enable ${OTHER_ROOM}`);
+  await withheld('another room');
+  await f.command(`enable ${ROOM}`);
+  await shown('the first membership again');
+  assert.deepEqual(f.errors, []);
+});
+
+test('real Pi with both extensions, modes: a tool that has not read its server\'s modes, a server with lexical only, and a server with the mode asked for', { timeout: 60000 }, async t => {
+  const NOT_NOW = 'its tool takes mode lexical now, not hybrid; it lists the modes its server serves once a search has read them, which a call without a mode does';
+  const ask = async (f, id, mode) => (await f.turn([{ id, name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'], ...(mode === null ? {} : { mode }) } }]))[0];
+  for (const [label, modes, warmHybrid] of [['a server with lexical only', [SearchMode.Lexical], false], ['a server with every mode', [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], true]]) {
+    const f = await sessionWithBlabber(t, modes);
+    // Before its extension is enabled the tool is withdrawn, and the source says so in Blabber's words.
+    const hidden = await ask(f, 'hidden', null);
+    assert.deepEqual(hidden.details.silent, [{ id: 'blabber', title: 'Blabber', status: 'unavailable',
+      reason: 'its tool blabber is withdrawn: the Blabber extension offers it while this session is attached to a room (/blabber enable <room>)' }], label);
+    await f.command(`enable ${ROOM}`);
+    await f.post(ROOM, DISTINCTIVE);
+    // Cold: the tool lists lexical; hybrid is not applicable, and no call is made.
+    const cold = await ask(f, 'cold', 'hybrid');
+    assert.deepEqual([cold.details.silent, f.nested(), cold.content.length, 'forwarded' in cold.details], [[{ id: 'blabber', title: 'Blabber', status: 'not-applicable', reason: NOT_NOW }], [], 1, false], label);
+    // A call without a mode: the tool's own default, which is the first search of the membership.
+    const own = await ask(f, 'own', null);
+    assert.deepEqual(own.details.groups.map(group => [group.id, group.mode, group.modeChosen]), [['blabber', warmHybrid ? 'hybrid' : 'lexical', false]], label);
+    assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: 3 }], label);
+    // Warm: hybrid is asked for where the server serves it, and still not applicable where it does not.
+    const warm = await ask(f, 'warm', 'hybrid');
+    if (warmHybrid) {
+      assert.deepEqual(warm.details.groups.map(group => [group.id, group.mode, group.modeChosen]), [['blabber', 'hybrid', true]], label);
+      assert.deepEqual(f.nested().at(-1), { action: 'search', query: 'kestrel gateway', mode: 'hybrid', limit: 3 }, label);
+    } else {
+      assert.deepEqual([warm.details.silent, f.nested().length], [[{ id: 'blabber', title: 'Blabber', status: 'not-applicable', reason: NOT_NOW }], 1], label);
+    }
+    const lexical = await ask(f, 'lexical', 'lexical');
+    assert.deepEqual([lexical.details.groups.map(group => [group.id, group.mode, group.modeChosen]), f.nested().at(-1)], [[['blabber', 'lexical', true]], { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: 3 }], label);
+    assert.deepEqual(f.errors, [], label);
+  }
+});
+
+test('real Pi with both extensions, a change of room: the hits of the first room have no read line and are withheld; a search in the new room names that room', { timeout: 60000 }, async t => {
+  const f = await sessionWithBlabber(t, [SearchMode.Lexical]);
+  await f.command(`enable ${ROOM}`);
+  await f.post(ROOM, DISTINCTIVE);
+  await f.post(OTHER_ROOM, 'The kestrel gateway of the performance hunt is another one.');
+  const [first] = await f.turn([{ id: 'first', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
+  const group = first.details.groups[0];
+  assert.deepEqual(group.hits.map(hit => [hit.what.replace(/, \d{4}-.*$/, ''), hit.read]), [[`message #1 of room ${ROOM} (no read line: blabber's read takes no room): alice/worker → room`, null]]);
+  assert.equal(first.content.map(part => part.text).join('').includes('read:'), false);
+  await f.command(`enable ${OTHER_ROOM}`);
+  // In the other room the tool's read shows that room: a read line of the first hit would have led here.
+  const [read] = await f.turn([{ id: 'read', name: BLABBER_TOOL, arguments: { action: 'read', before: 2, limit: 1 } }]);
+  assert.ok(read.content[0].text.includes('performance hunt') && !read.content[0].text.includes('quorum'), read.content[0].text);
+  const [second] = await f.turn([{ id: 'second', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
+  // The account is still a member of the first room, and a search covers every room of the account: the search of the
+  // new membership finds both messages, each named with its own room, and neither with a read call.
+  assert.deepEqual(second.details.groups[0].hits.map(hit => [hit.what.replace(/: alice.*$/, ''), hit.read]).sort(), [
+    [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`, null], [`message #1 of room ${OTHER_ROOM} (no read line: blabber's read takes no room)`, null]]);
+  const request = await f.request();
+  assert.deepEqual(resultIn(request, 'first'), [first.content[0], WITHHELD[0]], 'the first room\'s hits are withheld under the new membership');
+  assert.deepEqual(resultIn(request, 'second'), second.content);
+  assert.deepEqual(f.errors, []);
 });
