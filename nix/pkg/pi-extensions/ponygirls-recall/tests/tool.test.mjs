@@ -91,15 +91,16 @@ test('the texts a model reads name every source, every status and every mode tha
   assert.ok(scripted.parameters.properties.after.description.endsWith('those that can: a, b'));
 });
 
-test('registering the extension registers the one tool and does nothing else', () => {
-  const registered = [];
-  // Any other member of pi than these throws: no handler, no command, no entry, no event.
-  const pi = new Proxy({ registerTool: tool => registered.push(tool) }, { get(target, name) {
+test('registering the extension registers the one tool, the command of its pane and the entry of the overview, and does nothing else', () => {
+  const registered = [], commands = [], channels = [];
+  // Any other member of pi than these throws: no handler, no event, nothing read.
+  const pi = new Proxy({ registerTool: tool => registered.push(tool), registerCommand: name => commands.push(name), events: { on: channel => { channels.push(channel); return () => {}; } } }, { get(target, name) {
     if (name in target) return target[name];
     throw new Error(`the extension reached for pi.${String(name)}`);
   } });
   register(pi);
   assert.deepEqual(registered.map(tool => [tool.name, tool.exposure]), [['recall', 'model-only']]);
+  assert.deepEqual([commands, channels], [['recall'], ['ponygirls-pony:entries-v1']]);
   registerRecallWith(pi, { sources, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics(['a', 'b']) });
   assert.equal(registered.length, 2);
 });
