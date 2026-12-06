@@ -184,9 +184,16 @@ object SearchPolicy {
     * matching pieces before it reads the session's later ones (owner decision Q89): [[LexicalRanking]]. It changes
     * no answer, only what a search reads; 64 is the fastest of the values measured on production (2026-12-06). */
   val rankedWindow = 64
-  /** The rows a session that the first step of the statement through the index of a list's place must have found,
-    * and more, for its second step to be made (owner decision Q103). Named here for the cases that state the gate;
-    * no statement has it yet. */
+  /** The list rows below [[rankedWindow]] that the first step of the statement through the index of a list's place
+    * must have found for each session of the reader's corpus, on average, and more, for the statement to go on
+    * through the index (owner decision Q103): a text is ''dense'' when the first step's rows number more than this
+    * many times the corpus' sessions ([[LexicalRanking]], `dense`). For a dense text most sessions are finished
+    * below the window and the second step has little to read; for any other the second step asks the index for
+    * most of the reader's lists to find a few rows, and the statement reads every matching row once instead, as it
+    * did before the index. A heuristic of speed: no answer depends on it. 8 was chosen from one measurement, on a
+    * copy of production's size (2026-12-06): the texts that the two steps answered faster than the statement
+    * before them, or as fast, had 11.1 to 45.9 rows a session in the first step, and those they answered slower 2.0
+    * to 6.8, alike with and without a filter. */
   val rankedDensity = 8
   /** Exactly equal scores are ordered by these columns of the candidates (ascending; a chunk of an earlier release has no
     * ordinal and comes after the ordered ones): a chunk's place in its session, not its id, which a publication assigns
@@ -354,7 +361,12 @@ private[chronicle] object ProducerSessionRows {
   *
   * `place` is no part of the rule either: no answer depends on it. It says whether a search takes the forms of the
   * statement for many matches that read the lists through the index of a list's place ([[PlaceForms]]). The
-  * product does; a suite withholds them, to hold their answers to those of the statement that does not. */
+  * product does; a suite withholds them, to hold their answers to those of the statement that does not.
+  *
+  * `dense` is no part of the rule either: no answer depends on it. After its first step the statement through the
+  * index (without a scope) goes on to its second step only for a text whose first step found more rows than `dense`
+  * times the corpus' sessions, and reads every matching row once for any other ([[SearchPolicy.rankedDensity]]). At
+  * least 0, with which every text that has a row below the window is dense; a suite sets it to both ends. */
 final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity) {
   Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0,"config","invalid lexical ranking")
 }
@@ -557,16 +569,22 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * reads the lists of the reader's sessions through the index of a list's place ([[Database.placeIndex]],
     * migration 041), intersected with the word index, and picks the same pieces (owner decision Q93):
     *
-    *  - Without a scope, for a text without a phrase: the two steps come first and each is one read through both
-    *    indexes. `below` is the matching rows at an ordinal below W of the corpus' sessions and `win` the pieces
-    *    among them; `head` and `unfinished` are as above; `beyond` is the matching rows from W on of the unfinished
-    *    sessions and `rest` the pieces among them. `win` and `rest` are pieces of the reader, so more of them than
-    *    `rankedPieces` (`bounded`) means that the reader has more, and no other row is read. Else `matched`,
-    *    `whole` and the count over them run as above, under a filter evaluated once, and decide exactly. Whenever
-    *    the answer is "more", `picked` is each session's first K of `head` and `rest`; else `whole`. So a text that
-    *    the two steps do not decide pays them before the statement above: a phrase would always (its lists must be
-    *    read to compare places, by the steps and then again by `matched`), which is why a text with a phrase is
-    *    not sent here.
+    *  - Without a scope, for a text without a phrase: the first step comes first and is one read through both
+    *    indexes: `below` is the matching rows at an ordinal below W of the corpus' sessions. Then a gate (owner
+    *    decision Q103): the text is ''dense'' when those rows number more than `ranking.dense` times the corpus'
+    *    sessions ([[SearchPolicy.rankedDensity]]).
+    *    Dense: `win` is the pieces of `below`; `head` and `unfinished` are as above; `beyond` is the matching rows
+    *    from W on of the unfinished sessions, a second read through both indexes, and `rest` the pieces among them.
+    *    `win` and `rest` are pieces of the reader, so more of them than `rankedPieces` (`bounded`) means that the
+    *    reader has more, and no other row is read. Else `matched`, `whole` and the count over them run as above,
+    *    under a filter evaluated once, and decide exactly; whenever the answer is "more", `picked` is each
+    *    session's first K of `head` and `rest`; else `whole`. So a dense text that the two steps do not decide pays
+    *    them before the statement above: a phrase would always (its lists must be read to compare places, by the
+    *    steps and then again by `matched`), which is why a text with a phrase is not sent here.
+    *    Not dense: the second step is not made (for such a text it asked the index for most of the reader's lists
+    *    to find a few rows). `matched` is read, once, and the answer is formed from it by the relations of the
+    *    statement above, the same text under the names `read_win`, `read_head`, `read_unfinished` and `read_rest`.
+    *    Such a text pays the first step before the statement above. No answer depends on the gate.
     *  - Under a scope, for every text with an indexable part: `matched` is the matching rows of the scope's sessions
     *    at every ordinal, read through both indexes; the rest is the statement above.
     *
@@ -608,20 +626,29 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       // that a segment of its session's lineage holds (GenerationRows.piece of a row without a generation of its own).
       val piece=s"(m.own OR ${GenerationRows.piece("NULL::uuid","m.lineage","m.lineage_version","m")})"
       def gate(condition: String): String = s"(SELECT $condition FROM many)"
+      // Whether the first step found a dense text (LexicalRanking.dense), in the statement that has the relation.
+      val dense="(SELECT dense FROM density)"
       def numbered(relation: String): String = s"(SELECT r.*,row_number() OVER(PARTITION BY r.session_id ORDER BY ${SearchPolicy.tieBreakSql("r.")}) AS place FROM $relation r) x"
-      /** Whether the session of the row `of` is unfinished: asked of the hashed ids, inside a CASE alone. */
-      def unfinished(of: String): String = s"$of.session_id IN (SELECT u.id FROM unfinished u)"
       val (window,sessionPieces,rankedPieces)=(ranking.window,ranking.sessionPieces,ranking.rankedPieces)
+      /** The two steps over the rows of `matched` (and over `whole` where the count made it): the relations `win`,
+        * `head`, `unfinished` and `rest` of the statement that reads every matching row, each under the name
+        * `named` gives it, their branches gated by `gated` of a condition on `many`'s `above` and `tested`.
+        * Arguments: the pieces a session, twice. */
+      def stepped(named: String => String,gated: String => String): String = {
+        /** Whether the session of the row `of` is unfinished: asked of the hashed ids, inside a CASE alone. */
+        def unfinished(of: String): String = s"$of.session_id IN (SELECT u.id FROM ${named("unfinished")} u)"
+        s"${named("win")} AS(SELECT ${of("m")} FROM matched m WHERE ${gated("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gated("above AND tested")} AND w.ordinal<$window),"+
+        s"${named("head")} AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(named("win"))} WHERE x.place<=?),"+
+        s"${named("unfinished")} AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM ${named("head")} h) t WHERE ${gated("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
+        s"${named("rest")} AS(SELECT ${of("m")} FROM matched m WHERE ${gated("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gated("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"
+      }
       // What a row of the lists carries of its session beside itself: `own`, and for a row of another generation the
       // lineage and version its test needs.
       val kept="c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version"
       // The relations after `matched` of the statement that reads every matching row, and their arguments.
       val counted=s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
         s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
-        s"win AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
-        s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
-        s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t WHERE ${gate("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
-        s"rest AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"+
+        stepped(identity,gate)+
         s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head UNION ALL SELECT $row FROM rest)")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})"
       val countedArgs=List[Sql.Param](rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces)
       // The text's query, computed once and where the planner cannot see it: `query`, what the text asks; `together`,
@@ -652,26 +679,41 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
         s"$name AS MATERIALIZED(SELECT ${of("ch")},$kept FROM (SELECT ${of("ch")} FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM $sessions x))$ordinals AND ${compatible}ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN corpus c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END)"
       ranked match {
         case Ranked.Placed if scope.isEmpty =>
-          // Both steps through the index, then the count. `below` and `beyond` are the matching rows below the
-          // window of every session and from it on of the unfinished ones, `win` and `rest` the pieces among them,
-          // `head` and `unfinished` as in the other statement. Together the pieces of the two steps are pieces of
-          // the reader: more of them than `rankedPieces` (`bounded`) and the reader has more, with no other row
-          // read. Else `matched`, `whole` and the count over them decide as in the other statement, under a filter
-          // that is evaluated once. Whenever the answer is "more" the two steps' rows are the picked ones, however
-          // it was found; else every piece.
+          // The first step through the index, then the gate, then the second step and the count, or one read of
+          // every matching row.
+          // `below` is the matching rows below the window of every session of the corpus. `density` says whether
+          // the text is dense: more such rows than `ranking.dense` times the corpus' sessions (compared as numeric:
+          // no value of either overflows).
+          // Dense: `win` is the pieces of `below`, `head` and `unfinished` are as in the other statement, `beyond`
+          // is the matching rows from the window on of the unfinished sessions, read through the index, and `rest`
+          // the pieces among them. Together the pieces of the two steps are pieces of the reader: more of them than
+          // `rankedPieces` (`bounded`) and the reader has more, with no other row read. Else `matched`, `whole` and
+          // the count over them decide as in the other statement, under a filter that is evaluated once, and
+          // whenever the answer is "more" the two steps' rows are the picked ones; else every piece.
+          // Not dense: `win` and `rest` are gated and empty, so that nothing of `below` is tested and `beyond`, which
+          // `rest` alone reads, is never executed: the index is asked no second time. The two steps then decide
+          // nothing, `matched` is read, once, and the answer is formed from it as the other statement forms it:
+          // `many` has that statement's `tested` and, the steps having decided nothing, its `above`; `read_win`,
+          // `read_head`, `read_unfinished` and `read_rest` are that statement's two steps over `matched` and
+          // `whole`, the same text under other names, gated to a text that is not dense; no row is tested twice
+          // and nothing joins after the read.
+          // `picked` numbers the steps' rows of whichever kind ran, and is `whole` where the pieces are not more.
+          def read(name: String): String = s"read_$name"
           SearchStatement(s"${readable.sql},$asked,"+
             s"${reached("below","corpus",s" AND ch.ordinal<$window")},"+
-            s"win AS MATERIALIZED(SELECT ${of("m")} FROM below m WHERE $piece),"+
+            s"density AS MATERIALIZED(SELECT (SELECT count(*) FROM below)>?::numeric*(SELECT count(*) FROM corpus) AS dense),"+
+            s"win AS MATERIALIZED(SELECT ${of("m")} FROM below m WHERE $dense AND $piece),"+
             s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
             s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t GROUP BY t.id HAVING sum(t.n)<?),"+
             s"${reached("beyond","unfinished",s" AND ch.ordinal>=$window")},"+
-            s"rest AS MATERIALIZED(SELECT ${of("m")} FROM beyond m WHERE $piece),"+
+            s"rest AS MATERIALIZED(SELECT ${of("m")} FROM beyond m WHERE $dense AND $piece),"+
             s"bounded AS MATERIALIZED(SELECT (SELECT count(*) FROM win)+(SELECT count(*) FROM rest)>? AS decided),"+
             s"matched AS MATERIALIZED(SELECT ${of("ch")},$kept FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE (SELECT NOT decided FROM bounded) AND ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
             s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
-            s"many AS MATERIALIZED(SELECT CASE WHEN (SELECT decided FROM bounded) THEN true WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
-            s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head WHERE ${gate("above")} UNION ALL SELECT $row FROM rest WHERE ${gate("above")})")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
-            readable.args++List[Sql.Param](text)++space++List[Sql.Param](sessionPieces,sessionPieces)++space++List[Sql.Param](rankedPieces)++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,sessionPieces))
+            s"many AS MATERIALIZED(SELECT $dense AS dense,n.own<=? AS tested,CASE WHEN (SELECT decided FROM bounded) THEN true WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
+            stepped(read,condition => gate(s"NOT dense AND $condition"))+
+            s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM rest WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM ${read("head")} UNION ALL SELECT $row FROM ${read("rest")})")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
+            readable.args++List[Sql.Param](text)++space++List[Sql.Param](ranking.dense,sessionPieces,sessionPieces)++space++List[Sql.Param](rankedPieces)++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
         case Ranked.Placed =>
           // Under a scope the corpus is the scope's sessions: `matched` is their matching rows at every ordinal,
           // read through the index, and from there the statement is the other one.
