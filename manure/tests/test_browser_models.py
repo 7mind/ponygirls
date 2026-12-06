@@ -26,9 +26,10 @@ RECORDS = 20
 INDEXING_DEADLINE_S = 120
 MODEL = 'fixture-model'
 # The checks of browser/models.mjs.
-CHECKS = 7
+CHECKS = 8
 # The script's run. Its last scenario waits at most 90 s by its own deadline (browser/models.mjs, RECORDED_POINT_MS);
-# the six before it wait for nothing but the page, as the scenarios of the other browser cases do.
+# of the seven before it one waits for the view module's own deadline of a request (15 s), and the others for nothing
+# but the page, as the scenarios of the other browser cases do.
 SCRIPT_TIMEOUT_S = 300
 
 

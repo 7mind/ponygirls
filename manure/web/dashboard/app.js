@@ -8,6 +8,7 @@ import { createOverlays } from "./overlays.js";
 import { createDetail } from "./detail.js";
 import { createUpload } from "./upload.js";
 import { createAccountClient, ACCOUNT_REQUEST_TIMEOUT_MS } from "./account-client.js";
+import { MODELS_REQUEST_TIMEOUT_MS } from "./models-client.js";
 import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion } from "./current-protocol.js";
 
 "use strict";
@@ -683,12 +684,20 @@ function expressionInput(input, list, change, compositionChange) {
     });
   }
   // Whether the server has a Models view is asked once for a signed-in identity of the page, of the view's own resource,
-  // and never on a timer: only "no such operation" means that it has none. Any other outcome, a refusal and a request
-  // that failed among them, offers the entry and the outlet, and the view then shows its own state. The outlet follows
-  // the account's, a sibling of main under one parent for as long as the identity is signed in: models.js marks that
-  // parent while the view is open.
+  // and never on a timer: only "no such operation" means that it has none. Any other outcome, a refusal, a request
+  // that failed and one that was not answered in time among them, offers the entry and the outlet, and the view then
+  // shows its own state. The question waits as long as a read of the view does (MODELS_REQUEST_TIMEOUT_MS, the view
+  // module's own deadline of a request) and is then given up: a page that stands on a models fragment is without
+  // content until the question is settled, so for that long at the most. The outlet follows the account's, a sibling
+  // of main under one parent for as long as the identity is signed in: models.js marks that parent while the view is
+  // open.
   function showModelsEntry(epoch) {
-    fetch(MODELS_PATH, { headers: { Accept: "application/json" } }).then(function (response) { return response.status !== NO_SUCH_OPERATION; }, function () { return true; }).then(function (offered) {
+    var question = new window.AbortController();
+    var limit = window.setTimeout(function () {
+      question.abort(new window.DOMException("No answer within " + MODELS_REQUEST_TIMEOUT_MS + " ms", "TimeoutError"));
+    }, MODELS_REQUEST_TIMEOUT_MS);
+    fetch(MODELS_PATH, { headers: { Accept: "application/json" }, signal: question.signal }).then(function (response) { return response.status !== NO_SUCH_OPERATION; }, function () { return true; }).then(function (offered) {
+      window.clearTimeout(limit);
       if (epoch !== ctx.sessionEpoch) { return; }
       modelsView = offered;
       if (offered) {

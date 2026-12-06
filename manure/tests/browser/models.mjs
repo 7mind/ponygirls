@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
 
 let raw = "";
@@ -45,6 +46,9 @@ const FILTER_READ = 'project:notes';
  */
 const RECORDED_POINT_MS = 90000;
 
+/** How long before the page's deadline of its question the scenario of that deadline looks at the page: the real
+ * time the page takes from asking to that look is taken to be shorter. */
+const BEFORE_DEADLINE_MS = 10000;
 const results = [];
 const check = async (name, run) => {
   try { await run(); results.push({ name, ok: true }); }
@@ -57,7 +61,7 @@ const check = async (name, run) => {
  * dashboard's one question whether the server has the view: `server`, the server itself; `none`, 404, as a server
  * without the view would (every server of Manure has it: this answer exists in the browser only); `refused`, 503;
  * `unreachable`, no answer at all; `held`, the server, once `release` was called; `none-held`, 404, once `release`
- * was called. `answered` is that first request's end, which the page has seen when this returns unless the answer
+ * was called; `unanswered`, nobody, ever: the request stays open. `answered` is that first request's end (null where nobody answers), which the page has seen when this returns unless the answer
  * is held. `asked` lists the resources of the view's API the page asked, in order, `listed` the catalogue requests
  * it sent; `capable` ends when the page has every answer about the server's capabilities that it asked for (it reads
  * its route again when one arrives); `done` asserts that nothing broke the page or its content security policy.
@@ -76,6 +80,7 @@ async function open(server, route, { viewport, clock, view }) {
   else if (view === "unreachable") await context.route(`**${MODELS_API}`, (intercepted) => intercepted.abort("failed"));
   else if (view === "held") await context.route(`**${MODELS_API}`, async (intercepted) => { await gate.promise; await intercepted.continue(); });
   else if (view === "none-held") await context.route(`**${MODELS_API}`, async (intercepted) => { await gate.promise; await refusal(404, "NotFound", null)(intercepted); });
+  else if (view === "unanswered") await context.route(`**${MODELS_API}`, () => {});
   else assert.equal(view, "server");
   const page = await context.newPage();
   const errors = [];
@@ -103,13 +108,13 @@ async function open(server, route, { viewport, clock, view }) {
   if (clock) await page.clock.install();
   // The dashboard asks once, when it knows who is signed in, whether the server has the view.
   const question = (request) => new URL(request.url()).pathname === MODELS_API;
-  const answered = view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
+  const answered = view === "unanswered" ? null : view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
   await page.goto(`${server.base}/${route}`, { waitUntil: "domcontentloaded" });
   await page.locator("[data-account-login] input[name=login]").fill(server.login);
   await page.locator("[data-account-login] input[name=password]").fill(server.loginPassword);
   await page.locator("[data-account-login] button[type=submit]").click();
   await page.getByRole("button", { name: input.userId }).waitFor();
-  if (view !== "held" && view !== "none-held") await answered;
+  if (view !== "held" && view !== "none-held" && view !== "unanswered") await answered;
   const done = async () => {
     assert.deepEqual(errors, [], "no page errors");
     assert.deepEqual(await page.evaluate(() => window.modelsViolations), [], "nothing of the page was refused by its content security policy");
@@ -286,6 +291,28 @@ await check("Models, the scenario of the shared module on the real server: opene
 });
 
 // Last: it may wait for a minute boundary of the real clock.
+await check("Models, a server that never answers the question whether it has the view: on a link that begins #models the page waits for the view module's own deadline of a request and no longer; the rest of the page is answered meanwhile; then the entry is in the user menu, the outlet is there, and the view is open and says of its own read that it was not answered", async () => {
+  assert.equal(MODELS_REQUEST_TIMEOUT_MS, 15000, "the production deadline of a request of the view, which the page's question is given");
+  const { page, asked, capable, done } = await open(input.configured, "#models", { viewport: DESKTOP, clock: true, view: "unanswered" });
+  await capable();
+  // Short of the deadline the question is open, and nothing of the view is offered.
+  await page.clock.fastForward(MODELS_REQUEST_TIMEOUT_MS - BEFORE_DEADLINE_MS);
+  await settled(page);
+  assert.deepEqual([asked, await outlet(page).count(), await page.locator("#models-menu-item").isHidden()], [["summary"], 0, true]);
+  // Past it the page has given the question up, which is not "no such operation".
+  await page.clock.fastForward(BEFORE_DEADLINE_MS);
+  await opened(page);
+  assert.equal(await outlet(page).count(), 1);
+  assert.ok((await entries(page)).includes("Models"), "the user menu offers the view");
+  // The view's own read of the summary is not answered either, and the view says so when its own deadline, the
+  // same time on the browser's clock, has passed: a notice of the summary, and no card of a model.
+  const notice = outlet(page).locator('[data-notice^="summary-"]');
+  await notice.waitFor();
+  assert.deepEqual([await notice.getAttribute("data-notice"), await outlet(page).locator("[data-role]").count()], ["summary-failed", 0]);
+  await unstyled(page);
+  await done();
+});
+
 await check("Models, what the server recorded: the card of the declared model; the index line, every artifact of the fixture embedded with this model, of that many artifacts; and in the hour's history a recorded point with calls, drawn in the Latency chart and listed in its data", async () => {
   const { page, done } = await open(input.configured, "#/artifacts", { viewport: DESKTOP, clock: false, view: "server" });
   await menuItem(page, "Models");
