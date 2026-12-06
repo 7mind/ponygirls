@@ -1,17 +1,18 @@
 // The USearch graph over the stored vectors of one space. The vectors are in the store; the graph is derived from
-// them, lives in memory only and holds nothing of its own: its keys are vector ids, and every answer is checked
-// against the table.
-import { scopeJson, storeOf, type Scope, type SearchIndex } from '../search-index.ts';
+// them and holds nothing of its own: its keys are vector ids, and every answer is checked against the table. It
+// is built in memory; a writer can save it to a file that readers map (`reader.ts`) and resume from what it saved.
+import { join } from 'node:path';
+import { privateDirectory, storeOf, type Scope, type SearchIndex } from '../search-index.ts';
 import { VectorRefusal } from '../vectors/errors.ts';
 import { unit } from '../vectors/stored-form.ts';
-import { MAX_NEAREST, MIN_NEAREST, keysOf, type ChunkRef, type VectorHit, type Vectors } from '../vectors/vectors.ts';
-import { loadAddon, type AddonIndex, type GraphAddon } from './addon.ts';
-import { GraphCounts } from './counts.ts';
+import { MAX_NEAREST, MIN_NEAREST, type VectorHit, type Vectors } from '../vectors/vectors.ts';
+import { emptyGraph, loadAddon, type AddonIndex, type GraphAddon } from './addon.ts';
+import { GraphCounts, scopeNames, type ScopeNames } from './counts.ts';
 import { VectorGraphRefusal } from './errors.ts';
-import {
-  ADVANCE_PAGE_VECTORS, ASK_GROWTH, CHECK_BATCH_KEYS, GRAPH_CONNECTIVITY, GRAPH_EXPANSION_ADD, GRAPH_EXPANSION_SEARCH, GRAPH_THREADS,
-  SCOPE_FIRST_ASK, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE,
-} from './settings.ts';
+import type { GraphFiles } from './files.ts';
+import { askedOfGraph, inOrder, nameOf } from './ranking.ts';
+import { SavedGraphs, fileNameOf, isGraphFileName, openedFile, type NamedGraph, type SavedGraph, type UnusableGraphFile } from './saved.ts';
+import { ADVANCE_PAGE_VECTORS, GRAPH_FILE_FORMAT, GRAPH_THREADS, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE } from './settings.ts';
 
 /** A clock in milliseconds; only differences of its readings are used. */
 export interface GraphClock { now(): number }
@@ -42,14 +43,39 @@ export interface VectorGraph {
   close(): void;
 }
 
+/** What a writer touches besides the store and the addon: the clock of a budget, and the file system of its files. */
+export interface GraphWriterDependencies extends GraphDependencies { readonly files: GraphFiles }
+
+/** What a writer knows of its saved graph. */
+export interface GraphWriterState {
+  /** The saved graph that the store names, as this writer saved it or found it named when it was opened; null: none. */
+  readonly saved: SavedGraph | null;
+  /** Why this writer did not resume from the graph it found named when it was opened, and builds from the first
+   *  vector; null where it resumed from it, where none was named, and once it has saved. */
+  readonly notResumed: UnusableGraphFile | null;
+  /** How many vectors the graph took in since it was saved or resumed. */
+  readonly unsaved: number;
+  /** Whether the graph holds less than the saved one that it resumed from or saved: it is being built again. */
+  readonly behind: boolean;
+}
+
+/** The graph of one process that writes: the graph in memory, which can be saved to a directory and is resumed
+ *  from what was saved there. The caller guarantees that an index has one writer at a time. */
+export interface VectorGraphWriter extends VectorGraph {
+  /** Writes the graph as it is to a new file of the directory and, when the file is whole and on the disk, names
+   *  it in the store as the next generation; then removes the files that the store does not name. null: the store
+   *  holds no vector of the space, and nothing was written. It blocks while it writes. */
+  save(): SavedGraph | null;
+  state(): GraphWriterState;
+}
+
 const EVERYWHERE: Scope = { kind: 'all' };
 const NO_QUERY_PLACE = 0;
 const BEFORE_EVERY_ID = 0;
-const UTF8 = 'utf8';
 /** The share that is reported when there was nothing to agree on. */
 const FULL_AGREEMENT = 1;
-/** No key can hold it, so it separates the parts of a chunk's name. */
-const NAME_SEPARATOR = '\u0000';
+/** The generation before the first save. */
+const NO_GENERATION = 0;
 
 /** Opens the graph of the space of `vectors` in `index`. It is empty: `advance` builds it from the table.
  *  `vectors` must be vectors of `index`. Throws `VectorGraphUnavailable` where the addon cannot load. */
@@ -60,35 +86,40 @@ export function openVectorGraph(index: SearchIndex, vectors: Vectors, dependenci
   return new UsearchVectorGraph(loadAddon(), counts, vectors, dependencies.clock);
 }
 
-/** The score of a stored vector for a query of unit length, as `Vectors.exact` gives it: the products of their
- *  components, added in the order of the components in double precision. */
-function score(query: Float32Array, stored: Float32Array): number {
-  let sum = 0;
-  for (let component = 0; component < query.length; component++) sum += (query[component] as number) * (stored[component] as number);
-  return sum;
+/** Opens the graph of the space of `vectors` in `index` for the one process that writes it: the graph that
+ *  `directory` holds as the store names it, read into memory, or an empty one where there is none that can be
+ *  used. The directory is created where there is none and held to the privacy of an index's directory. The files
+ *  in it that have the name of a saved graph and that the store does not name are removed. */
+export function openVectorGraphWriter(index: SearchIndex, vectors: Vectors, directory: string, dependencies: GraphWriterDependencies): VectorGraphWriter {
+  return openVectorGraphWriterOfFormat(index, vectors, directory, dependencies, GRAPH_FILE_FORMAT);
 }
 
-/** The order of an answer, as `Vectors.exact` has it: the higher score, then the key by code point, then the start. */
-function inOrder(left: VectorHit, right: VectorHit): number {
-  if (left.score !== right.score) return right.score - left.score;
-  const keys = Buffer.compare(Buffer.from(left.chunk.key, UTF8), Buffer.from(right.chunk.key, UTF8));
-  return keys !== 0 ? keys : left.chunk.start - right.chunk.start;
-}
-
-function nameOf(chunk: ChunkRef): string {
-  return [chunk.key, chunk.digest, chunk.start, chunk.length].join(NAME_SEPARATOR);
+/** `openVectorGraphWriter` for code of `format`, which gives the current one. */
+export function openVectorGraphWriterOfFormat(
+  index: SearchIndex, vectors: Vectors, directory: string, dependencies: GraphWriterDependencies, format: number,
+): VectorGraphWriter {
+  const store = storeOf(index);
+  const counts = new GraphCounts(store, vectors.space);
+  if (counts.inTransaction) throw new VectorGraphRefusal({ kind: 'in-transaction', operation: 'open' });
+  counts.reading(() => counts.space());
+  const addon = loadAddon();
+  const saved = new SavedGraphs(store);
+  saved.ensure();
+  return new FileVectorGraph(addon, counts, vectors, dependencies, saved, privateDirectory(directory), format);
 }
 
 class UsearchVectorGraph implements VectorGraph {
   private readonly addon: GraphAddon;
-  private readonly counts: GraphCounts;
+  protected readonly counts: GraphCounts;
   private readonly vectors: Vectors;
   private readonly clock: GraphClock;
   /** Null once closed. Its keys are the ids of vectors of the space. */
-  private graph: AddonIndex | null;
+  protected graph: AddonIndex | null;
   /** The last id taken in. An id is live once, so every live vector that the graph does not hold has an id above
    *  it, and every live vector up to it is held. */
-  private frontier = BEFORE_EVERY_ID;
+  protected frontier = BEFORE_EVERY_ID;
+  /** The vectors taken in since the graph was last empty or resumed. */
+  protected insertions = 0;
 
   constructor(addon: GraphAddon, counts: GraphCounts, vectors: Vectors, clock: GraphClock) {
     this.addon = addon;
@@ -113,6 +144,7 @@ class UsearchVectorGraph implements VectorGraph {
         if (this.clock.now() - started >= budget.milliseconds) return this.counts.reading(() => this.lacking(null));
         this.open().add(BigInt(vector.id), vector.vector, GRAPH_THREADS);
         this.frontier = vector.id;
+        this.insertions++;
         added++;
       }
     }
@@ -136,36 +168,17 @@ class UsearchVectorGraph implements VectorGraph {
     // is checked against it, and the graph is left as it is.
     const committed = !this.counts.inTransaction;
     return this.counts.reading(() => {
-      const keys = scope.kind === 'all' ? null : scopeJson(keysOf(scope));
+      const names = scopeNames(scope);
       const space = this.counts.space();
-      const small = keys !== null && (space === null || this.counts.liveInScope(space, keys, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS);
+      const small = names !== null && (space === null || this.counts.liveInScope(space, names, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS);
       // The exact ranking reads every stored vector of the scope, those the graph has not taken in included.
-      if (small && !(heldOnly && this.lacking(keys) > 0)) {
+      if (small && !(heldOnly && this.lacking(names) > 0)) {
         return { hits: this.vectors.exact(query, k, scope), lacking: 0, method: 'exact' as const };
       }
-      const hits: VectorHit[] = [];
-      const notLive: number[] = [];
-      const seen = new Set<number>();
-      const held = graph.size();
-      for (let ask = Math.min(held, scope.kind === 'all' ? k : Math.max(k, SCOPE_FIRST_ASK)); ask > 0;) {
-        const found = Array.from(graph.search(direction, ask, GRAPH_THREADS).keys, Number);
-        const unseen = found.filter((id) => !seen.has(id));
-        for (let from = 0; from < unseen.length && hits.length < k; from += CHECK_BATCH_KEYS) {
-          const ids = unseen.slice(from, from + CHECK_BATCH_KEYS);
-          const live = new Map(this.vectors.stored(ids).map((stored) => [stored.id, stored]));
-          for (const id of ids) {
-            seen.add(id);
-            const stored = live.get(id);
-            if (stored === undefined) notLive.push(id);
-            else if (scope.kind === 'all' || keysOf(scope).has(stored.chunk.key)) hits.push({ chunk: stored.chunk, score: score(direction, stored.vector) });
-          }
-        }
-        if (hits.length >= k || found.length < ask || ask >= held) break;
-        ask = Math.min(held, ask * ASK_GROWTH);
-      }
+      const { hits, notLive } = askedOfGraph(graph, this.vectors, this.counts, space, direction, k, scope, names);
       // A vector that is not live is never live again under its id: its key leaves the graph.
       if (committed) for (const id of notLive) graph.remove(BigInt(id));
-      return { hits: hits.sort(inOrder).slice(0, k), lacking: this.lacking(keys), method: 'graph' as const };
+      return { hits: hits.sort(inOrder).slice(0, k), lacking: this.lacking(names), method: 'graph' as const };
     });
   }
 
@@ -185,23 +198,19 @@ class UsearchVectorGraph implements VectorGraph {
     this.graph = null;
   }
 
-  private open(): AddonIndex {
+  protected open(): AddonIndex {
     if (this.graph === null) throw new VectorGraphRefusal({ kind: 'closed' });
     return this.graph;
   }
 
-  private emptyGraph(): AddonIndex {
-    return new this.addon.Index({
-      dimensions: this.vectors.space.dimensions, metric: this.addon.MetricKind.IP, quantization: this.addon.ScalarKind.F16,
-      connectivity: GRAPH_CONNECTIVITY, expansion_add: GRAPH_EXPANSION_ADD, expansion_search: GRAPH_EXPANSION_SEARCH, multi: false,
-    });
+  protected emptyGraph(): AddonIndex {
+    return emptyGraph(this.addon, this.vectors.space.dimensions);
   }
 
-  /** How many live vectors, of the space or under `keys`, the graph does not hold: those after the last id taken
-   *  in. `keys`: the keys of a scope of keys as the scope filter reads them. */
-  private lacking(keys: string | null): number {
+  /** How many live vectors, of the space or in `scope`, the graph does not hold: those after the last id taken in. */
+  private lacking(scope: ScopeNames | null): number {
     const space = this.counts.space();
-    return space === null ? 0 : this.counts.liveAbove(space, this.frontier, keys);
+    return space === null ? 0 : this.counts.liveAbove(space, this.frontier, scope);
   }
 
   /** Discards a graph of which too many keys belong to vectors that are not live; `advance` builds it again from
@@ -214,5 +223,117 @@ class UsearchVectorGraph implements VectorGraph {
     if (held - live <= STALE_KEYS_SHARE * held) return;
     this.graph = this.emptyGraph();
     this.frontier = BEFORE_EVERY_ID;
+    this.insertions = 0;
+    this.discarded();
+  }
+
+  /** The graph was discarded for its keys that are not live. */
+  protected discarded(): void {}
+}
+
+class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
+  private readonly saved: SavedGraphs;
+  private readonly directory: string;
+  private readonly files: GraphFiles;
+  private readonly format: number;
+  /** What the store named when this writer last read or wrote it: another one there is another writer's. */
+  private named: NamedGraph | null;
+  /** Whether the graph named is one that this writer resumed from or saved. */
+  private usable: boolean;
+  private notResumed: UnusableGraphFile | null;
+  /** What `insertions` was when the graph was saved or resumed. */
+  private insertionsSaved = 0;
+
+  constructor(addon: GraphAddon, counts: GraphCounts, vectors: Vectors, dependencies: GraphWriterDependencies, saved: SavedGraphs, directory: string, format: number) {
+    super(addon, counts, vectors, dependencies.clock);
+    this.saved = saved;
+    this.directory = directory;
+    this.files = dependencies.files;
+    this.format = format;
+    this.named = this.counts.reading(() => this.nowNamed());
+    const resumed = this.named === null ? null : openedFile(() => this.emptyGraph(), 'load', this.files, directory, this.named, format, vectors.space.dimensions);
+    this.usable = resumed !== null && typeof resumed !== 'string';
+    this.notResumed = typeof resumed === 'string' ? resumed : null;
+    if (this.named !== null && resumed !== null && typeof resumed !== 'string') {
+      this.graph = resumed;
+      this.frontier = this.named.saved.frontier;
+    }
+    this.sweep();
+  }
+
+  override advance(budget: WorkBudget): number {
+    this.open();
+    if (!this.counts.inTransaction) this.counts.reading(() => this.requireSoleWriter());
+    return super.advance(budget);
+  }
+
+  save(): SavedGraph | null {
+    const graph = this.open();
+    if (this.counts.inTransaction) throw new VectorGraphRefusal({ kind: 'in-transaction', operation: 'save' });
+    const space = this.counts.reading(() => {
+      this.requireSoleWriter();
+      return this.counts.space();
+    });
+    if (space === null) return null;
+    const generation = (this.named === null ? NO_GENERATION : this.named.saved.generation) + 1;
+    const token = this.files.token();
+    const path = join(this.directory, fileNameOf(generation, token));
+    graph.save(path);
+    this.files.sync(path);
+    const bytes = this.files.size(path);
+    if (bytes === null) throw new Error('the file of the graph that was saved is not there');
+    this.files.syncDirectory(this.directory);
+    const named: NamedGraph = { format: this.format, token, saved: { generation, frontier: this.frontier, vectors: graph.size(), bytes } };
+    // The row is written last: until then the store names the generation before, whose file is untouched.
+    const recorded = this.counts.writing(() => {
+      this.requireSoleWriter();
+      if (this.counts.space() !== space) return false;
+      this.saved.name(space, named);
+      return true;
+    });
+    if (recorded) {
+      this.named = named;
+      this.usable = true;
+      this.notResumed = null;
+      this.insertionsSaved = this.insertions;
+    }
+    // Where the space was dropped meanwhile, the file is one that the store does not name.
+    this.sweep();
+    return recorded ? named.saved : null;
+  }
+
+  state(): GraphWriterState {
+    this.open();
+    const behind = this.usable && this.named !== null && this.frontier < this.named.saved.frontier;
+    return { saved: this.named === null ? null : this.named.saved, notResumed: this.notResumed, unsaved: this.insertions - this.insertionsSaved, behind };
+  }
+
+  protected override discarded(): void {
+    this.insertionsSaved = 0;
+  }
+
+  /** What the store names for the space now; null where it names nothing, or holds no vector of the space. */
+  private nowNamed(): NamedGraph | null {
+    const space = this.counts.space();
+    return space === null ? null : this.saved.named(space);
+  }
+
+  /** Throws where the store names another graph than this writer saw last: another writer has saved. */
+  private requireSoleWriter(): void {
+    const found = this.nowNamed();
+    const expected = this.named;
+    const same = found === null || expected === null ? found === expected : found.saved.generation === expected.saved.generation && found.token === expected.token;
+    if (!same) {
+      throw new VectorGraphRefusal({ kind: 'another-writer', expected: expected === null ? null : expected.saved.generation, found: found === null ? null : found.saved.generation });
+    }
+  }
+
+  /** Removes the files of saved graphs that the store does not name: those of generations before, and those of
+   *  saves that did not come to their row. */
+  private sweep(): void {
+    const kept = this.saved.fileNames();
+    for (const name of this.files.list(this.directory)) {
+      if (isGraphFileName(name) && !kept.has(name)) this.files.remove(join(this.directory, name));
+    }
   }
 }
