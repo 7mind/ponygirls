@@ -37,6 +37,22 @@ const blur = page => page.evaluate(() => { document.activeElement.blur(); });
 const MODELS_WEB = process.env.MODELS_WEB_ROOT === undefined ? new URL('../../../shared/models-web/', import.meta.url) : pathToFileURL(`${process.env.MODELS_WEB_ROOT}/`);
 function modelsPage(name) { const page = JSON.parse(readFileSync(new URL(`dev/mock/${name}.json`, MODELS_WEB), 'utf8')); return { summary: page.summary, history: page.history }; }
 const modelsShot = (state, variant) => `chronicle-models${state === '' ? '' : `-${state}`}${variant.scheme === 'dark' ? '-dark' : ''}-${variant.viewport.tag}.png`;
+/**
+ * Runs in the page. What the live table of the model calls measures where it stands: of its heading row the widths of the
+ * row, of its text and of its button and the lines of its sub-line; of the table its width against its card's and, of each
+ * column, the header's box against its content, with the number of cells whose content is wider than their box.
+ */
+function liveTableMeasures() {
+  const table = document.querySelector('table.usage-table'), head = document.querySelector('.usage-about').closest('.page-head'), sub = head.querySelector('.page-sub');
+  const range = document.createRange(); range.selectNodeContents(sub);
+  const width = element => Math.round(element.getBoundingClientRect().width), cells = [...table.querySelectorAll('th, td')];
+  return {
+    viewport: innerWidth, section: table.closest('[data-view]').dataset.view,
+    head: { classes: head.className, wrap: getComputedStyle(head).flexWrap, width: width(head), text: width(head.firstElementChild), button: width(head.querySelector('.usage-about')), subLines: new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size },
+    table: { layout: getComputedStyle(table).tableLayout, width: width(table), card: table.parentElement.clientWidth, cells: cells.length, cut: cells.filter(cell => cell.scrollWidth > cell.clientWidth).length,
+      columns: [...table.querySelectorAll('thead th')].map(th => ({ header: th.textContent, box: th.clientWidth, content: th.scrollWidth })) }
+  };
+}
 /** Opens the section Models and waits until the view has drawn its charts and the live table under it is read. */
 async function models(page) {
   await tab(page, 'Models').click();
@@ -65,6 +81,7 @@ export function registerActivity(scenario) {
         await overview(page); await models(page); await blur(page); await settle(page, 300);
         await shot('activity', '', 'Models: the shared view (the models in use, the index in pieces, the earlier models, 24 hours of calls) above the live table under "Right now"', 'sub-navigation Models; the server answers the mockup page of the steady state', { file: modelsShot('', variant), full: true });
         await inspect(page, ctx.recorder, `activity-models-${scheme}-${viewport.tag}`);
+        if (viewport === PHONE) await ctx.recorder.dump('activity-models-live-table-390', await page.evaluate(liveTableMeasures));
         if (viewport !== PRIMARY || scheme !== 'light') return;
         const bar = await main(page).locator('.activity-subnav').boundingBox();
         await shot('activity', '', 'The sub-navigation of Activity with the tab Models current', 'sub-navigation Models', { file: modelsShot('tabs', variant), clip: bar });
@@ -77,9 +94,21 @@ export function registerActivity(scenario) {
       await overview(page); await models(page); await section(page, 'Models').locator('[data-notice="change"] .models-progress-line > .muted').waitFor(); await blur(page); await settle(page, 300);
       await shot('activity', '', 'Models during a change of the embedding model: the notice with its progress and rate in pieces and what the change means for search, the index line, the earlier models', 'sub-navigation Models; the server answers the mockup page of a change', { file: modelsShot('change', variant), full: true });
     });
+    // A summary that carries a hold and a change together, as one made while a hold begins or ends can: the mockup page of a change, its service reporting an earlier model of the page.
+    await withScene(ctx, variant, { fixture: seededFixture(fixture => { scripted(fixture); const answers = modelsPage('chronicle-models-change'), embedding = answers.summary.embedding; embedding.identity = { state: 'changed', since: '2026-12-05T13:58:00Z', reported: embedding.earlier[1].manifest }; fixture.models = answers; }) }, async ({ page, shot }) => {
+      await overview(page); await models(page); await section(page, 'Models').locator('[data-notice="hold"]').waitFor(); await section(page, 'Models').locator('[data-notice="change"] .models-progress-line > .muted').waitFor(); await blur(page); await settle(page, 300);
+      await shot('activity', '', 'Models with a hold and a change in one answer: the alert of the hold above the parts, the card of the model the index was built with under "Service reports another model", and in the index the notice of the change with its progress', 'sub-navigation Models; the server answers the mockup page of a change with the identity changed', { file: modelsShot('hold-change', variant), full: true });
+    });
     await withScene(ctx, variant, { fixture: seededFixture(scripted) }, async ({ page, shot }) => {
       await overview(page); await tab(page, 'Models').click(); await section(page, 'Model usage').getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor(); await blur(page); await settle(page, 300);
       await shot('activity', '', 'Models on a server without the Models view: no outlet, the live table\'s own section under its title Model usage', 'sub-navigation Models; the server answers the view\'s resource 404', { file: modelsShot('none', variant), full: true });
+    });
+    // The same server at the phone's width: the live table's section as it was before the view, to read beside the section with the view.
+    const phone = variantOf(PHONE, 'light');
+    await withScene(ctx, phone, { fixture: seededFixture(scripted) }, async ({ page, shot }) => {
+      await overview(page); await tab(page, 'Models').click(); await section(page, 'Model usage').getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor(); await blur(page); await settle(page, 300);
+      await shot('activity', '', 'Models on a server without the Models view, at 390 px: the live table\'s own section, its heading row and its table as before the view', 'sub-navigation Models; the server answers the view\'s resource 404', { file: modelsShot('none', phone), full: true });
+      await ctx.recorder.dump('activity-models-none-live-table-390', await page.evaluate(liveTableMeasures));
     });
   });
   scenario('activity-states', async ctx => {

@@ -2114,16 +2114,16 @@ modules.
   first indexing failed are seen in **Activity**, not here. Where no session is published under another embedding
   space, which is the state outside a change of the embedding model, the embedded pieces are all N and "waiting"
   and "failed" are zero.
-- **How the index is read.** Each serving process reads the index once a minute, by one statement in a
-  transaction of its own, which PostgreSQL ends when it has run for 5 s; the loop itself waits 5 s for the reading
-  and goes on without it. A minute whose reading failed or was late is written without one: a gap in the index's
-  charts, never a zero, and a warning in the log (below). On production on 2026-12-06 (13,299 published sessions;
-  5.2 million pieces in recorded counts, and 3,349 published generations without a recorded count) the statement
-  took 19.3 s when it was run first, eleven minutes after PostgreSQL had started, nearly all of it reading from
-  disk the pieces of the generations without a recorded count, and 0.32 s when it was run again. These are two
-  readings of one database on one day and promise nothing of another. What they say with the 5 s: after a restart
-  of PostgreSQL the view can be without a reading of the index for some minutes, and afterwards a reading costs
-  each serving process a fraction of a second a minute.
+- **How the index is read.** Each serving process reads the index once a minute, by one statement in a transaction
+  of its own, which PostgreSQL ends when it has run for 5 s; the loop itself waits 5 s for the reading and goes on
+  without it. A minute whose reading failed or was late is written without one: the chart "Waiting to be embedded"
+  has no point for it, never a zero, and the log has a warning (below). On production on 2026-12-06 (13,299
+  published sessions; 5.2 million pieces in recorded counts, and 3,349 published generations without a recorded
+  count) the statement took 19.3 s when it was run first, eleven minutes after PostgreSQL had started, nearly all of
+  it reading from disk the pieces of the generations without a recorded count, and 0.32 s when it was run again.
+  These are two readings of one database on one day and promise nothing of another. What they say with the 5 s:
+  after a restart of PostgreSQL the view can be without a reading of the index for some minutes, and afterwards a
+  reading costs each serving process a fraction of a second a minute.
 - **The index line and the first minute.** The line under "Index" is the last reading that was written under the
   adoption that the answering process is bound under (an adoption of `ch_embedding_manifests`: a manifest and the
   time it was adopted), where that reading is at most an hour old. It is missing, and the page says "The index
@@ -2173,13 +2173,13 @@ modules.
   the migration: it is DDL only and idempotent, reads and locks no table of the archive, and has no rollback
   script, because a release before this one neither reads nor writes the three tables (so the migration says; no
   such release was run beside them).
-- **What is not written is a gap, never a zero.** A minute that no process recorded, a minute without a reading
-  of the index and the time a process was down are gaps of the charts ("not recorded"). While the database does
-  not take a minute's rows they wait in the process's memory, the ten latest minutes at the most; an older one is
-  dropped, and what waits is written, the oldest first, when the database takes it again. A process that is told
-  to stop ends the unit of work that it has in hand, then writes what waits and the minute in progress, and waits
-  at most 5 s for that; what is not written by then is lost, as is everything that a killed process held in
-  memory.
+- **What is not written is a gap, never a zero.** A minute that no process recorded, as every minute is while no
+  process runs, is a gap of the charts ("not recorded"), and a minute that was recorded without a reading of the
+  index has no point in the index's chart. While the database does not take a minute's rows they wait in the
+  process's memory, the ten latest minutes at the most; an older one is dropped, and what waits is written, the
+  oldest first, when the database takes it again. A process that is told to stop ends the unit of work that it has
+  in hand, then writes what waits and the minute in progress, and waits at most 5 s for that; what is not written by
+  then is lost, as is everything that a killed process held in memory.
 - **What the view's reads and writes wait for.**
   - No publication gate: an answer's reads run on the requests' admission, and the loop's writes and its reading
     of the index on the background admission beside the worker's short units; the gate is taken by maintenance
