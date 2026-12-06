@@ -18,6 +18,9 @@ Layout, wording, key-hint and command-line rules shared by all tools are in
 - Under the rows the panel says where the selected tab is stored (`Applies to this
   session only.`, `Saved to …`). A field that names its own storage target for
   that scope replaces the line while its row is selected.
+- A row that is closed in the selected scope (the controller's `closed`) shows `·`
+  under HERE, and no key or click changes it. While it is selected the panel shows
+  the row's reason in place of the storage line and offers no key for the row.
 - Mouse handling uses allocated layout height and current scroll position, including
   the first frame and resize. It participates in the host's press/release/click flow.
 
