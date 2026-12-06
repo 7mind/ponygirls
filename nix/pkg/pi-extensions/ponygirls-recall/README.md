@@ -108,8 +108,8 @@ Sources without hits:
 - **The whole is at most 12,000 characters** (`ANSWER_MAX_CHARS`, the page of a read of the two local tools).
   What the first line and the status lines leave is shared equally by the groups. A hit that does not fit its
   group's share is left out whole with those after it, and the group says how many were left out and that a call
-  with that source alone gives them. The bound holds while the status lines and the headings themselves fit,
-  which they do for any list of a few sources: each is one bounded line.
+  with that source alone gives them. The first line, the headings and the status lines are always there; with
+  the sources of this unit each is a line of a few hundred characters at most, far below the bound.
 
 ## A source
 
