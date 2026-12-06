@@ -7,7 +7,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger
 import scala.concurrent.duration.*
 
-class IndexedSearchSnapshotTest extends munit.FunSuite {
+/** One traversal of the vector index gives a search its count and its page, on a space of the form `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). The corpus is written by SQL of the
+  * suite's own, with a vector in each row, and moved to where the form stores it (PostgresAdapter.settled). On the
+  * form `text` each piece has a text of its own, so that each is an entry of the space's index as each search row is
+  * one of the index of a `piece` space; and that index, which a start does not build over a filled table, stays
+  * while the corpus is written: every entry of it is one insertion. */
+abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val dimensions=32
   private val initialChunks=24000
@@ -57,6 +63,7 @@ class IndexedSearchSnapshotTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val snapshot=Wire.encode(IngestRequest.codecJson,Fixtures.snapshot()).noSpaces
     val chunk=Wire.encode(Chunk.codecJson,Fragments.split(Fixtures.snapshot().messages).head).noSpaces
     // Each batch projects its first session by production backfill and copies it to the others (identical snapshots);
@@ -69,8 +76,10 @@ class IndexedSearchSnapshotTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published) SELECT DISTINCT sid,'a',sid::text,1,gid FROM fixture ON CONFLICT DO NOTHING")
       Sql.exec(c,s"INSERT INTO ch_revisions SELECT $template,1,?::jsonb",snapshot)
       Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems' FROM fixture ON CONFLICT DO NOTHING",config.profile)
-      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid),to_tsvector('english','synthetic'),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,$dimensions)d),0 FROM fixture",chunk)
+      val own=form match { case SpaceForm.Piece => ""; case SpaceForm.Text => ",'text','synthetic piece '||i" }
+      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid$own),to_tsvector('english','synthetic'),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,$dimensions)d),0 FROM fixture",chunk)
       Sql.exec(c,"INSERT INTO ch_search_chunks SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding FROM ch_chunks ch JOIN fixture f ON f.cid=ch.id JOIN ch_generations g ON g.id=ch.generation")
+      PostgresAdapter.settled(c,config)
     }
       ArchiveProjection.backfill(db)
       db.transaction { c =>
@@ -80,7 +89,11 @@ class IndexedSearchSnapshotTest extends munit.FunSuite {
       }
     }
     try {
-      db.transaction(c => Sql.exec(c,s"DROP INDEX ch_search_hnsw_d$dimensions")); insert(1,initialChunks); db.initialize(); db.transaction(c => Sql.exec(c,"ANALYZE"))
+      form match {
+        case SpaceForm.Piece => db.transaction(c => Sql.exec(c,s"DROP INDEX ch_search_hnsw_d$dimensions")); insert(1,initialChunks); db.initialize()
+        case SpaceForm.Text => insert(1,initialChunks)
+      }
+      db.transaction(c => Sql.exec(c,"ANALYZE"))
       val archive=new PostgresArchive(db,config); val index=new PostgresSearch(db,archive,config)
       val query=SearchQuery("synthetic",SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),pageLimit,0)
       val vector=Some(embedding(42)); val plan=index.statement("a",query,vector,Some(PostgresAdapter.stored(db,config)))
@@ -102,6 +115,8 @@ class IndexedSearchSnapshotTest extends munit.FunSuite {
         val empty=index.search("a",query.copy(offset=SearchPolicy.candidatesPerLeg-1),vector)
         assertEquals(empty.hits,Nil); assert(empty.total>0,"an empty offset page must retain its nonzero candidate count")
       } finally DriverManager.deregisterDriver(driver)
-    } finally db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+    } finally { db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")); PostgresAdapter.unformed(db,config,form) }
   }
 }
+class IndexedSearchSnapshotTest extends IndexedSearchSnapshotCases(SpaceForm.Piece)
+class IndexedSearchSnapshotTextTest extends IndexedSearchSnapshotCases(SpaceForm.Text)
