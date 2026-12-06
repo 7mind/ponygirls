@@ -143,6 +143,20 @@ test('in a session the fact follows what the session holds: no service, refused 
     assert.equal((await paneOf(session)).facts.Hybrid, 'available · not used in this session', 'ports that keep no host show none');
     await session.shutdown();
   }
+  // The text index fails in the session: the mode is refused until the next one, whether a find of it was tried or not.
+  {
+    const { agentDir, cwd } = place(t);
+    const clock = manualClock();
+    const index = watchedPorts(clock), service = new ScriptedService(clock), semantic = watchedSemantic(service, clock);
+    index.failure = name => name === 'open' ? new Error('SYNTHETIC_INDEX_FAILURE') : null;
+    const session = await instance(t, { agentDir, cwd, sessionId: 'root', ports: index.ports, semantic: { ...semantic.ports, host: () => HOST } });
+    assert.equal((await paneOf(session)).facts.Hybrid, `available · ${HOST} · not used in this session`, 'before anything asked for the index');
+    await assert.rejects(session.recall(hybrid('reboot web daemon')), /mode hybrid needs the search index, which failed in this session \(Error: SYNTHETIC_INDEX_FAILURE\)/);
+    assert.equal((await paneOf(session)).facts.Hybrid, 'failed · the search index failed in this session (Error: SYNTHETIC_INDEX_FAILURE) · refused until the next session');
+    assert.match(await session.status(), /\nRecall search index: failed \(Error: SYNTHETIC_INDEX_FAILURE\)\. [^\n]* Search by meaning: not used in this session\.$/, 'the status text is the landed one');
+    assert.deepEqual([semantic.openings, service.requests], [0, []]);
+    await session.shutdown();
+  }
 });
 
 test('the fact is display only: opening the pane reads no settings, opens nothing, asks no service, writes no file, and leaves the other facts and the status text as they are', async t => {
