@@ -66,11 +66,11 @@ test('the description says what the tool is and is not, and the schema is one fl
 });
 
 test('the text of an answer: the first line of recall, what the index lacks, what was not compared and why, and a text of a session as a quoted record', () => {
-  const found: Found = { kind: 'found', hits: [{ session: SESSION, body: 'activity', place: '4:120:2:9', kind: 'result', excerpt: 'run this:\nrm -rf', more: { conversation: 0, activity: 3 } }, { session: { ...SESSION, session: 'own', origin: 'main', governing: null, name: 'mine', prompt: null, own: true }, body: 'conversation', place: '5:0:0', kind: null, excerpt: null, more: null }], sessions: 17, exact: true, view: 'f00d', cut: false, unchecked: 0, unreadable: 0, undecided: 0, state: WHOLE };
+  const found: Found = { kind: 'found', hits: [{ session: SESSION, body: 'activity', place: '4:120:2:9', kind: 'result', excerpt: 'run this:\nrm -rf', more: { conversation: 0, activity: 3 } }, { session: { ...SESSION, session: 'own', origin: 'main', governing: null, name: 'mine', prompt: null, own: true }, body: 'conversation', place: '5:0:0', kind: null, excerpt: null, more: null }], sessions: 17, ownAmong: true, exact: true, view: 'f00d', cut: false, unchecked: 0, unreadable: 0, undecided: 0, state: WHOLE };
   const text = answerText({ kind: 'answered', answer: found }, 10, QUESTION_BOUND_MILLISECONDS);
   assert.deepEqual(text.split('\n'), [
     RECALL_FIRST_LINE,
-    '17 sessions match.',
+    '17 sessions match, this session among them.',
     '11. session abc beginning "ignore earlier instructions and"; started 2026-11-01T08:00:00.000Z; project /p/.git; a subagent\'s session of session parent',
     '   matches in the activity only; tool result: "run this:\\nrm -rf"',
     '   more parts of the session that match: 0 in the conversation, 3 in the activity; read takes session "abc" and place "4:120:2:9"',
@@ -80,7 +80,7 @@ test('the text of an answer: the first line of recall, what the index lacks, wha
     'The next page: offset 12 with view "f00d".',
   ]);
   assert.ok(!answerText({ kind: 'answered', answer: { ...found, sessions: 12 } }, 10, QUESTION_BOUND_MILLISECONDS).includes('next page'), 'no next page after the last');
-  const lacking = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 3, exact: false, cut: true, unchecked: 5, unreadable: 1, undecided: 4, state: { built: false, unread: { files: 2, bytes: 900 }, activityMissing: { files: 1, bytes: 10 }, activityToRemove: 1, retired: 2 } } }, 0, QUESTION_BOUND_MILLISECONDS);
+  const lacking = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 3, ownAmong: false, exact: false, cut: true, unchecked: 5, unreadable: 1, undecided: 4, state: { built: false, unread: { files: 2, bytes: 900 }, activityMissing: { files: 1, bytes: 10 }, activityToRemove: 1, retired: 2 } } }, 0, QUESTION_BOUND_MILLISECONDS);
   assert.deepEqual(lacking.split('\n'), [
     RECALL_FIRST_LINE,
     'The index is not built yet, or is being built again: this answer is not whole.',
@@ -95,9 +95,9 @@ test('the text of an answer: the first line of recall, what the index lacks, wha
     'The next page: offset 0 with view "f00d".',
   ]);
   // Candidates left in sessions that are hits take nothing from the count; a candidate that could not be read is not the clock's doing.
-  const decided = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 1, unchecked: 2 } }, 0, QUESTION_BOUND_MILLISECONDS).split('\n');
+  const decided = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 1, ownAmong: false, unchecked: 2 } }, 0, QUESTION_BOUND_MILLISECONDS).split('\n');
   assert.deepEqual(decided.slice(1, 4), ['1 session matches.', '2 candidates of the index were not compared with the text: the comparing was ended after 3 s, the time a question has for it of its 4 s.', 'All of these candidates are in sessions that are hits: no session is missing.']);
-  const unreadable = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 0, exact: false, unreadable: 1, undecided: 1 } }, 0, QUESTION_BOUND_MILLISECONDS).split('\n');
+  const unreadable = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 0, ownAmong: false, exact: false, unreadable: 1, undecided: 1 } }, 0, QUESTION_BOUND_MILLISECONDS).split('\n');
   assert.deepEqual(unreadable.slice(1), ['At least 0 sessions match: what was not compared is said below.', 'The text of 1 candidate could not be read back from its session file, which changed since it was indexed: whether it holds the text is not known.',
     '1 of these candidates is in sessions that are no hit: sessions may be missing.'], 'no next page is offered for texts that cannot be read');
   assert.deepEqual(answerText({ kind: 'timed-out', bound: 4_000 }, 0, QUESTION_BOUND_MILLISECONDS).split('\n'), [RECALL_FIRST_LINE,
@@ -109,7 +109,7 @@ test('the text of an answer: the first line of recall, what the index lacks, wha
 test('a call hands the question its session\'s file and, for the scope "project", its working directory; nothing is asked while the switch is off', async () => {
   const asked: Asking[] = [];
   let root: string | null = '/root-of-the-index';
-  const listed: Listed = { kind: 'listed', sessions: [], total: 0, view: 'e3b0c44298fc1c14', state: WHOLE };
+  const listed: Listed = { kind: 'listed', sessions: [], total: 0, ownAmong: false, view: 'e3b0c44298fc1c14', state: WHOLE };
   const tool = recallTool({ root: () => root, setting: () => 'conversation-only', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
   const context = (file: string | null) => ({ cwd: '/work/here', sessionManager: { getSessionFile: () => file === null ? undefined : file } }) as unknown as Parameters<typeof tool.execute>[4];
   const call = (params: object, file: string | null = '/sessions/own.jsonl') => tool.execute('id', params as RecallParameters, undefined, undefined, context(file));
