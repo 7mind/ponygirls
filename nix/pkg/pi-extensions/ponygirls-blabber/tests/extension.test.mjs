@@ -1192,46 +1192,41 @@ test("a search through the tool answers only the call: nothing is delivered, nob
   assert.deepEqual(f.operations().slice(-2), ["capabilities", "search"]);
 });
 
-test("a search's result is knowledge of its membership: under another room or account, or with Blabber disabled, its text is withheld from provider requests and its call keeps its answer", async () => {
+test("a search's result is sent as it stands after a change of room or of account and with Blabber disabled, while a batch delivered under another account is still left out", async () => {
   const { f, alice } = await enabled();
-  await alice.say([], "harbour notes");
+  await alice.say([SELF], "harbour notes");
   const found = await f.tool().execute("call_s", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
   const call = { role: "assistant", content: [{ type: "toolCall", id: "call_s", name: "blabber", arguments: { action: "search", query: "harbour" } }] };
   const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: found.details, isError: false, timestamp: 1 };
+  // A result as an earlier version wrote it, with the membership of the search in its details.
+  const marked = { ...result, toolCallId: "call_m", details: { ...found.details, v: 1, endpoint: ENDPOINT, owner: "pavel", room: ROOM } };
   const read = { role: "toolResult", toolCallId: "call_r", toolName: "blabber", content: [{ type: "text", text: "a read" }], details: { action: "read", room: ROOM, count: 0 }, isError: false, timestamp: 2 };
-  const messages = [{ role: "user", content: "find it" }, call, result, read];
-  assert.equal(f.emit("context", { messages }), undefined, "under the membership it was made under, the result is sent as it is");
-  const withheld = (label) => {
-    const rewritten = f.emit("context", { messages });
-    assert.notEqual(rewritten, undefined, `${label}: the search's text is withheld`);
-    assert.deepEqual(rewritten.messages.map((message) => message.role), ["user", "assistant", "toolResult", "toolResult"], `${label}: the call keeps its answer`);
-    assert.deepEqual(rewritten.messages[2], { ...result, content: [{ type: "text", text: toolModule.SEARCH_WITHHELD }] }, label);
-    assert.deepEqual(rewritten.messages[3], read, `${label}: only a search's result`);
-  };
+  const batch = { role: "custom", ...f.enqueued[0].message };
+  assert.equal(batch.details.owner, "pavel");
+  const messages = [{ role: "user", content: "find it" }, call, result, marked, read, batch];
+  const sent = () => f.emit("context", { messages });
+  assert.equal(sent(), undefined, "under the membership of the search");
   await f.command("enable perf-hunt");
-  withheld("another room");
-  await f.command(`enable ${ROOM}`);
-  assert.equal(f.emit("context", { messages }), undefined, "the same membership again");
+  assert.equal(sent(), undefined, "another room");
   await f.command("disable");
-  withheld("disabled");
+  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked, read] }, "disabled");
   f.host.token = CAROL_TOKEN;
   await f.command(`enable ${ROOM}`);
-  withheld("another account");
+  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked, read] }, "another account");
 });
 
-test("results that carry `guarded` and `forwarded` in their details, as an earlier version wrote them: a search's own is treated by its membership as before, another tool's is sent as it is", async () => {
+test("results that carry `guarded` and `forwarded` in their details, as an earlier version wrote them, are sent as they are, a search's own and another tool's", async () => {
   const { f, alice } = await enabled();
   await alice.say([], "harbour notes");
   const found = await f.tool().execute("call_s", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
-  const marks = { guarded: true, forwarded: [{ tool: "blabber", details: found.details }] };
-  const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: { ...found.details, ...marks }, isError: false, timestamp: 1 };
+  const written = { ...found.details, v: 1, endpoint: ENDPOINT, owner: "pavel", room: ROOM };
+  const marks = { guarded: true, forwarded: [{ tool: "blabber", details: written }] };
+  const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: { ...written, ...marks }, isError: false, timestamp: 1 };
   const other = { role: "toolResult", toolCallId: "call_o", toolName: "recall", content: [{ type: "text", text: "an answer with harbour notes" }], details: { notice: "values", ...marks }, isError: false, timestamp: 2 };
   const messages = [{ role: "user", content: "find it" }, result, other];
-  assert.equal(f.emit("context", { messages }), undefined, "under the search's membership both are sent as they are");
+  assert.equal(f.emit("context", { messages }), undefined, "under the search's membership");
   await f.command("disable");
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], { ...result, content: [{ type: "text", text: toolModule.SEARCH_WITHHELD }] }, other] });
-  await f.command(`enable ${ROOM}`);
-  assert.equal(f.emit("context", { messages }), undefined, "the same membership again");
+  assert.equal(f.emit("context", { messages }), undefined, "disabled");
 });
 
 test("a search whose membership changed while it ran fails and returns nothing of what it found", async () => {
