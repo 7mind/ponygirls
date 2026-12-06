@@ -36,6 +36,7 @@ test('the parts of a file with every entry type: kinds, keys and texts; a key re
         { type: 'text', text: `${MARKER} an answer`, textSignature: 'zzsignature' },
         { type: 'toolCall', id: 'call-1', name: 'zztoolname', arguments: { command: `${MARKER} ls`, flags: ['-l'] }, thoughtSignature: 'zzsignature' },
         { type: 'thinking', thinking: '', thinkingSignature: 'zzsignature', redacted: true },
+        { type: 'toolCall', id: 'call-2', name: 'zztoolname' },
       ])),
       lineOf(message(5, { role: 'toolResult', toolCallId: 'call-1', toolName: 'zztoolname', content: [{ type: 'text', text: `${MARKER} listing` }, { type: 'image', data: 'enp6aW1hZ2U=', mimeType: 'image/png' }], details: { note: `${MARKER} zzdetails` }, isError: false })),
       lineOf(message(6, { role: 'bashExecution', command: `${MARKER} zzshell`, output: `${MARKER} zzoutput`, exitCode: 0, cancelled: false, truncated: false })),
@@ -112,6 +113,9 @@ test('the parts of a file with every entry type: kinds, keys and texts; a key re
 
       // Keys that name nothing.
       assert.equal(made.index.read(keyOf({ file: file.id, offset: offsets[4]!, place: 3 })), null, 'an empty thought is no part');
+      assert.equal(made.index.read(keyOf({ file: file.id, offset: offsets[4]!, place: 4 })), null, 'a call without arguments is no part');
+      assert.equal(activity.words('null', EVERYWHERE, PAGE).total, 0, 'and no text that is not in the file is indexed for it');
+      assert.equal(made.index.built(), true);
       assert.equal(made.index.read(keyOf({ file: file.id, offset: offsets[1]!, place: 0 })), null, 'a system message has no part');
       assert.equal(made.index.read(keyOf({ file: file.id, offset: offsets[2]! + 1, place: 0 })), null, 'no line begins there');
       assert.equal(made.index.read(keyOf({ file: file.id + 1, offset: offsets[2]!, place: 0 })), null);

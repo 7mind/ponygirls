@@ -10,7 +10,7 @@ export interface Redaction {
   readonly identity: string;
   /** The redacted text, or null where the rules could not read the value: such a part is not indexed. */
   text(value: string): string | null;
-  /** The redacted JSON of a tool call's arguments, or null as for `text`. */
+  /** The redacted JSON of a tool call's arguments (a JSON value), or null as for `text`. */
   json(value: unknown): string | null;
 }
 
@@ -42,7 +42,7 @@ export function repositoryRedaction(): Redaction {
       return typeof result === 'string' ? redact(result) : null;
     },
     json(value) {
-      const result = cleaned(value === undefined ? null : value as Json);
+      const result = cleaned(value as Json);
       return result === undefined ? null : redact(JSON.stringify(result));
     },
   };

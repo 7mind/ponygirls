@@ -36,7 +36,7 @@ at again at each pass.
 | `assistant` | a `text` block of an assistant message | conversation |
 | `summary` | the `summary` of a `compaction` or `branch_summary` entry | conversation |
 | `thinking` | a `thinking` block of an assistant message | activity |
-| `call` | the arguments of a `toolCall` block, as JSON (not the tool's name); `null` where it has none | activity |
+| `call` | the arguments of a `toolCall` block, as JSON (not the tool's name); none for a call without arguments | activity |
 | `result` | a `text` block of a tool result | activity |
 
 Nothing else is a part: no system message with its prompt sections and tool declarations, no `custom` entry and
@@ -159,8 +159,13 @@ committed before the new holder began. That document is in no group, has no chun
 
 **An index that lost its documents.** The engine empties an index that was written under other versions of its
 format, word rule or chunk rule, and an index's directory can be removed. Either takes the writer's document
-with it. A worker that takes the lease and finds an index without one, where the catalogue says that a worker
-wrote before, retires every file and reads all again.
+with it. That document is how such an index is known: the engine's package tells nothing of its versions, and
+what it did to an index is in the index. A worker that takes the lease and finds an index without one, where the
+catalogue says that a worker wrote before, retires every file and reads all again. Until then the catalogue still
+holds the offsets of what was read: `built()` of an open index says whether both indices name a writer and the
+catalogue's texts are of the caller's rules, and an answer is whole only where `built()` holds and
+`progress(setting)` has nothing left. A worker whose own connection the engine has closed that way (another
+version opened the index while it ran) fails each pass, records it and holds no lease.
 
 **A pass**, every 5 s (`PASS_INTERVAL_MILLISECONDS`): list the two trees and read each file's status; retire the
 rows of files that are gone; give each new file a row (its header is read, and its project decided); remove the
@@ -210,7 +215,7 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 
 - `startWorker({ root, agentDirectory, setting })` → `{ pid, exited, setSetting(setting), stop() }`
   (`src/worker-host.ts`).
-- `openSessionIndex(root, redaction)` → `{ catalogue, conversation, activity, read(key), close() }`
+- `openSessionIndex(root, redaction)` → `{ catalogue, conversation, activity, built(), read(key), close() }`
   (`src/session-index.ts`); `repositoryRedaction()` (`src/redaction.ts`) is the redaction to pass.
 - `Catalogue` (`src/catalogue.ts`): `file(id)`, `fileAt(path)`, `files()`, `filesOfProject(project)`,
   `textSeen(origin)`, `textSeenOf(id)`, `progress(setting)`, `lease()`, `setting()`, `failure()`.

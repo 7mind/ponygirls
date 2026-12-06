@@ -18,7 +18,7 @@ import { activityWanted, type Origin, type Setting } from '../src/setting.ts';
 export const MARKER = 'quillon';
 
 /** Leaves every text as it is: for tests whose subject is not redaction. */
-export const NO_REDACTION: Redaction = { identity: 'none', text: (value) => value, json: (value) => JSON.stringify(value === undefined ? null : value) };
+export const NO_REDACTION: Redaction = { identity: 'none', text: (value) => value, json: (value) => JSON.stringify(value) };
 
 /** A deterministic stream of numbers (mulberry32). */
 export class Random {
@@ -131,7 +131,7 @@ export function countedParts(path: string, redaction: Redaction, upTo: number): 
         if (block === null || typeof block !== 'object') return;
         if (block.type === 'text' && typeof block.text === 'string') add(place, role === 'user' ? 'user' : role === 'assistant' ? 'assistant' : 'result', redaction.text(block.text));
         else if (role === 'assistant' && block.type === 'thinking' && typeof block.thinking === 'string') add(place, 'thinking', redaction.text(block.thinking));
-        else if (role === 'assistant' && block.type === 'toolCall') add(place, 'call', redaction.json(block.arguments));
+        else if (role === 'assistant' && block.type === 'toolCall' && 'arguments' in block) add(place, 'call', redaction.json(block.arguments));
       });
     }
   }

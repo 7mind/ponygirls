@@ -77,8 +77,10 @@ export function readEntry(line: Buffer, redaction: Redaction): EntryRead {
           const block = fields(item);
           const kind = block === null || typeof block.type !== 'string' ? undefined : kinds[block.type];
           if (block === null || kind === undefined) continue;
-          if (kind === 'call') add(place, kind, redaction.json(block.arguments));
-          else {
+          if (kind === 'call') {
+            // A call without arguments has no text in the file.
+            if (block.arguments !== undefined) add(place, kind, redaction.json(block.arguments));
+          } else {
             const text = kind === 'thinking' ? block.thinking : block.text;
             if (typeof text === 'string' && text !== '') add(place, kind, redaction.text(text));
           }

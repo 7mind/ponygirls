@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSearchIndex, type SearchIndex } from '@ponygirls/pi-search';
 import { openCatalogue, type Catalogue, type SessionFile } from './catalogue.ts';
+import { namesHolder } from './engine.ts';
 import { addressOf } from './keys.ts';
 import { lineAt } from './lines.ts';
 import { bodyOf, digestOf, readEntry, type Body, type PartKind } from './parts.ts';
@@ -18,6 +19,11 @@ export interface SessionIndex {
   readonly catalogue: Catalogue;
   readonly conversation: SearchIndex;
   readonly activity: SearchIndex;
+  /** Whether the two indices are the ones the catalogue describes: the catalogue's texts are of this redaction,
+   *  and each index names a writer. False for a root that no worker has written yet, for texts of other rules,
+   *  and for an index that lost its documents (the engine empties an index of other versions when it opens it):
+   *  then what the catalogue says was read is not all in the indices, and a worker will read every file again. */
+  built(): boolean;
   /** The text of the part that `key` names, as it was indexed; null when it is not there: the file is gone or
    *  changed, the key names no document, or the part's text is no longer what the index holds under the key. */
   read(key: string): PartRead | null;
@@ -59,6 +65,7 @@ export function openSessionIndex(root: string, redaction: Redaction): SessionInd
     const indices = { conversation, activity };
     return {
       catalogue, conversation, activity,
+      built: () => catalogue.texts() === redaction.identity && namesHolder(conversation) && namesHolder(activity),
       read: (key) => readPart(catalogue, indices, redaction, key),
       close() { conversation.close(); activity.close(); catalogue.close(); },
     };
