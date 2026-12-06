@@ -16,7 +16,9 @@ import { openSearchIndex } from '@ponygirls/pi-search';
 const index = openSearchIndex({ directory: '/path/to/session.jsonl.search' });   // directory: null: in memory
 index.put({ key: 'entry-17', digest: sha256OfText, text });
 index.literalCandidates('Drawer 123', { kind: 'all' });             // { kind: 'narrowed', keys } or { kind: 'unnarrowed' }
-index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }
+index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }: every word
+index.anyWords('why does the server restart', { kind: 'all' }, { limit: 10, offset: 0 });   // any of the words
+index.read(() => [index.counts(), index.digestOf('entry-17')]);     // several reads of one state, no write lock
 index.close();
 ```
 
@@ -72,7 +74,18 @@ whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole
 (`offset-out-of-range`); an offset above 0 that is not below the total (`offset-beyond-total`). So an empty page has
 one meaning: no chunk in scope matches. Within the bound every query is answered, however many runs it has.
 
-**Scope** restricts both searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
+**`anyWords(query, scope, page)`** ranks the chunks in scope that hold at least one of the words the query asks
+for. What a query asks for is what `words` reads in it: of each longest run of word characters its words, and its
+parts where they are other words; each asked word is one term, however often the query has it. The FTS5 expression
+is those terms joined by `OR` (`restart HTTPServer now` asks for `restart`, `httpserver`, `http`, `server`, `now`).
+The order is that of `words`: BM25 as FTS5 computes it for the expression, higher first, then the key, then the
+start. So a chunk with more of the asked words, and with rarer ones, stands before a chunk with fewer or more
+common ones, and a chunk that holds every word of a lookup leads; BM25 is the only treatment of frequent words
+(no list of stop words, no stemming, no weights). `total`, the bounds of a page and the refusals are those of
+`words`, with the same reasons for the same query and page; a query whose words no chunk holds is answered with
+an empty page. A query of one run that is one word is answered as `words` answers it.
+
+**Scope** restricts these searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
 stays `unnarrowed` under a scope.
 
 **The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
@@ -92,6 +105,19 @@ Several connections and processes may open one index (WAL). Every call is one tr
 transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
 with SQLite's error.
+
+**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `counts`,
+`literalCandidates`, `words`, `anyWords`, and the reading calls of the vectors, the graph and the semantic search)
+read one state of the index, the one of the first read. It takes no write lock, which `transaction` does. What the
+journal mode gives: an index in a directory is in WAL mode, where a reader waits for no reader and no writer, and
+a writer for no reader; another connection may write and commit while `body` runs, and `body` goes on reading the
+state it began with. A read that is held open keeps SQLite from moving the write-ahead log past its state into
+the database file, so the log grows until the read ends. An index in memory has one connection. **A call that
+writes inside `read`** (`put`, `remove`, `transaction`, a vector put, a space dropped) is refused
+with `WriteInsideRead` and writes nothing: a read transaction is not turned into a writing one. **Nesting** is the
+store's for every transaction: a `read` or a `transaction` inside an open one runs in it and begins none. So
+`read` inside `read` reads the outer state; `read` inside `transaction` reads what the transaction wrote and
+refuses a write until its body ends; `transaction` inside `read` is refused.
 
 **Versions.** The index records two sets of versions. Its text half records the version of its format, of the word
 rule and of the chunk rule: opening an index of other ones empties the text half, and the consumer puts its documents
@@ -301,6 +327,11 @@ above U+FFFF are among its characters).
 - A query and a literal are bounded because FTS5 parses a query in time that grows with the square of its terms.
   Within the bound a query can still be slow: one of 512 one-letter runs that most chunks hold took 1.6 s on 19,000
   chunks.
+- `anyWords` scores every chunk that holds an asked word, and a question holds words that most chunks hold. On
+  5,004 chunks of this repository's sources a question of ten words took 12 ms (3,492 chunks matched), and the
+  dearest query of the bound that was found, the 156 most frequent words that fit 1,024 units, 0.22 s (every chunk
+  but four matched); on 20,028 chunks 52 ms and 1.1 s. The time grows with the chunks that match times the terms
+  asked; `words` answered the same queries in 1 to 26 ms, since no chunk holds all their words.
 - A literal is asked by at most 64 of its trigrams, spread evenly (`MAX_LITERAL_TRIGRAMS`). A literal of more
   trigrams narrows a little less and loses nothing.
 - A run of word characters longer than a chunk is cut between two code points, and its pieces are words of their
@@ -317,7 +348,8 @@ above U+FFFF are among its characters).
 The flake check `ponygirls-pi-search` type-checks the sources and the tests and runs `node --test tests/*.test.ts`
 (Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
 a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
-directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
+directory. `tests/any-words.test.ts` holds the ranking by any word to the word rule alone and its refusals to those
+of `words`; `tests/read.test.ts` runs three connections to one index in a directory, one of them inside `read`. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
 out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
 seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
 exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
@@ -672,10 +704,12 @@ of chunks without a vector and stores the vectors that come back; lets the graph
 - **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
   background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
   `VectorGraph.nearestHeld`) and returns the page of them: best first, each with the score of its stored vector.
-- **`hybrid`** asks the word search for its best 100 for the same query and scope and joins the two answers by
-  reciprocal rank: a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that leg),
-  ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key (by
-  code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
+- **`hybrid`** asks the ranking by any word of the query (`anyWords`) for its best 100 for the same query and
+  scope, and joins that answer with the vectors' by reciprocal rank. The word leg is not the search for every word
+  (`words`): a question written as a sentence has no chunk that holds all of its words, and its word leg would be
+  empty. In the join a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that
+  leg), ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key
+  (by code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
   100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
 - **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
   scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
