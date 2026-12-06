@@ -7,8 +7,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import test from 'node:test';
-import { QUESTION_THREAD, ask } from '../src/asking.ts';
-import { find, list } from '../src/asked.ts';
+import { OWN_END_GRACE_MILLISECONDS, QUESTION_THREAD, ask } from '../src/asking.ts';
+import { find, identityOfFile, list } from '../src/asked.ts';
 import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, type Question } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex } from '../src/session-index.ts';
@@ -56,6 +56,14 @@ test('a question asked in its process is answered as the same question asked in 
       }
       const whole = await ask({ root, question: questions[2]!, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
       assert.ok(whole.kind === 'answered' && whole.answer.kind === 'listed' && whole.answer.total === 16);
+      assert.ok(whole.answer.sessions.every((session) => !session.own));
+      // The file of the session that asks is told to the question's process, which says which session is this one.
+      const second = whole.answer.sessions[1]!.session;
+      const own = files.find((file) => file.session === second)!;
+      const fromOwn = await ask({ root, question: { ...questions[2]!, ownFile: own.path }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      assert.ok(fromOwn.kind === 'answered' && fromOwn.answer.kind === 'listed');
+      assert.deepEqual(fromOwn.answer.sessions.map((session) => session.own), [false, true, false, false, false]);
+      assert.deepEqual(identityOfFile(own.path) === null, false);
     } finally {
       built.close();
     }
@@ -182,7 +190,8 @@ test('a question whose Git does not return is ended at the bound, and neither it
       assert.ok(took >= SHORT_BOUND_MILLISECONDS && took < SHORT_BOUND_MILLISECONDS + 1_500, `at the bound, not when Git would have returned: ${took}`);
       const [git, asker] = readFileSync(told, 'utf8').trim().split(' ').map(Number) as [number, number];
       assert.ok(git > 1 && asker > 1 && asker !== process.pid, 'Git was started, by a process that is not this one');
-      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker), 2_000);
+      // At once: the asker ends them, and does not leave it to the question's process, which would a second later.
+      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker), OWN_END_GRACE_MILLISECONDS / 2);
     } finally {
       process.env['PATH'] = path;
     }
@@ -237,5 +246,15 @@ test('the question\'s process ends itself, at its own bound and when the process
     orphan.disconnect();
     assert.equal(await ended(orphan), 'SIGKILL');
     assert.ok(performance.now() - left < 2_000);
+    // And it takes with it the Git that it started and that does not return.
+    const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
+    const withGit = fork(fileURLToPath(new URL('../src/question-process.ts', import.meta.url)), [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: `${bin}:${process.env['PATH']}` } });
+    withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: 2 * SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
+    assert.equal(await ended(withGit), 'SIGKILL');
+    const git = Number(readFileSync(told, 'utf8'));
+    assert.ok(git > 1);
+    await until('Git to be gone', () => !alive(git), 1_000);
   });
 });
