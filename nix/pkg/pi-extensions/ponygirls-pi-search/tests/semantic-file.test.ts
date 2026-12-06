@@ -7,15 +7,17 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  EmbeddingError, GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, LEG_WINDOW, TAIL_EXACT_VECTORS, manifestId, nodeGraphFiles, openSearchIndex, openSemanticReader,
+  EmbeddingError, GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, LEG_WINDOW, SemanticRefusal, TAIL_EXACT_VECTORS, manifestId, nodeGraphFiles, openSearchIndex, openSemanticReader,
   openSemanticSearch, openSemanticWriter, openVectors,
-  type BoundEmbedder, type EmbeddingManifest, type EmbeddingService, type GraphSavePolicy, type Page, type Scope, type SearchIndex, type SemanticReader, type SemanticWriter,
+  type BoundEmbedder, type EmbeddingManifest, type EmbeddingService, type GraphSavePolicy, type Page, type Scope, type SearchIndex, type SemanticReader, type SemanticRefusalReason,
+  type SemanticWriter,
 } from '../src/index.ts';
 import { DATABASE_FILE_NAME } from '../src/search-index.ts';
-import { EVERYWHERE } from './support.ts';
+import { EVERYWHERE, Random } from './support.ts';
+import { randomVector } from './vector-support.ts';
 import {
   FIRST_MANIFEST, NEVER_ABORTED, SECOND_MANIFEST, SENTENCES, STOPPED, WHOLE, ManualClock, ScriptedService, START_TIME, Texts,
-  digestOf, putNumbered, putSentences, refusalOf, stepsToTheEnd,
+  digestOf, putNumbered, putSentences, refusalOf, stepsToTheEnd, wordsVector,
 } from './semantic-support.ts';
 
 const TEN: Page = { limit: 10, offset: 0 };
@@ -49,6 +51,20 @@ function writing(place: Place, service: ScriptedService, texts: Texts, save: Gra
 function reading(place: Place, service: EmbeddingService | null): { readonly index: SearchIndex; readonly reader: SemanticReader } {
   const index = openSearchIndex({ directory: place.index });
   return { index, reader: openSemanticReader({ index, service, graphDirectory: place.graph, dependencies: { files: nodeGraphFiles() } }) };
+}
+
+/** A vector of the first manifest's dimensions that is the text's own: no two texts have the same. */
+function vectorOfItem(text: string): Float32Array {
+  return randomVector(new Random(Number(text.replace(/\D/gu, ''))), FIRST_SPACE.dimensions);
+}
+
+/** The reason a call that is not a promise is refused with. */
+function refusedWith(call: () => unknown): SemanticRefusalReason {
+  try { call(); } catch (error) {
+    assert.ok(error instanceof SemanticRefusal, `refused with a SemanticRefusal, not ${String(error)}`);
+    return error.reason;
+  }
+  return assert.fail('the call was answered, not refused');
 }
 
 const savedGraphs = (place: Place): string[] => readdirSync(place.graph).filter((name) => name.endsWith('.usearch'));
@@ -152,7 +168,7 @@ test('a reader answers what the writer answers, from the saved graph and from wh
   const readerService = new ScriptedService(FIRST_MANIFEST);
   const { index: readIndex, reader } = reading(place, readerService);
   const status = reader.status();
-  assert.deepEqual([status.service, status.adopted?.space, status.failure, status.chunks, status.withVector, status.hold], [true, FIRST_SPACE, null, SENTENCES.size, SENTENCES.size, null]);
+  assert.deepEqual([status.service, status.adopted?.space, status.failure, status.chunks, status.hold], [true, FIRST_SPACE, null, SENTENCES.size, null]);
   assert.deepEqual(status.adopted?.manifest, FIRST_MANIFEST);
   assert.deepEqual(status.adopted?.adoptedAt, writer.status().adopted?.adoptedAt);
   assert.deepEqual(status.graph, { mapped: writer.status().graph?.saved, unmapped: null, newer: 0, lacking: 0 });
@@ -188,18 +204,52 @@ test('a reader answers what the writer answers, from the saved graph and from wh
   assert.deepEqual(reader.status().graph, { mapped: writer.status().graph?.saved, unmapped: null, newer: 9, lacking: 0 });
   assert.ok(await compared() > 300);
 
-  // A document without a vector is pending for the reader as for the writer.
+  // A document without a vector is pending on the writer's page. A reader's page does not count it: the reader
+  // says it when it is asked, and the two together are the writer's figure.
   texts.answerWith('unread', null);
   index.put({ key: 'unread', digest: 'u', text: 'a planet that no step can embed', group: 'sky' });
   await stepsToTheEnd(writer, WHOLE);
-  for (const [scope, pending] of [[EVERYWHERE, 1], [groupsOf('sky'), 1], [groupsOf('food'), 0]] as const) {
+  for (const [scope, unembedded] of [[EVERYWHERE, 1], [groupsOf('sky'), 1], [groupsOf('food'), 0], [{ kind: 'keys', keys: new Set(['unread', 'mars']) }, 1], [groupsOf(), 0]] as const) {
     const page = await reader.hybrid('planet', scope, TEN, NEVER_ABORTED);
-    assert.deepEqual([page.pending, page.partial], [pending, pending > 0]);
-    assert.deepEqual(page, await writer.hybrid('planet', scope, TEN, NEVER_ABORTED));
+    const fromWriter = await writer.hybrid('planet', scope, TEN, NEVER_ABORTED);
+    assert.deepEqual([page.pending, page.partial, reader.unembedded(scope)], [0, false, unembedded]);
+    assert.deepEqual([fromWriter.pending, fromWriter.partial], [unembedded, unembedded > 0]);
+    assert.deepEqual({ ...page, pending: fromWriter.pending, partial: fromWriter.partial }, fromWriter);
   }
 
-  assert.deepEqual([readerService.queries.length, readerService.asked, readerService.documentRequests], [2 * searches + 1 + 3, 0, []]);
+  assert.deepEqual([readerService.queries.length, readerService.asked, readerService.documentRequests], [2 * searches + 1 + 5, 0, []], 'what has no vector is counted without a request');
   witness.close();
+  index.close();
+  readIndex.close();
+}));
+
+test('a page of a reader counts as pending the stored vectors that its ranking lacked: those beyond the bound of what is newer than the saved graph', () => withPlace(async (place) => {
+  const { index, writer, texts } = writing(place, new ScriptedService(FIRST_MANIFEST), new Texts(), NEVER_DUE);
+  putSentences(index, texts);
+  await stepsToTheEnd(writer, WHOLE);
+  writer.save();
+  // More vectors than the bound are put into the adopted space after the save, as another connection puts them.
+  const beyond = 25;
+  const vectors = openVectors(index, FIRST_SPACE);
+  const keys = Array.from({ length: TAIL_EXACT_VECTORS + beyond }, (_unused, number) => `put-${String(number).padStart(5, '0')}`);
+  index.transaction(() => { for (const key of keys) index.put({ key, digest: 'p', text: `item ${key}`, group: Number(key.slice(4)) % 2 === 0 ? 'even' : 'odd' }); });
+  for (let from = 0; from < keys.length; from += 1_000) {
+    vectors.put(keys.slice(from, from + 1_000).map((key) => ({ chunk: { key, digest: 'p', start: 0, length: `item ${key}`.length }, vector: vectorOfItem(`item ${key}`) })));
+  }
+  index.put({ key: 'no-vector', digest: 'n', text: 'an item without a vector', group: 'even' });
+  // The reader's service gives the text of an item the vector that was stored for it: the item is the nearest.
+  const service = new ScriptedService(FIRST_MANIFEST);
+  service.vectorOf = (text, manifest) => (text.startsWith('item put-') ? vectorOfItem(text) : wordsVector(text, manifest));
+  const { index: readIndex, reader } = reading(place, service);
+  assert.deepEqual(reader.status().graph, { mapped: writer.status().graph?.saved, unmapped: null, newer: keys.length, lacking: beyond });
+  for (const mode of ['semantic', 'hybrid'] as const) {
+    const page = await reader[mode]('item put-00007', EVERYWHERE, TEN, NEVER_ABORTED);
+    assert.deepEqual([page.hits[0]?.key, page.pending, page.partial], ['put-00007', beyond, true]);
+    // In a group the bound is of the group's vectors: half of them are newer than the file, fewer than the bound.
+    const even = await reader[mode]('item put-04120', groupsOf('even'), TEN, NEVER_ABORTED);
+    assert.deepEqual([even.hits[0]?.key, even.pending, even.partial], ['put-04120', 0, false]);
+  }
+  assert.deepEqual([reader.unembedded(EVERYWHERE), reader.unembedded(groupsOf('even')), reader.unembedded(groupsOf('odd'))], [1, 1, 0]);
   index.close();
   readIndex.close();
 }));
@@ -219,9 +269,12 @@ test('a reader writes nothing: not a table, not a row, not a file', () => withPl
 
   // Before any object has adopted a manifest there is nothing to rank in, and nothing is made.
   const early = reading(place, service);
-  assert.deepEqual(early.reader.status(), { service: true, adopted: null, failure: null, chunks: SENTENCES.size, withVector: 0, graph: null, hold: null });
+  assert.deepEqual(early.reader.status(), { service: true, adopted: null, failure: null, chunks: SENTENCES.size, graph: null, hold: null });
   assert.deepEqual(await refusalOf(early.reader.semantic('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'not-adopted', failure: null });
-  assert.deepEqual(await refusalOf(reading(place, null).reader.hybrid('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'not-configured' });
+  assert.deepEqual(refusedWith(() => early.reader.unembedded(EVERYWHERE)), { kind: 'not-adopted', failure: null });
+  const unserved = reading(place, null).reader;
+  assert.deepEqual(await refusalOf(unserved.hybrid('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'not-configured' });
+  assert.deepEqual(refusedWith(() => unserved.unembedded(EVERYWHERE)), { kind: 'not-configured' });
   assert.deepEqual(state(), untouched);
   assert.deepEqual(service.queries, []);
 
@@ -263,6 +316,7 @@ test('a reader is bound to the manifest that the index adopted: it holds when th
   const hold = { kind: 'another-identity', stamp: 'other' } as const;
   assert.deepEqual(await refusalOf(stamped.reader.semantic('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'held', hold });
   assert.deepEqual(stamped.reader.status().hold, hold);
+  assert.deepEqual(refusedWith(() => stamped.reader.unembedded(EVERYWHERE)), { kind: 'held', hold });
   assert.deepEqual(await refusalOf(stamped.reader.hybrid('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'held', hold });
 
   // The index adopts the other manifest through another writer: a reader bound to the first holds; a new one is
@@ -287,6 +341,6 @@ test('a reader is bound to the manifest that the index adopted: it holds when th
 
   next.reader.close();
   assert.deepEqual(await refusalOf(next.reader.semantic('planet', EVERYWHERE, TEN, NEVER_ABORTED)), { kind: 'closed' });
-  assert.throws(() => next.reader.status(), (error) => error instanceof Error && error.name === 'SemanticRefusal');
+  assert.deepEqual([refusedWith(() => next.reader.status()), refusedWith(() => next.reader.unembedded(EVERYWHERE))], [{ kind: 'closed' }, { kind: 'closed' }]);
   for (const opened of [first, second, refused, stamped, bound, next]) opened.index.close();
 }));
