@@ -1,0 +1,606 @@
+{
+ "author": "claude-fable-5-2 (Anthropic), the agent of unit S5a2, as the harness names its model",
+ "questions": [
+  {
+   "target": "u101",
+   "question": "What are the limits of the ast_grep_search tool (max hits, deadline, output cap) and how is it enabled for subagents through Home Manager?",
+   "lookup": "subagentsAllowedTools",
+   "failed": []
+  },
+  {
+   "target": "u102",
+   "question": "What did the Cuckoo pilot README say about cost accounting and the safeguards before scored runs, like the feasibility run and freezing config hashes?",
+   "lookup": "unscored feasibility material",
+   "failed": []
+  },
+  {
+   "target": "u103",
+   "question": "How does Cuckoo make sure a completed objective is reported only once in checkpoints, and where is the list of already-reported objectives built?",
+   "lookup": "completedObjectives inquiryText",
+   "failed": []
+  },
+  {
+   "target": "u104",
+   "question": "How does Haystack's retrieval index chunk items and combine the lexical and semantic legs, and how do linked-to queries and tags work?",
+   "lookup": "approvedFieldPrefixes",
+   "failed": []
+  },
+  {
+   "target": "u105",
+   "question": "What does the web search extension show in the /pony overview row, and what states can that row be in?",
+   "lookup": "providePonyEntry",
+   "failed": []
+  },
+  {
+   "target": "u106",
+   "question": "What was delivered and validated for Manure's directory listings, path-hosted document navigation and retrieving an artifact's external password?",
+   "lookup": "password Copy button",
+   "failed": []
+  },
+  {
+   "target": "u107",
+   "question": "In the Cuckoo record pilot batch 2 tools-only summary, how did sonnet A and sonnet B compare on getting the record right in the single scenario?",
+   "lookup": "cuckoo_update calls",
+   "failed": []
+  },
+  {
+   "target": "u108",
+   "question": "What options were considered for fixing the intermittent P4 annotation pool test failure in Chronicle, which one was recommended, and what was left unverified?",
+   "lookup": "claimHead",
+   "failed": []
+  },
+  {
+   "target": "u109",
+   "question": "In the constructive test taxonomy skill, what do the Status tags Active and Progression mean, and why is Origin (Specified vs Regression) only metadata?",
+   "lookup": "Progression Regression Origin",
+   "failed": []
+  },
+  {
+   "target": "u110",
+   "question": "What did the CQ4 source review conclude about the ledger's real authority boundary, leases and review applicability, and which record kinds does its taxonomy have?",
+   "lookup": "RevisionEquivalence.unchanged",
+   "failed": []
+  },
+  {
+   "target": "u111",
+   "question": "Which commands and pinned tools were used to validate Manure's artifact metadata work, and what earlier failed or superseded runs were recorded?",
+   "lookup": "unsupported37-filter conjunctions",
+   "failed": []
+  },
+  {
+   "target": "u112",
+   "question": "What does the brief for unit S2b1 of the local search engine require for storing vectors in the SQLite store and for the exact vector search?",
+   "lookup": "Unit S2b1 vectors",
+   "failed": []
+  },
+  {
+   "target": "u113",
+   "question": "What were the results of the Cuckoo pilot's primary task checks (incident triage, migration plan, release selection) with reflection on and off, and how full were the long contexts?",
+   "lookup": "Release selection held",
+   "failed": []
+  },
+  {
+   "target": "u114",
+   "question": "Where should things that are not Haystack records go according to the agentic memory proposal's catalogue, and which existing records deviate and need retyping?",
+   "lookup": "retirement reasons",
+   "failed": []
+  },
+  {
+   "target": "u115",
+   "question": "How does the Cuckoo record pilot isolate its sessions and check every request, and what outcomes does grade.mjs assign to a checkpoint reply?",
+   "lookup": "DRY=1 canary",
+   "failed": []
+  },
+  {
+   "target": "u116",
+   "question": "In the Chronicle collector's status JSON, what do the fields daemon, path.excludedBy, lastRun and queue mean?",
+   "lookup": "excludedByConfiguration",
+   "failed": []
+  },
+  {
+   "target": "u117",
+   "question": "In the instruction-flow pilot's results tables, how did the two coders astra and opus agree on codes like A4 to A7, D1, D2 and F1 to F3 across batch-a and batch-b?",
+   "lookup": "leaves-it-silently",
+   "failed": []
+  },
+  {
+   "target": "u118",
+   "question": "How is the waymark fixture repository of the Harrowfell Ramblers laid out and which commands build and check the route sheets?",
+   "lookup": "boardctl",
+   "failed": []
+  },
+  {
+   "target": "u119",
+   "question": "What were the live results of the objective steward pilot on its 16 cases, such as claim-label agreement and the negative controls?",
+   "lookup": "verdict-taxonomy ambiguity",
+   "failed": []
+  },
+  {
+   "target": "u120",
+   "question": "What does the lossless JSON module accept and reject when parsing, and what limits must be passed to parse?",
+   "lookup": "LosslessJson parseUtf8",
+   "failed": []
+  },
+  {
+   "target": "u121",
+   "question": "How do I continue reading message context in Chronicle's MCP source navigation when an excerpt is clipped, and what errors can a pinned read return?",
+   "lookup": "zero-width anchor",
+   "failed": []
+  },
+  {
+   "target": "u122",
+   "question": "How does the Blabber extension account for wake budget so it fails closed, and when does a resumed session start held?",
+   "lookup": "blabber-wake seal",
+   "failed": []
+  },
+  {
+   "target": "u123",
+   "question": "Why was the custom MCP service implementation paused in favour of an RDF and SHACL evaluation first, and what is to be evaluated separately?",
+   "lookup": "CatsIOInjector",
+   "failed": []
+  },
+  {
+   "target": "u124",
+   "question": "What happens in the context-archive extension when the search index fails, and what are the limits for list and read?",
+   "lookup": "nextOffset payload",
+   "failed": []
+  },
+  {
+   "target": "u125",
+   "question": "How does the Chronicle lockfile update script generate deps.lock.json in a disposable copy and what makes it refuse to replace the lockfile?",
+   "lookup": "squish-lockfile",
+   "failed": []
+  },
+  {
+   "target": "u126",
+   "question": "Is there a test that MCP test-run prompts are checked for size in UTF-8 bytes before any provider request is made?",
+   "lookup": "maximumPromptBytes",
+   "failed": []
+  },
+  {
+   "target": "u127",
+   "question": "How does the tokemon extension compute the overview state from exhausted and low providers?",
+   "lookup": "OVERVIEW_PROVIDERS",
+   "failed": []
+  },
+  {
+   "target": "u128",
+   "question": "How is the bubblewrap sandbox for the Haystack memory pilot's subject sessions set up, which tools are on its PATH and how are its /etc files generated?",
+   "lookup": "host_nameservers",
+   "failed": []
+  },
+  {
+   "target": "u129",
+   "question": "Which subagents test checks with the real SDK that a finished child wakes an idle governor without user input or polling (regression #25)?",
+   "lookup": "pi-subagents-notice",
+   "failed": []
+  },
+  {
+   "target": "u130",
+   "question": "Where are Haystack's session cookie flags and bearer token selection tested, including the ambiguous credentials case?",
+   "lookup": "Max-Age=34560000",
+   "failed": []
+  },
+  {
+   "target": "u131",
+   "question": "What request schemas does the bg_task tool define for list, read, signal, terminate, notify and clear?",
+   "lookup": "SignalRequestSchema",
+   "failed": []
+  },
+  {
+   "target": "u132",
+   "question": "Is there a test for the tools explorer pane that activating a deferred tool declares it to the model with the next request, and for a tool whose description is not text?",
+   "lookup": "probe_deferred",
+   "failed": []
+  },
+  {
+   "target": "u133",
+   "question": "Where is the websocket ping/pong liveness timing defined in Chronicle's HTTP server and what are the production values?",
+   "lookup": "SocketLiveness",
+   "failed": []
+  },
+  {
+   "target": "u134",
+   "question": "Is there a ClickHouse test in Blabber showing that retention deletes expired messages in parts of 256?",
+   "lookup": "ProductionExpiryPart",
+   "failed": []
+  },
+  {
+   "target": "u135",
+   "question": "Which Home Manager eval test asserts how the crawl4ai MCP server is configured for Codex and the shared MCP registry, with and without a token file?",
+   "lookup": "CRAWL4AI_API_TOKEN",
+   "failed": []
+  },
+  {
+   "target": "u136",
+   "question": "How does tokemon's OpenRouter adapter fetch quota, credits and the free model daily requests?",
+   "lookup": "OpenRouterQuota",
+   "failed": []
+  },
+  {
+   "target": "u137",
+   "question": "What does the Manure NixOS VM test check about proxy host and TLS handling, bearer auth and the runtime config not containing digests?",
+   "lookup": "TlsRequired BadHost",
+   "failed": []
+  },
+  {
+   "target": "u138",
+   "question": "What did the objective steward pilot record for case P14, the A3 grayscale exhibition poster that replaced the A2 colour version?",
+   "lookup": "activity_basis P14",
+   "failed": []
+  },
+  {
+   "target": "u139",
+   "question": "How does the portable-control fixture server for the Claude Code subagents tests fake a chat completion stream and a gate reviewer's approve decision?",
+   "lookup": "portableControl",
+   "failed": []
+  },
+  {
+   "target": "u140",
+   "question": "What was the input for the steward pilot's case P14 about the exhibition poster revised from A2 colour to A3 grayscale?",
+   "lookup": "synthetic-root-14",
+   "failed": []
+  },
+  {
+   "target": "u141",
+   "question": "Where is the notice text for /goal clear defined and how is the cleared goal line rendered in the transcript?",
+   "lookup": "CLEARED_NOTICE_TEXT",
+   "failed": []
+  },
+  {
+   "target": "u142",
+   "question": "Is there a browser test in the Rites web UI that polling does not steal focus from a dialog or from the rites table?",
+   "lookup": "nightly-polish",
+   "failed": []
+  },
+  {
+   "target": "u143",
+   "question": "Which patches does the pi-coding-agent package apply on top of upstream Pi, such as the border widgets and footer options ones, and why?",
+   "lookup": "setFooterOptions",
+   "failed": []
+  },
+  {
+   "target": "u144",
+   "question": "What are the expected good answers in the Cuckoo memory pilot's grader test for cases like upgrade, stock, meeting, consent, payments and sensors?",
+   "lookup": "meanCelsius",
+   "failed": []
+  },
+  {
+   "target": "u145",
+   "question": "How does Chronicle's test-postgres.sh script set up PostgreSQL clusters for the test groups and why are they non-durable?",
+   "lookup": "CHRONICLE_TEST_GROUPS",
+   "failed": []
+  },
+  {
+   "target": "u146",
+   "question": "How do I run tokemon's live adapter tests against the real quota endpoints and what contract do they assert?",
+   "lookup": "TOKEMON_LIVE",
+   "failed": []
+  },
+  {
+   "target": "u147",
+   "question": "Where does the ontology server check that the frozen graph and sources of a curation claim match the claim, including the digests?",
+   "lookup": "SealedCurationInput",
+   "failed": []
+  },
+  {
+   "target": "u148",
+   "question": "How does the yolo sandbox script validate and bind the per-user exchange directory under the exchange root?",
+   "lookup": "exchange_die",
+   "failed": []
+  },
+  {
+   "target": "u149",
+   "question": "Where are the HistorianFixtures snapshots used in Chronicle's server tests, for example in the archive index contract and the codec fixture test?",
+   "lookup": "HistorianFixtures.next",
+   "failed": []
+  },
+  {
+   "target": "u150",
+   "question": "Where does Manure's ConfinedDirectory enforce the maxEntries bound for inventory, removeTree and cleanupChildren?",
+   "lookup": "topology bound exceeded",
+   "failed": []
+  },
+  {
+   "target": "u151",
+   "question": "Where is heartbeatInterval configured and used in Chronicle's web transport manager, and what are the default connection timeouts?",
+   "lookup": "staleGrace",
+   "failed": []
+  },
+  {
+   "target": "u152",
+   "question": "Which tests in the pi-search-hub package and the Pi patches use vitest fake timers?",
+   "lookup": "useFakeTimers toFake",
+   "failed": []
+  },
+  {
+   "target": "u153",
+   "question": "Which Pi extensions call pi.registerTool, for example inbox, subagents and tokemon, and where?",
+   "lookup": "defaultActive",
+   "failed": []
+  },
+  {
+   "target": "u154",
+   "question": "Which SQL files create indexes, for example the HNSW halfvec indexes in the embedding space change experiments and Haystack's migrations?",
+   "lookup": "halfvec_cosine_ops",
+   "failed": []
+  },
+  {
+   "target": "u155",
+   "question": "Where is the CleanupOverBudget cycle stop raised in the ontology curation code when a projection cleanup runs over its observation budget?",
+   "lookup": "observationBudget",
+   "failed": []
+  },
+  {
+   "target": "u156",
+   "question": "Where is stripTerminalSequences from pi-tui used, in the Pi patches and in the bg-tasks and blabber extension tests?",
+   "lookup": "getScreenLines",
+   "failed": []
+  },
+  {
+   "target": "u157",
+   "question": "Which Rites server tests construct a GitRepository with a disabled TestRemoteCatalog?",
+   "lookup": "SchedulerConcurrencyTest",
+   "failed": []
+  },
+  {
+   "target": "u158",
+   "question": "Where is MaxQueryUnits used in Blabber's server config validation of the embedding endpoint and in the search service's query check?",
+   "lookup": "worstQueryInput",
+   "failed": []
+  },
+  {
+   "target": "u159",
+   "question": "Which browser tests and UX groundwork notes use Playwright's routeWebSocket to script the live socket for Chronicle and Haystack?",
+   "lookup": "CaptureFixture",
+   "failed": []
+  },
+  {
+   "target": "u160",
+   "question": "Where are oauthClients configured and used in Rites, in the web app, its test server and the OAuth refresh test?",
+   "lookup": "unknown-oauth-client",
+   "failed": []
+  },
+  {
+   "target": "u161",
+   "question": "Where is ExternalPasswordSecret used in Manure's backend tests, including the check that its toString is redacted?",
+   "lookup": "synthetic-integrity-mismatch",
+   "failed": []
+  },
+  {
+   "target": "u162",
+   "question": "Where does sessionTtlSeconds appear in the generated Rites LoginResponse codecs for Scala and TypeScript?",
+   "lookup": "LoginResponse fromPlain",
+   "failed": []
+  },
+  {
+   "target": "u163",
+   "question": "Where is ModelThinkingLevel from pi-ai used, mainly in the model picker extension and the compaction summary bounds patch?",
+   "lookup": "getSupportedThinkingLevels",
+   "failed": []
+  },
+  {
+   "target": "u164",
+   "question": "Which model catalog entries came up in the CacheControl search, like the Fireworks GLM models with their costs and context windows?",
+   "lookup": "glm-fast-latest",
+   "failed": []
+  },
+  {
+   "target": "u165",
+   "question": "What were the commits around the code-quality review skill draft v0.6 and the Blabber product design revision 2?",
+   "lookup": "planted smells",
+   "failed": []
+  },
+  {
+   "target": "u166",
+   "question": "Which commit made the manure CLI report a missing or unknown command as a command instead of the argparse destination?",
+   "lookup": "argparse destination",
+   "failed": []
+  },
+  {
+   "target": "u167",
+   "question": "When was the Pi provider idle timeout raised to fifteen minutes, and what else changed around then, like the sbt 2 migration and the Pi 1.5.0 bump?",
+   "lookup": "pi-ollama-cloud",
+   "failed": []
+  },
+  {
+   "target": "u168",
+   "question": "Which commit settled the texts of the word-search specification in the second check, with the row about down-036 and upload-bounds.py?",
+   "lookup": "upload-bounds.py",
+   "failed": []
+  },
+  {
+   "target": "u169",
+   "question": "What were the Chronicle commits for fix 1 part B about password sign-in on both routes and the configured fallback in Auth.dispatchedLogin?",
+   "lookup": "Auth.dispatchedLogin",
+   "failed": []
+  },
+  {
+   "target": "u170",
+   "question": "Which bg-tasks tests and Cuckoo view files changed in that diff stat, including the new view-navigation test?",
+   "lookup": "instrumented_supervisor.py",
+   "failed": []
+  },
+  {
+   "target": "u171",
+   "question": "Which commits added clickable border badges in Pi that toggle the quota and status views?",
+   "lookup": "symbolic shortcuts",
+   "failed": []
+  },
+  {
+   "target": "u172",
+   "question": "What did the commit to the context-archive replay.mjs measuring tool change about replaying sessions under the old bound of 16 targets?",
+   "lookup": "teacher-forced",
+   "failed": []
+  },
+  {
+   "target": "u173",
+   "question": "What changed on 9 November 2026 around Cuckoo checkpoints (concise prose, navigable table) and Codex model limits for subagents?",
+   "lookup": "Prompt-contract test",
+   "failed": []
+  },
+  {
+   "target": "u174",
+   "question": "Which commit added unshare and ip to the chronicle dev shell for the browser suite's network namespaces?",
+   "lookup": "CHRONICLE_BROWSER_NETNS",
+   "failed": []
+  },
+  {
+   "target": "u175",
+   "question": "What merges and docs commits on 2 December 2026 dealt with the design of Blabber on the ClickHouse engine and the storage ports plan?",
+   "lookup": "blabber-clickhouse-design",
+   "failed": []
+  },
+  {
+   "target": "u176",
+   "question": "Which merges into agent/storage-ports on 1 December 2026 brought the ClickHouse runtime answers and Chronicle's claim order behind the port?",
+   "lookup": "clickhouse-runtime-answers",
+   "failed": []
+  },
+  {
+   "target": "u177",
+   "question": "What are the recent commits to shared/service-auth about the share for each account in the gate and the master switch for token issue and revocation (Q299)?",
+   "lookup": "lockTimeoutMs",
+   "failed": []
+  },
+  {
+   "target": "u178",
+   "question": "What is the commit history of scripts/embedding-benchmark, such as the harness, the dataset, the result tables and the index benchmark with 2-byte vectors?",
+   "lookup": "sentence-transformers",
+   "failed": []
+  },
+  {
+   "target": "u179",
+   "question": "What were the latest haystack server commits about the legacy logout after correction C3 and the stalled body timer cases (C7)?",
+   "lookup": "correction C7",
+   "failed": []
+  },
+  {
+   "target": "u180",
+   "question": "What did the UX-H4 commits change in the Haystack web record edit page, like the leave dialog with Keep editing and the unconfirmed-write notice?",
+   "lookup": "isRemoteChange",
+   "failed": []
+  },
+  {
+   "target": "u181",
+   "question": "How do Haystack on ClickHouse and on PostgreSQL compare in start time and memory, for example after eight searches at once, and what does the -Xmx bound do?",
+   "lookup": "MaximumHeapSizePercent",
+   "failed": []
+  },
+  {
+   "target": "u182",
+   "question": "What did slice A1-2 build for the Chronicle ClickHouse design, like ch.rev's extent and layout 3?",
+   "lookup": "A1-2 layout",
+   "failed": []
+  },
+  {
+   "target": "u183",
+   "question": "Which bg-tasks ui-render tests changed to use withHistory, for the list and the detail title at different widths?",
+   "lookup": "bgt-mem0001",
+   "failed": []
+  },
+  {
+   "target": "u184",
+   "question": "What does Chronicle's operations.md say about rolling back the shared sessions move with down-034-shared-sessions.sql?",
+   "lookup": "stand-by paragraph",
+   "failed": []
+  },
+  {
+   "target": "u185",
+   "question": "Which patch changed the Blabber integration account scenario to read the profile's session cookie and removed OBSERVATION_BOUND_MS?",
+   "lookup": "OBSERVATION_BOUND_MS",
+   "failed": []
+  },
+  {
+   "target": "u186",
+   "question": "Which nix/hm diff added the Haystack transfer units with RuntimeDirectory and changed latestCodexSolModel in pi.nix?",
+   "lookup": "latestCodexSolModel",
+   "failed": []
+  },
+  {
+   "target": "u187",
+   "question": "Which patch updated the Blabber web README's file table to add participation.ts, Composer.tsx and JoinDialog.tsx?",
+   "lookup": "BroadcastChannel",
+   "failed": []
+  },
+  {
+   "target": "u188",
+   "question": "Which commit made the Chronicle web session page's link back to its list and the Back fallback follow the list's retained route?",
+   "lookup": "useRetainedHref",
+   "failed": []
+  },
+  {
+   "target": "u189",
+   "question": "Which yolo test starts a tmux fixture server and queries a pane through the clipboard broker shim from inside the sandbox?",
+   "lookup": "YOLO_CLIPBOARD_SOCK",
+   "failed": []
+  },
+  {
+   "target": "u190",
+   "question": "Where does Chronicle's PostgresLifecycle record the embedding manifest adoption decision at start and fail with conflict when another start adopted meanwhile?",
+   "lookup": "EmbeddingLedger.settle",
+   "failed": []
+  },
+  {
+   "target": "u191",
+   "question": "What does the Blabber server README say about the webRoot configuration member, when it is read and how to upgrade an existing configuration?",
+   "lookup": "webRoot headless",
+   "failed": []
+  },
+  {
+   "target": "u192",
+   "question": "Which patch changed Chronicle's ArchiveIndex corpus query to take job state and attempts from IndexedJobRead.effective?",
+   "lookup": "IndexedJobRead.effective",
+   "failed": []
+  },
+  {
+   "target": "u193",
+   "question": "Which generated Scala API classes does Rites have, like CredentialInfo, GrantRole and LoginResponse?",
+   "lookup": "DeleteRiteRequest.scala",
+   "failed": []
+  },
+  {
+   "target": "u194",
+   "question": "What files are in the ontology server's domain and http source directories, such as JudgmentEngine, PresentationEngine and HttpApi?",
+   "lookup": "JudgmentEngine.scala",
+   "failed": []
+  },
+  {
+   "target": "u195",
+   "question": "Which files make up the shared clickhouse-runtime module, its scripts, sources and test suites?",
+   "lookup": "Staging.scala",
+   "failed": []
+  },
+  {
+   "target": "u196",
+   "question": "What source files are in shared/service-runtime, for example Admission, JdbcDatabase, DatabaseWait and CatsIOInjector?",
+   "lookup": "GuardedConnection.scala",
+   "failed": []
+  },
+  {
+   "target": "u197",
+   "question": "Which source files does the subagents extension have under src, like broker, gate, notice-delivery and policy?",
+   "lookup": "parent-compaction.ts",
+   "failed": []
+  },
+  {
+   "target": "u198",
+   "question": "Which Scala source files make up the Manure backend's main code, for example Artifacts, Catalogue, Editing and ExternalPasswords?",
+   "lookup": "KubernetesRootAuthority",
+   "failed": []
+  },
+  {
+   "target": "u199",
+   "question": "Which test files does pi-search-hub have under src/tests, such as the engine, paper and fusion tests?",
+   "lookup": "arxiv-ownership",
+   "failed": []
+  },
+  {
+   "target": "u200",
+   "question": "Which generated Scala API classes does Manure have, like Artifact, CataloguePage and ContentCommand?",
+   "lookup": "ChunkReceipt.scala",
+   "failed": []
+  }
+ ],
+ "dropped": []
+}

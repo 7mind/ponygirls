@@ -207,12 +207,14 @@ class ArchiveSearchTest extends munit.FunSuite {
   // PostgreSQL-only: rows no port writes (a metadata and a chunk that are not their types), to show that the refusal
   // precedes decoding. The bound of a page for an unrestricted caller is ArchiveIndexContract's.
   test("mandatory page metadata and chunk JSON budgets reject before decoding even with an unrestricted caller") { database { f =>
+    // A value that alone is over the search's source budget.
+    val over=ArchiveSearchPolicy.maximumSourceBytes.toInt+1
     val out=f.archive.ingest("a",snapshot(List("tiny")))
-    f.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_build_object('invalid',repeat('x',70000)) WHERE session_id=?",out.sessionId))
+    f.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_build_object('invalid',repeat('x',?)) WHERE session_id=?",over,out.sessionId))
     assertEquals(intercept[DomainError](f.search(query(""),"a")).code,"read-budget")
     f.db.transaction(c => Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",out.sessionId))
     val id=publish(f,"a",snapshot(List("small source")))
-    f.db.transaction(c => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_build_object('invalid',repeat('x',70000)) WHERE generation=(SELECT published FROM ch_sources WHERE id=?)",id))
+    f.db.transaction(c => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_build_object('invalid',repeat('x',?)) WHERE generation=(SELECT published FROM ch_sources WHERE id=?)",over,id))
     assertEquals(intercept[DomainError](f.search(query("mode:semantic needle"),"a")).code,"read-budget")
     assertEquals(intercept[DomainError](f.search(query("").copy(limit=11),"a")).code,"invalid")
   }}

@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { digest, redact } from './evidence.ts';
 import { projectDisplayName } from '../../ponygirls-inbox/src/project.ts';
 import { CHRONICLE_MAX_ATTEMPTS, chronicleTarget, summaryDocument, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt, type ChronicleStatus } from './chronicle-model.ts';
-import { FAILURE_MESSAGES, type Attempt, type AttemptFinish, type AttemptSummary } from './attempt.ts';
+import { FAILURE_MESSAGES, MAX_RESPONSE_FAILURES, type Attempt, type AttemptFinish, type AttemptSummary, type ResponseFailureReceipt } from './attempt.ts';
+import { copyValidationDiagnostic } from './validation.ts';
 import type { WorkerModel } from './worker.ts';
 import { text, MAX_BATCH_CHARS, MAX_BATCH_EVENTS, MAX_PENDING_EVENTS, validateProposals, type Batch, type CaptureState, type Evidence, type Proposal, type ReceiptMeta, type Revision, type SourceCursor } from './model.ts';
 
@@ -26,6 +27,8 @@ const SESSION_LOCK_TIMEOUT_MS = 0;
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 const SQLITE_PRIMARY_CODE_MASK = 0xff;
+const HAS_VALIDATION_DIAGNOSTIC = "json_type(body, '$.validation') = 'object'";
+const VALIDATION_SEQUENCE = "json_extract(body, '$.validationSequence')";
 type SettingsLockScope = 'global' | 'project' | 'Chronicle';
 
 function lockContention(cause: unknown): boolean {
@@ -54,7 +57,24 @@ export function acquireSettingsLock(directory: string, key: string, scope: Setti
   return acquireLock(directory, key, SETTINGS_LOCK_TIMEOUT_MS, `Historian ${scope} settings`);
 }
 
-export class JournalStore {
+/** Where a piece of evidence came from, as the journal's Markdown names it; never its body. */
+export interface EvidenceSource { at: string; actor: string; session: string }
+export interface EpisodeRevision { readonly latest: number; readonly revision: Revision | null }
+/** The episodes of a journal as a reader of them sees it; nothing here writes. */
+export interface JournalReader {
+  /** The latest revision of every episode, the newest first. */
+  latest(): Revision[];
+  /**
+   * One revision of an episode, the latest for null, with the number of the episode's latest revision, both of one
+   * state of the journal. `revision` is null where the episode has no such revision; the answer is null for an
+   * episode that the journal does not have.
+   */
+  episodeRevision(episodeId: string, revision: number | null): EpisodeRevision | null;
+  /** Throws, naming nothing of the record, where the journal holds no well-formed source for the reference. */
+  evidenceSource(ref: string): EvidenceSource;
+}
+
+export class JournalStore implements JournalReader {
   private readonly db: DatabaseSync;
   private readonly path: string;
   private closed = false;
@@ -98,6 +118,7 @@ export class JournalStore {
           this.db.prepare('UPDATE identity SET journal=?').run(randomUUID());
         }
         if (typeof this.db.prepare('SELECT journal FROM identity').get()!.journal !== 'string') throw new Error('Historian journal identity missing');
+        this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS attempts_validation_tail ON attempts(${VALIDATION_SEQUENCE}) WHERE ${HAS_VALIDATION_DIAGNOSTIC}`);
         this.db.exec('UPDATE projection SET dirty=1');
         const checks = this.db.prepare('PRAGMA quick_check').all();
         if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Historian integrity check failed');
@@ -167,14 +188,28 @@ export class JournalStore {
     const usage = finish.usage === null ? null : { input: finish.usage.input, output: finish.usage.output,
       cacheRead: finish.usage.cacheRead, cacheWrite: finish.usage.cacheWrite, totalTokens: finish.usage.totalTokens };
     if (usage !== null && !Object.values(usage).every(value => Number.isFinite(value) && value >= 0)) throw new Error('Invalid attempt usage');
+    const validation = finish.validation === undefined ? undefined : copyValidationDiagnostic(finish.validation);
+    if (validation !== undefined && (finish.outcome !== 'failed' || finish.failure !== (validation.rule === 'json-syntax' ? 'invalid-json' : 'invalid-proposals'))) {
+      throw new Error('Invalid response validation diagnostic');
+    }
     this.transaction(() => {
       const row = this.db.prepare("SELECT body FROM attempts WHERE id=? AND outcome='running'").get(id);
       if (row === undefined) throw new Error('Attempt missing or already finalized');
       const attempt = JSON.parse(String(row.body)) as Attempt;
       const completed: Attempt = { ...attempt, outcome: finish.outcome, endedAt: finish.endedAt, durationMs: finish.durationMs,
         failure: finish.failure, responseChars: finish.responseChars, usage };
-      this.db.prepare('UPDATE attempts SET outcome=?,body=? WHERE id=?').run(completed.outcome, JSON.stringify(completed), id);
+      const body = validation === undefined ? completed : { ...completed, validation, validationSequence: this.nextValidationSequence() };
+      this.db.prepare('UPDATE attempts SET outcome=?,body=? WHERE id=?').run(completed.outcome, JSON.stringify(body), id);
+      if (validation !== undefined) this.db.prepare(`UPDATE attempts SET body=json_remove(body, '$.validation', '$.validationSequence') WHERE seq IN (
+        SELECT seq FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC} ORDER BY ${VALIDATION_SEQUENCE} DESC LIMIT -1 OFFSET ?)
+      `).run(MAX_RESPONSE_FAILURES);
     });
+  }
+  private nextValidationSequence(): number {
+    // Receipt transactions serialize completions across the project; wall time and admission order need not.
+    const value = this.db.prepare(`SELECT coalesce(max(${VALIDATION_SEQUENCE}), 0) + 1 AS next FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC}`).get()!.next;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('Invalid response validation sequence');
+    return value;
   }
   interruptAttempts(owner: string): void {
     // The caller must hold the session lease: a surviving process may still be draining.
@@ -186,6 +221,10 @@ export class JournalStore {
   attempts(owner: string, limit: number): Attempt[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid attempt limit');
     return this.db.prepare('SELECT body FROM attempts WHERE owner=? ORDER BY seq DESC LIMIT ?').all(owner, limit).map(row => JSON.parse(String(row.body)) as Attempt);
+  }
+  recentResponseFailures(): ResponseFailureReceipt[] {
+    return this.db.prepare(`SELECT body FROM attempts WHERE ${HAS_VALIDATION_DIAGNOSTIC} ORDER BY ${VALIDATION_SEQUENCE} DESC LIMIT ?`)
+      .all(MAX_RESPONSE_FAILURES).map(row => JSON.parse(String(row.body)) as ResponseFailureReceipt);
   }
   attemptSummary(owner: string): AttemptSummary {
     const result: AttemptSummary = { total: 0, running: 0, validated: 0, failed: 0, cancelled: 0, interrupted: 0, recovered: 0 };
@@ -201,6 +240,27 @@ export class JournalStore {
   recent(limit: number): Revision[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid episode limit');
     return this.db.prepare('SELECT body FROM revisions r WHERE revision=(SELECT max(revision) FROM revisions x WHERE x.episode=r.episode) ORDER BY seq DESC LIMIT ?').all(limit).map(row => JSON.parse(String(row.body)) as Revision);
+  }
+  hasEpisode(): boolean { return this.db.prepare('SELECT EXISTS(SELECT 1 FROM revisions) AS present').get()!.present === 1; }
+  latest(): Revision[] {
+    return this.db.prepare('SELECT body FROM revisions r WHERE revision=(SELECT max(revision) FROM revisions x WHERE x.episode=r.episode) ORDER BY seq DESC').all().map(row => JSON.parse(String(row.body)) as Revision);
+  }
+  episodeRevision(episodeId: string, revision: number | null): EpisodeRevision | null {
+    // One statement, so that the latest number and the revision are of one state of the journal.
+    const row = this.db.prepare(`SELECT head.latest AS latest, r.body AS body FROM (SELECT max(revision) AS latest FROM revisions WHERE episode=?) head
+      LEFT JOIN revisions r ON r.episode=? AND r.revision=coalesce(?, head.latest)`).get(episodeId, episodeId, revision)!;
+    if (row.latest === null) return null;
+    return { latest: Number(row.latest), revision: row.body === null ? null : JSON.parse(String(row.body)) as Revision };
+  }
+  evidenceSource(ref: string): EvidenceSource {
+    // The body is read inside SQLite: the text of the evidence is never brought into the process. A member that is
+    // no JSON string is no source: json_extract would hand an object over as its JSON, with whatever it holds.
+    const member = (name: string): string => `CASE WHEN json_type(body,'$.${name}')='text' THEN json_extract(body,'$.${name}') END AS ${name}`;
+    const row = this.db.prepare(`SELECT ${member('at')}, ${member('actor')}, ${member('nativeSessionId')} FROM evidence WHERE ref=?`).get(ref);
+    if (row === undefined) throw new Error('Journal evidence unavailable');
+    const source: EvidenceSource = { at: text(row.at, 'evidence time', 100), actor: text(row.actor, 'evidence actor', 2000), session: text(row.nativeSessionId, 'evidence session', 200) };
+    if (!Number.isFinite(Date.parse(source.at))) throw new Error('Invalid evidence time');
+    return source;
   }
   commit(batch: Batch, proposals: Proposal[], meta: ReceiptMeta): Revision[] {
     return this.transaction(() => {

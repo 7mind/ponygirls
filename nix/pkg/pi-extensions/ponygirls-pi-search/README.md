@@ -16,7 +16,9 @@ import { openSearchIndex } from '@ponygirls/pi-search';
 const index = openSearchIndex({ directory: '/path/to/session.jsonl.search' });   // directory: null: in memory
 index.put({ key: 'entry-17', digest: sha256OfText, text });
 index.literalCandidates('Drawer 123', { kind: 'all' });             // { kind: 'narrowed', keys } or { kind: 'unnarrowed' }
-index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }
+index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }: every word
+index.anyWords('why does the server restart', { kind: 'all' }, { limit: 10, offset: 0 });   // any of the words
+index.read(() => [index.counts(), index.digestOf('entry-17')]);     // several reads of one state, no write lock
 index.close();
 ```
 
@@ -72,7 +74,23 @@ whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole
 (`offset-out-of-range`); an offset above 0 that is not below the total (`offset-beyond-total`). So an empty page has
 one meaning: no chunk in scope matches. Within the bound every query is answered, however many runs it has.
 
-**Scope** restricts both searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
+**`anyWords(query, scope, page)`** ranks the chunks in scope that hold at least one of the words the query asks
+for. No search of this package uses it: it was the word leg of `hybrid` for a few hours and was taken out of it
+after a measurement (below, Semantic and hybrid search); it stays for a consumer that wants this ranking and for
+the experiment that measured it. What a query asks for is what `words` reads in it: of each longest run of word
+characters its words, and its parts where they are other words; each asked word is one term, however often the
+query has it. The FTS5 expression
+is those terms joined by `OR` (`restart HTTPServer now` asks for `restart`, `httpserver`, `http`, `server`, `now`).
+The order is that of `words`: BM25 as FTS5 computes it for the expression, higher first, then the key, then the
+start. So a chunk with more of the asked words, and with rarer ones, stands before a chunk with fewer or more
+common ones, and a chunk that holds every word of a lookup leads; BM25 is the only treatment of frequent words
+(no list of stop words, no stemming, no weights). A query and the bounds of a page are refused as `words` refuses
+them, with the same reasons. `total` is this search's own, the chunks in scope that hold any asked word, and an
+offset is beyond it or not by the rule of `words`; so a page that `words` refuses as beyond its total may be
+answered here. A query whose words no chunk holds is answered with an empty page. A query of one run that is one
+word is answered as `words` answers it.
+
+**Scope** restricts these searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
 stays `unnarrowed` under a scope.
 
 **The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
@@ -92,6 +110,26 @@ Several connections and processes may open one index (WAL). Every call is one tr
 transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
 with SQLite's error.
+
+**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `counts`,
+`literalCandidates`, `words`, `anyWords`, and the synchronous reading calls of the vectors and the graph) read one
+state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
+transaction ends when `body` returns, so `body` is synchronous.** A body that returns a promise is not accepted by
+the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`): what is refused then is
+what the language awaits, an object or a function with a callable `then`, also where the type does not know it
+for a promise. What such a body does after its first `await` is outside the read. The asynchronous calls of the semantic search (`step`, `semantic`, `hybrid`) take no part in a `read`: each
+reads its own state when its request has come back. What the
+journal mode gives: an index in a directory is in WAL mode, where a reader waits for no reader and no writer, and
+a writer for no reader; another connection may write and commit while `body` runs, and `body` goes on reading the
+state it began with. A read that is held open keeps SQLite from moving the write-ahead log past its state into
+the database file, so the log grows until the read ends. An index in memory has one connection. **A call that
+writes inside `read`** is refused with `WriteInsideRead` and writes nothing: a read transaction is not turned
+into a writing one. `put`, `remove`, `transaction`, a vector put (`Vectors.put`) and a space dropped
+(`dropVectorSpace`) are refused before they look at what they were given, also a call that would have written
+nothing or would have been refused for what it was given. **Nesting** is the
+store's for every transaction: a `read` or a `transaction` inside an open one runs in it and begins none. So
+`read` inside `read` reads the outer state; `read` inside `transaction` reads what the transaction wrote and
+refuses a write until its body ends; `transaction` inside `read` is refused.
 
 **Versions.** The index records two sets of versions. Its text half records the version of its format, of the word
 rule and of the chunk rule: opening an index of other ones empties the text half, and the consumer puts its documents
@@ -301,6 +339,11 @@ above U+FFFF are among its characters).
 - A query and a literal are bounded because FTS5 parses a query in time that grows with the square of its terms.
   Within the bound a query can still be slow: one of 512 one-letter runs that most chunks hold took 1.6 s on 19,000
   chunks.
+- `anyWords` scores every chunk that holds an asked word, and a question holds words that most chunks hold. On
+  5,004 chunks of this repository's sources a question of ten words took 12 ms (3,492 chunks matched), and the
+  dearest query of the bound that was found, the 156 most frequent words that fit 1,024 units, 0.22 s (every chunk
+  but four matched); on 20,028 chunks 52 ms and 1.1 s. The time grows with the chunks that match times the terms
+  asked; `words` answered the same queries in 1 to 26 ms, since no chunk holds all their words.
 - A literal is asked by at most 64 of its trigrams, spread evenly (`MAX_LITERAL_TRIGRAMS`). A literal of more
   trigrams narrows a little less and loses nothing.
 - A run of word characters longer than a chunk is cut between two code points, and its pieces are words of their
@@ -317,7 +360,8 @@ above U+FFFF are among its characters).
 The flake check `ponygirls-pi-search` type-checks the sources and the tests and runs `node --test tests/*.test.ts`
 (Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
 a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
-directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
+directory. `tests/any-words.test.ts` holds the ranking by any word to the word rule alone and its refusals to those
+of `words`; `tests/read.test.ts` runs three connections to one index in a directory, one of them inside `read`. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
 out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
 seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
 exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
@@ -499,6 +543,64 @@ answers it than to an unrelated one. It prints no credential, and no text that t
 revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
 through one function that puts `<credential>` in the place of the credential's text.
 
+## The search settings
+
+`src/settings/` reads what a host's configuration says about the engine. Today that is one thing, the embedding
+service. Home Manager writes it: the option `programs.pi.search.embedding` of `nix/hm/pi.nix` is the block of
+`nix/lib/embedding-options.nix`, and when it is set the module writes `search-defaults.json` into Pi's agent
+directory:
+
+```json
+{ "version": 1, "embedding": { "operationUrl": "…", "credentialFile": "…", "manifestUrl": "…", "model": null, … } }
+```
+
+`embedding` holds the fifteen members of `EmbeddingConfiguration` under their names, a member that is not stated as
+`null`. With the option unset there is no file. An evaluation refuses two things: an identity that is stated in
+both ways or in neither, and a credential file that is no absolute path outside the Nix store or that refers to a
+store path. Everything else is checked when the profile is built, by this package: the file that Home Manager links
+is the output of a derivation that reads the written JSON with `readSearchSettings` and gives the result to
+`embeddingService`, without opening the credential file and without a request. A configuration that the reader or
+the client refuses (the shape of an address, a manifest address of another origin, a bound, a declared identity, the
+size of the file) fails the build of the profile, and the build's log has the reason as the table below names it.
+
+```ts
+import { embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
+
+const { embedding } = await readSearchSettings(agentDirectory, nodeSearchSettingsDependencies());
+const service = embedding === null ? null : embeddingService(embedding, nodeEmbeddingDependencies());
+```
+
+**No file is the one case of no service.** `embedding` is `null` when nothing is at the file's path, and only then.
+Everything else that is not a valid file throws `SearchSettingsError`, whose `reason` names the fault:
+
+| `reason.kind` | When |
+|---|---|
+| `unreadable` | Something is at the path and could not be read: no permission, a link whose target is gone, or what is there is no regular file (a directory, a pipe) |
+| `too-large` | The file has more than `MAX_SEARCH_SETTINGS_BYTES` bytes |
+| `not-json` | The bytes are no JSON document in UTF-8 |
+| `not-an-object` | The document (`object: 'file'`) or its `embedding` (`object: 'embedding'`) is no JSON object |
+| `another-version` | `version` is a whole number written in digits, of any size, other than `SEARCH_SETTINGS_VERSION`; checked before the other members |
+| `missing-member` | A member is not there; `member` names it |
+| `unknown-member` | An object holds a member that the reader does not know; `object` says which object |
+| `member-kind` | A member is no text, truth value or whole number as its kind asks; `null` only where a member may be unstated |
+| `configuration-refused` | The members state a configuration that `embeddingService` refuses; `failure` is the client's reason |
+
+A whole number is one written in digits only, as Nix writes it. An error holds nothing that the file wrote: no
+value, and no name of a member that the reader does not know (`member` is one of the reader's own names).
+
+The reader reads that one file through `SearchSettingsDependencies.readFileHead`, makes no request and does not
+open the credential file; the client reads the credential at each request. `nodeSearchSettingsDependencies()` gives
+the reader of a Node process. It asks whether anything is at the path of the path itself and not of what a link
+there points to, because Home Manager writes the file as a link into the Nix store. It opens what is there without
+waiting and reads only a regular file, so a pipe without a writer is `unreadable` and is not waited for.
+
+`tests/settings.test.ts` holds the reader's cases. Two of them read the files that the module produced: the flake
+check `pi-search-hm-eval` builds the module's file for a reported and a declared identity and keeps each with the
+members as they were set, and the flake check of this package names that directory in `PI_SEARCH_SETTINGS_FILES`.
+Those tests fail when the module and the reader drift apart, and without the variable. The same flake check shows
+that the file's build fails, with the reason in its log, for three configurations that pass the evaluation: a batch
+above `MAX_BATCH`, a manifest address of another origin, and a declared identity without a model.
+
 ## Semantic and hybrid search
 
 ```ts
@@ -614,11 +716,21 @@ of chunks without a vector and stores the vectors that come back; lets the graph
 - **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
   background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
   `VectorGraph.nearestHeld`) and returns the page of them: best first, each with the score of its stored vector.
-- **`hybrid`** asks the word search for its best 100 for the same query and scope and joins the two answers by
-  reciprocal rank: a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that leg),
-  ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key (by
-  code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
-  100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
+- **`hybrid`** asks the word search (`words`: every word of the query in one chunk) for its best 100 for the same
+  query and scope and joins the two answers by reciprocal rank: a chunk's score is the sum, over the legs that
+  returned it, of 1 / (60 + its rank in that leg), ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval
+  core's); higher first, equal scores by key (by code point), then start. A chunk that one leg alone returned has
+  that leg's term alone. The page is of the best 100 of the join. The word leg, both counts and the graph's answer
+  are read in one state of the store.
+- **What the join is worth, as measured.** For a question written as a sentence no chunk holds every word, the
+  word leg is empty and the page is that of `semantic`; for a query of a few words that a chunk holds, the word
+  leg puts that chunk at the head. A word leg that ranks by any word of the query (`anyWords`) was tried in its
+  place and taken out again: on 100 held-out questions in other words than their passages it put the target's
+  document on the first page for 22 where `semantic` alone did for 41, and of 100 queries that quote their
+  passage it kept 78 to 87 where `words` finds 98 to 100, because the join prefers a chunk that both legs rank in
+  the middle to a chunk that one leg ranks first, and a sentence's words rank chunks that have nothing to do with
+  it (`docs/drafts/20261205-1815-local-search-engine/semantic-check-2-results.md`). No join that beats its better
+  leg has been measured here.
 - **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
   scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
   without those chunks. A hybrid page ranks such a chunk by its words where it has them. No vector that the graph
