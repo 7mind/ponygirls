@@ -500,7 +500,9 @@ one that its group or others can enter.
   `claim <position> <episode>`); the digest of all of them names the revision
   (`1:<revision>`, where 1 is the number of this scheme).
 - **Up to date at every `find`.** A `find` reads the latest revisions from the
-  journal and asks the index, an episode at a time, whether it holds that revision:
+  journal and asks the index for the digest of every document it holds, in one
+  statement (`SearchIndex.digests`); from that it says of each episode whether the
+  index holds that revision:
   whether the title's document and every claim's are there under the revision's
   digest. An episode it does not hold so, also one that a writer left half-way, is
   put: its
@@ -512,9 +514,14 @@ one that its group or others can enter.
   left as it is, and that call reads the episode from the journal and counts it in
   `unindexed` (the tool as it first landed wrote the earlier revision over the later
   one and counted 0; the hits are the same). One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
-  looks at no further episode once it has spent 100 ms on this
-  (`INDEXING_BUDGET_MILLISECONDS`, read before each episode from a clock that is
-  passed in), the newest episodes first.
+  puts no further episode once it has spent 100 ms on this
+  (`INDEXING_BUDGET_MILLISECONDS`, read before each episode it is to put from a
+  clock that is passed in), the newest episodes first. The episodes that the index
+  holds cost neither a question nor a look at the clock, so a call reaches the ones
+  it does not hold however many it holds, and the index of a journal of any size
+  becomes whole: after as many calls as its episodes divided by 64, where a call's
+  time suffices for 64 (the tool as it first landed asked a digest for every text
+  before it reached an episode to put, and above about 3,650 episodes never did).
 - **An answer never depends on how much the index holds.** The question to the index
   and the check of which episodes it holds are one read transaction of the index, so a
   session that replaces an episode's documents meanwhile cannot change an answer.
@@ -523,7 +530,8 @@ one that its group or others can enter.
   whole text. `unindexed` counts those episodes. In both modes the index only names
   the texts that can match: each of them is read from the journal and held to the
   literal or to the word rule there, so no answer rests on the index alone, and its
-  ranking is not used. The question is a read transaction of the engine
+  ranking is not used: a word search asks for the keys of the documents that hold
+  the words, all of them in one statement (`SearchIndex.wordKeys`). The question is a read transaction of the engine
   (`SearchIndex.read`), which takes no write lock: two sessions of a project that
   search at one moment do not wait for each other.
 - **A claim longer than a chunk of the index** (2,048 bytes of UTF-8; a claim can
@@ -536,8 +544,16 @@ one that its group or others can enter.
   session that never calls `find` pays nothing for the index. Deciding whether the
   tool is offered asks the open journal whether it has an episode, one statement at
   each publication of the status, and reads the configuration once more only while
-  it has none. Each `find` reads every latest revision from the journal and asks the
-  index for the digest of every document of it; its time grows with the journal.
+  it has none. Each `find` reads every latest revision from the journal and all
+  digests of the index, once (twice in a call that puts episodes: before, to know
+  which, and in the read transaction of its question), and asks the index one
+  question. Its time grows in proportion to the journal and to the texts that the
+  index names, each of which is read: on synthetic episodes of the shape of a real
+  journal a search for a word that 73% of the texts hold took 69 ms at 1,700 episodes
+  and 291 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
+  the tool as it first landed read the ranking in pages of a hundred and took time
+  with the square of the journal). Reading the journal itself
+  (`JournalStore.latest`) is not in these times and grows with it too.
 - **When it fails.** A failure of the index (no space, no permission, a damaged file,
   a directory that is not private, another session that kept this one from writing
   for more than the engine's five seconds) is kept by the search and reaches neither the
