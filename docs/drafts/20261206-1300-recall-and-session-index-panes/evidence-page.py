@@ -14,10 +14,12 @@ from pathlib import Path
 
 WIDTHS = (100, 60)
 MOCKUP = "eced1d5bd915c421b631f634c84d5648"
+EARLIER = "2b0df4d1d7f293be4f363fce82e6adf2"
 
 STEPS = [
     ("01-before-sources", "<code>/recall</code> before any call, tab <em>Sources</em>. The Historian is off and the project's journal has no episode, so its "
-     "extension has withdrawn its tool: the row says <em>hidden</em>, and under the table the reason stands in the words of the tool's answer."),
+     "extension has withdrawn its tool: the row says <em>hidden</em>, and under the table the reason stands in the words of the tool's answer. The "
+     "account has no MCP server, so the three remote sources are <em>not installed</em>, with what that can mean. At 60 columns a source is a record."),
     ("01-before-stats", "Tab: <em>Stats</em>. Nothing called yet."),
     ("02-legend", "<code>?</code>: the legend. Its lines on when a source is offered come from the extension's list of sources."),
     ("03-withdrawn-sources", "The scripted model has called <code>recall</code> once. <em>Sources</em> is as before."),
@@ -32,14 +34,17 @@ STEPS = [
      "unchanged, since the tool is as callable as before."),
     ("06-failed-stats", "<em>Stats</em>: the archive failed last."),
     ("07-not-applicable-sources", "A query longer than the archive's tool takes. <em>Sources</em>."),
-    ("07-not-applicable-stats", "<em>Stats</em>: the archive was not asked (N/A), the Historian was. At 60 columns the columns that do not fit are "
-     "dropped and named."),
+    ("07-not-applicable-stats", "<em>Stats</em>: the archive was not asked (N/A), the Historian was. At 60 columns the table keeps SOURCE, CALLS, OK, "
+     "FAILED and LAST and names the five columns it hides, so N/A is among them."),
     ("08-overview", "<code>/pony</code>: the overview lists the pane as <em>Recall</em>."),
 ]
 
 DIFFERENCES = [
     "<b>No column ACTIVE.</b> The statistics that the tool records are written when a call ends; nothing is recorded of a call in flight, and "
-    "the pane shows only what is recorded. A table drops only what does not fit, so at 60 columns TIMEOUT has room here.",
+    "the pane shows only what is recorded. The layouts at 60 columns are the mockup's without it. They hold below 80 columns whatever the rows "
+    "contain; from 80 columns a table gives up only the columns that do not fit.",
+    "<b>A source can name two tools</b> (the remote ones: the tool that searches and the tool that reads a hit), and a call needs both. The "
+    "Sources table has a line a tool, each with its own exposure; the mockup had one tool a source.",
     "<b>A line under the Sources table for every source that would not be called</b>, with the reason in the words of the tool's answer "
     "(step 1). The mockup had the reasons in the legend only, as fixed text. The pane asks the call's own code, which also gives the reason.",
     "<b>LAST can read <em>unavailable</em> or <em>not installed</em></b> (step 3). The tool records such a call as the last one of the source; "
@@ -48,14 +53,16 @@ DIFFERENCES = [
     "extension's own values; the mockup had one fixed sentence.",
     "<b>A fifth word for NOW, <em>unavailable</em></b>, for a tool that no tool can call for another reason than the three named (a tool "
     "declared to the model only). No source has such a tool; the tests cover it.",
-    "<b>Two sources, not seven</b>: the extension's list has the Historian and the context archive now. The pane draws whatever the list "
-    "holds; the tests draw sources with the long names of tools of MCP servers, and at 60 columns those become records as in the mockup.",
+    "<b>Five sources, not seven</b>: the extension's list has Haystack, the Historian, Chronicle, the context archive and Manure. The pane "
+    "draws whatever the list holds. This account has no MCP server, so the three remote ones are not installed here; the tests draw them "
+    "registered.",
     "<b>The line under an empty Stats table</b> reads <em>No call of recall has run in this session yet.</em> A call that the tool refuses for "
     "its arguments has not run and is recorded nowhere, so the mockup's words, that the model has not called it, could be untrue.",
     "<b>Keys</b>: <code>q</code> closes as Esc does, and a click on a tab shows it, as in the other read-only panes. The mockup's view had "
     "neither.",
-    "<b>Not driven here</b>: a source that runs into its bound (TIMEOUT), a source that is not installed, a tool that is registered and not "
-    "active, a fault of the pane's own reading, and the pane closed by the end of its session. The tests cover them with a scripted pi.",
+    "<b>Not driven here</b>: a remote source that is installed (an MCP server), a source that runs into its bound (TIMEOUT), a tool that is "
+    "registered and not active, a fault of the pane's own reading, and the pane closed by the end of its session. The tests cover them with a "
+    "scripted pi.",
 ]
 
 PAGE = """<!doctype html>
@@ -86,7 +93,8 @@ PAGE = """<!doctype html>
 <body>
 <main>
 <h1>The pane <code>/recall</code>: the real pane, driven as a user</h1>
-<p>Evidence for the implementation of the pane <code>/recall</code> of the mockup <code>{mockup}</code>, which the owner confirmed. Repository
+<p>Evidence for the implementation of the pane <code>/recall</code> of the mockup <code>{mockup}</code>, which the owner confirmed. It replaces
+the evidence <code>{earlier}</code>, made before the review: the pane now stands on the unit that added three remote sources. Repository
 <code>ponygirls</code>, commit <code>{commit}</code>; extension <code>ponygirls-recall</code>.</p>
 <ul>
 <li>These are the real panes of Pi 1.8.0 with the extensions as the flake builds them from that commit. Pi lists the copies it loaded:
@@ -108,9 +116,13 @@ text it must show before it was captured.</p>
 {steps}
 
 <h2 id="text">Without a terminal interface</h2>
-<p>In RPC mode the command gives the same facts as one notification of plain text, as <code>/context-archive</code> and <code>/historian</code>
-give their status. This is what a new session of the same account said (the statistics are a session's, so they are empty):</p>
+<p>The command gives the same facts as plain text, as <code>/pony</code> gives its overview. To an RPC client it is one notification. This is
+what a new session of the same account said (the statistics are a session's, so they are empty):</p>
 <pre>{rpc}</pre>
+<p>In a print run pi delivers no notification, so the extension writes the text to the process output. Pi keeps the standard output of such a
+run for the model's answer and puts this on the standard error: this is the standard error of <code>pi -p '/recall'</code> in the same
+account, whose standard output was empty.</p>
+<pre>{printed}</pre>
 
 <h2 id="differences">Differences from the mockup</h2>
 <ul>
@@ -147,8 +159,9 @@ def main() -> None:
             cells.append(f'<figure><img src="img/{name}-{width}.png" alt="step {number}, {width} columns"><figcaption>{width} columns</figcaption>'
                          f"<details><summary>as text</summary><pre>{text}</pre></details></figure>")
         blocks.append(f'<div class="state"><p class="caption"><b>{number}.</b> {caption}</p><div class="pair">{"".join(cells)}</div></div>')
-    page = PAGE.format(mockup=MOCKUP, commit=html.escape(field("commit")), tmux=html.escape(field("tmux")), loaded=html.escape(", ".join(loaded)),
+    page = PAGE.format(mockup=MOCKUP, earlier=EARLIER, commit=html.escape(field("commit")), tmux=html.escape(field("tmux")), loaded=html.escape(", ".join(loaded)),
                        steps="\n".join(blocks), rpc=html.escape((captures / "rpc-mode.txt").read_text(encoding="utf-8").rstrip()),
+                       printed=html.escape((captures / "print-mode.txt").read_text(encoding="utf-8").rstrip()),
                        differences="\n".join(f"<li>{item}</li>" for item in DIFFERENCES))
     (site / "index.html").write_text(page, encoding="utf-8")
     print(f"{len(STEPS)} steps, {len(STEPS) * len(WIDTHS)} panes in {site}")

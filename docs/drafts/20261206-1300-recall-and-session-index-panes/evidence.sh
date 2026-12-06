@@ -5,7 +5,7 @@
 #
 # HELPERS holds ansi2png.py and fake_openai.py, written out of the appendix of the skill tui-visual-review.
 # OUT_DIR gains NAME.ansi, NAME.txt, NAME.png (the screen) and NAME.pane.png (the pane alone) for each step and
-# width, rpc-mode.txt (what the command says without a terminal interface) and provenance.txt.
+# width, rpc-mode.txt and print-mode.txt (what the command says without a terminal interface) and provenance.txt.
 #
 # Pi and the extensions are built from this checkout's flake. The agent directory, the home, the project and the
 # tmux server are made under $XDG_RUNTIME_DIR and removed at the end. The model is a scripted endpoint on the
@@ -186,4 +186,11 @@ texts = [event["message"] for event in said if event["message"].startswith("Reca
 if len(texts) != 1: sys.exit(f"evidence: {len(texts)} notifications of /recall in RPC mode, not one")
 print(texts[0])
 PY
+# A print run, in the same account: pi drops notifications there, and puts what the extension writes on the standard
+# error; the standard output is the model's answer, and the command is not a prompt.
+launch -p '/recall' > "$run/print.sh"
+timeout 60 bash --noprofile --norc "$run/print.sh" < /dev/null > "$run/print.out" 2> "$run/print.err"
+[ ! -s "$run/print.out" ] || { echo "evidence: the print run wrote to its standard output" >&2; exit 1; }
+sed -n '/^Recall: /,$p' "$run/print.err" > "$out/print-mode.txt"
+grep -q '^Recall: ' "$out/print-mode.txt" || { echo "evidence: the print run said nothing of /recall" >&2; cat "$run/print.err" >&2; exit 1; }
 echo "captured $(find "$out" -name '*.pane.png' | wc -l) panes in $out"
