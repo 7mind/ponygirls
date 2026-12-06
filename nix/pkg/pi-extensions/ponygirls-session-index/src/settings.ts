@@ -1,7 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, rmSync, type Stats } from 'node:fs';
+import { lstatSync, rmSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CONFIG_DIR_NAME, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { FileProjectTogglePreferenceStore, FileTogglePreferenceStore, SharedScopedToggleConfiguration, writeJsonPreferences, type ToggleOverrideStore } from '@ponygirls/pi-settings';
+import { FileProjectTogglePreferenceStore, FileTogglePreferenceStore, SharedScopedToggleConfiguration, readJsonPreferences, writeJsonPreferences, type ToggleOverrideStore } from '@ponygirls/pi-settings';
 import { DEFAULT_SETTING, isSetting, type Setting } from './setting.ts';
 
 // The two settings of the session index: how a session reads them, and the one write of each that the settings
@@ -16,38 +16,6 @@ export const SWITCH_ENTRY = 'ponygirls.session-index.setting';
 /** The file of the account's setting `Activity indexed`, in the agent directory. */
 export const INDEXED_FILE = 'session-index-activity.json';
 const INDEXED_VERSION = 1;
-/** The most a file of either setting may hold. Each is one small object; a longer file is not read. */
-export const SETTINGS_FILE_MAX_BYTES = 64 * 1024;
-const NOT_THERE = 'ENOENT';
-
-/** The bytes of a settings file, or null where nothing is at the path. Read in one bounded step that cannot
- *  wait: a path that is no regular file (a pipe without a writer would hold a read for ever) and a file longer
- *  than `SETTINGS_FILE_MAX_BYTES` are refused, and nothing of them is read. A link is followed. */
-function settingsFileText(path: string): string | null {
-  let descriptor: number;
-  try {
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === NOT_THERE) return null;
-    throw error;
-  }
-  try {
-    const status = fstatSync(descriptor);
-    if (!status.isFile()) throw new Error(`${path} is not a regular file`);
-    if (status.size > SETTINGS_FILE_MAX_BYTES) throw new Error(`${path} is longer than ${SETTINGS_FILE_MAX_BYTES} bytes`);
-    const bytes = Buffer.alloc(SETTINGS_FILE_MAX_BYTES + 1);
-    let length = 0;
-    for (let read = -1; read !== 0 && length <= SETTINGS_FILE_MAX_BYTES; length += read) read = readSync(descriptor, bytes, length, bytes.length - length, length);
-    // It grew while it was read.
-    if (length > SETTINGS_FILE_MAX_BYTES) throw new Error(`${path} is longer than ${SETTINGS_FILE_MAX_BYTES} bytes`);
-    return bytes.toString('utf8', 0, length);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-/** Refuses a settings file that the shared reader, which reads a path whole, could not read in a bounded step. */
-function checkBounded(path: string): void { settingsFileText(path); }
 
 /** Refuses a project's file that is not a file of the project: its configuration directory must be a directory
  *  and the file a file, neither of them a link to somewhere else, as the Historian asks of its own. A project
@@ -67,18 +35,8 @@ function projectStore(path: string): ToggleOverrideStore {
   const store = new FileProjectTogglePreferenceStore(path);
   return {
     path,
-    readOverrides: () => { checkProjectFile(path); checkBounded(path); return store.readOverrides(); },
+    readOverrides: () => { checkProjectFile(path); return store.readOverrides(); },
     writeOverrides: (value) => { checkProjectFile(path); store.writeOverrides(value); },
-  };
-}
-
-/** The account's file of the switch, read only where it can be read in a bounded step. */
-function accountStore(path: string): ToggleOverrideStore {
-  const store = new FileTogglePreferenceStore(path, SWITCH_DEFAULT);
-  return {
-    path,
-    readOverrides: () => { checkBounded(path); return store.readOverrides(); },
-    writeOverrides: (value) => { store.writeOverrides(value); },
   };
 }
 
@@ -87,7 +45,7 @@ function accountStore(path: string): ToggleOverrideStore {
 export function sessionIndexSwitch(pi: Pick<ExtensionAPI, 'appendEntry'>, agentDirectory: string): SharedScopedToggleConfiguration {
   return new SharedScopedToggleConfiguration(pi, {
     defaultEnabled: SWITCH_DEFAULT, filename: SWITCH_FILE, projectDirectory: CONFIG_DIR_NAME, customType: SWITCH_ENTRY,
-    global: accountStore(join(agentDirectory, SWITCH_FILE)),
+    global: new FileTogglePreferenceStore(join(agentDirectory, SWITCH_FILE), SWITCH_DEFAULT),
     projectStore,
   });
 }
@@ -95,19 +53,13 @@ export function sessionIndexSwitch(pi: Pick<ExtensionAPI, 'appendEntry'>, agentD
 /** What the account's file says the index holds: `{ "version": 1, "indexed": <one of SETTINGS> }`; null where
  *  no file is there. A file of another form is a fault, not the default. */
 export function savedIndexedSetting(agentDirectory: string): Setting | null {
-  const path = join(agentDirectory, INDEXED_FILE);
-  const text = settingsFileText(path);
-  if (text === null) return null;
-  try {
-    const value: unknown = JSON.parse(text);
+  return readJsonPreferences<Setting | null>(join(agentDirectory, INDEXED_FILE), () => null, (value) => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Expected an object');
     const fields = value as Readonly<Record<string, unknown>>;
     if (fields.version !== INDEXED_VERSION) throw new Error(`Expected version ${INDEXED_VERSION}`);
     if (!isSetting(fields.indexed)) throw new Error('Expected indexed to be one of the values of the setting');
     return fields.indexed;
-  } catch (error) {
-    throw new Error(`Invalid session index setting in ${path}: ${String(error)}`);
-  }
+  }, 'session index setting');
 }
 
 /** What the account has the index hold: what its file says, or the default where the file is not there. */
