@@ -183,6 +183,24 @@ final class TextFormStartTest extends munit.FunSuite {
     assertEquals(db.transaction(made)._1,migrated)
   }}
 
+  test("SV.R21 as amended (A9): a start that applies the migration for the first time and fails after the migration's statements, at its commit, leaves the catalog as the release before the migration had it: no column of forms, the search rows' vector NOT NULL, no trigger on ch_sources, no queue and neither function; the start made again applies the migration") { started { (config,db) =>
+    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
+    db.transaction(before042)
+    assertEquals(db.transaction(made),before)
+    // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
+    db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION text_form_test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted failure at the commit of a start'; END $$")
+      Sql.exec(c,"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON ch_embedding_space_changes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_form_test_fail_commit()")
+    }
+    val failure=try intercept[StorageFailure](start(next,Database.startupSearchIndexBytes)) finally db.transaction { c =>
+      Sql.exec(c,"DROP TRIGGER fail_commit ON ch_embedding_space_changes"); Sql.exec(c,"DROP FUNCTION text_form_test_fail_commit()")
+    }
+    assertEquals(failure.state,Some("P0001"),"the trigger ended the start at its commit")
+    assertEquals(db.transaction(made),before,"nothing of the migration is left")
+    start(next,Database.startupSearchIndexBytes)
+    assertEquals(db.transaction(made)._1,migrated)
+  }}
+
   test("SV.R21: a start under a space of the form text asks for no vector index over the search rows: over search rows above the bound it is not refused, and it builds none; a start under a space that it will register as piece is refused there, as U7.R7 says") { started { (config,db) =>
     published(config,db)
     val width=7; val index=StoredVector.Piece.index(width)
