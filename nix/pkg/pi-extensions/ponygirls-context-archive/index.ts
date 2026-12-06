@@ -128,12 +128,16 @@ export function registerContextArchiveWith(pi: ExtensionAPI, preferences: Prefer
   registerContextArchiveOf(pi, preferences, searchPorts, NO_HYBRID);
 }
 
+/** `hybridSource` is asked at each session start whether the hybrid mode of find is on, and with which ports. The panes neither show nor set the switch. */
+export function registerContextArchiveOf(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts, hybridSource: HybridSource): void {
+  registerContextArchiveWithPanes(pi, preferences, searchPorts, hybridSource, null);
+}
+
 /**
- * `hybridSource` is asked at each session start whether the hybrid mode of find is on, and with which ports.
  * `hybridPanes` is what the two panes show and set of the switch, asked only while one of them opens or saves;
  * null leaves the panes as they were before the switch could be set in one.
  */
-export function registerContextArchiveOf(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts, hybridSource: HybridSource, hybridPanes: HybridPanes | null = null): void {
+export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: PreferenceStore, searchPorts: SearchPorts, hybridSource: HybridSource, hybridPanes: HybridPanes | null): void {
   let statusView = new CustomViewToggle();
   let settingsView = newArchiveSettingsView();
   const configuration = new ArchiveSettings(pi, preferences, path => new FileArchiveProjectStore(path));
@@ -498,5 +502,5 @@ export function registerContextArchiveOf(pi: ExtensionAPI, preferences: Preferen
 
 export default function (pi: ExtensionAPI): void {
   const agentDirectory = getAgentDir();
-  registerContextArchiveOf(pi, new FilePreferenceStore(join(agentDirectory, PREFERENCE_FILENAME)), SYSTEM_SEARCH_PORTS, systemHybrid(agentDirectory), systemHybridPanes(agentDirectory));
+  registerContextArchiveWithPanes(pi, new FilePreferenceStore(join(agentDirectory, PREFERENCE_FILENAME)), SYSTEM_SEARCH_PORTS, systemHybrid(agentDirectory), systemHybridPanes(agentDirectory));
 }
