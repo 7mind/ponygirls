@@ -189,3 +189,10 @@ admissions give.
   (`ModelMeasurementsTest`); it holds the three statements equal at nine moments of one change, among them a failed
   job, its retry (the notice returns), a session that was never published, an owner whose indexing is off and a
   disabled owner.
+
+## Slice 4: the mount (P9 to P13), with S1, S3, S5, S7 (in progress)
+
+Built and passing what was run of it (`E/s4-failfirst.log`, `E/s4-pass.log`): `S/ServingModels.scala` (new),
+the graph's bindings, `Main.serve`'s resource, the route and the three static names in `Http`, `ModelsMountTest`
+(6 cases), nine more cases of `StaticHttpTest`, one of `TimingDefaultsTest`, the three suites that gained a start.
+Open at this commit: the neighbouring suites, this section's text, the two whole lanes on the coordinator's word.

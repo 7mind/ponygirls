@@ -27,6 +27,8 @@ final class ProviderStub(val base: String) {
   @volatile var manifest: Option[String] = None
   @volatile var stamp: Option[String] = None
   @volatile var dimensions: Int = 3
+  /** What a 200 answer of `/chat` and of `/embedding` reports as its `usage`, when there is one. */
+  @volatile var usage: Option[Json] = None
   @volatile var beforeManifest: Int => Unit = _ => ()
   val embeddingRequests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
   /** Runs before an `/embedding` call is answered, after its stamp was taken. */
@@ -86,7 +88,7 @@ object ProviderStub {
       val chunk=fs2.Chunk.array(("{\"choices\":[" + " "*8180).getBytes(java.nio.charset.StandardCharsets.UTF_8).take(8192))
       val response=
         if(status==200 && path=="/chat" && stub.oversized(call)) Response[IO](Status.Ok).withBodyStream(fs2.Stream.chunk(chunk).repeatN((stub.oversizedBytes/8192).toLong))
-        else if(status==200) stamped.foldLeft(Response[IO](Status.Ok).withEntity(answer()))((response,id) => response.putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("X-Embedding-Space"),id)))
+        else if(status==200) stamped.foldLeft(Response[IO](Status.Ok).withEntity(stub.usage.filter(_ => path=="/chat" || path=="/embedding").fold(answer())(reported => Wire.parse(answer()).mapObject(_.add("usage",reported)).noSpaces)))((response,id) => response.putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("X-Embedding-Space"),id)))
         else Response[IO](Status.fromInt(status).toOption.get).withEntity("{}")
       if(holder.get.stall(path,call)) IO.sleep(holder.get.stallFor).as(response) else IO.pure(response)
     }}

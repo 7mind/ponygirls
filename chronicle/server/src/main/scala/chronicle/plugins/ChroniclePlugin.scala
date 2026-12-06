@@ -11,7 +11,17 @@ object ChroniclePlugin extends PluginDef {
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   make[Database].fromResource[DatabaseResource]
   // The embedding identity is the process's own value, as its configuration is: `Main` resolves it before the graph.
-  make[ArchiveLifecycle].from { (db: Database,config: Config,identity: EmbeddingIdentity) => new PostgresLifecycle(db,config,identity.resolution,identity.told) }
+  make[PostgresLifecycle].from { (db: Database,config: Config,identity: EmbeddingIdentity) => new PostgresLifecycle(db,config,identity.resolution,identity.told) }
+  make[ArchiveLifecycle].using[PostgresLifecycle]
+  // The dashboard's Models view is mounted where the storage keeps the models' readings, as PostgreSQL does: its loop
+  // and its plane are of the adoption that the archive's start of this process answers once it has succeeded.
+  make[ModelsTiming].fromValue(ModelsTiming.production)
+  make[ModelMeasurements].from { (db: Database,catalog: IndexProfileCatalog,timing: ModelsTiming) => new ModelMeasurements(db,catalog.preferred,timing.probeDeadline) }
+  make[ServingModels].from { (measurements: ModelMeasurements,recorder: ponygirls.retrieval.ModelRecorder,identity: EmbeddingIdentity,config: Config,lifecycle: PostgresLifecycle,timing: ModelsTiming,logger: logstage.IzLogger) =>
+    new ServingModels(measurements,recorder,identity,ponygirls.retrieval.AnnotationModel(config.annotation.model,config.annotation.revision,config.annotation.requestPolicy.identity),() => lifecycle.adopted,timing,
+      line => IO(logger.log(izumi.logstage.api.Log.Level.Warn)(izumi.logstage.api.Log.Message.raw(line))))
+  }
+  make[ModelsMount].from { (models: ServingModels) => ModelsMount.Mounted(models): ModelsMount }
   make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[Auth]

@@ -29,6 +29,12 @@ object ModelFixtures {
   }
   /** The marks of a request client outside a server: those of a recorder of its own, which nothing drains. */
   def marks: ModelMarks = ModelMarks.of(new ModelRecorder(MonotonicNanos.system))
+  /** [[declared]] for a graph whose own lifecycle makes the archive's start of a case (`Main.start` before
+    * `Main.serve`): the identity is decided on the adoption that the ledger of `db` holds now, as a process that read
+    * the ledger before it was built decides. */
+  def declared(config: Config,db: Database): EmbeddingIdentity = EmbeddingIdentity.declared(EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => ())
+  /** The Models view of an `Http` that a case builds outside a server: none. */
+  val noModels: ModelsMount = ModelsMount.Absent("a case's own routes have no Models view")
   /** The embedder of a declared identity. */
   def embedder(http: ModelHttp,config: Config): OpenAIEmbedder = new OpenAIEmbedder(http,config,declared(config))
   def http(client: Client[IO],config: Config): ModelHttp = {
