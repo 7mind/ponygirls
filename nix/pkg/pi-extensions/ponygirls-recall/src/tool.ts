@@ -35,7 +35,8 @@ export interface RecallParts {
 /** What a nested call came to, as a source's adapter reads it. */
 export function outcomeOf(outcome: AgentToolCallOutcome): ToolOutcome {
   const text = outcome.result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
-  return { text, isError: outcome.isError, structured: outcome.result.structuredContent === undefined ? null : outcome.result.structuredContent };
+  // The details are handed on for the source of the session index, whose tool gives its answer there as data.
+  return { text, isError: outcome.isError, structured: outcome.result.structuredContent === undefined ? null : outcome.result.structuredContent, details: outcome.result.details };
 }
 
 function descriptionOf(sources: readonly RecallSource[]): string {

@@ -147,9 +147,10 @@ export const EXTENSION_NAMES = ['ponygirls-historian', 'ponygirls-context-archiv
  * them, and a model that answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session
  * exists; `history(manager)` fills the session before pi opens it. `seen` lists every tool call that the `tool_call`
  * handler of another extension saw: its tool, its id, its parent's id and its input; `onToolCall` is what that
- * handler answers. `beside` are further extensions, as factories.
+ * handler answers. `beside` are further extensions, as factories. `sessionsIn(directory, agentDir)` is where the
+ * session's own file is kept: by default outside the agent directory, where nothing that reads session files finds it.
  */
-export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, onToolCall = () => undefined, beside = [] }) {
+export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, onToolCall = () => undefined, beside = [], sessionsIn = directory => join(directory, 'sessions') }) {
   const directory = scratch(t, 'session');
   const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -188,7 +189,7 @@ export async function realSession(t, { prepare = () => null, history = () => nul
       const reply = replies.shift(); assert.notEqual(reply, undefined, 'no unexpected inference');
       return typeof reply === 'string' ? [{ type: 'text', text: reply }] : reply;
     }) });
-  const manager = sdk.SessionManager.create(cwd, join(directory, 'sessions'));
+  const manager = sdk.SessionManager.create(cwd, sessionsIn(directory, agentDir));
   const ids = history(manager);
   const { session } = await sdk.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('main', 'scripted'), thinkingLevel: 'off',
     settingsManager: settings, resourceLoader: loader, sessionManager: manager });
@@ -196,6 +197,8 @@ export async function realSession(t, { prepare = () => null, history = () => nul
   t.after(async () => {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
     await session.abort(); session.dispose();
+    // The session wrote its file once more as it ended, after the scratch directory's own removal had run.
+    rmSync(directory, { recursive: true, force: true });
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
   });
   /** The result message of the model's tool call `id`. */
