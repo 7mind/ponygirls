@@ -37,10 +37,25 @@ type IndexState = { readonly kind: "unopened" } | OpenIndex | { readonly kind: "
 const UNOPENED: IndexState = { kind: "unopened" };
 const NO_ARCHIVE: ReadonlySet<Archive> = new Set();
 
+const PATH_SEPARATOR = "/";
+const KEY_SEPARATOR = " ";
+/** The path of a selected text as a document's key names it. */
+export function pathName(path: TextPath): string {
+  return path.join(PATH_SEPARATOR);
+}
 /** The key of the document of one selected text. A path holds no space, so the entry's id is all that follows the first one. */
 function documentKey(entryId: string, path: TextPath): string {
-  return `${path.join("/")} ${entryId}`;
+  return `${pathName(path)}${KEY_SEPARATOR}${entryId}`;
 }
+/** The entry and the path that a document's key names; null for a string that is no such key. */
+export function documentOf(key: string): { readonly entryId: string; readonly path: string } | null {
+  const at = key.indexOf(KEY_SEPARATOR);
+  return at < 0 ? null : { entryId: key.slice(at + KEY_SEPARATOR.length), path: key.slice(0, at) };
+}
+/** Where a document of the branch stands: the archive and the path of its text. */
+export interface DocumentPlace { readonly archive: Archive; readonly path: TextPath }
+/** The documents that the index holds of a branch's archives, by key; `unindexed`: the archives it does not hold. */
+export interface BranchDocuments { readonly places: ReadonlyMap<string, DocumentPlace>; readonly unindexed: number }
 
 /**
  * The text index of one session's archives, and what this extension instance knows the index to hold.
@@ -109,13 +124,7 @@ export class ArchiveSearch implements FindIndex {
   ranked(archives: readonly Archive[], query: string, offset: number, limit: number): RankedPage {
     const open = this.opened();
     if (open === null) throw new Error(this.unavailable());
-    const places = new Map<string, { archive: Archive; path: TextPath }>();
-    let unindexed = 0;
-    for (const archive of archives) {
-      const documents = this.documentsOf(open, archive.record);
-      if (documents === null) unindexed++;
-      else for (const { key, path } of documents) places.set(key, { archive, path });
-    }
+    const { places, unindexed } = this.placed(open, archives);
     let page: WordPage;
     try {
       page = open.index.words(query, { kind: "keys", keys: new Set(places.keys()) }, { limit, offset });
@@ -163,9 +172,39 @@ export class ArchiveSearch implements FindIndex {
     return `Search index: ${this.state.archives.size} archives indexed by this session (${place})${replaced}.`;
   }
 
+  /** The engine's index of the session, opened if it was not, for what works on it beside the text search. Throws where the index has failed. */
+  engine(): SearchIndex {
+    return this.usable().index;
+  }
+
+  /** The documents of a branch's archives that the index holds, for a search under a scope of them. Throws where the index has failed. */
+  branch(archives: readonly Archive[]): BranchDocuments {
+    return this.placed(this.usable(), archives);
+  }
+
+  private usable(): OpenIndex {
+    const open = this.opened();
+    if (open === null) throw new Error(this.indexFailure());
+    return open;
+  }
+
+  private placed(open: OpenIndex, archives: readonly Archive[]): BranchDocuments {
+    const places = new Map<string, DocumentPlace>();
+    let unindexed = 0;
+    for (const archive of archives) {
+      const documents = this.documentsOf(open, archive.record);
+      if (documents === null) unindexed++;
+      else for (const { key, path } of documents) places.set(key, { archive, path });
+    }
+    return { places, unindexed };
+  }
+
+  private indexFailure(): string {
+    return `the search index failed (${this.state.kind === "failed" ? this.state.reason : this.replacedAfter})`;
+  }
+
   private unavailable(): string {
-    const reason = this.state.kind === "failed" ? this.state.reason : this.replacedAfter;
-    return `Context archive word search is unavailable: the search index failed (${reason}). Use a literal find.`;
+    return `Context archive word search is unavailable: ${this.indexFailure()}. Use a literal find.`;
   }
 
   /** The documents of an archive, where every one of them is held under the archive's digest; null otherwise. */
