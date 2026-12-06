@@ -1200,18 +1200,19 @@ test("a search's result is sent as it stands after a change of room or of accoun
   const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: found.details, isError: false, timestamp: 1 };
   // A result as an earlier version wrote it, with the membership of the search in its details.
   const marked = { ...result, toolCallId: "call_m", details: { ...found.details, v: 1, endpoint: ENDPOINT, owner: "pavel", room: ROOM } };
+  const read = { role: "toolResult", toolCallId: "call_r", toolName: "blabber", content: [{ type: "text", text: "a read" }], details: { action: "read", room: ROOM, count: 0 }, isError: false, timestamp: 2 };
   const batch = { role: "custom", ...f.enqueued[0].message };
   assert.equal(batch.details.owner, "pavel");
-  const messages = [{ role: "user", content: "find it" }, call, result, marked, batch];
+  const messages = [{ role: "user", content: "find it" }, call, result, marked, read, batch];
   const sent = () => f.emit("context", { messages });
   assert.equal(sent(), undefined, "under the membership of the search");
   await f.command("enable perf-hunt");
   assert.equal(sent(), undefined, "another room");
   await f.command("disable");
-  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked] }, "disabled");
+  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked, read] }, "disabled");
   f.host.token = CAROL_TOKEN;
   await f.command(`enable ${ROOM}`);
-  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked] }, "another account");
+  assert.deepEqual(sent(), { messages: [messages[0], call, result, marked, read] }, "another account");
 });
 
 test("results that carry `guarded` and `forwarded` in their details, as an earlier version wrote them, are sent as they are, a search's own and another tool's", async () => {
