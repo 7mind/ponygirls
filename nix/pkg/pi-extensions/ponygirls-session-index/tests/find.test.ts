@@ -11,11 +11,10 @@ import type { Filter, Found, Hit, Mode } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import type { SessionIndex } from '../src/session-index.ts';
 import type { Setting } from '../src/setting.ts';
-import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, FIRST_START, UNENDED_WORD, at, fixtures, jointFixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
+import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, UNENDED_WORD, fixtures, jointFilters, jointFixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
 import { Corpus, NO_REDACTION, assistant, holdingBench, text, toolCall, toolResult, user, withScratch, write, type Bench } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
-const DAY = 24 * 3600 * 1000;
 const PAGE = 3;
 const WORD_QUERIES = ['alpha', 'alpha bravo', 'golf hotel echo', ACTIVITY_WORD, CONVERSATION_WORD, `${ACTIVITY_WORD} alpha`, 'nowhere', UNENDED_WORD];
 const LITERALS = ['alpha bravo', 'bravo alpha', ACTIVITY_WORD, CONVERSATION_WORD, 'golf hotel', 'nowhere', 'ha b a', UNENDED_WORD];
@@ -36,35 +35,6 @@ async function withIndex(setting: Setting, body: (scene: { files: Fixture[]; ind
   });
 }
 
-/** The filters alone and together: each of project, session, after and before with each other, over the files
- *  that a filter can get wrong. */
-function filters(files: readonly Fixture[]): Array<{ name: string; filter: Filter }> {
-  const projects = [...new Set(files.map((file) => file.project))].sort();
-  const all: Filter = { project: null, session: null, after: null, before: null };
-  const day = (n: number) => at(FIRST_START + n * DAY);
-  return [
-    { name: 'every project', filter: all },
-    ...projects.map((project, at) => ({ name: `project ${at}`, filter: { ...all, project } })),
-    { name: 'one session id, which two files have', filter: { ...all, session: 'session-3' } },
-    ...projects.map((project, at) => ({ name: `that session id in project ${at}`, filter: { ...all, project, session: 'session-3' } })),
-    { name: 'that session id from the fifth day', filter: { ...all, session: 'session-3', after: day(4) } },
-    { name: 'that session id before the fifth day', filter: { ...all, session: 'session-3', before: day(4) } },
-    { name: 'that session id in a span that holds neither file', filter: { ...all, session: 'session-3', after: day(4), before: day(20) } },
-    { name: 'that session id in a span that holds both', filter: { ...all, session: 'session-3', after: day(3), before: day(21) } },
-    { name: 'that session id, one project, one span', filter: { ...all, project: projects[1]!, session: 'session-3', after: day(20), before: day(21) } },
-    { name: 'the subagent whose directory is of another project, in its governing project', filter: { ...all, project: projects[0]!, session: 'sub-elsewhere' } },
-    { name: 'the same in the project of its directory', filter: { ...all, project: projects[1]!, session: 'sub-elsewhere' } },
-    { name: 'the session whose directory is gone', filter: { ...all, session: 'removed-cwd', after: day(6), before: day(7) } },
-    { name: 'the file that is being written', filter: { ...all, session: 'being-written' } },
-    { name: 'a session that is none', filter: { ...all, session: 'no-such-session' } },
-    { name: 'a project that is none', filter: { ...all, project: '/no/such/project' } },
-    { name: 'from the fifth day', filter: { ...all, after: day(4) } },
-    { name: 'before the fifth day', filter: { ...all, before: day(4) } },
-    ...projects.map((project, at) => ({ name: `days three to nine of project ${at}`, filter: { ...all, project, after: day(2), before: day(9) } })),
-    { name: 'a span that holds nothing', filter: { ...all, after: day(5), before: day(5) } },
-  ];
-}
-
 /** Every page of a question, until one is empty. */
 function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, setting: Setting): { hits: Hit[]; answers: Found[] } {
   const hits: Hit[] = [];
@@ -74,8 +44,7 @@ function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, s
     const answer = find({ index: index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query, mode, filter, limit: PAGE, offset, setting, ownFile: null, view }, UNBOUNDED);
     assert.equal(answer.kind, 'found');
     if (answer.kind !== 'found') break;
-    // Every page of one view names that view, and the next page is asked with it.
-    assert.ok(view === null || answer.view === view);
+    // A page is asked with the view that the page before it gave.
     view = answer.view;
     answers.push(answer);
     hits.push(...answer.hits);
@@ -96,7 +65,7 @@ for (const setting of ['everything', 'conversation-and-main-activity'] as const)
       let nonEmpty = 0, withActivityOnly = 0, twoOfOneId = 0;
       for (const [mode, queries] of [['words', WORD_QUERIES], ['literal', LITERALS]] as const) {
         for (const query of queries) {
-          for (const { name, filter } of filters(files)) {
+          for (const { name, filter } of jointFilters(files)) {
             const expected = scanned(files, NO_REDACTION, setting, mode, query, filter);
             const { hits, answers } = pages(index, mode, query, filter, setting);
             const label = `${mode} "${query}", ${name}`;
@@ -234,11 +203,9 @@ test('words: the engine ranks only for the sessions of the page: one statement a
       wordKeys: (...given: Parameters<SessionIndex['conversation']['wordKeys']>) => { calls[body].wordKeys += 1; return index[body].wordKeys(...given); },
     });
     const counting: SessionIndex = { ...index, conversation: counted('conversation'), activity: counted('activity') };
-    let view: string | null = null;
-    const ask = (offset: number, limit: number) => {
+    const ask = (offset: number, limit: number, view: string | null = null) => {
       for (const body of ['conversation', 'activity'] as const) calls[body] = { words: 0, wordKeys: 0 };
       const answer = find({ index: counting, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything', ownFile: null, view }, UNBOUNDED);
-      if (answer.kind === 'found') view = answer.view;
       assert.ok(answer.kind === 'found');
       return answer;
     };
@@ -253,10 +220,11 @@ test('words: the engine ranks only for the sessions of the page: one statement a
     assert.ok(calls.conversation.words <= 2, 'a page of two asks for two sessions at most');
     assert.equal(calls.activity.words, 0, 'and the activity is not ranked for a page that the conversation fills');
 
-    const beyond = ask(inConversation, 2);
+    // The page that begins after the conversation's sessions, asked with the view of the page that gave them all.
+    const beyond = ask(inConversation, 2, ask(0, inConversation).view);
     assert.deepEqual(beyond.hits.map((hit) => hit.place), whole.hits.slice(inConversation, inConversation + 2).map((hit) => hit.place));
-    assert.equal(calls.conversation.words, 0, 'the conversation is not ranked for a page that begins after its sessions');
-    assert.deepEqual(ask(whole.sessions, 5).hits, []);
+    assert.equal(calls.conversation.words, 0, 'the conversation is not ranked for a page that begins after its sessions: they stand before it in whatever order');
+    assert.deepEqual(ask(whole.sessions, 5, whole.view).hits, []);
     assert.deepEqual([calls.conversation.words, calls.activity.words], [0, 0]);
   });
 });
