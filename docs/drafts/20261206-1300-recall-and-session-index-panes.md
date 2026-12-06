@@ -124,6 +124,33 @@ States in the mockup: no source installed; a usual session with two sources hidd
 called yet; after calls, with a source that failed last; every source available with every counter in use.
 `inactive` is in the legend and has no picture.
 
+### As implemented (2026-12-06)
+
+The owner confirmed the pane as proposed (inbox Q490). The pane of `ponygirls-recall` (unit R5; its README has
+the section "The pane `/recall`") differs from the above in these points:
+
+1. **No column ACTIVE.** The extension records a call when it ends and nothing of a source being asked, and the
+   pane is drawn when it is opened and does not follow a call. A count of calls in flight would read `·` nearly
+   always, and recording it needs a change of the call itself. The coordinator amended the brief on this day and
+   reports it to the owner as a deviation; the owner can ask for the column. At 60 columns TIMEOUT therefore
+   fits: the table drops only what does not fit, in the order LATENCY, WHEN, N/A, EMPTY, TIMEOUT.
+2. **A source that would not be called says why under the Sources table**, in the words of the tool's answer,
+   since the pane asks the code that a call uses and that code gives the reason. The legend takes when each
+   source is offered from the extension's list of sources, not from fixed text.
+3. **LAST can read `unavailable` or `not installed`.** The extension records such a call as the last one of the
+   source; it is in no counter. The sentence above, "is not counted", holds for the counters only.
+4. **A fifth word of NOW, `unavailable`**: a tool that no tool can call for another reason than the three named
+   (one declared to the model only). No source has such a tool.
+5. **Seven sources became the list's sources**: two when the pane was built. The pane draws whatever the list
+   holds. Blabber is in no list, so the legend does not name it.
+6. **Keys**: `q` closes as Esc does and a click on a tab shows it, as in the other read-only panes. The command
+   given again closes the pane.
+7. **Outside the terminal interface** the command gives the facts as one notification of plain text, after
+   `/context-archive` and `/historian`. The `/pony` overview has the entry `Recall`.
+8. **Where the title cannot hold the tabs and the count**, the count has a line of its own under it.
+
+Evidence, the real pane driven in a fixture account: Manure artifact `EVIDENCE_ID`.
+
 ## 4. Proposed: `/session-index`
 
 `/session-index` is the status pane; `/session-index settings` the settings pane, as the Historian's commands are.
