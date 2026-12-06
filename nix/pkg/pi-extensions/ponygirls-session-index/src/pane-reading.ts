@@ -17,8 +17,10 @@ export interface IndexReading {
   readonly at: number;
   /** The session files that have a row. */
   readonly files: number;
-  /** Those of them that were never read to their end. */
+  /** Those of them that the worker never read as far as their last whole line. */
   readonly neverRead: number;
+  /** Those of them that have text in `text`: also files of which more waits to be read. */
+  readonly withText: number;
   /** How far the index is from what the asked setting wants; its `setting` is the one the worker last began a pass under. */
   readonly progress: Progress;
   readonly lease: Lease | null;
@@ -57,7 +59,7 @@ export function readIndex(asked: ReadingAsked, clock: Clock): IndexRead {
     const read = catalogue.reading(() => {
       const files = catalogue.files();
       return {
-        files: files.length, neverRead: files.filter((file) => file.seen === null).length,
+        files: files.length, neverRead: files.filter((file) => file.seen === null).length, withText: catalogue.filesWithText(),
         progress: catalogue.progress(asked.setting), lease: catalogue.lease(), failure: catalogue.failure(),
         text: { main: catalogue.textSeen('main'), subagent: catalogue.textSeen('subagent') },
       };

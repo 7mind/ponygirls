@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import type { FileStatus } from './discovery.ts';
@@ -436,6 +436,14 @@ export class Catalogue {
     return counts;
   }
 
+  /** How many live files have text in these counts: a file adds to them from its first part on, also while more
+   *  of it waits to be read; a file without any text never does. */
+  filesWithText(): number {
+    const row = this.#one(`SELECT count(DISTINCT s.file) AS files FROM text_seen s JOIN file f ON f.id = s.file WHERE f.${LIVE}`);
+    if (row === undefined) throw new Error('the catalogue gave no count');
+    return number(row, 'files');
+  }
+
   textSeenOf(id: number): TextCounts {
     const counts = noText();
     for (const row of this.#all('SELECT kind, parts, bytes FROM text_seen WHERE file = ?', id)) {
@@ -512,12 +520,36 @@ export function openCatalogue(root: string): Catalogue {
   }
 }
 
+/** The first bytes of a database file of the engine: its header, and the header of the page that holds the schema. */
+const DATABASE_MAGIC = 'SQLite format 3\u0000';
+const SCHEMA_PAGE_HEADER = 100;
+const SCHEMA_CELLS_AT = SCHEMA_PAGE_HEADER + 3;
+const SCHEMA_HEAD_BYTES = SCHEMA_CELLS_AT + 2;
+/** A page of a table that holds rows and no further pages. */
+const LEAF_TABLE_PAGE = 0x0d;
+const WRITE_AHEAD_LOG_SUFFIX = '-wal';
+
+/** Whether the file at `path` holds no table and nothing waits beside it in a write-ahead log: a file that was
+ *  made and not written (a worker that was interrupted before its first transaction), or an empty one. Read from
+ *  the file's own bytes: asking the engine would put the write-ahead log's two files beside such a file. */
+function holdsNoTable(path: string): boolean {
+  const log = statSync(`${path}${WRITE_AHEAD_LOG_SUFFIX}`, { throwIfNoEntry: false });
+  if (log !== undefined && log.size > 0) return false;
+  const head = Buffer.alloc(SCHEMA_HEAD_BYTES);
+  const descriptor = openSync(path, 'r');
+  let read: number;
+  try { read = readSync(descriptor, head, 0, SCHEMA_HEAD_BYTES, 0); } finally { closeSync(descriptor); }
+  if (read === 0) return true;
+  if (read < SCHEMA_HEAD_BYTES || head.toString('latin1', 0, DATABASE_MAGIC.length) !== DATABASE_MAGIC) return false;
+  return head[SCHEMA_PAGE_HEADER] === LEAF_TABLE_PAGE && head.readUInt16BE(SCHEMA_CELLS_AT) === 0;
+}
+
 /** Opens the catalogue of the index under `root` for reading where there is one, and makes nothing: null where
  *  the root, the file or its tables are not there (yet). The engine keeps a read-only connection from writing;
  *  beside a catalogue whose last connection has closed it puts the two files of the write-ahead log back. */
 export function readCatalogue(root: string): Catalogue | null {
   const path = join(root, CATALOGUE_FILE_NAME);
-  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
+  if (statSync(path, { throwIfNoEntry: false }) === undefined || holdsNoTable(path)) return null;
   const database = new DatabaseSync(path, { readOnly: true, timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
     if (database.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'version'`).get() === undefined) {

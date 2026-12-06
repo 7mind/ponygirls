@@ -13,7 +13,20 @@ export const ACCOUNT_ONLY = 'One index for the whole account: set it on the glob
 const MANAGED = `Set by the host's configuration: ${INDEXED_FILE} is a symbolic link and is not written here.`;
 const SWITCH_DESCRIPTION = 'Offers the tool session_recall to this session: a search of the Pi sessions of this project or of every project of this account. ' +
   'While it is on in a running session, one Pi process of the account keeps the index of all session files, also those of sessions that have it off. ' +
-  'Nothing leaves the host. A saved change applies to this session at once; other sessions follow at the end of their next turn.';
+  'Nothing leaves the host. ';
+const FOLLOWED = 'A saved change applies to this session at once; other sessions follow at the end of their next turn.';
+
+/** What the account's file of the setting has wrong, in the reader's words; empty where it is read. A link is not
+ *  replaced by a save. */
+export function settingFault(place: IndexedPlace): string {
+  return place.read.kind !== 'faulty' ? ''
+    : `${INDEXED_FILE} is faulty (${place.read.reason}): the tool and the worker stay as they are${place.link ? '' : '; saving a value here replaces it'}.`;
+}
+
+/** The description of the switch's row. A session follows its settings only where it can read both of them. */
+export function switchDescription(place: IndexedPlace): string {
+  return `${SWITCH_DESCRIPTION}${place.read.kind === 'faulty' ? `While ${INDEXED_FILE} is faulty, a session that has the switch on does not follow a saved change.` : FOLLOWED}`;
+}
 
 /** The values of the pane: the switch, and what the account has the index hold. */
 export interface PaneValues { enabled: boolean; indexed: Setting }
@@ -38,12 +51,12 @@ export function valueListTitle(state: PaneState): string {
 }
 
 /** The description of the row: what the file's fault is, what is left of a change, what the values differ in
- *  and what each indexes on this host. */
-export function indexedDescription(state: PaneState): string {
-  const { place } = state;
-  const faulty = place.read.kind !== 'faulty' ? ''
-    : `${INDEXED_FILE} is faulty (${place.read.reason}): the tool and the worker stay as they are${place.link ? '' : '; saving a value here replaces it'}. `;
-  const doing = state.index.kind === 'read' ? changeLeft(state.index.reading) : '';
+ *  and what each indexes on this host. `ofSetting`: whether the reading's counts of activity are of the value
+ *  that the row shows. */
+export function indexedDescription(state: PaneState, ofSetting: boolean): string {
+  const fault = settingFault(state.place);
+  const faulty = fault === '' ? '' : `${fault} `;
+  const doing = ofSetting && state.index.kind === 'read' ? changeLeft(state.index.reading) : '';
   const measure = measured(state.index);
   const counted = countedIn(measure);
   const figures = valueLines(measure).map(({ line }) => line).join('; ');
@@ -63,16 +76,24 @@ function indexedClosed(place: IndexedPlace): Readonly<Record<ScopedSettingsScope
  * save went through or not, and the index is read again.
  */
 export function sessionIndexSettingsController(ports: SettingsPorts, ctx: ExtensionContext, first: PaneState): ScopedSettingsController<PaneValues> {
+  return settingsPane(ports, ctx, first).controller;
+}
+
+/** The controller, and the account's file of the setting as the controller last read it. */
+function settingsPane(ports: SettingsPorts, ctx: ExtensionContext, first: PaneState): { readonly controller: ScopedSettingsController<PaneValues>; place(): IndexedPlace } {
   let state = first;
   // The account's file as the pane's last reading of its settings found it; the controller reads them before it shows a row.
   let place = first.place;
   const shownState = (): PaneState => ({ ...state, place });
-  return new ScopedSettingsController<PaneValues>({
+  // The index was read for the setting of `state`. Where the account's file says another value by now (it was
+  // changed from outside since), the counts of activity to add and to remove are not of the value the row shows.
+  const ofSetting = (): boolean => place.read.kind !== 'faulty' && (place.read.kind === 'set' ? place.read.value : DEFAULT_SETTING) === state.setting;
+  const controller = new ScopedSettingsController<PaneValues>({
     fields: {
-      enabled: scopedBooleanField(SWITCH_LABEL, SWITCH_DESCRIPTION),
+      enabled: { ...scopedBooleanField(SWITCH_LABEL, ''), get description(): string { return switchDescription(place); } },
       indexed: {
         kind: 'value', label: INDEXED_LABEL,
-        get description(): string { return indexedDescription(shownState()); },
+        get description(): string { return indexedDescription(shownState(), ofSetting()); },
         get closed(): Readonly<Record<ScopedSettingsScope, string>> { return indexedClosed(place); },
         // The setting is a file of its own, not a member of the switch's file.
         targets: { global: ports.indexedPath },
@@ -88,7 +109,7 @@ export function sessionIndexSettingsController(ports: SettingsPorts, ctx: Extens
       },
     },
     order: ['enabled', 'indexed'],
-    inactive: (key) => key === 'indexed' ? settingNote(shownState()) : '',
+    inactive: (key) => key === 'indexed' ? settingNote(shownState(), ofSetting()) : '',
     adapter: {
       read(): ScopedSettingsSnapshot<PaneValues> {
         const own = ports.configuration.read(ctx);
@@ -125,11 +146,12 @@ export function sessionIndexSettingsController(ports: SettingsPorts, ctx: Extens
       applied(): void {},
     },
   });
+  return { controller, place: () => place };
 }
 
 /** The rows of the pane as plain text, for a run without a terminal interface: each row on every tab, and the value list. */
 export function settingsText(ports: SettingsPorts, ctx: ExtensionContext, state: PaneState): string {
-  const controller = sessionIndexSettingsController(ports, ctx, state);
+  const { controller, place } = settingsPane(ports, ctx, state);
   try {
     const lines = [SETTINGS_TITLE];
     const tabs = SCOPED_SETTINGS_SCOPES.map((scope) => { controller.selectScope(scope); return { scope, state: controller.state() }; });
@@ -146,6 +168,8 @@ export function settingsText(ports: SettingsPorts, ctx: ExtensionContext, state:
       });
       lines.push(`${row.label}: ${row.effectiveText} (${row.origin}); ${here.join('; ')}${row.inactive === '' ? '' : `; ${row.inactive}`}`);
     });
+    const fault = settingFault(place());
+    if (fault !== '') lines.push(fault);
     const counted = countedIn(measured(state.index));
     lines.push(`Values of ${INDEXED_LABEL}${counted === '' ? '' : ` (text ${counted})`}:`, ...valueLines(measured(state.index)).map(({ line }) => `- ${line}`));
     return lines.join('\n');

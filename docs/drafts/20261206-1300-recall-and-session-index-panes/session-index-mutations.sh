@@ -43,4 +43,18 @@ mutation 'a failure of an earlier holder still stands' src/panes.ts \
   's.replace("(reading.lease === null || reading.failure.at >= reading.lease.acquired)", "true")' tests/panes.test.mjs
 mutation 'a reading is not ended at its bound' src/asking.ts \
   's.replace("const timer = setTimeout(() => settle({ kind: \x27timed-out\x27, bound }), bound);", "const timer = setTimeout(() => {}, bound);")' tests/panes.test.mjs
+mutation 'the value list waits for a file read in full' src/panes.ts \
+  's.replace("index.reading.withText === 0) return", "filesRead(index.reading) === 0) return")' tests/panes.test.mjs
+mutation 'the size on disk leaves the directories of the two indices out' src/pane-reading.ts \
+  's.replace("if (entry.isDirectory()) { bytes += bytesUnder(path); continue; }", "if (entry.isDirectory()) continue;")' tests/panes.test.mjs
+mutation 'a file without a table is asked of the engine' src/catalogue.ts \
+  's.replace("=== undefined || holdsNoTable(path)) return null;", "=== undefined) return null;")' tests/panes.test.mjs
+mutation 'a faulty setting still promises the tool' src/panes.ts \
+  's.replace(": faulty !== null ? { text: `session_recall is not offered", ": false ? { text: `session_recall is not offered")' tests/panes.test.mjs
+mutation 'counts of another value are shown with the row' src/pane-settings.ts \
+  's.replace("const ofSetting = (): boolean => place.read.kind !== \x27faulty\x27 &&", "const ofSetting = (): boolean => true ||")' tests/pane-settings.test.mjs
+mutation 'the text outside the terminal leaves the reason of a faulty file out' src/pane-settings.ts \
+  's.replace("    if (fault !== \x27\x27) lines.push(fault);\n", "")' tests/pane-settings.test.mjs
+mutation 'a setting is read whatever is at its path' src/settings.ts \
+  's.replace("if (!status.isFile()) throw new Error(`${path} is not a regular file`);", "if (!status.isFile()) return readFileSync(path, \x27utf8\x27);").replace("import { closeSync,", "import { readFileSync, closeSync,")' tests/pane-settings.test.mjs
 [ "$survived" -eq 0 ] || { echo "$survived changes left every test passing" >&2; exit 1; }

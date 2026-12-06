@@ -94,21 +94,24 @@ export type Measured =
   | { readonly kind: 'off' }
   | { readonly kind: 'unread'; readonly why: string }
   | { readonly kind: 'not-yet' }
-  | { readonly kind: 'counted'; readonly bytes: Readonly<Record<Setting, number>>; readonly read: number; readonly files: number };
+  | { readonly kind: 'counted'; readonly bytes: Readonly<Record<Setting, number>>;
+      /** The files that have text in the figures, the files of which bytes wait to be read, and all files with a row. */
+      readonly withText: number; readonly waiting: number; readonly files: number };
 
 export const NOT_MEASURED = 'not measured yet';
 export const NOT_READ_OFF = 'not read: the session index is off in this session';
 export const NOT_READ_IN_TIME = 'not read in time';
 
-/** The figures are of the files that were read to their end: before the first of them there is no measure. */
+/** The figures are of every file that has text in the worker's counts, also of one that is not read to its end:
+ *  before the first text is counted there is no measure. */
 export function measured(index: IndexSeen): Measured {
   if (index.kind === 'off') return { kind: 'off' };
   if (index.kind === 'late') return { kind: 'unread', why: NOT_READ_IN_TIME };
   if (index.kind === 'failed') return { kind: 'unread', why: `not read: ${shown(index.reason)}` };
-  if (index.kind === 'none' || filesRead(index.reading) === 0) return { kind: 'not-yet' };
+  if (index.kind === 'none' || index.reading.withText === 0) return { kind: 'not-yet' };
   const { reading } = index;
   const bytes = Object.fromEntries(SETTINGS.map((setting) => [setting, textIndexed(reading, setting)])) as Record<Setting, number>;
-  return { kind: 'counted', bytes, read: filesRead(reading), files: reading.files };
+  return { kind: 'counted', bytes, withText: reading.withText, waiting: reading.progress.unread.files, files: reading.files };
 }
 
 function figureOf(measure: Measured, setting: Setting): string {
@@ -118,9 +121,11 @@ function figureOf(measure: Measured, setting: Setting): string {
   return `${formatBytes(measure.bytes[setting])} of text`;
 }
 
-/** Of how many files the figures are, where files still wait; empty where every file was read or nothing is counted. */
+/** Of how many files the figures are, and how many files have more to read, where files still wait; empty
+ *  where nothing waits or nothing is counted. */
 export function countedIn(measure: Measured): string {
-  return measure.kind === 'counted' && measure.read < measure.files ? `counted in ${formatCount(measure.read)} of ${sessionFiles(measure.files)}` : '';
+  if (measure.kind !== 'counted' || measure.waiting === 0) return '';
+  return `counted in ${sessionFiles(measure.withText)}; ${formatCount(measure.waiting)} of ${formatCount(measure.files)} ${measure.waiting === 1 ? 'has' : 'have'} more to read`;
 }
 
 /** The lines of the value list, in the order of `SETTINGS`: the value, and the text it indexes on this host. */
@@ -141,27 +146,29 @@ function left(reading: IndexReading): FactSegment[] {
   return segments;
 }
 
-/** What is left of a change of the setting, as the description of the row says it: the tool's answers say the
- *  same of the same counts. Empty where no activity is to be added or removed. */
+/** What is left of a change of the setting, as the description of the row says it. Empty where no activity is
+ *  to be added or removed. */
 export function changeLeft(reading: IndexReading): string {
   const { activityMissing, activityToRemove } = reading.progress;
   const parts = [
     activityMissing.files > 0 ? `The activity of ${sessionFiles(activityMissing.files)} is still to be indexed` : '',
     activityToRemove > 0 ? `${activityMissing.files > 0 ? 'the' : 'The'} activity of ${sessionFiles(activityToRemove)} is still to be removed` : '',
   ].filter((part) => part !== '');
-  return parts.length === 0 ? '' : `${parts.join(', and ')}; answers say until then that the index is being changed. `;
+  return parts.length === 0 ? '' : `${parts.join(', and ')}. `;
 }
 
-/** The note of the row `Activity indexed`: what the worker still has to do under the saved value. */
-export function settingNote(state: PaneState): string {
+/** The note of the row `Activity indexed`: what the worker still has to do under the saved value. `ofSetting`:
+ *  whether the reading's counts of activity are of the value that the row shows; where they are of another one
+ *  (the file changed after the index was read), they are left out. */
+export function settingNote(state: PaneState, ofSetting: boolean): string {
   if (state.place.read.kind === 'faulty') return 'settings file faulty';
   if (state.index.kind === 'late') return `index ${NOT_READ_IN_TIME}`;
   if (state.index.kind !== 'read') return '';
   const { unread, activityMissing, activityToRemove } = state.index.reading.progress;
   return [
     unread.files > 0 ? `to read: ${sessionFiles(unread.files)}, ${formatBytes(unread.bytes)}` : '',
-    activityMissing.files > 0 ? `activity to add: ${sessionFiles(activityMissing.files)}` : '',
-    activityToRemove > 0 ? `activity to remove: ${sessionFiles(activityToRemove)}` : '',
+    ofSetting && activityMissing.files > 0 ? `activity to add: ${sessionFiles(activityMissing.files)}` : '',
+    ofSetting && activityToRemove > 0 ? `activity to remove: ${sessionFiles(activityToRemove)}` : '',
   ].filter((part) => part !== '').join(' · ');
 }
 
@@ -188,7 +195,7 @@ function errors(state: PaneState): Fact[] {
   return facts;
 }
 
-/** `first build` exactly while no pass has begun or no file was ever read to its end. */
+/** `first build` exactly while no pass has begun or no file was ever read as far as its last whole line. */
 function firstBuild(reading: IndexReading): boolean {
   return reading.progress.setting === null || reading.files === reading.neverRead;
 }
@@ -204,10 +211,10 @@ function workerFact(state: PaneState): Fact {
     return { label: 'Worker', value: [{ text: `the lease of pid ${lease.pid} has expired`, state: 'attention' }, { text: `renewed ${ago(lease.renewed, reading.at)}` }, { text: 'the next worker that looks takes it' }] };
   }
   const value: FactSegment[] = [lease.pid === half.worker ? { text: `this session's worker holds the lease (pid ${lease.pid})`, state: 'ok' } : { text: `another session's worker holds the lease (pid ${lease.pid})` }];
-  const readToEnd: FactSegment = { text: `${formatCount(reading.files - reading.neverRead)} of ${sessionFiles(reading.files)} read to their end` };
+  const readOnce: FactSegment = { text: `${formatCount(reading.files - reading.neverRead)} of ${sessionFiles(reading.files)} read once to the last whole line` };
   if (lease.doing === DOING_WAITING) value.push({ text: 'idle' });
-  else if (firstBuild(reading)) value.push({ text: 'first build', state: 'running' }, readToEnd);
-  else if (lease.doing === DOING_INDEXING) value.push({ text: 'indexing', state: 'running' }, readToEnd);
+  else if (firstBuild(reading)) value.push({ text: 'first build', state: 'running' }, readOnce);
+  else if (lease.doing === DOING_INDEXING) value.push({ text: 'indexing', state: 'running' }, readOnce);
   else {
     const words = DOING_WORDS.get(lease.doing);
     value.push({ text: words === undefined ? shown(lease.doing) : words, state: 'running' });
@@ -241,14 +248,17 @@ export function statusFacts(state: PaneState): { readonly state: FactsState; rea
   if (faulty !== null) indexes.push({ text: `${INDEXED_FILE} is faulty: ${shown(faulty)}`, state: 'attention' });
   const first: Fact[] = [...failed,
     { label: 'State', value: [{ text: `on (${source} setting)`, state: 'ok' },
-      state.half.offered ? { text: 'session_recall is offered' } : { text: 'session_recall is offered from the end of this session\'s next turn', state: 'attention' }] }];
+      state.half.offered ? { text: 'session_recall is offered' }
+        // A session reads its settings again at the end of a turn, and follows them only where it can read both.
+        : faulty !== null ? { text: `session_recall is not offered: this session does not follow the switch while ${INDEXED_FILE} is faulty`, state: 'attention' }
+        : { text: 'session_recall is offered from the end of this session\'s next turn', state: 'attention' }] }];
   if (state.index.kind === 'read') {
     const { reading } = state.index;
     const under = reading.progress.setting;
     if (under !== null && under !== state.setting) indexes.push({ text: `the worker's last pass began under "${VALUE_WORDS[under]}"`, state: 'attention' });
     const waiting = left(reading);
     first.push({ label: 'Indexes', value: indexes },
-      { label: 'Indexed', value: [{ text: `${formatCount(filesRead(reading))} of ${sessionFiles(reading.files)}`, ...(reading.progress.unread.files === 0 ? {} : { state: 'running' as const }) },
+      { label: 'Indexed', value: [{ text: `${formatCount(filesRead(reading))} of ${sessionFiles(reading.files)} in full`, ...(reading.progress.unread.files === 0 ? {} : { state: 'running' as const }) },
         { text: `${formatBytes(textIndexed(reading, state.setting))} of text counted for this setting` }] },
       { label: 'Waiting', value: waiting.length === 0 ? [{ text: 'nothing' }] : waiting });
   } else first.push({ label: 'Indexes', value: indexes });

@@ -29,12 +29,13 @@ STEPS = [
     ("07-setting-closed", None, "The same row on the session tab: closed, with the reason in place of the storage line."),
     ("08-saved-on", None, "The switch set on the global tab and saved with <code>^S</code>. The session follows at once: the tool is offered "
      "and its worker runs. (The script holds the worker still from here, so that the next state stays for its capture.)"),
-    ("09-first-build", None, "<code>/session-index</code> a second after the save: <em>first build</em>, while no file was read to its end. "
+    ("09-first-build", None, "<code>/session-index</code> a second after the save: <em>first build</em>, while no file was read through. "
      "<em>Waiting</em> is what the catalogue's progress has: files and bytes to read, and the main sessions whose activity is still to add."),
-    ("10-indexing", None, "The worker has read its first file to the end: <em>indexing</em>, with the count of files read to their end."),
+    ("10-indexing", None, "The worker has read its first file: <em>indexing</em>, with the count of files read once to the last whole line."),
     ("11-setting-indexing", None, "The settings row meanwhile: its note says what is left to read."),
     ("12-value-list-part", "Activity indexed", "The value list while files wait: each value with the text it indexes of what was read so "
-     "far, and the title says of how many files the figures are. (Only a main session is read yet, so two values count the same text.)"),
+     "far, and the title says in how many files text was counted and how many have more to read. (The second file, of which a part is read, "
+     "is a main session too, so two values count the same text.)"),
     ("13-lease-expired", None, "The worker stood still for more than 30 s (held by the script): its lease has expired."),
     ("14-up-to-date", None, "Let go, the worker comes to its end: nothing waits, the worker is <em>idle</em>."),
     ("15-value-list", "Activity indexed", "The value list of the whole fixture: the three figures, counted by the worker."),
@@ -103,7 +104,7 @@ again after a value without activity: each run's own worker has just started whe
 <li>The worker was held still with SIGSTOP for the captures of a first build, of indexing and of a change of the setting; a worker
 that runs passes through these states in seconds on a fixture of this size.</li>
 <li>Not driven here, and covered by the tests with a scripted pi: a reading that is late or fails, an untrusted project, a faulty file of
-the setting, a pane closed by the end of its session.</li>
+the setting, a file whose last line is not finished, a pane closed by the end of its session.</li>
 </ul>
 </main>
 </body>
