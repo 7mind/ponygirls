@@ -241,4 +241,38 @@ final class DatabaseWaitSuite extends FunSuite {
       assertEquals(reported.map(_.isClosed).toList, List(true))
     }
   }
+
+  test("reset bounds the session of a connection as the pool's reset does: the three timeouts tightened to the limits and none loosened, the connection's socket timeout kept; a statement that the server refuses, and one that stalls and is cut at the reset's cap, fail connection-unavailable, once, and the stalled connection is aborted") {
+    withConfig { config =>
+      def setting(c: Connection, name: String): String =
+        Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(s"SELECT current_setting('$name')")) { rows => rows.next(); rows.getString(1) })
+      val timeouts = List("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout")
+      // The fixture's limits: statement 3 s, lock 200 ms, idle in transaction 2 s; connect 2 s, so the reset's cap is 500 ms.
+      Using.resource(PostgresFixture.plain(config)) { c =>
+        assertEquals(timeouts.map(setting(c, _)), List("0", "0", "0"))
+        PostgresFixture.execute(c, "SET statement_timeout='1500ms'")
+        c.setNetworkTimeout(_.run(), 4000)
+        DatabaseWait.reset(c, config.limits)
+        assertEquals((timeouts.map(setting(c, _)), c.getNetworkTimeout, c.getAutoCommit, c.isClosed), (List("1500ms", "200ms", "2s"), 4000, true, false))
+      }
+      // Refused by the server: the acquisition's failure with the statement's SQLSTATE; the statement is sent once.
+      Using.resource(PostgresFixture.plain(config)) { c =>
+        val prepared = new AtomicInteger
+        val refusing = proxy(classOf[Connection], c)({ case "prepareStatement" => prepared.incrementAndGet(); throw new SQLException("synthetic refusal", "42501") })
+        assertEquals(intercept[JdbcFailure](DatabaseWait.reset(refusing, config.limits)), JdbcFailure("connection-unavailable", Some("42501")))
+        assertEquals(prepared.get, 1)
+      }
+      // Stalled server-side: cut at the cap, far below the stall (10 s) and with no socket timeout on the connection.
+      Using.resource(PostgresFixture.plain(config)) { c =>
+        PostgresFixture.execute(c, "SET client_connection_check_interval='100ms'")
+        val prepared = new AtomicInteger
+        val stalling = proxy(classOf[Connection], c)({ case "prepareStatement" => prepared.incrementAndGet(); c.prepareStatement("SELECT pg_sleep(10) WHERE ?::bigint + ?::bigint + ?::bigint > 0") })
+        val started = System.nanoTime()
+        val failure = intercept[JdbcFailure](DatabaseWait.reset(stalling, config.limits))
+        val elapsed = (System.nanoTime() - started).nanos
+        assertEquals((failure.code, prepared.get, c.isClosed), ("connection-unavailable", 1, true))
+        assert(elapsed >= 500.millis && elapsed < 3.seconds, s"elapsed ${elapsed.toMillis} ms")
+      }
+    }
+  }
 }
