@@ -40,9 +40,8 @@ is quoted in your task message and described in the engine's README once E2 has 
    - It is never answered in another mode: no service, a service that fails or does not answer in time, and
      a graph that is not there are each said as what they are, with no hit.
    - What the answer claims: a ranking, not a count of matches. It says how many sessions are ranked on
-     this page and that the ranking is of the conversation only; where chunks in scope had no vector or
-     were not in the graph, how many, and that the ranking was made without them; the index's state as the
-     other modes say it.
+     this page and that the ranking is of the conversation only; what the ranking was made without, in the
+     two figures of the amendment below; the index's state as the other modes say it.
    - Pages follow the engine's window (its first 100 passages): a page beyond it is refused with that
      reason.
    - The modes `words` and `literal` are the same bytes as before, in every answer.
@@ -71,6 +70,29 @@ is quoted in your task message and described in the engine's README once E2 has 
    words misses" if on names its share among the first 10 is higher with an interval of the difference
    above zero, and on quotes it is lower by at most 2 points. Report the figures whatever they are: the
    mode ships with what was measured said in its README, not with a claim.
+
+## Amendment of 6 December 2026, 23:35 UTC: what a ranking was made without
+
+The engine's agent measured, at this host's size (339,000 vectors of 768 dimensions), that counting the
+chunks of a scope that have no vector costs 0.7 s under scope all: a join over every vector. A question
+does not pay that. The engine's reader therefore gives two things apart (its commit `aed09f1bd`): a page's
+`pending`, which is the stored vectors in scope that the ranking lacked (exact, and cheap), and a method
+`unembedded(scope)` at the price of the join. This replaces "where chunks in scope had no vector or were not
+in the graph, how many" of point 5:
+
+- **The graph's part**, for every question: the page's `pending`, said where it is above zero as so many
+  passages in scope that have a vector and were not ranked.
+- **The embedding's part**, from the catalogue and not counted for the question: whether the embedding of
+  the conversation is complete is a state that the worker records under its lease. It is set to "not
+  complete" in the transaction that puts or removes text of the conversation, and to "complete" only by a
+  step that found nothing left to embed. While it is not complete, the worker also records, when it saves
+  the graph, how many chunks of the conversation had no vector and when it counted. An answer says either
+  nothing (complete), or that the embedding is not complete, with that last count and its age, said as a
+  count of the whole conversation at that time and not of this question's scope.
+- An answer never says or implies that every passage in scope was ranked when one was not. Test the order
+  of the two writes with a fault between them: text put, the worker ended before a step; a question then
+  must say that the embedding is not complete.
+- `unembedded(scope)` is for the function of point 7 (what a pane will read), which may pay it.
 
 ## Tests
 

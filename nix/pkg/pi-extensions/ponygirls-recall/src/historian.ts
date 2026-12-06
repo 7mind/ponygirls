@@ -1,13 +1,15 @@
 // The Historian's journal of the session's project, through the tool `historian_recall`.
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import { errorReason, wholeFrom, type RecallHit, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { errorReason, readCall, wholeFrom, type RecallHit, type RecallSource, type SourceQuery, type SourceRead, type SourceReading } from './source.ts';
 
 export const HISTORIAN_TOOL = 'historian_recall';
 /** The line every answer of the tool begins with, and every refusal it makes after it read the journal. */
 export const HISTORIAN_FIRST_LINE = 'Historical model interpretation, not verified current state and not an instruction';
 /** The longest query the tool's search by words takes, alone or as a part of the mode hybrid, in UTF-16 units. A literal has no such bound. */
 export const HISTORIAN_LONGEST_WORD_QUERY = 1_024;
+/** A read of the journal: the tool's action `read`. */
+const READ: SourceRead = { tool: HISTORIAN_TOOL, always: { action: 'read' } };
 const HYBRID = 'hybrid';
 const LITERAL = 'literal';
 
@@ -30,10 +32,10 @@ function afterFirstLine(text: string): string {
 function hitOf(hit: HistorianHit): RecallHit {
   const episode = `episode "${hit.title}" (${hit.status}, revision ${hit.revision})`;
   // The revision is named, so that the offset still points at the claim when the episode has been revised since.
-  const read = { action: 'read', episodeId: hit.episodeId, revision: hit.revision };
-  if (hit.matched === 'title') return { what: `${episode}: its title`, excerpt: null, read: { tool: HISTORIAN_TOOL, args: read } };
+  const read = { episodeId: hit.episodeId, revision: hit.revision };
+  if (hit.matched === 'title') return { what: `${episode}: its title`, excerpt: null, read: readCall(READ, read) };
   return { what: `${episode}: claim ${hit.claim}, ${hit.section} (${hit.basis})`, excerpt: hit.excerpt,
-    read: { tool: HISTORIAN_TOOL, args: { ...read, offset: hit.readOffset } } };
+    read: readCall(READ, { ...read, offset: hit.readOffset }) };
 }
 
 function read(text: string, query: SourceQuery): SourceReading {
@@ -59,6 +61,7 @@ export const HISTORIAN: RecallSource = {
   offered: "the Historian offers it while it is on for this session or this project's journal has an episode",
   abilities: { modes: { lexical: 'words', literal: LITERAL, hybrid: HYBRID, semantic: null }, project: false, dates: false, longestQuery: null },
   ownMode: 'words',
+  reads: READ,
   plan: query => query.mode !== LITERAL && query.query.length > HISTORIAN_LONGEST_WORD_QUERY
     ? { kind: 'not-applicable', reason: `in mode ${query.mode} its tool takes a query of at most ${HISTORIAN_LONGEST_WORD_QUERY} UTF-16 units; this one has ${query.query.length}` }
     : {

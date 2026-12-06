@@ -10,7 +10,8 @@ with a status for every source that gave none.
 - **Nothing is merged.** Each source's hits keep that source's order. The sources hold unlike things and their
   scores have no common scale.
 - **The sources' own tools stay as they are**: registered, declared and answering as before. `recall` has no
-  further page and no reading of its own; a hit names the call of the source's tool that reads it.
+  further page, and it reads a record only by calling the source's own tool: a hit names that call, and `recall`
+  makes it where it is given the call as `read` ([below](#reading-a-hit)).
 - **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool,
   the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
   no event, has no setting and keeps nothing on disk.
@@ -18,7 +19,7 @@ with a status for every source that gave none.
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
 section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
 ([below](#the-pane-recall)), Blabber as a source a fourth, and the local index of Pi sessions as a source a fifth
-([below](#the-session-index)). Reading a hit through `recall` itself is a later unit.
+([below](#the-session-index)), and reading a hit through `recall` itself a sixth ([below](#reading-a-hit)).
 
 ## The tool
 
@@ -27,7 +28,8 @@ Its annotations say that it only reads; `reachesTools` names the tools of the so
 
 | Parameter | Meaning |
 |---|---|
-| `query` | required; a few words that the record would hold, or with `mode: "literal"` the exact text |
+| `query` | a few words that the record would hold, or with `mode: "literal"` the exact text. A call has either `query` or `read` |
+| `read` | instead of `query`: `{ tool, args }`, the tool and the arguments of a hit's `read:` line ([below](#reading-a-hit)) |
 | `sources` | ask only these source ids; by default every source |
 | `scope` | `project` (default) or `all`; applied by the sources that know a project |
 | `after`, `before` | a date as `YYYY-MM-DD`, or a date and time with its zone |
@@ -35,7 +37,8 @@ Its annotations say that it only reads; `reachesTools` names the tools of the so
 | `limit` | hits a source, 1 to 10, 3 by default |
 
 The parameters are one flat object, and a `null` is an argument left out, as in the sources' own tools. A call
-is refused only for what is wrong with the call itself: a blank query, an unknown source id (the refusal names
+is refused only for what is wrong with the call itself: neither a query nor a read, or both; a read that is no
+read call of a source; a blank query; an unknown source id (the refusal names
 the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form or one that the calendar does not have.
 
 ### What a call does
@@ -146,6 +149,7 @@ extension of a source is changed. The contract:
 |---|---|
 | `id`, `title`, `holds`, `place` | who it is; what it holds, for the tool's description; `local` or `remote`, which decides its bound |
 | `tools`, `offered` | the tools its calls name, from which the core reads whether it is installed and available; when its extension offers them, as that extension documents it |
+| `reads` | what a read call of it is: the tool, and the arguments that every read has (the action, where the tool has several); null where its hits have no read line. A hit's read line is made of it, and a call given to `recall` as `read` is held against it |
 | `abilities`, `ownMode` | what it can apply: for each mode of `recall` its own name of that mode or null, whether it knows a project, whether it applies dates, the longest query; and its own mode for a query without one |
 | `plan(query, registered)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it. The query carries the session's project: its working directory, and its repository's name and main checkout as the inbox and the Historian resolve them. `registered` are the source's own tools as the session has them now, each with the parameters its extension registered last: for a tool whose parameters change while the session runs (Blabber's lists the modes its server serves) |
 | `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match, whether the source searched everything, and the mode it says it answered in where it was asked for its own default; or a failure; or `unreadable`. An outcome is the text of the tool's result, whether it is an error, and its structured content: of an MCP tool the server's whole answer, which pi never cuts, while it cuts the text above 20 KB |
@@ -394,6 +398,50 @@ Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster
 run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
 (git-ignored), marked as the script's, and a later run replaces what a killed run left there.
 
+## Reading a hit
+
+A hit's `read:` line names a tool of its source. A model that has that tool calls it. A model that does not (the
+tools of Chronicle and Manure are deferred in the shipped configuration, and a model can be given `recall`
+alone) gives the line's tool and arguments to `recall` as `read`, without a query, and `recall` makes that call
+from inside its own, through `ctx.executeTool`, as it makes a search's.
+
+- **Either `query` or `read`.** A call with both, or with neither, is refused before anything is called:
+  `recall takes either query, to search, or read, to read a hit: this call has both`. A `null` is an argument
+  left out, so a model that fills every field with `null` beside a read still reads; a query that is given is
+  given, also an empty one, and beside a read it is "both". The other parameters are not used with a read.
+- **Only a source's read call is taken.** Each source says what its read call is (`reads`: `historian_recall`
+  with `action` `read`; `mcp__haystack__get`; and so on), in the place its hits' read lines are made of. A
+  `read` that is none of them is refused before anything is called, with the read calls named:
+  `recall reads only with a read call of one of its sources, and this is none. They are: mcp__haystack__get;
+  historian_recall with action "read"; session_recall with action "read"; mcp__chronicle__read_message_context;
+  context_recall with action "read"; mcp__manure__get_artifact`. So `recall` is no way to another tool, or to
+  another action of a source's tool: no search, no write, no fetch, and nothing of Blabber, whose hits have no
+  read line. The further arguments of a read are the tool's own to judge; reading on from a place that a read
+  gave (the session index's `direction`, the archive's `offset`) is a read like the first.
+- **Availability and the bound are a search's.** The one decision that says whether a source can be searched
+  says whether it can be read: switched off or not active it is `unavailable`, not registered `not installed`,
+  with the same reasons, and nothing is called. The source's own bound (5 s local, 15 s remote) ends a read that
+  takes longer, and an answer that comes at the bound or after it is a timeout too.
+- **The answer** is the first line of every answer, then `Read by <source> (<id>) with <tool>:`, then the tool's
+  text as it gave it: not laid out again, not made one line, not bounded line by line. It is a record's text and
+  can hold anything, as it does when the tool is called directly. Where the text is longer than 12,000
+  characters (`ANSWER_MAX_CHARS`, measured on the tool's text alone, so that a full page of a local tool's read
+  stays whole) it is cut there, and a last line says how many characters follow and that a call of the tool
+  itself gives the whole. That count is of `recall`'s own cut: the text of an MCP server's tool above 20 KB has
+  been cut by pi before, for a direct call and for this one alike, and says so in pi's own words. A read that gave no text is one line: `Not read by <source> (<id>) with <tool>: <status>; <reason>`,
+  the reason one line of at most 300 characters: an error result of the tool, a hook's refusal, a timeout, or
+  why the source cannot be called. The `details` name the source, the tool, the status and how many characters
+  were left out, and hold nothing of the text.
+- **Which sources a model with `recall` alone can reach.** pi lets a tool call a deferred tool that was never
+  loaded, and not a direct tool that is not active (it answers "Tool … not found"). So where the active tools
+  are `recall` alone, the sources whose tools are deferred are searched and read through it (Chronicle and
+  Manure in the shipped configuration; Haystack only where its tools are deferred too), and the Historian, the
+  session index, the context archive and Blabber are `unavailable` for a search and for a read: their tools are
+  direct ones while their extensions offer them, and then the reason is that the tool is not active; while an
+  extension does not offer its tool (the Historian without an episode, Blabber not enabled, the session index
+  switched off) it is hidden, and the reason is that it is withdrawn. `recall` changes no tool's exposure.
+- **Not counted.** The statistics and the pane count searches; a read is in neither.
+
 ## Statistics
 
 For its pane the extension counts, in memory, for each source: how many calls of `recall` came to which
@@ -464,6 +512,15 @@ program.
   (`manure/manure/query.py`); the recorded answers of the real tools and their read calls; answers of other
   forms, of another project or other dates than asked, and with coordinates a read tool refuses; the inputs that
   leave a source uncalled; Chronicle's bounds; a real Pi session without the servers.
+- `read.test.mjs`: every recorded read of the fixtures given to `recall` as `read` (the text after the two head
+  lines is the text the real tool returned when called directly); what each source says its read is, and that
+  every read line an adapter makes is one; the refusals; availability; the two bounds under a moved clock; the
+  cut; an error result; and real Pi twice. Once with `recall` as the model's only tool, stand-ins for the three
+  MCP servers that replay their recorded answers (`tests/mcp-stub.mjs`), and the local extensions loaded: a
+  search, a read of a hit of each server through `recall`, the local sources unavailable, and every registered
+  tool and every action of the tools that have several tried as a read. Once with the Historian's and the
+  archive's tools active: each hit's read line called directly and through `recall`, and a hook that refuses
+  the nested read.
 - `blabber.test.mjs`: the recorded answers of Blabber's real tool; the modes by what the registered tool lists;
   and real Pi with the context archive, `recall` and the Blabber extension on the in-memory service of Blabber's
   contract suite: one call that both answer; the modes cold and warm; the tool hidden, offered before its attach

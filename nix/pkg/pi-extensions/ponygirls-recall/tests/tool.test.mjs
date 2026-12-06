@@ -77,8 +77,9 @@ test('the tool is declared to the model only, reads only, and names the tools a 
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive'] }), [ARCHIVE_TOOL]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive', 'nowhere'] }), [ARCHIVE_TOOL]);
   assert.equal(tool.parameters.additionalProperties, false);
-  assert.deepEqual(Object.keys(tool.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
-  assert.deepEqual(tool.parameters.required, ['query']);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
+  // Neither is required by the schema: a call has exactly one of query and read, which the tool holds it to.
+  assert.deepEqual(tool.parameters.required ?? [], []);
 });
 
 test('the texts a model reads name every source, every status and every mode that the code has', () => {
