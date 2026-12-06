@@ -2204,3 +2204,59 @@ build**, and the statements were run on no database that a server of this releas
 6. Not taken up, being none of the nine: what the release before answers on a database that this release has
    retargeted (`EXPECTATIONS.md`, O7.3: it starts, logs `kept`, refuses semantic search as "unknown or incompatible",
    answers word search), and what `REINDEX … CONCURRENTLY` prints (E3.3).
+
+### After the reading by the second model family
+
+The second model family read the unit at `66d904660` (`evidence/U7/review-U7t-1.md`: revise, 7 blocking, in six of
+the nine places; places 3, 5 and 7 true as written, the list of quotations complete). Every blocking point is in a
+sentence that this unit had added; the coordinator's rulings are in `campaign/unit-U7t-corrections.md`, and each is
+taken by narrowing. The rows of "The nine places" for the places 1, 2, 4, 6, 8 and 9, and the points 3 and 4 of
+"What does not fit", are superseded by the rows here. Lines of `operations.md` are of the commit that holds this
+part. No code changes, no option's description, nothing of `chronicle/README.md`, and nothing more of
+`chronicle/CONTRACT.md`: its clause of place 1 promised nothing of the error and stands.
+
+| Ruling | Before (`66d904660`) | Now | Read from |
+|---|---|---|---|
+| 1, place 1 | "…: `Queued`, or `Failed` with a carried failure, and no longer with this error, so its owner has no superseded job to retry." | `:1780-1785`: "… as `Queued`, or as `Failed` with the error, the failure stage and the attempts of the head's job under the profile that the start leaves, which can be this error again. Where the start gives the head none, the row stays as it is. A job with this error that is the job of its session's head under its owner's target is retried as any failed job. …" | `EmbeddingSpaceChange.scala:119-122` (the `CASE` lines copy `h.attempts`, `h.error`, `h.failure_stage`), `:126-128`; `:112-115` (`closed` writes only jobs of another profile); `Database.scala:240-242`; `RetryFailedJobs.scala:14`. The reviewer's path to this error carried back: its point 1 |
+| 2, the end of a change | one statement over the published sessions of another space, as the test of the end | `:1704-1711`: `SELECT state,count(*) FROM ch_jobs WHERE profile='<profile>' GROUP BY state;` and "**The change has ended when it returns no row `Queued` and no row `Running`**: no job of the deployment's profile is queued or running. It counts every job of that profile, also the jobs of sessions and revisions that arrived meanwhile."; `:1713-1719`: what then waits for a person, the failed jobs of heads by their error, published or not; `:1722-1732`: the earlier statement, kept as what it is: "It is no test of the end: a session that was never published is in none of its rows." | `native-change.py:1114-1122` (the rehearsal waited until no job was Queued or Running); `EmbeddingSpaceChange.scala:97-103`, `:116-128` (a head gets a job whether it is published or not); `RetryFailedJobs.scala:13-14` (the failed jobs of heads that an owner's **Retry failed** selects); `Database.scala:485`, `ClaimOrder.scala:108`. Seen: `output.txt:349` (`never`, never published, carried) |
+| 2, the rebuild of the index | "After the change (the statement … tells when it has ended) the index is built again from the rows that are left" | `:1891-1896`: "… once the change has ended … and the generations that it replaced are retired: each publication of the change queues the generation that it replaces in `ch_generation_retirements`, and the row goes when that generation's search rows and vectors are deleted, by the worker after its publication or by the maintenance pass. `SELECT count(*) FROM ch_generation_retirements;` returns 0 when no retirement is due." | `Database.scala:914-917` (the switch of a publication without a parent queues the generation that it replaces) and `:922` (the job is Complete in the same transaction); `Models.scala:655-668` (the retirement follows, or is left to the maintenance pass); `PassageStorage.scala:499-531` (the row is deleted when the retirement is done); `chronicle/migrations/026_staged_generations.sql:7-9`, `:18-20`. Seen: `output.txt:395` (within 100 s of the last publication no search row was of a replaced generation) |
+| 3, place 4 | the index read by its name alone | `:1584-1588`: "The catalogue does, asked in psql as the owner of the table and with the search path that the service has: `current_schema()` is then the schema where a start makes its relations, the only one in which it looks for the index. `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relname='ch_search_hnsw_d<d>' AND n.nspname=current_schema();` returns one row, `t`, …" | `PostgresLifecycle.scala:92-102` (`indexAndSize` and its comment: the schema where a start makes its relations, by `current_schema()`, not along the path) |
+| 4, place 6 | "The retried job asks the annotation model only for a window that is not wholly of published content, …" | `:1814-1824`: "What the retried job asks of the annotation model depends on the publication of its session under the job's annotation identity. Published so under another embedding space, as after a change: only a window that is not wholly of published content, … Published so under the job's own embedding space, as after a return to the earlier model, or not published so at all: the published decisions do not bind the job, and it asks the annotation model for every window that it indexes and for which it finds no accepted decision, a window of published content included." | `PublishedDecisions.scala:73-77` (`publication`: of the claim's policy and descriptor, and whether on another space), `:219-229` (`read`: the published decision is taken, and expected, only against a publication of another space; else the continued run's decision, the lookup by content, the annotation model); `:183-189` (`byContent`: by content hash alone); `Database.scala:764-775` and `Models.scala:652` (which windows a job indexes: from the cut of a publication that it continues, else all) |
+| 5, place 8 | from the restore straight to the start and its checks | `:1941-1954`: "…, with every process of the deployment stopped. … Before the release before is started, the deployment's configuration names the restored database, and the service's role is admitted to that database and holds its privileges there, those on the database itself among them: the rehearsal restored into a database that it had made, and had to give the role `CONNECT` and `TEMPORARY` on it. A start that the database does not admit ends with one line, which a preparation run of the rehearsal had so: `chronicle failure stage=database-wait code=jdbc-28000 error=JdbcFailure message="database-unavailable"` (the code is `jdbc-` and the database's SQLSTATE)."; `:2044`: "what is checked before the start and after it" | `native-change.py:679-704` (the database made, the role's `CONNECT` and `TEMPORARY`, the host rule); seen: `output.txt:554`, and in the preparation run `run-prep-2-all/copy-start-1-before.log:11` (`run-prep-2-all/output.txt:549`); `Main.scala:88`, `shared/service-runtime/…/DatabaseWait.scala:56-57` (a refusal of the login ends the wait at once), `StartFailure.scala:31`, `:69-73` |
+| 6, place 9 | "… and the vacuum then ends the step. Where the preflight prints that line before anything was cleared, neither the clearing nor the vacuum is run: the step has ended." | `:1462-1465`: "The clearing has ended when the script's preflight prints `UNSERVED.chunks.to_clear\|0` (…). The vacuum is the step's end, also where the first preflight prints that line: the line counts what is left to clear, and says nothing of whether the space of what was cleared can be used again." | `chronicle/scripts/clear-unserved-vectors.sql:217`, `:224` (the count of the clearable chunks); precondition 4 (`operations.md:1415-1419`; U7.R28, 4) |
+| 7, outside the section | `:428-429`: "`serve`: an info line `chronicle start claim order start fill rows=N`"; `:1345`: "(`chronicle start …`)" | `chronicle start line=claim order start fill rows=N`; `chronicle start line=…` | seen: `main-start-2-u7.log:12`, `:13` |
+
+Three quotations are new or changed in the list of place 7: the two of ruling 7, and the line of a refused start in
+"The way back", which the recorded run does not have (`output.txt:413`, `:425`: no `chronicle failure` line): it is
+quoted from the preparation run `run-prep-2-all`, letter for letter.
+
+**The statements, tried once more.** The four statements that these corrections add or change were executed once on
+a scratch PostgreSQL 18.7, as before (the store's binaries, a cluster in a temporary directory, removed), on tables
+as `001.sql`, `007_owner_profiles.sql` and `026_staged_generations.sql` create them and nine invented sessions (the
+eight of the first check, and one never published whose head's job is Failed). The jobs of the profile by state
+answered Complete 1, Failed 5, Queued 2, Running 1, the Queued job of the session never published among them; the
+failed jobs of heads by error answered one `annotation-decision-unmatched` and one `model-identity`, the latter of
+the session never published, and neither the failed job of the purged session nor those below a head; the count of
+`ch_generation_retirements` answered 0, 1 and 0 around one row; the read of the index answered no row while only
+another schema held an index of the name, and `t` once the session's schema had it, where the read by the name
+alone answered two rows. No server ran: no sbt, no test, no Nix build.
+
+**Not established, and written narrower.**
+- What a start prints when the service's role is admitted to the restored database and lacks a privilege on a table
+  there: not seen, and not read to its end in the code. The text quotes the one refusal that a run had (the role
+  not admitted) and says of the privileges only that the role holds them before the start.
+- Whether every retirement's row leaves `ch_generation_retirements`: `PassageStorage.scala:296-301` calls a
+  retirement that stays queued a fault that its pass logs. The text says what queues a row, when it goes and what
+  the count is when none is due, and no more.
+- For which windows a retried job of the session's own space finds no accepted decision: the text says only that
+  the published decisions do not bind it, and that a window of published content can be asked for.
+
+**What does not fit.**
+- Ruling 2 offers the rehearsal's read of the retirements (`output.txt:395`: the search rows of the replaced
+  generations) or a sentence on how an operator sees their end. The text takes the second, by the table in which
+  the server itself keeps what is due: the rehearsal's read counts search rows by generation, and a waiting session
+  keeps the search rows of its generation of the earlier space, so it has no zero on an archive with a waiting
+  session.
+- The read of the end counts every job of the deployment's profile, as ruled, and so the jobs of sessions that
+  arrive meanwhile: on an archive that is written to all the time it has no row `Queued` or `Running` only for
+  moments. The text says that it counts them.
