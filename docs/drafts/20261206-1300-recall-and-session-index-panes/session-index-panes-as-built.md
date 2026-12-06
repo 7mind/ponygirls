@@ -8,9 +8,10 @@ figures of the value list counted on the host. The code is `nix/pkg/pi-extension
 ## Evidence
 
 The real panes, driven as a user in a fixture account with a real worker over invented session files, at 100
-and 60 columns: the Manure artifact `46e64bbd59a10782553ae32cf8fc21c2` (public, no expiry; tags `evidence` and
-`series=session-index-pane`; `manure info 46e64bbd59a10782553ae32cf8fc21c2` prints its address). It was made at
-commit `46ba480e7` by:
+and 60 columns: the Manure artifact `38e8f301cf7831c750a212a822750b6f` (public, no expiry; tags `evidence` and
+`series=session-index-pane`; `manure info 38e8f301cf7831c750a212a822750b6f` prints its address). It was made at
+commit `dac055063`, after the first round of review, and supersedes `46e64bbd59a10782553ae32cf8fc21c2` (made at
+`46ba480e7`, with the words of before that round). The scripts:
 
 - `session-index-evidence.sh HELPERS OUT` (with `session-index-evidence-fixture.mjs` and `crop.py`): 24 steps a
   width, each as a picture and as text, an RPC run and two print runs;
@@ -21,20 +22,22 @@ The author read the text of every capture and could not look at the pictures.
 ## The trial on the host's own session files
 
 `session-index-layout.sh DIR`, then `session-index-trial.mjs build` and `measure` (numbers only; the index stood
-in a private directory under `$XDG_RUNTIME_DIR` and was removed). The real worker built the index of 13,338
-session files under the default setting in about 27 minutes at its lowest priority (load 30 to 95).
+in a private directory under `$XDG_RUNTIME_DIR` and was removed). The real worker built the index of 13,403
+session files under the default setting in about 28 minutes at its lowest priority (load 35 to 90). The trial
+was run twice, before and after the first round of review; the figures are of the second run.
 
 | | counted by the worker | census (`session-census-results.md`) |
 |---|---|---|
 | `none`: the conversation of every session | 0.50 GB | about 0.5 GB |
-| `main sessions`: with the activity of main sessions | 2.13 GB | about 2.1 GB |
-| `every session`: with all activity | 10.00 GB | about 10 GB |
+| `main sessions`: with the activity of main sessions | 2.14 GB | about 2.1 GB |
+| `every session`: with all activity | 10.02 GB | about 10 GB |
 
-Opening a pane, 20 rounds at load 55 to 70: the session's own process was busy for 1.5 ms (median; 4.6 ms at
-the longest); the pane had its facts after 417 ms (674 ms at the longest), of which the reading's own process is
-nearly all. The same reading inside one process, which the panes do not do, took 199 ms (245 ms at the longest).
-The status facts as numbers: 13,338 of 13,338 session files read, nothing waiting, the worker `waiting` with its
-lease renewed 1.4 s before the reading, no failure recorded, 2.46 GB on disk.
+Opening a pane, 20 rounds at load 35 to 55: the session's own process was busy for 1.5 ms (median; 5.1 ms at
+the longest); the pane had its facts after 461 ms (797 ms at the longest), of which the reading's own process is
+nearly all. The same reading inside one process, which the panes do not do, took 227 ms (350 ms at the longest).
+The status facts as numbers: 13,403 of 13,403 session files read in full, 13,382 with text in the figures,
+nothing waiting, the worker `waiting` with its lease renewed 0.7 s before the reading, no failure recorded,
+2.47 GB on disk.
 
 ## Where the words differ from the note, and why
 
