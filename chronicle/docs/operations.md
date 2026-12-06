@@ -1682,10 +1682,12 @@ retargeting's own statement and with a job's own read of a published decision, o
   U+0020 to U+007E, an address that is empty or has a character outside U+0021 to U+007E (give its hash, with
   `--embedding-endpoint-hash` or `--annotation-endpoint-hash`), dimensions that are no integer, a
   `--send-dimensions` that is neither `true` nor `false`, a hash that is not 64 lower-case hexadecimal digits, an
-  option that it does not have, one without a value or given twice, a missing member, and an argument that is no
-  option. The line names the option, or the argument's place, and never a value: an address that the script is
-  given is in no line that it writes. The command above with `--annotation-endpoin` for its last option printed
-  `embedding-profile-ids: refused: --annotation-endpoin: no option of this script`.
+  argument that is no option of the script, an option without a value or given twice, and a missing member. The
+  line names an option of the script and never a value: an address that the script is given is in no line that
+  it writes. An argument that is no option of the script is named by its place among the arguments, from 1, and by
+  none of its own characters, since what begins it can be the beginning of an address. The command above with
+  `--annotation-endpoin` for its last option, the thirteenth argument, printed
+  `embedding-profile-ids: refused: argument 13: no option of this script`. `--help` alone prints the options.
 - **How long a count takes.** Measured, each run once, on generated rows at the counts of an archive of 13,067
   sessions (106,709 windows of published content, 3.4 million messages with about 10 GB of text, lineages of up
   to 1,041 versions), all of them held in memory on a development host
