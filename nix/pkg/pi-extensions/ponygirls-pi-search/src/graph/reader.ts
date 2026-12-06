@@ -36,7 +36,11 @@ export interface VectorGraphReader {
    *  than it, ranked exactly. `lacking`: the live vectors in scope beyond those. A scope of few live vectors is
    *  ranked exactly as a whole. */
   nearest(query: Float32Array, k: number, scope: Scope): Nearest;
-  /** Looks at the store, maps the graph it names where that is another than the one mapped, and tells. */
+  /** Looks at the store and maps the graph it names, where that is another than the one mapped. `nearest` and
+   *  `state` do so themselves; inside a transaction of the caller's they see the store as the transaction does,
+   *  so a caller that reads in one calls this before it begins. */
+  look(): void;
+  /** Looks at the store, and tells what is mapped and what is newer than it. */
   state(): GraphReaderState;
   close(): void;
 }
@@ -147,7 +151,8 @@ class MappedVectorGraph implements VectorGraphReader {
   /** Maps the graph that the store names now, where it is another than the one mapped. A file that is gone may
    *  be one that a writer removed after it named the next: the row is read again, which shows that next one
    *  where this call is in no transaction of the caller's. */
-  private look(): void {
+  look(): void {
+    this.requireOpen();
     for (let attempt = 1; attempt <= MAP_ATTEMPTS; attempt++) {
       const named = this.counts.reading(() => {
         const space = this.counts.space();
