@@ -12,6 +12,14 @@ function sharedRoot(variable: string, fallback: string): string {
   return value === undefined ? fileURLToPath(new URL(fallback, import.meta.url)) : value;
 }
 
+/**
+ * The name under which the dashboard's sources import the client module of the shared Models view, for the one
+ * constant they take of it (`src/models-web.d.ts`), and the id that module is loaded under: its own source, read
+ * under the view's root where the dashboard is built or served, wherever that root is.
+ */
+const MODELS_CLIENT = "models-web/models-client.js";
+const LOADED_MODELS_CLIENT = `\0${MODELS_CLIENT}`;
+
 function sharedAssets(): Plugin {
   const account = sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/");
   const models = sharedRoot("MODELS_WEB_ROOT", "../../shared/models-web/");
@@ -33,6 +41,8 @@ function sharedAssets(): Plugin {
   ];
   return {
     name: "shared-assets",
+    resolveId(source) { return source === MODELS_CLIENT ? LOADED_MODELS_CLIENT : null; },
+    load(id) { return id === LOADED_MODELS_CLIENT ? readFileSync(join(models, "models-client.js"), "utf8") : null; },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
         const name = new URL(request.url!, "http://localhost").pathname.slice(1);

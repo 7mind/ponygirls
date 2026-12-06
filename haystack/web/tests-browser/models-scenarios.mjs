@@ -7,6 +7,7 @@
 // the page meet, and the loop writes at the minute boundaries of the real clock. A server has no clock to move, so
 // that scenario waits in real time, once, and says for what (RECORDED_POINT_MS).
 import assert from "node:assert/strict";
+import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -18,6 +19,15 @@ const POLL_MS = 2000;
 /** A fragment of the Models view that also reads as a Browse link with a legacy URL filter, and what the workspace rewrites such a link to. */
 const LEGACY_LOOKING = "#models?project=notes";
 const MIGRATED = "#/browse?q=project%3A%22notes%22";
+/** How long before the deadline of the page's question the scenario of that deadline looks at the page. The page's
+ * clock stands still from before the question (PAUSE_AHEAD_MS), so the look is exactly that long before the deadline. */
+const BEFORE_DEADLINE_MS = 1;
+/** How far ahead of the time the script reads the page's clock is paused (`clock.pauseAt` moves a clock forward to its
+ * time and stops it there, never back, and the page's clock has gone on since the script read the time). */
+const PAUSE_AHEAD_MS = 60000;
+/** The user menu while the page does not know of a view, and with the entry of the view. */
+const WITHOUT_ENTRY = ["Account settings", "Access tokens", "Sign out"];
+const WITH_ENTRY = ["Account settings", "Access tokens", "Models", "Sign out"];
 /**
  * The longest the last scenario waits for what the server's loop writes: one minute boundary of the server's clock
  * (the loop writes there the minute that ended and the index as it is then, and the leg's last records were embedded
@@ -44,10 +54,13 @@ const RECORDED_POINT_MS = 90000;
 export async function modelsScenarios({ check, browser, password, configured, lexicalOnly, model, records }) {
   /**
    * A signed-in page on `base` at `route`. `clock`: the page's clock is installed before the dashboard loads (the
-   * shared scenario moves it). `view`: who answers a request for the view's summary, the first of which is the
-   * dashboard's one question whether the server has the view: `server`, the server itself; `none`, 404, as a server
-   * without the view; `refused`, 503; `unreachable`, no answer at all; `held`, the server, once `release` was called.
-   * `answered` is that first request's end, which the page has seen when this returns unless the answer is held.
+   * shared scenario moves it); `"paused"`, it is also stopped before the sign-in is sent, so before the page asks its
+   * question, and only the scenario moves it from then on. `view`: who answers a request for the view's summary, the
+   * first of which is the dashboard's one question whether the server has the view: `server`, the server itself;
+   * `none`, 404, as a server without the view; `refused`, 503; `unreachable`, no answer at all; `held`, the server,
+   * once `release` was called; `unanswered`, nobody the first request, which stays open, and the server every later
+   * one. `answered` is that first request's end (null where nobody answers it), which the page has seen when this
+   * returns unless the answer is held; where nobody answers, the page has sent the question when this returns.
    * `asked` lists the resources of the view's API the page asked, in order; `done` asserts that nothing broke the
    * page or its content security policy.
    */
@@ -59,10 +72,12 @@ export async function modelsScenarios({ check, browser, password, configured, le
     });
     const refusal = (status, code) => (route) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code, message: code, spans: [], currentRevision: null }) });
     const gate = Promise.withResolvers();
+    let summaries = 0;
     if (view === "none") await context.route(`**${MODELS_API}`, refusal(404, "not-found"));
     else if (view === "refused") await context.route(`**${MODELS_API}`, refusal(503, "unavailable"));
     else if (view === "unreachable") await context.route(`**${MODELS_API}`, (route) => route.abort("failed"));
     else if (view === "held") await context.route(`**${MODELS_API}`, async (route) => { await gate.promise; await route.continue(); });
+    else if (view === "unanswered") await context.route(`**${MODELS_API}`, async (route) => { if (summaries++ > 0) await route.continue(); });
     else assert.equal(view, "server");
     const page = await context.newPage();
     const errors = [];
@@ -73,16 +88,20 @@ export async function modelsScenarios({ check, browser, password, configured, le
       if (pathname === MODELS_API) asked.push("summary");
       else if (pathname.startsWith(`${MODELS_API}/`)) asked.push(pathname.slice(MODELS_API.length + 1));
     });
-    if (clock) await page.clock.install();
+    if (clock !== false) await page.clock.install();
     // The dashboard asks once, when it knows who is signed in, whether the server has the view.
-    const question = (request) => new URL(request.url()).pathname === MODELS_API;
-    const answered = view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
+    const answered = view === "unanswered" ? null : view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
     await page.goto(`${base}/${route}`);
     await page.getByLabel("Username", { exact: true }).fill("op");
     await page.getByLabel("Password", { exact: true }).fill(password);
+    // The page asks its question when its sign-in is answered. Paused, its clock stands still from before that: only
+    // an advance of the scenario moves it.
+    if (clock === "paused") await page.clock.pauseAt(Date.now() + PAUSE_AHEAD_MS);
+    const sent = view === "unanswered" ? page.waitForRequest(question) : null;
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByRole("button", { name: "Connection: Live", exact: true }).waitFor();
-    if (view !== "held") await answered;
+    if (view === "unanswered") await sent;
+    else if (view !== "held") await answered;
     const done = async () => {
       assert.deepEqual(errors, [], "no page errors");
       assert.deepEqual(await page.evaluate(() => window.modelsViolations), [], "nothing of the page was refused by its content security policy");
@@ -90,12 +109,16 @@ export async function modelsScenarios({ check, browser, password, configured, le
     };
     return { page, asked, answered, release: gate.resolve, done };
   }
+  /** A request for the view's summary: the page's question is the first of them. */
+  const question = (request) => new URL(request.url()).pathname === MODELS_API;
   const outlet = (page) => page.locator(OUTLET);
   const userMenu = async (page) => {
     await page.locator(".user-button").click();
     return page.getByRole("menu", { name: "Account", exact: true });
   };
   const menuItem = async (page, name) => (await userMenu(page)).getByRole("menuitem", { name, exact: true }).click();
+  /** What the user menu offers, read with the menu opened and closed again. */
+  const entries = async (page) => { const texts = await (await userMenu(page)).getByRole("menuitem").allInnerTexts(); await page.keyboard.press("Escape"); return texts; };
   const navLink = (page, name) => page.getByRole("navigation", { name: "Main navigation", exact: true }).getByRole("link", { name, exact: true });
   /** The entries of the main navigation that say they are the current page. */
   const current = (page) => page.getByRole("navigation", { name: "Main navigation", exact: true }).locator('a[aria-current="page"]').allInnerTexts();
@@ -151,6 +174,29 @@ export async function modelsScenarios({ check, browser, password, configured, le
       assert.equal(await outlet(page).locator('[data-role="embedding"], [data-chart], .models-tiles').count(), 0, `${view}: nothing is shown that was not read`);
       await done();
     }
+  });
+
+  await check("Models, a server that never answers the page's question whether it has the view: loaded at #models on a page whose clock stands still, the page has no entry and no outlet and shows its default list under that address until the view module's own deadline of a request, a millisecond before it too; at the deadline the page ends the request, the outlet is there, the user menu offers the entry, and the view, opened by the address, shows the configured model from its own read of the server", async () => {
+    const { page, asked, done } = await open(configured, "#models", { viewport: DESKTOP, clock: "paused", view: "unanswered" });
+    // The question is under way on a clock that stands still: nothing of the view, and the fragment is left alone.
+    assert.deepEqual([await entries(page), await address(page), await current(page), await outlet(page).count(), asked], [WITHOUT_ENTRY, "#models", ["Browse"], 0, ["summary"]]);
+    await page.clock.fastForward(MODELS_REQUEST_TIMEOUT_MS - BEFORE_DEADLINE_MS);
+    // The menu is opened and read first: a page that had given the question up by now would have drawn the entry and
+    // the outlet meanwhile.
+    assert.deepEqual([await entries(page), await address(page), await current(page), await outlet(page).count(), asked], [WITHOUT_ENTRY, "#models", ["Browse"], 0, ["summary"]],
+      "a millisecond before the deadline nothing has changed");
+    const ended = page.waitForEvent("requestfailed", question);
+    await page.clock.fastForward(BEFORE_DEADLINE_MS);
+    // At the deadline the page has given the question up, which is not "no such operation".
+    await ended;
+    await outlet(page).waitFor({ state: "attached" });
+    // The deadline is behind: the page's clock goes on again, for what the page and the view draw in frames.
+    await page.clock.resume();
+    await opened(page);
+    await outlet(page).locator('[data-role="embedding"] .model-name').getByText(model, { exact: true }).waitFor();
+    assert.deepEqual([await address(page), await current(page), asked.slice(0, 2)], ["#models", [], ["summary", "summary"]], "the address is the view's, and the view's own read followed the question");
+    assert.deepEqual(await entries(page), WITH_ENTRY);
+    await done();
   });
 
   await check("Models, a lexical-only server: the entry is offered and the view says that no embedding is configured, without an index, a performance part or a request for a history", async () => {
