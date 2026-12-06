@@ -71,7 +71,7 @@ test('the tool is declared to the model only, reads only, and names the tools a 
   assert.equal(tool.name, 'recall');
   assert.equal(tool.exposure, 'model-only');
   assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-  const every = ['mcp__haystack__retrieve', 'mcp__haystack__get', HISTORIAN_TOOL, 'mcp__chronicle__search_sessions', 'mcp__chronicle__read_message_context', ARCHIVE_TOOL, 'mcp__manure__search', 'mcp__manure__get_artifact'];
+  const every = ['mcp__haystack__retrieve', 'mcp__haystack__get', HISTORIAN_TOOL, 'mcp__chronicle__search_sessions', 'mcp__chronicle__read_message_context', ARCHIVE_TOOL, 'mcp__manure__search', 'mcp__manure__get_artifact', 'blabber'];
   assert.deepEqual(tool.reachesTools({ query: 'q' }), every);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: null }), every);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['archive'] }), [ARCHIVE_TOOL]);
@@ -88,10 +88,10 @@ test('the texts a model reads name every source, every status and every mode tha
   // Where an answer names a source without hits, as the layout has it.
   assert.ok(tool.description.includes(' A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, '));
   const { properties } = tool.parameters;
-  assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, chronicle, archive, manure (default: every one)');
+  assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, chronicle, archive, manure, blabber (default: every one)');
   // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
-  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, chronicle, archive, manure), semantic (by meaning; haystack, chronicle, manure), ' +
-    "hybrid (by words and meaning; haystack, historian, chronicle, manure), literal (the exact text; historian, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
+  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, chronicle, archive, manure, blabber), semantic (by meaning; haystack, chronicle, manure, blabber), ' +
+    "hybrid (by words and meaning; haystack, historian, chronicle, manure, blabber), literal (the exact text; historian, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
   assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: chronicle'));
   assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, chronicle, manure); every heading says what was searched');
   assert.equal(properties.limit.description, 'Hits a source (default 3, at most 10)');

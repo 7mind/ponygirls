@@ -123,7 +123,7 @@ try {
 
   const cases = await recordCases(CHRONICLE, CHRONICLE_CASES, session);
   verifyChronicle(cases);
-  writeFixture('chronicle', executable, cases);
+  writeFixture('chronicle', executable, cases, []);
   console.log(await session.recall({ query: 'kestrel gateway', sources: ['chronicle'], scope: 'all', limit: 2 }));
   assert.deepEqual(session.errors, []);
 } finally {
