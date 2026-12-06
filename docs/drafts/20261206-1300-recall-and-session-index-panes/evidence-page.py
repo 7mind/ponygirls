@@ -93,8 +93,7 @@ PAGE = """<!doctype html>
 <code>{loaded}</code>.</li>
 <li>The two sources are the real Historian and the real context archive of an account made for this and removed afterwards (an agent directory,
 a home and a project under the runtime directory). The model is a scripted one on the loopback interface: a prompt <code>CALL recall {{…}}</code>
-makes it call the tool. No request left the host, and no real account, session or journal was read. The paths that begin with
-<code>/run/user/</code> are that account's.</li>
+makes it call the tool. No request left the host, and no real account, session or journal was read.</li>
 <li>Every count in the pictures is what the tool recorded of those calls. The journal's one episode and the hook that refuses a call are the
 fixture's.</li>
 <li>Each step is shown at 100 and at 60 columns; the two widths are two runs of the same journey, each in a new account. Under each picture is

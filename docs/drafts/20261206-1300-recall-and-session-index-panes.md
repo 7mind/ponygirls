@@ -152,7 +152,7 @@ the section "The pane `/recall`") differs from the above in these points:
    the tool refuses for its arguments has not run and is recorded nowhere, so "the model has not called" could
    be untrue.
 
-Evidence, the real pane driven in a fixture account: Manure artifact `EVIDENCE_ID`.
+Evidence, the real pane driven in a fixture account: Manure artifact `2b0df4d1d7f293be4f363fce82e6adf2`.
 
 ## 4. Proposed: `/session-index`
 
