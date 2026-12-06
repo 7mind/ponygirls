@@ -1491,7 +1491,7 @@ indexing is on, no tombstone). It answers four values:
 - `waiting`: the sources published by a generation of a registered profile of another space that are not pending.
 
 The read is refused `unavailable` when `unknown` holds, with today's text, and when `pending` is above 0, with the
-text of U7.R22. The first two checks of 6.1 and the check of the configured space stay as they are. The
+text of U7.R22; where both hold, with today's text (B9). The first two checks of 6.1 and the check of the configured space stay as they are. The
 statement in reference form is `refusal.sql`.
 
 The predicate is of the reader's whole view, for a search under a scope of sessions and for one without, as
@@ -1964,8 +1964,8 @@ What each leaves for this unit: E1 the runs of U7.R4; E2 nothing, this unit reli
   U7.R19 and U7.R20; the read of U7.R23 is added.
 - The memory model implements the same rules, since the contract suites run on it: the lookup in the order of
   U7.R11 and the reference's check (`MemoryPublications.scala:40-66`), the runs that a run continues, the parent's
-  rule, which already compares the profile (`:163-169`), the search's refusal (`MemorySearch.scala:83`), and the
-  lifecycle's retargeting with its record.
+  rule, which already compares the profile (`:163-169`), the search's refusal (`MemorySearch.scala:83`) with the
+  check of the reader's own target against the registry (B11), and the lifecycle's retargeting with its record.
 - ClickHouse: left unbuilt, on purpose. That store has no publications
   (`storage/clickhouse/UnbuiltPorts.scala:13-17`), so no session there is published under another space and no
   job has an earlier publication; U6 gave it no ledger (U6's design note, section 4). A start of that store leaves
@@ -2275,7 +2275,7 @@ the taking itself, and M25 the removal of the restriction where the published de
 | S7 | an unregistered profile does not refuse | N18 |
 | S8 | a search under a scope is not refused | N13 under a scope |
 | S9 | the two numbers of the detail are exchanged, or the second is the count of all visible sessions | U7.R22's numbers half way |
-| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn | N17 |
+| S10 | the restriction to a profile of the configured space is removed from one statement of U7.R21, each in turn | N17; for the archive's exact leg, N17 with a short first pass on PostgreSQL (B10) |
 | S11 | the word legs of the archive search's Hybrid mode take the condition on the profile | N16, the Hybrid mode |
 
 *The start.*
@@ -2879,6 +2879,15 @@ them, and no requirement changes:
 | B6 | U7.R11, step 4, gave the candidate's content key as a hash of the input for every key. Slice S4 asks the lookup only for a key that carries a content hash, as `windowWork` does; the two agree for every key the worker builds | Step 4 says so |
 | B7 | U7.R7 said that the start reads the index's state and the table's size, once. After unit G1 (the start gates of migrations 017 and 038, from the review of group 1) the gate of the vector index is asked twice, in the start's own schema: before the first migration and immediately before the build. The build log of slice S5 has what holds the table between the second ask and the build (the locks of migrations 002 and 028, observed) | U7.R7's first paragraph says so; a table that grows across the bound between the two asks is refused at the second, which is a stated behaviour the first version did not have |
 | B8 | U7.R29 listed "the type a parameter is cast to" among what `StoredVector` holds. Group 1 built it; no statement of the unit read it, and by the coordinator's ruling for the end of slice S5 it was removed | U7.R29 says what the object holds, and that the type of a parameter's cast stays in the statements' own texts until the unit that changes the stored form |
+
+**During the build, the third group** (2026-12-06; slice S6, search during the change). As above: what a case of
+the slice observed, and the sentence that now says it; no requirement changes.
+
+| | What it is | What changed |
+|---|---|---|
+| B9 | U7.R19 names two refusals of the read (`unknown`, with today's text; `pending` above 0, with the text of U7.R22) and no order between them. Slice S6 built the check of `unknown` first (`IndexProfiles.scala`, the two checks in that order; case N18 at a moment when a session is also pending) | U7.R19 says so: where both hold, the refusal is `unknown`'s. Waiting does not end that state, and the two numbers of U7.R22 would tell the reader that it does |
+| B10 | In a store too small for a short first pass the archive's exact leg does not run, so in the contract's N17 the mutation S10 on that leg's statement changed nothing. Slice S6 added a PostgreSQL case in which two hidden sessions hold `CandidatePolicy.efSearch` pieces each and the first pass is of one batch | 10.3's row of S10 names what fails for each statement: N17, and for the archive's exact leg N17 with a short first pass (PostgreSQL), the only case that fails there |
+| B11 | U7.R27's sentence on the memory model named the search's third check alone. Its second check, of the reader's own target, asked the process's catalog ("a profile that this process executes") where PostgreSQL asks the registry: the same set until a store could start under another configuration (slice S3). An owner whose own target is a registered profile of another space was then answered on PostgreSQL and refused in memory, against U7.R20. Slice S6 made the memory model ask its registry (N16's case asks as that owner) | U7.R27's sentence names the check of the reader's own target with the refusal. No rule of a store changes. Not changed and said here: the memory search still takes the dimensions of a query and of a piece from the first configuration; every space of the memory legs' fixtures has 3 |
 
 The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
 the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile
