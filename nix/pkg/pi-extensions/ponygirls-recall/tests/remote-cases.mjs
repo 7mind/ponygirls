@@ -3,6 +3,7 @@
 // reads the recorded answers.
 import assert from 'node:assert/strict';
 import { mcpAnswer } from '../src/mcp.ts';
+import { BLABBER, BLABBER_LONGEST_QUERY, BLABBER_TOOL } from '../src/blabber.ts';
 import { CHRONICLE, CHRONICLE_CONTEXT_BYTES, CHRONICLE_LONGEST_QUERY, CHRONICLE_READ, CHRONICLE_SEARCH } from '../src/chronicle.ts';
 import { HAYSTACK, HAYSTACK_GET, HAYSTACK_LONGEST_QUERY, HAYSTACK_RETRIEVE } from '../src/haystack.ts';
 import { MANURE, MANURE_GET, MANURE_LONGEST_TEXT, MANURE_SEARCH } from '../src/manure.ts';
@@ -209,4 +210,21 @@ export function verifyChronicle(cases) {
       assert.ok(context.excerpts.some(excerpt => excerpt.text.includes(reading.hits[index].excerpt) || reading.hits[index].excerpt.includes(excerpt.text)), `${recorded.name}: the context holds the passage of hit ${index + 1}`);
     });
   }
+}
+
+// Blabber. Four messages: three in the room of the session that asks (two of another person, one of the session's
+// own user), and one in another room of which the session's account is a member.
+export const BLABBER_CASES = [
+  { name: 'its own default', query: query('kestrel gateway', 'default') },
+  { name: 'lexical', query: query('kestrel gateway', 'lexical') },
+  { name: 'semantic', query: query('restarting the kestrel gateway', 'semantic') },
+  { name: 'hybrid', query: query('kestrel gateway', 'hybrid') },
+  { name: 'lexical, scope all', query: query('kestrel gateway', 'lexical', { scope: 'all', limit: 10 }) },
+  { name: 'lexical, no hit', query: query('zeppelin', 'lexical') },
+  { name: 'lexical, a quoted phrase and a minus', query: query('"kestrel gateway" -queue', 'lexical', { limit: 10 }) },
+  { name: 'lexical, a colon', query: query('room:recall-elsewhere mode:semantic sender:alice kestrel', 'lexical') },
+  { name: 'a refused query', query: query('k'.repeat(BLABBER_LONGEST_QUERY + 1), 'lexical') },
+];
+export function verifyBlabber(cases) {
+  readCases(BLABBER, cases, BLABBER_CASES);
 }

@@ -1,0 +1,892 @@
+{
+ "service": "chronicle",
+ "recorded": {
+  "commit": "73b36a5534eee2131cfd2a1a583092b85eb3cfb4",
+  "dirty": false,
+  "at": "2026-12-06T14:01:13.879Z",
+  "server": "/nix/store/2phx2kkp3p21p0pwkcrvcdzxn5p6wp02-chronicle-native-development-artifact-0.1.0/libexec/chronicle-server",
+  "by": "tests/real/chronicle.mjs"
+ },
+ "cases": [
+  {
+   "name": "lexical, the project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":2,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":2,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "d1e8d943-8f65-4646-abb3-8215bc040781",
+       "view": {
+        "revision": 1,
+        "generationId": "6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2"
+       },
+       "anchor": {
+        "messageId": "harbour-ledger-1",
+        "start": 0,
+        "end": 72
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "semantic, the project",
+   "query": {
+    "query": "restarting the kestrel gateway",
+    "mode": "semantic",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "restarting the kestrel gateway",
+     "mode": "semantic",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":1.0}],\"score\":1.0},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":1.0}],\"score\":1.0}],\"total\":2,\"countScope\":\"CandidateWindow\",\"rankingLimit\":1000}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":1.0}],\"score\":1.0},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":1.0}],\"score\":1.0}],\"total\":2,\"countScope\":\"CandidateWindow\",\"rankingLimit\":1000}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "d1e8d943-8f65-4646-abb3-8215bc040781",
+       "view": {
+        "revision": 1,
+        "generationId": "6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2"
+       },
+       "anchor": {
+        "messageId": "harbour-ledger-1",
+        "start": 0,
+        "end": 72
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "hybrid, the project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "hybrid",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "hybrid",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.03252247488101533}],\"score\":0.03252247488101533},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.03252247488101533}],\"score\":0.03252247488101533}],\"total\":2,\"countScope\":\"CandidateWindow\",\"rankingLimit\":2000}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.03252247488101533}],\"score\":0.03252247488101533},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.03252247488101533}],\"score\":0.03252247488101533}],\"total\":2,\"countScope\":\"CandidateWindow\",\"rankingLimit\":2000}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "d1e8d943-8f65-4646-abb3-8215bc040781",
+       "view": {
+        "revision": 1,
+        "generationId": "6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2"
+       },
+       "anchor": {
+        "messageId": "harbour-ledger-1",
+        "start": 0,
+        "end": 72
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, every project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"id\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel dashboards\",\"project\":\"/fixture/worktrees/other-project\",\"workdir\":\"/fixture/worktrees/other-project\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-25T12:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-palette\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"4fbb815f-409b-399a-854e-7303a2ca9817\",\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"text\":\"The dashboards use the palette of the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-palette-1\",\"start\":0,\"end\":54}],\"score\":0.2000969}],\"score\":0.2000969},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":3,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"id\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel dashboards\",\"project\":\"/fixture/worktrees/other-project\",\"workdir\":\"/fixture/worktrees/other-project\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-25T12:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-palette\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"4fbb815f-409b-399a-854e-7303a2ca9817\",\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"text\":\"The dashboards use the palette of the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-palette-1\",\"start\":0,\"end\":54}],\"score\":0.2000969}],\"score\":0.2000969},{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":3,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "7a7fb4a3-0033-4633-8acc-2699a7dfe3d6",
+       "view": {
+        "revision": 1,
+        "generationId": "e8baa34b-9a53-49d9-8e6f-faa4500ccf21"
+       },
+       "anchor": {
+        "messageId": "kestrel-palette-1",
+        "start": 0,
+        "end": 54
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"anchor\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-palette-0\",\"messagePosition\":0,\"start\":0,\"end\":34},\"role\":\"user\",\"text\":\"Choose colours for the dashboards.\"},{\"source\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"role\":\"assistant\",\"text\":\"The dashboards use the palette of the kestrel gateway.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"anchor\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-palette-0\",\"messagePosition\":0,\"start\":0,\"end\":34},\"role\":\"user\",\"text\":\"Choose colours for the dashboards.\"},{\"source\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"role\":\"assistant\",\"text\":\"The dashboards use the palette of the kestrel gateway.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "d1e8d943-8f65-4646-abb3-8215bc040781",
+       "view": {
+        "revision": 1,
+        "generationId": "6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2"
+       },
+       "anchor": {
+        "messageId": "harbour-ledger-1",
+        "start": 0,
+        "end": 72
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, from a date on",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": "2026-12-01",
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "after": "2026-12-01T00:00:00.000Z",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"id\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Harbour ledger rebuild\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-12-02T09:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"harbour-ledger\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"e45437a1-157b-38ad-8b22-adb98a4c6a96\",\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"harbour-ledger-1\",\"start\":0,\"end\":72}],\"score\":0.20009662}],\"score\":0.20009662}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "d1e8d943-8f65-4646-abb3-8215bc040781",
+       "view": {
+        "revision": 1,
+        "generationId": "6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2"
+       },
+       "anchor": {
+        "messageId": "harbour-ledger-1",
+        "start": 0,
+        "end": 72
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"d1e8d943-8f65-4646-abb3-8215bc040781\",\"view\":{\"revision\":1,\"generationId\":\"6a3e83d9-bc89-45bb-9cb7-c1eee9c789f2\"},\"anchor\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"excerpts\":[{\"source\":{\"messageId\":\"harbour-ledger-0\",\"messagePosition\":0,\"start\":0,\"end\":57},\"role\":\"user\",\"text\":\"Rebuild the harbour ledger from the manifests of the day.\"},{\"source\":{\"messageId\":\"harbour-ledger-1\",\"messagePosition\":1,\"start\":0,\"end\":72},\"role\":\"assistant\",\"text\":\"The harbour ledger rebuild waits for the kestrel gateway restart to end.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, before a date",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": "2026-12-01",
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "before": "2026-11-30T23:59:59.999Z",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.200097}],\"score\":0.200097}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, between two instants",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": "2026-11-25T12:00:00Z",
+    "before": "2026-12-02T10:00:00+01:00",
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "after": "2026-11-25T12:00:00.000Z",
+     "before": "2026-12-02T08:59:59.999Z",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"id\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel dashboards\",\"project\":\"/fixture/worktrees/other-project\",\"workdir\":\"/fixture/worktrees/other-project\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-25T12:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-palette\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"4fbb815f-409b-399a-854e-7303a2ca9817\",\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"text\":\"The dashboards use the palette of the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-palette-1\",\"start\":0,\"end\":54}],\"score\":0.2000969}],\"score\":0.2000969}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"id\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel dashboards\",\"project\":\"/fixture/worktrees/other-project\",\"workdir\":\"/fixture/worktrees/other-project\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-25T12:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-palette\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"4fbb815f-409b-399a-854e-7303a2ca9817\",\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"text\":\"The dashboards use the palette of the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-palette-1\",\"start\":0,\"end\":54}],\"score\":0.2000969}],\"score\":0.2000969}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "7a7fb4a3-0033-4633-8acc-2699a7dfe3d6",
+       "view": {
+        "revision": 1,
+        "generationId": "e8baa34b-9a53-49d9-8e6f-faa4500ccf21"
+       },
+       "anchor": {
+        "messageId": "kestrel-palette-1",
+        "start": 0,
+        "end": 54
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"anchor\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-palette-0\",\"messagePosition\":0,\"start\":0,\"end\":34},\"role\":\"user\",\"text\":\"Choose colours for the dashboards.\"},{\"source\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"role\":\"assistant\",\"text\":\"The dashboards use the palette of the kestrel gateway.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"7a7fb4a3-0033-4633-8acc-2699a7dfe3d6\",\"view\":{\"revision\":1,\"generationId\":\"e8baa34b-9a53-49d9-8e6f-faa4500ccf21\"},\"anchor\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-palette-0\",\"messagePosition\":0,\"start\":0,\"end\":34},\"role\":\"user\",\"text\":\"Choose colours for the dashboards.\"},{\"source\":{\"messageId\":\"kestrel-palette-1\",\"messagePosition\":1,\"start\":0,\"end\":54},\"role\":\"assistant\",\"text\":\"The dashboards use the palette of the kestrel gateway.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, no hit",
+   "query": {
+    "query": "zeppelin",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "zeppelin",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[],\"total\":0,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[],\"total\":0,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "lexical, a quoted phrase and a minus",
+   "query": {
+    "query": "\"kestrel gateway\" -harbour",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "\"kestrel gateway\" -harbour",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.2}],\"score\":0.2}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[{\"session\":{\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"id\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"ownerId\":\"recorder\",\"revision\":1,\"indexedRevision\":1,\"metadata\":{\"title\":\"Kestrel gateway rollout\",\"project\":\"/fixture/worktrees/recall-fixture-1\",\"workdir\":\"/fixture/worktrees/recall-fixture-1\",\"gitRemote\":null,\"gitBranch\":null,\"gitCommit\":null,\"producer\":\"Pi\",\"model\":\"fixture-model\",\"startedAt\":\"2026-11-20T10:00:00.000Z\",\"endedAt\":null,\"tags\":[]},\"source\":{\"collectorNamespace\":\"recall-fixture\",\"discoveryRootId\":\"recall-fixture-root\",\"format\":\"Pi\",\"producerSessionId\":\"kestrel-rollout\",\"subagentId\":null},\"completion\":\"Closed\",\"redacted\":true},\"chunks\":[{\"id\":\"2b2e6dcd-e63d-34f4-94e8-383e7a507638\",\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"text\":\"Roll out build 1003 to the kestrel gateway.\",\"summary\":\"A passage of the recall fixture\",\"tags\":[\"fixture\"],\"spans\":[{\"messageId\":\"kestrel-rollout-0\",\"start\":0,\"end\":43}],\"score\":0.2}],\"score\":0.2}],\"total\":1,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__chronicle__read_message_context",
+      "args": {
+       "sessionId": "fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4",
+       "view": {
+        "revision": 1,
+        "generationId": "773136af-a101-430b-8482-175aa53ed29b"
+       },
+       "anchor": {
+        "messageId": "kestrel-rollout-0",
+        "start": 0,
+        "end": 43
+       },
+       "beforeBytes": 2048,
+       "afterBytes": 2048
+      }
+     },
+     "outcome": {
+      "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "{\"MessageContext\":{\"result\":{\"sessionId\":\"fdd1c02f-1c9a-48c4-8ba9-e7e2c59858e4\",\"view\":{\"revision\":1,\"generationId\":\"773136af-a101-430b-8482-175aa53ed29b\"},\"anchor\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"excerpts\":[{\"source\":{\"messageId\":\"kestrel-rollout-0\",\"messagePosition\":0,\"start\":0,\"end\":43},\"role\":\"user\",\"text\":\"Roll out build 1003 to the kestrel gateway.\"},{\"source\":{\"messageId\":\"kestrel-rollout-1\",\"messagePosition\":1,\"start\":0,\"end\":80},\"role\":\"assistant\",\"text\":\"The kestrel gateway was restarted node by node; the queue kept its pending jobs.\"}],\"previous\":null,\"next\":null}}}"
+        }
+       ],
+       "isError": false
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, a colon",
+   "query": {
+    "query": "project:/fixture/worktrees/other-project mode:semantic kestrel",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "project:/fixture/worktrees/other-project mode:semantic kestrel",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "{\"Search\":{\"result\":{\"hits\":[],\"total\":0,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "{\"Search\":{\"result\":{\"hits\":[],\"total\":0,\"countScope\":\"ExactMatches\",\"rankingLimit\":null}}}"
+      }
+     ],
+     "isError": false
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "a refused query",
+   "query": {
+    "query": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 3
+   },
+   "call": {
+    "tool": "mcp__chronicle__search_sessions",
+    "args": {
+     "query": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+     "mode": "lexical",
+     "project": "/fixture/worktrees/recall-fixture-1",
+     "limit": 3
+    }
+   },
+   "outcome": {
+    "text": "Validation failed for tool \"mcp__chronicle__search_sessions\":\n  - query: expected at most 2048 characters\n\nReceived arguments:\n{\n  \"query\": \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\n  \"mode\": \"lexical\",\n  \"project\": \"/fixture/worktrees/recall-fixture-1\",\n  \"limit\": 3\n}",
+    "isError": true,
+    "structured": null
+   },
+   "reads": []
+  }
+ ]
+}
