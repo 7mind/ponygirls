@@ -394,7 +394,9 @@ await check("Models, what the server records while it is watched: the card of th
     assert.ok(minutes.some((minute) => after.points.get(minute) >= 1), "the point of the call's minute counts a call");
     assert.ok(after.calls > before.calls, `the tile of the calls counts ${after.calls} after ${before.calls}`);
     assert.deepEqual(after.index, all, "the index as the loop read it at that boundary");
+    // Drawn, the plot holds a series: a point alone is a marker, which has no box to be seen by.
     assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
+    assert.ok(await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0, "the recorded point is drawn in the Latency chart");
     await unstyled(page);
     await done();
   });
