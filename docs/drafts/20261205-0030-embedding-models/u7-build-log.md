@@ -1814,3 +1814,178 @@ and removed; times in UTC on 2026-12-06; outputs in the author's scratch directo
 - **Afterwards**: `pgrep -af 'postgres -D'` shows no cluster of these runs, and the roots that they made
   (`em-u7-g3c-pg.*`, `repro-pg.*`, the backend run's `chronicle-pg.*`) are removed; the clusters that are left
   are other parties'.
+
+## Group 3: the close after the reviewer's check (Z1)
+
+The same author, 2026-12-06, on `agent/em-u7-g3c` from `fb4cabb0f`. The check is
+`evidence/U7/review-group3-check-1.md`: A / C1 closed, E's two points addressed, C4 covered, nothing weakened, and
+**D / C2 not closed by one blocking point**, which the coordinator ruled on in `campaign/unit-U7-group3-close.md`
+(Z1). Commits: `ccb421156` (the correction) and the one that holds this section. The test tree alone: no production
+line, no port, no migration, and the runner's script is as `4d8c9bfa5` left it. Line numbers are of `ccb421156`.
+
+### What was wrong
+
+`PostgresAdapter.owned` took a URL from `jdbc:postgresql://`, wherever that stood in it, up to the first `?`, and
+compared that text with the marker's lines. The section above said of it: "A URL is compared without what a driver
+reports beside a database's name (the parameters from `?` on, and the prefix of a fixture's wrapping driver)". For
+the parameters that is false: PostgreSQL's driver takes its destination from them too. So a JVM whose variable
+held a marked URL with such a parameter was admitted at `named()`, `Fixtures.database` opened the URL as it was
+given (`test/scala/chronicle/Fixtures.scala:71-83`), and `unregistered` admitted the connection by the URL that the
+driver reported, which is the given one: the fixtures would have migrated, emptied and reset the database that the
+parameter names.
+
+**The driver's own answer**, by the reviewer's probe: `org.postgresql.Driver.parseURL(url, new Properties())` of
+the repository's PGJDBC 42.7.14 (`build.sbt:95`), one run, no network and no cluster (`Probe.java` and its output
+in the scratch directory). It is the reason for the ruling; no case depends on the driver.
+
+| After `jdbc:postgresql://127.0.0.1:39101/chronicle` | The driver's destination, and what else it set |
+|---|---|
+| nothing | `127.0.0.1:39101/chronicle` |
+| `?PGPORT=39102` | `127.0.0.1:39102/chronicle` |
+| `?PGDBNAME=other` | `127.0.0.1:39101/other` |
+| `?PGHOST=10.0.0.9` | `10.0.0.9:39101/chronicle` |
+| `?pgport=39102` | `127.0.0.1:39101/chronicle`, and a property `pgport` |
+| `?port=39102`, `?Port=39102` | `127.0.0.1:39102/chronicle` |
+| `?host=10.0.0.9`; `?dbname=other` | `10.0.0.9:39101/chronicle`; `127.0.0.1:39101/other` |
+| `?currentSchema=a&PGPORT=39102` | `127.0.0.1:39102/chronicle`, `currentSchema=a` |
+| `?PGPORT=39102&PGPORT=39103` | `127.0.0.1:39103/chronicle` |
+| `?currentSchema` | the same destination, `currentSchema` empty |
+| `?PGPORT` | no URL (an invalid port) |
+| `?`; `?&&currentSchema=a&` | the same destination; `currentSchema=a` |
+| `?currentschema=a`; `?OPTIONS=…`; `?%50GPORT=39102` | the same destination, and a property of that very name |
+| `?options=a?PGPORT=39102` | the same destination, `options=a?PGPORT=39102` |
+
+So the driver compares a parameter's name exactly, letter case included, and does not decode it; it takes three
+more names, the keys of a service file (`host`, `port`, `dbname`), in any letter case; a parameter without a value
+is its name with an empty value; of a repeated name the last value holds; a parameter with nothing in it is passed
+over; and only the first `?` of a URL begins the parameters. The coordinator's probe adds that `service=` reads a
+service file (`evidence/U7/group3-corrections/coordinator-driver-probe.txt`); that one was not run again here.
+
+### The ruling, as built: two closed lists in place of the cut
+
+`PostgresAdapter.owned` (`test/scala/chronicle/PostgresAdapter.scala:58-69`) is still the one function that decides,
+pure but for reading the marker file; `named()` (`:78`), the adapter's check (`:169-171`) and the reset's (`:120`)
+are where they were. A URL names a database of the runner's only where all three hold:
+
+1. **Before `jdbc:postgresql://`** stands nothing, or exactly one prefix of the list below. A URL of another scheme
+   that holds a marked URL later in its text was taken from that place on; it is refused now.
+2. **The text from there up to the first `?`** is a line of the marker, as before.
+3. **Every parameter after that `?`** has a name of the list below. Any other name makes the URL name no database
+   of the runner's, whatever its value; no list of the driver's own names is kept.
+
+**The prefixes** (`wrappers`, `:31`; `ownWrappers` with `ownName`, `:34-36`): one for each prefix that a JDBC driver
+of the test tree accepts. The tree has eight implementations of `java.sql.Driver` (a search for `extends Driver`,
+`new Driver` and `java.sql.Driver` over `chronicle/server/src/test`), each of which takes its prefix off and gives
+the rest to PostgreSQL's driver.
+
+| Prefix | Stated at | Registered at |
+|---|---|---|
+| `jdbc:chronicle-source:` | `ReadSourceFixture.scala:27` (`SourceProbe`) | `ReadSourceFixture.scala:129`, `EpochReadDifferentialTest.scala:118`, `StreamedSourceTest.scala:61` and `:86`, `ActivityClaimOrderTest.scala:480` |
+| `jdbc:measure-source:` | `CheckpointSnapshotBudgetTest.scala:15` | `:44` |
+| `jdbc:chronicle-snapshot:` | `IndexedSearchSnapshotTest.scala:18` | `:95` |
+| `jdbc:chronicle-account-characterisation:` | `AccountHttpCharacterisationTest.scala:64` | `:186` |
+| `jdbc:chronicle-login-attempts:` | `LoginAttemptsHttpTest.scala:50` | `:185` |
+| `jdbc:chronicle-counted:`, a UUID, `:` | `RetryFailedActionsTest.scala:93` | `:99` |
+| `jdbc:chronicle-delayed:`, a UUID, `:` | `RetryFailedActionsTest.scala:157` | `:162` |
+| `jdbc:chronicle-postwrite:`, a UUID, `:` | `RetryFailedActionsTest.scala:208` | `:214` |
+| `jdbc:chronicle-rollback-failure:`, a UUID, `:` | `RetryFailedActionsTest.scala:232` | `:234` |
+| `jdbc:owner-actions-`, a UUID, `:` | `OwnerReindexActionsTest.scala:190` | `:191` |
+| `jdbc:heartbeat-`, a UUID, `:` | `BrowserWebSocketTest.scala:273` | `:296` |
+
+The last six are of drivers that a case registers under a name of its own: the UUID is taken as `java.util.UUID`
+prints one (lower case, 8-4-4-4-12), and nothing else stands in its place.
+
+**The parameters** (`parameters`, `:44`): the names that the fixtures append to a URL that they open, found by a
+search of the test tree for every place that puts `?` or `&` after a JDBC URL.
+
+| Name | Appended at |
+|---|---|
+| `currentSchema` | `Fixtures.scala:96` (`ownSchema`); `PostgresAdapter.scala:554`, `:618` (the schemas of the activity's and the hints' fixtures); `RetryFailedJobsTest.scala:33`; `EmbeddingIdentityStartTest.scala:366`, `:394`; `IndexProfilesTest.scala:47`, `:79` |
+| `options` | `ArchiveIndexTest.scala:124`; `ArchiveSearchTest.scala:288`; `ArchiveHeadCandidateTest.scala:20`; `EmbeddingIdentityStartTest.scala:500`; `EpochSchemaTest.scala:231` |
+| `ApplicationName`, `assumeMinServerVersion` | `ArchiveHeadCandidateTest.scala:224` |
+
+None of the four is a name by which the driver takes a host, a port, a database, a service file or a socket
+factory. Not listed: `socketTimeout`, which `ChronicleJdbcRuntimeTest.scala:31` appends to a URL that production's
+validation is to refuse; nothing opens that URL. Production appends nothing: it refuses a URL that holds a `?`
+(`shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcConfig.scala:62`) and opens the configured URL with
+properties (`JdbcTransactionEngine.scala:423`).
+
+**How a parameter is read**: as the driver reads it. The parameters are divided at `&`; a name ends at the first
+`=` of its parameter, or is the whole of it; a name is compared exactly, letter case included, and is not decoded.
+So a name of the list in another letter case is another name, and so are the service file's keys in every
+spelling. The three things that the ruling left to decide:
+
+- *a parameter without a value* is judged by its name, since the driver takes it as that name with an empty value:
+  `?currentSchema` names the runner's database, `?PGPORT` does not;
+- *a repeated name* is judged at each place it stands, since the driver keeps the last value: two `currentSchema`
+  name the runner's database, and a name outside the list between two of it does not;
+- *a parameter with nothing in it* (a `?` with nothing after it, an `&` at the beginning or at the end, two in a
+  row) is refused, though the driver passes over it: it has no name of the list, and the fixtures write none.
+
+A value is never read: `?options=PGPORT=2`, and a second `?` with what follows it, are the value of `options`, for
+the driver as for the interlock.
+
+### What failed first
+
+The new assertions are in the interlock's five cases; none was added. Before the correction, on `fb4cabb0f` with
+the test's file alone changed, on a marked cluster (06:10 UTC): `PostgresAdapterInterlockTest` failed 3 of 5.
+
+| Case | Assertion | Before the correction |
+|---|---|---|
+| the third, whose title now states the two lists (`PostgresAdapterInterlockTest.scala:54`) | 33 URLs that are each to name no database of the runner's (`:85`): the reviewer's two (`?PGPORT=2`, `?PGDBNAME=another`); `PGHOST`, `service`, `socketFactory`; `port`, `Host`, `dbname`; a name outside the list before, between and after names of it, without a value, and one that names no destination (`socketTimeout`); a name of the list in another letter case and encoded; a parameter with nothing in it, in four places; before the URL another scheme, another driver's URL that holds this one, a prefix of the tree twice, two of them, one with more and one with less text, a blank, and a case's own name without its UUID, with another text for it, with the UUID in upper case and with more after it | all 33 admitted (`true`) |
+| the same | 20 URLs as the fixtures write them, which are to name it (`:72`): each of the four names, together, without a value, repeated; a value that holds `PGPORT=2`; each of the eleven prefixes | admitted, as now |
+| the fourth, the adapter's check (`:99-105`) | a configuration and a variable that hold the marked URL with `?PGPORT=2` are refused before the database is opened | not refused: the adapter went on to open the database, and failed in production's validation of a URL with a `?` (`JdbcConfig.scala:62`) |
+| the fifth, the reset's check, in a JVM of the runner (`:114-119`) | a connection that reports that JVM's own URL with `?PGPORT=1` is refused before the first statement | not refused: the reset reached the database (`Connection.prepareStatement`, from `PostgresAdapter.registry`) |
+
+The five URLs that the third case admitted before and the four that it refused are asserted as they were, and so
+is every other assertion of the suite.
+
+### What the runs can and cannot show
+
+No check of the tree is given a URL with a wrapping driver's prefix today: each of those drivers gives PostgreSQL's
+driver the URL without its prefix (`ReadSourceFixture.scala:41`, `CheckpointSnapshotBudgetTest.scala:20`,
+`IndexedSearchSnapshotTest.scala:27`, `AccountHttpCharacterisationTest.scala:73`, `LoginAttemptsHttpTest.scala:61`,
+`RetryFailedActionsTest.scala:125`, `OwnerReindexActionsTest.scala:160`, `BrowserWebSocketTest.scala:279`), so the URL
+that a connection reports has none, the variable of a runner has none, and the adapter's check takes the variable's
+URL alone. Seen once: with no prefix admitted at all, by hand, the twelve suites of those drivers passed (151 cases;
+not committed). So a whole run shows that no parameter which the tree appends to a URL that reaches the reset is
+missing from its list, and it cannot show that of the prefixes: their list rests on the search above.
+
+### For the texts, and what stays open
+
+- Nothing changes in the sentence for `chronicle/README.md` of the section above, and the interlock's suite still
+  has 5 cases. A developer's own URL in `CHRONICLE_TEST_JDBC` is refused with the same sentence when it carries a
+  parameter outside the four names.
+- `Fixtures.database` opens a decorated URL as it is given and asks nothing itself: the ruling keeps the checks at
+  their three places. A wrongly set variable is refused at `named()` before any configuration exists; a suite that
+  itself appended a destination to a URL would be stopped at the reset's check, after its start had migrated.
+
+### Runs
+
+Each inside `nix develop .#chronicle`, one sbt at a time; a PostgreSQL run on one cluster that the run made, marked
+and removed; times in UTC on 2026-12-06; outputs in `/tmp/em-u7-g3c.9GvD72/close`.
+
+- **Before the correction** (06:10): `PostgresAdapterInterlockTest` on a marked cluster, 5 cases, 3 failed (above).
+- **After it** (06:12): the same, 5 cases, none failed.
+- **The suites that open PostgreSQL through a decorated URL** (06:14 to 06:19), in one run on one marked cluster:
+  the interlock's suite; by parameters `ArchiveIndexTest` 6, `ArchiveHeadCandidateTest` 8,
+  `EmbeddingIdentityStartTest` 15, `EpochSchemaTest` 8, `RetryFailedJobsTest` 18, `IndexProfilesTest` 6,
+  `EmbeddingSpaceStartPostgresTest` 27, `EmbeddingPartRetirementTest` 48, `ActivityPostgresTest` 21,
+  `ExpressionHintsPostgresTest` 12, `SearchRulesPostgresTest` 29, `ArchiveSearchTest` 13; by a wrapping driver
+  `TagSearchTest` 5, `McpSourceAdmissionTest` 15, `EpochReadDifferentialTest` 3, `StreamedSourceTest` 4,
+  `ActivityClaimOrderTest` 19, `CheckpointSnapshotBudgetTest` 5, `IndexedSearchSnapshotTest` 1,
+  `AccountHttpCharacterisationTest` 20, `LoginAttemptsHttpTest` 30, `RetryFailedActionsTest` 11,
+  `OwnerReindexActionsTest` 16, `BrowserWebSocketTest` 22. 25 suites, 367 cases, none failed or ignored.
+- **No prefix admitted, by hand** (06:20 to 06:23): the twelve suites of the wrapping drivers, 151 cases, none
+  failed; the file put back.
+- **`chronicle/scripts/test-fast.sh`** (06:24 to 06:25), on the tree of `ccb421156`: 85 suites, 1,007 cases, none
+  failed or ignored.
+- **The whole backend** (`chronicle/scripts/test.sh backend`), once, on the closing head `ccb421156`, started on the
+  coordinator's word while no run of Chronicle's two lanes was in flight on the host: 06:43:03 to 06:49:37, the
+  1-minute load 8.3 at its start and 13.1 after its end (between 13 and 20 at five readings on the way): PASS in
+  391 s, 16 groups, 257 suites, 2,870 cases, none failed or ignored, the numbers of the run before the correction.
+  No suite was refused: the refusal's sentence is nowhere in the log,
+  `chronicle/target/test-runs/20261206T064306Z.yeerUk/backend.log` in the worktree (an ignored directory). The
+  interlock's suite ran there in a JVM of the runner, 5 cases.
+- **Afterwards**: `pgrep -af 'postgres -D'` shows no cluster of these runs, and the roots that they made are
+  removed.
