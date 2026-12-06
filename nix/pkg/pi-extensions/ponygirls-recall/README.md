@@ -16,8 +16,8 @@ with a status for every source that gave none.
   no event, has no setting and keeps nothing on disk.
 
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
-section 5): the core with the two local sources, and three remote ones. Reading a hit through `recall` itself
-and a pane are later units.
+section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
+([below](#the-pane-recall)). Reading a hit through `recall` itself is a later unit.
 
 ## The tool
 

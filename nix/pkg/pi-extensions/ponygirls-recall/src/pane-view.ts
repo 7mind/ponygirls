@@ -21,6 +21,11 @@ const TITLE = 'Recall';
 const TABS = ['Sources', 'Stats'] as const;
 const SOURCES_TAB = 0;
 const COLUMN_GAP = 2;
+/**
+ * Below this width a tab has its narrow layout whatever its rows hold, so that the pane looks the same with two
+ * sources as with seven: the confirmed layouts at 60 columns.
+ */
+const NARROW_BELOW = 80;
 const LEGEND_KEY = '?';
 /** Keeps a record's label and value on one line when the record wraps. */
 const NO_BREAK_SPACE = '\u00a0';
@@ -32,12 +37,18 @@ const NOTHING_INSTALLED = 'No source is installed: recall has nothing to search.
 const NOTHING_CALLED = 'No call of recall has run in this session yet.';
 
 interface TableColumn { readonly id: string; readonly header: string; readonly align: Column['align'] }
-/** Styled cells by column id, a row a source. `record` is the row below the narrowest table. */
+type Cells = Readonly<Record<string, string>>;
+/**
+ * Styled cells by column id, a row a source. A row is one line of cells or several: a source of two tools has a line a
+ * tool. `record` is the row below the narrowest table.
+ */
 interface Table {
   readonly columns: readonly TableColumn[];
-  readonly rows: readonly Readonly<Record<string, string>>[];
+  readonly rows: readonly (readonly Cells[])[];
   /** Columns given up, first to last, when the table is wider than the pane; the others always stay. */
   readonly dropOrder: readonly string[];
+  /** The narrow layout: a record a source, or the table without any column of `dropOrder`. */
+  readonly narrow: 'records' | 'table';
   record(index: number): string;
 }
 
@@ -61,15 +72,15 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
   private sourcesTable(rows: readonly SourceRow[]): Table {
     const t = this.options.theme;
     const quiet = t.fg('dim', '·');
-    const cells = rows.map(row => ({
-      source: t.fg('text', row.title),
-      tool: t.fg('muted', row.tools.map(tool => tool.name).join(', ')),
-      exposure: row.tools.map(tool => tool.exposure === null ? quiet : t.fg('muted', tool.exposure)).join(t.fg('dim', ', ')),
-      now: row.now === 'not installed' ? t.fg('dim', row.now) : t.fg(stateColor(NOW_STATES[row.now]), row.now),
-    }));
-    return { columns: SOURCE_COLUMNS, rows: cells, dropOrder: ['exposure'],
+    const now = (row: SourceRow): string => row.now === 'not installed' ? t.fg('dim', row.now) : t.fg(stateColor(NOW_STATES[row.now]), row.now);
+    // A line a tool, each with its own exposure; the source and its state stand on the first.
+    const cells = rows.map(row => row.tools.map((tool, index): Cells => ({
+      source: index === 0 ? t.fg('text', row.title) : '', tool: t.fg('muted', tool.name),
+      exposure: tool.exposure === null ? quiet : t.fg('muted', tool.exposure), now: index === 0 ? now(row) : '',
+    })));
+    return { columns: SOURCE_COLUMNS, rows: cells, dropOrder: ['exposure'], narrow: 'records',
       // In a record the state stays one word, so that a record that wraps does not part it.
-      record: index => [cells[index].source, cells[index].tool, cells[index].now.replaceAll(' ', NO_BREAK_SPACE)].join(t.fg('dim', ' · ')) };
+      record: index => [t.fg('text', rows[index].title), t.fg('muted', rows[index].tools.map(tool => tool.name).join(', ')), now(rows[index]).replaceAll(' ', NO_BREAK_SPACE)].join(t.fg('dim', ' · ')) };
   }
 
   private statsTable(rows: readonly StatsRow[], at: number): Table {
@@ -91,7 +102,7 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
     });
     const labelled = (label: string, value: string): string => `${t.fg('muted', label)}${NO_BREAK_SPACE}${value}`;
     return {
-      columns: STATS_COLUMNS, rows: cells, dropOrder: ['latency', 'when', 'na', 'empty', 'timeout'],
+      columns: STATS_COLUMNS, rows: cells.map(row => [row]), dropOrder: ['latency', 'when', 'na', 'empty', 'timeout'], narrow: 'table',
       record: (index) => {
         const row = rows[index], cell = cells[index];
         const counters = [row.ok > 0 ? labelled('ok', cell.ok) : '', row.failed > 0 ? labelled('failed', cell.failed) : ''].filter(part => part !== '');
@@ -109,24 +120,30 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
     return lines.map((line, index) => `${' '.repeat(gutter + (roomy && index > 0 ? MARKER_WIDTH : 0))}${line}`);
   }
 
-  /** The web search pane's rule: a column is shown whole or dropped and named; below the narrowest table each source is a wrapped record. */
+  /**
+   * The web search pane's rule: a column is shown whole or dropped and named; below the narrowest table each source is a
+   * wrapped record. A narrow pane does not wait for its rows to grow: it has the narrow layout at once.
+   */
   private laidOut(table: Table, width: number): { header: string[]; body: string[]; hidden: string[] } {
     const t = this.options.theme;
-    const columns = table.columns.map(column => ({ ...column, width: Math.max(visibleWidth(column.header), ...table.rows.map(row => visibleWidth(row[column.id]))) }));
+    const columns = table.columns.map(column => ({ ...column, width: Math.max(visibleWidth(column.header), ...table.rows.flat().map(line => visibleWidth(line[column.id]))) }));
     const fits = (shown: typeof columns): boolean => MARKER_WIDTH + shown.reduce((sum, column) => sum + column.width, 0) + COLUMN_GAP * (shown.length - 1) <= width;
+    const records = (): { header: string[]; body: string[]; hidden: string[] } => ({ header: [], body: table.rows.flatMap((_row, index) => this.inGutter(table.record(index), width)), hidden: [] });
+    const narrow = width < NARROW_BELOW;
+    if (narrow && table.narrow === 'records') return records();
     let visible = columns;
     const hidden: string[] = [];
     for (const id of table.dropOrder) {
-      if (fits(visible)) break;
+      if (!narrow && fits(visible)) break;
       const dropped = visible.find(column => column.id === id);
       if (dropped === undefined) continue;
       visible = visible.filter(column => column !== dropped);
       hidden.push(dropped.header);
     }
-    if (!fits(visible)) return { header: [], body: table.rows.flatMap((_row, index) => this.inGutter(table.record(index), width)), hidden: [] };
+    if (!fits(visible)) return records();
     return {
       header: [columnHeader(t, visible, COLUMN_GAP)],
-      body: table.rows.map(row => listRow(t, width, columnCells(visible, visible.map(column => row[column.id]), COLUMN_GAP), false)),
+      body: table.rows.flat().map(line => listRow(t, width, columnCells(visible, visible.map(column => line[column.id]), COLUMN_GAP), false)),
       hidden: hidden.length === 0 || table.rows.length === 0 ? [] : this.inGutter(t.fg('dim', `hidden at this width: ${hidden.join(', ')}`), width),
     };
   }
@@ -139,7 +156,8 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
       prose('A source is a store that the tool recall can search, through that store\'s own tool. TOOL is the tool the source calls; EXPOSURE is what Pi says of it now. ' +
         'Whether a source is available is asked as a call of recall asks it, when the pane is drawn.'),
       prose('NOW available: recall would call it. hidden: its extension has withdrawn the tool. inactive: the tool is registered and not active in this session. ' +
-        'not installed: no such tool is registered. Under the table every source that would not be called says why, in the words of recall\'s answer.'),
+        'not installed: no such tool is registered. unavailable: the tool is registered, neither withdrawn nor inactive, and still no tool can call it ' +
+        '(one declared to the model only). Under the table every source that would not be called says why, in the words of recall\'s answer.'),
       ...this.options.sources.map(source => prose(`${source.title}: ${source.offered}.`)),
       '', t.bold('Stats · this session'),
       prose('What the calls of recall came to for each source since this session started or was reloaded: counts and times, kept in memory. No query, no hit and no reason is kept.'),

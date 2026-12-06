@@ -68,7 +68,7 @@ function harness(sources, tools) {
     return target[name];
   } });
   // As the extension registers itself, with the process output put aside (`registerRecallWith` is tried where registering is).
-  const parts = { sources, timers, bounds: DEFAULT_BOUNDS, statistics };
+  const parts = { sources, timers, bounds: DEFAULT_BOUNDS, statistics, project: directory => ({ directory, repository: { kind: 'unknown', reason: 'a scripted session' } }) };
   pi.registerTool(recallTool(pi, parts));
   registerRecallPane(pi, parts, text => written.push(text));
   const ui = {
