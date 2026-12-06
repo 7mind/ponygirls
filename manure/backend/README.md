@@ -297,7 +297,10 @@ or text of a request is in a reading, a stored value, a line or an answer.
   not. Refusals are the failure every management path answers, under the nil request id: `not-found` for another
   path or method, `bad-envelope` for a query string, `unavailable` with `Retry-After` when the store or the answer
   failed. The route is no command of the current API and nothing of it is in `manure.api`; the dashboard asks it
-  once after sign-in and offers the entry unless the answer is 404, which no server of this version gives.
+  once after sign-in and offers the entry unless the answer is 404, which no server of this version gives. The
+  question waits as long as a read of the view does (the view module's `MODELS_REQUEST_TIMEOUT_MS`, 15 s) and is
+  then given up as not answered, which offers the entry like every outcome but 404: a page loaded at an address
+  that begins `#models` shows nothing of its workspace until the question is settled, so for 15 s at the most.
 - *What is recorded.* `SearchEmbedding.bind` makes the one embedding client of queries and of the indexing worker
   with the server's recorder, so every call is counted, a call refused by a hold among them (`model-identity`).
   Beside the sweeper and the indexing worker, `serve` runs the loop of `ModelReadingsWriter`: at each minute boundary
