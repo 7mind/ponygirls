@@ -10,9 +10,12 @@ import { NEVER, Random, finished, hitsOf, manualTimers, plainQuery, scriptedHost
 const answering = id => ({ answer: () => hitsOf(id, 2) });
 /** The statuses of results by source id. */
 const statuses = results => Object.fromEntries(results.map(result => [result.id, result.status]));
-/** A tool that answers only when the test says so, and notes whether its signal was aborted. */
-function held(text) {
-  const tool = { release: () => {}, signal: null, answer: (_args, signal) => { tool.signal = signal; return new Promise(resolve => { tool.release = () => resolve(text); }); } };
+/** A tool that answers only when the test says so, with a text, an outcome or an error to throw, and keeps the signal it was given. */
+function held(answer) {
+  const tool = { release: () => {}, signal: null, answer: (_args, signal) => {
+    tool.signal = signal;
+    return new Promise((resolve, reject) => { tool.release = () => answer instanceof Error ? reject(answer) : resolve(answer); });
+  } };
   return tool;
 }
 
@@ -160,7 +163,7 @@ test('an answer that comes after a bound is a timeout, also where the timer of t
     [DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, `no answer within its ${LOCAL_SOURCE_BOUND_MS} ms`],
     [{ localSourceMs: 900, remoteSourceMs: 900, callMs: 400 }, 450, 'no answer within the 400 ms of the whole call'],
   ]) {
-    for (const answer of [hitsOf('slow', 1), { text: 'a late refusal', isError: true }]) {
+    for (const answer of [hitsOf('slow', 1), { text: 'a late refusal', isError: true }, new Error('a late throw')]) {
       const timers = manualTimers();
       const slow = held(answer);
       const host = scriptedHost({ quick_tool: answering('quick'), slow_tool: slow });
