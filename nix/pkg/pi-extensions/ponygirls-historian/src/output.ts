@@ -99,6 +99,17 @@ export function requestText(batch: Batch, h: Handles): string {
 
 /** The first half of a character at the end of a text: what a cut that counts UTF-16 units can leave. */
 const SPLIT_CHARACTER = /[\uD800-\uDBFF]$/;
+/** What the journal accepts as a title at a commit (`text` in model.ts), so that an answer is refused here, with its line. */
+const usableTitle = (title: string): boolean => title.trim() !== '' && title.length <= MAX_TITLE_CHARS && !title.includes('\0');
+/**
+ * The title that an update keeps when it gives none: the episode's. A stored title can be longer than the bound, because
+ * redaction at its commit lengthened it; only then is it cut, and the half of a character that the cut would leave goes
+ * with it. A title that the bound does not cut is kept as it is.
+ */
+function keptTitle(stored: string): string | undefined {
+  const kept = stored.length <= MAX_TITLE_CHARS ? stored : stored.slice(0, MAX_TITLE_CHARS).replace(SPLIT_CHARACTER, '');
+  return usableTitle(kept) ? kept : undefined;
+}
 const HEADER = /^(EPISODE|TITLE|KIND|STATUS)(?:\s*:\s*|\s+|$)(.*)$/u;
 // The type of a claim is read in any case, each letter spelled out in both: under the flag `i` a pattern of the mode `u`
 // also matches letters that only fold to these (the long s for `s`), and the word would be none of the seven.
@@ -144,22 +155,20 @@ export function parseAnswer(answer: string, h: Handles): Proposal[] {
     const [, name, value] = header!;
     if ((name === 'TITLE' ? entry.title : name === 'KIND' ? entry.kind : entry.status) !== undefined) refuse('duplicate-field', n);
     if (name === 'TITLE') {
-      if (value === '' || value.length > MAX_TITLE_CHARS || value.includes('\0')) refuse('invalid-text', n);
+      if (!usableTitle(value)) refuse('invalid-text', n);
       entry.title = value;
     } else if (name === 'KIND') entry.kind = EPISODE_KINDS.find(kind => kind === value) ?? refuse('invalid-choice', n);
     else entry.status = EPISODE_STATUSES.find(status => status === value) ?? refuse('invalid-choice', n);
   });
   if (!nothing && entries.length === 0) refuse('empty-answer', 1);
   return entries.map(entry => {
-    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated. A stored
-    // title can be longer than the bound, because redaction at its commit lengthened it: it is kept as far as the bound,
-    // without the half of a character that the bound would split.
+    // An update that gives no title or kind keeps the ones that the episode has; its status is always stated.
     const existing = h.episodes.get(entry.episode);
-    const title = entry.title ?? existing?.title.slice(0, MAX_TITLE_CHARS) ?? refuse('missing-field', entry.line);
+    const title = entry.title ?? (existing === undefined ? undefined : keptTitle(existing.title)) ?? refuse('missing-field', entry.line);
     const kind = entry.kind ?? existing?.kind ?? refuse('missing-field', entry.line);
     const status = entry.status ?? refuse('missing-field', entry.line);
     if (entry.claims.length === 0) refuse('too-few-items', entry.line);
     return { episodeId: existing === undefined ? null : existing.episodeId, expectedRevision: existing === undefined ? 0 : existing.revision,
-      title: title.replace(SPLIT_CHARACTER, ''), kind, status, claims: entry.claims };
+      title, kind, status, claims: entry.claims };
   });
 }
