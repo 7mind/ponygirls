@@ -3,14 +3,15 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parts, runs, words } from '@ponygirls/pi-search';
+import { EmbeddingError, manifestId, openSemanticSearch, parts, runs, words } from '@ponygirls/pi-search';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { registerHistorianWith } from '../index.ts';
 import { JOURNAL_INTERPRETATION } from '../src/chronicle-model.ts';
 import { digest, evidenceFromEntry } from '../src/evidence.ts';
+import { JournalHybrid } from '../src/journal-hybrid.ts';
 import { INDEXING_BUDGET_MILLISECONDS, JournalSearch, SEARCH_DIRECTORY_NAME, SYSTEM_SEARCH_PORTS } from '../src/journal-search.ts';
 import { MAX_BATCH_EVENTS } from '../src/model.ts';
-import { NO_JOURNAL, RECALL_TOOL, recallTool } from '../src/recall.ts';
+import { NO_JOURNAL, RECALL_TOOL, hybridRecallTool, recallTool } from '../src/recall.ts';
 import { JournalStore } from '../src/store.ts';
 
 /** In the body of every piece of evidence a fixture makes; no answer of the tool may hold it. */
@@ -170,11 +171,16 @@ export function containing(latest, literal) {
   return searched(latest).filter(({ text }) => text.indexOf(literal) >= 0).map(({ name }) => name).sort();
 }
 
+/** The ports of the search by meaning on a host without settings for it: no service, and an engine that is never opened. */
+export function withoutSettings() {
+  return { service: async () => null, open: () => { throw new Error('the semantic half is opened though the host names no embedding service'); }, epoch: () => 0 };
+}
+
 /**
  * One extension instance in a session of the project `cwd`, as pi binds it, with the agent directory `agentDir`.
  * `entries` is the session's journal; `recall` gives what the model gets from the tool.
  */
-export async function instance(t, { agentDir, cwd, sessionId, ports }) {
+export async function instance(t, { agentDir, cwd, sessionId, ports, semantic }) {
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const handlers = new Map(), commands = new Map(), tools = new Map(), notices = [], entries = [], header = {};
@@ -186,7 +192,7 @@ export async function instance(t, { agentDir, cwd, sessionId, ports }) {
   const ctx = { cwd, mode: 'rpc', hasUI: false, isProjectTrusted: () => false, signal: undefined,
     sessionManager: { getSessionId: () => sessionId, getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
     modelRegistry: { find: () => undefined, getAvailable: () => [] }, ui: { notify: (message, level) => notices.push({ message, level }), setWidget() {} } };
-  registerHistorianWith(pi, ports);
+  registerHistorianWith(pi, ports, semantic === undefined ? withoutSettings() : semantic);
   let running = false;
   const start = async () => { running = true; await handlers.get('session_start')({ type: 'session_start' }, ctx); };
   const shutdown = async () => { if (running) { running = false; await handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, ctx); } };
@@ -205,12 +211,133 @@ export async function instance(t, { agentDir, cwd, sessionId, ports }) {
     handlers, entries, notices, ctx, command, call, start, shutdown,
     recall: async params => (await call(params)).details,
     exposure: () => tool().exposure,
+    /** The tool as it is registered now: what a model reads of it. */
+    registered: tool,
     /** A handler of a session event, called as pi calls it. */
     emit: name => handlers.get(name)({ type: name }, ctx),
     /** A user message in the session's journal. */
     say: text => { entries.push({ type: 'message', id: `entry-${entries.length}`, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: text, timestamp: 1 } }); },
     status: async () => { await command('status'); return notices.at(-1).message; },
   };
+}
+
+/** A clock that moves when a test, or the scripted service, moves it. */
+export function manualClock() {
+  const clock = { time: 0, now: () => clock.time };
+  return clock;
+}
+
+const manifestOf = revision => ({
+  space: { model: 'scripted/words', revision, dimensions: 256, sendDimensions: false, queryPrefix: 'query: ', documentPrefix: 'document: ', normalization: 'cosine' },
+  details: { name: 'Scripted', weights: 'a'.repeat(64), runtime: 'none', dtype: 'float32', pooling: 'sum', maxInputTokens: 512, nativeDimensions: 256, matryoshka: [] },
+});
+export const MANIFEST = manifestOf('r1');
+export const OTHER_MANIFEST = manifestOf('r2');
+/** Words that the scripted model takes for one: how a query in other words than a text's is near that text. */
+export const SAME_MEANING = new Map([['reboot', 'restarted'], ['daemon', 'server'], ['web', 'http'], ['slow', 'latency'], ['storage', 'disk']]);
+/** The vector of a text: one place for each of its words and parts, after `SAME_MEANING`, counted and brought to unit length. */
+function wordsVector(text) {
+  const vector = new Float32Array(MANIFEST.space.dimensions);
+  for (const word of new Set([...words(text), ...parts(text)])) {
+    const meant = SAME_MEANING.has(word) ? SAME_MEANING.get(word) : word;
+    let hash = 0x811c9dc5;
+    for (let unit = 0; unit < meant.length; unit++) hash = Math.imul(hash ^ meant.charCodeAt(unit), 0x01000193) >>> 0;
+    vector[hash % (vector.length - 1)] += 1;
+  }
+  vector[vector.length - 1] = 0.05;
+  const norm = Math.hypot(...vector);
+  return vector.map(value => value / norm);
+}
+/**
+ * An embedding service whose answers a test decides; no socket is opened. `requests` lists every request in order
+ * (`current`, `documents` or `query`); every request moves `clock` by `takes` milliseconds, as a request that takes
+ * that long, and calls `during` with its kind. `fail(kind, failure, times)` makes the next requests of a kind fail;
+ * `wait()` holds every request until `answer()`, also one whose caller has given it up where `ignoresAbort` is set.
+ * `perRequest` is how many texts one request of the service's client holds.
+ */
+export class ScriptedService {
+  serving = MANIFEST;
+  takes = 0;
+  perRequest = Number.MAX_SAFE_INTEGER;
+  ignoresAbort = false;
+  during = () => {};
+  requests = [];
+  documentRequests = [];
+  queries = [];
+  #clock; #failing = new Map(); #waiting = null; #release = () => {};
+  constructor(clock) { this.#clock = clock; }
+  fail(kind, failure, times) { this.#failing.set(kind, [...(this.#failing.get(kind) ?? []), ...Array.from({ length: times }, () => failure)]); }
+  wait() { this.#waiting = new Promise(resolve => { this.#release = resolve; }); }
+  answer() { this.#waiting = null; this.#release(); }
+  get documentTexts() { return this.documentRequests.flat(); }
+  async current(signal) { await this.#answered('current', signal); return this.serving; }
+  bound(manifest) {
+    const under = async (kind, signal) => {
+      await this.#answered(kind, signal);
+      if (manifestId(this.serving) !== manifestId(manifest)) throw new EmbeddingError({ kind: 'stamp', stamp: 'other' });
+    };
+    const requested = async (all, signal) => {
+      const texts = all.slice(0, this.perRequest);
+      this.documentRequests.push(texts);
+      await under('documents', signal);
+      return texts.map(wordsVector);
+    };
+    return {
+      manifest,
+      documents: requested,
+      documentsInOneRequest: requested,
+      query: async (text, signal) => { this.queries.push(text); await under('query', signal); return wordsVector(text); },
+    };
+  }
+  async #answered(kind, signal) {
+    this.requests.push(kind);
+    if (signal.aborted && !this.ignoresAbort) throw new EmbeddingError({ kind: 'cancelled' });
+    if (this.#waiting !== null) {
+      const cancelled = new Promise((_resolve, reject) => { if (!this.ignoresAbort) signal.addEventListener('abort', () => reject(new EmbeddingError({ kind: 'cancelled' })), { once: true }); });
+      await Promise.race([this.#waiting, cancelled]);
+    }
+    this.#clock.time += this.takes;
+    this.during(kind);
+    const failures = this.#failing.get(kind);
+    if (failures !== undefined && failures.length > 0) throw new EmbeddingError(failures.shift());
+  }
+}
+
+/**
+ * The ports of the search by meaning with the real engine behind them. `settings` is what the host's settings give:
+ * a service, null, or an error to reject with. `openings` counts the openings of the engine's semantic half, `calls`
+ * its calls by name; `failure` breaks them as in `watchedPorts`.
+ */
+export function watchedSemantic(settings, clock) {
+  const watch = { settings, settingsRead: 0, openings: 0, calls: {}, failure: () => null };
+  const breaking = name => { const error = watch.failure(name); if (error !== null) throw error; };
+  watch.ports = {
+    service: async () => { watch.settingsRead++; if (watch.settings instanceof Error) throw watch.settings; return watch.settings; },
+    open: parts => {
+      watch.openings++;
+      breaking('open');
+      return new Proxy(openSemanticSearch(parts), { get(target, name) {
+        const member = target[name];
+        if (typeof member !== 'function') return member;
+        return (...args) => { watch.calls[name] = (watch.calls[name] ?? 0) + 1; breaking(name); return member.apply(target, args); };
+      } });
+    },
+    epoch: () => 1_800_000_000_000 + clock.now(),
+  };
+  return watch;
+}
+
+/** The tool of a host with an embedding service on a journal, without a session; as `toolOn`. */
+export function hybridToolOn(t, journal, ports, semantic) {
+  const search = new JournalSearch(ports, journal.searchDirectory);
+  const hybrid = new JournalHybrid(search, semantic.settings, semantic.ports, ports.now);
+  t.after(() => { hybrid.close(); search.close(); });
+  const tool = hybridRecallTool(() => ({ journal: journal.store, search, hybrid }));
+  const call = async params => {
+    const result = await tool.execute('call', params, undefined, undefined, undefined);
+    return { text: result.content[0].text, details: result.details };
+  };
+  return { search, hybrid, call, details: async params => (await call(params)).details, status: () => `${search.statusLine()} ${hybrid.statusClause()}` };
 }
 
 export { JOURNAL_INTERPRETATION };
