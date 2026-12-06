@@ -11,6 +11,10 @@ operator actions (2026-12-04), the request is also filed as an operator action. 
 This pilot reproduces the report in a controlled sandbox, and then measures a correction. Small, live provider,
 feasibility only. No session of the report itself was available (the owner's answer to Q479).
 
+The text below is in the order of the work: what was registered, what each batch showed, what was amended. The
+outcome is in the section **Result** near the end: (a) reproduced in 47 of 47 requests and gone with the corrected
+inbox (0 of 88 for `gpt-6.2-sol`); (b) not reproduced (a wake-up armed in 143 of 143).
+
 What the shipped texts say, read before any run (main at `e87a9b631`):
 
 - The inbox's rule in the system prompt names "a command outside the assistant's reach" as a case for an operator
