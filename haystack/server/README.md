@@ -1181,6 +1181,9 @@ client:
 | `find`: `word123 OR word200`, with evidence | 320 (364) | 6, 2 | 114 (127) | 833 (1 166) | 6, 2 | 226 (310) | 2 549 (2 871) | 10, 2 | 642 (738) |
 | `find`: `tag:t7 (` eight words joined by `OR` `)`, with evidence | 6 998 (7 939), 5 calls | 60, 56 | 116 (145) | 18 693 (20 777), 5 calls | 84, 80 | 221 (269) | 55 006 (56 709), 5 calls | 88, 80 | 652 (752) |
 
+The table's statement counts are of that commit's engine, which sent no statement of its own after one of the index:
+on this engine a call sends one statement more for each page of the index it reads, as case X2 counts.
+
 - **Every call reads every current item**, so a find that reads no page grows with the store as `search` does: 56,
   135 and 541 ms for attribute terms and 84, 270 and 934 ms for a word. At 20 000 items the items come in three
   pages (7 or 8 statements where 3 or 4 did) and the answers of a call are 24 MB.
