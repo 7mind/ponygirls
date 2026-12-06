@@ -32,8 +32,9 @@ const ALL = { kind: 'all' };
 const FIRST_PAGE = { limit: PAGE_LIMIT, offset: 0 };
 /** What one step may do beside its one request: the graph takes in the vectors of several requests at once. */
 const STEP_BUDGET = { vectors: 2_000, milliseconds: 500 };
-/** A run stops when the service fails this many requests in a row. */
-const MAX_FAILED_REQUESTS = 5;
+/** A run stops when the service fails this many requests in a row. The protocol allows five; the coordinator asked,
+ *  before the held-out run, that a failed request stop the run, so the first one does. */
+const MAX_FAILED_REQUESTS = 1;
 /** The steps a corpus can need, several times over: one request of chunks a step, and the steps of the graph. */
 const STEPS_PER_REQUEST_OF_CHUNKS = 4;
 const SPARE_STEPS = 100;
