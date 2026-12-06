@@ -686,7 +686,8 @@ tree that no suite runs; E12 binds it.
 effect when the step in hand has ended (a session's unit, or the writing of the lines that one step writes), and
 nothing is printed after that step. The last line is written in a step of its own, after the totals and the lines
 that follow them: a stop that arrives while those are being written is observed before the last line, and the
-last line is then not written. The process ends with the status of its signal.
+last line is then not written. A stop that arrives while the last line itself is being written does not take the
+line back. The process ends with the status of its signal.
 
 **E7. The `faulty` and the `notWalked` sessions are named (CC.R12, CC.R13, CC.R19; the build's open point; the
 review's point D).** CC.R4 wants a `faulty` session "resolved before a change", and no line said which session it
@@ -719,17 +720,25 @@ over the budget outside what its walk reads is classed by its windows (`nothingE
 `unmatched`), and its job fails `index-budget-exceeded` before any of them: a head never published under its
 owner's identity; content beyond a publication; published content behind the window where the walk stops; and
 any of these after the budget was lowered. CC.R13's list of what a complete count does not say gains this, in
-these words, and so do the texts (CC.R19). The pass is not added to the walk: it reads every message of every
-head, and a job that fails so fails with or without a change. CC.N10's budget case stands: its message is one that
-the walk reads.
+these words, and so do the texts (CC.R19). The pass is not added to the walk, for its cost: it reads every message
+of every head. CC.N10's budget case stands: its message is one that the walk reads.
+
+*Corrected after the last check of the build (2026-12-06):* this amendment first gave as a second reason that
+"a job that fails so fails with or without a change". That is false. Without a change, a job that continues its
+session's publication reads the windows from that publication's cut on (`Database.scala:764-775`,
+`Models.scala:592-602`), so a message over the budget in content that is already published (published when the
+budget was higher) is never read again; the job of a change continues no publication and reads every window of
+its head, and fails `index-budget-exceeded` on that message. For such a session the change is what makes its job
+fail, and the count does not say how many there are. The texts say so (CC.R19).
 
 **E10. Beside a start (CC.R10; the review's recorded point).** "The command is not run beside a start" gains what
 happens if it is: a unit of the count, the list's among them, reads its tables in another order than a start locks
 them (a start locks `ch_generations`, `008_problem_passages.sql:1`, and then `ch_users`,
 `009_transient_security_epoch.sql:22`, exclusively, in one transaction; the list's unit reads `ch_users` in its
 statement of the selected owners and `ch_generations` in its next, `EmbeddingChangeCount.scala:66`, `:89`,
-`:364-365`), so that the two can wait for each other and PostgreSQL ends one of them (`deadlock detected`). A count so ended ends by CC.R11's second case, with no last line, and is run again; a start
-so ended has changed nothing and is started again. The texts say so (CC.R19).
+`:364-365`), so that the two can wait for each other and PostgreSQL ends one of them (`deadlock detected`). A
+count so ended ends by CC.R11's second case, with no last line, and is run again; a start so ended has changed
+nothing and is started again. The texts say so (CC.R19).
 
 **E11. The line of a failed command (CC.R11, CC.R13; R6).** "The one line of a failed command is on standard
 error" reads: the failure's line is the last line that the command writes to standard error. The native
@@ -742,8 +751,12 @@ is given, as the suites' fixtures do, and refuses any other. A mode that starts 
 so can retarget its owners) does so only after that check.
 
 **E13. `noJob` (CC.R4's table; R7).** "nothing to do: no job is made" reads: no job is made or rewritten for it
-under the destination's profile. What a start does to the session's jobs under other profiles it does all the
-same: an unfinished one is ended, and a failed one at its head is closed (U7.R3). The texts say it so.
+under the destination's profile. What a start does to the jobs under other profiles of a session that it moves
+(a live source of a selected owner: `EmbeddingSpaceChange.scala:148-159`) it does to this session's too: an
+unfinished one is ended, and a failed one at its head is given a new run (U7.R3). Of a session that is purged, or
+whose owner is no longer selected, by the time the start reads it, the start changes no job. The texts say it so.
+*(Made exact after the last check of the build, 2026-12-06: the first form said "all the same" of every `noJob`
+session.)*
 
 **E14. The script's diagnostics (CC.R18; R5).** A refusal of the script names the option that it refuses and
 never an option's value: an address given to it is in no line that it writes.
