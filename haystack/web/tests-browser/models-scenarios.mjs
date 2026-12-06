@@ -9,7 +9,7 @@
 // that scenario waits in real time, once, and says for what (RECORDED_POINT_MS).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MODELS_REQUEST_TIMEOUT_MS, formatDay } from "../../../shared/models-web/models-client.js";
+import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -33,16 +33,16 @@ const WITH_ENTRY = ["Account settings", "Access tokens", "Models", "Sign out"];
 
 const MINUTE_MS = 60000;
 /** The last scenario's own search, by meaning: one text for the embedding service, through the server. It is made so
- * that a minute which had not ended at the baseline read is not empty. */
+ * that the loop has a call to write after the baseline read. */
 const OWN_SEARCH = `#/search?${new URLSearchParams({ q: "mode:semantic harbour" })}`;
 /** The server loop's own wait for its probe of the index, which precedes its write (`ModelReadingsWriter.ProbeDeadline`). */
 const PROBE_DEADLINE_MS = 5000;
 /** What the last scenario allows the loop beside its probe: to wake at the boundary and to write the minute. The
  * server gives no bound for it. */
 const WRITE_ALLOWANCE_MS = 3000;
-/** What the last scenario allows one reading of the page: the view opened from the user menu, the hour chosen, the
- * rows of its data, the tile and the index line read (0.3 to 0.4 s in three runs of 2026-12-06 at loads of 9 to 52).
- * No bound of the server's or of the page's. */
+/** What the last scenario allows one reading of the page: the view left where it is open, opened from the user menu,
+ * the hour chosen, the rows of its data, the tile and the index line read (without the leaving: 0.3 to 0.4 s in three
+ * runs of 2026-12-06 at loads of 9 to 52). No bound of the server's or of the page's. */
 const READING_ALLOWANCE_MS = 2500;
 /** What it allows its own search: the view left, the address set, the answer by meaning shown (0.1 s in the same runs). */
 const SEARCH_ALLOWANCE_MS = 2500;
@@ -55,16 +55,21 @@ const SEARCH_ALLOWANCE_MS = 2500;
  * deadline for its probe are fixed; the loop's wake and write, a reading of the page and the search are the
  * scenario's own figures, set above what was measured (from the boundary to a reading that listed the point: 0.3 to
  * 1.6 s in three runs of 2026-12-06 at loads of 9 to 52, where the terms allow 15 s). A part that takes longer than
- * its allowance on a loaded host makes the scenario fail at the bound: a failure by the host's load, which says
- * nothing of the view, and the failure's message names the part, with the host's load. It is no product deadline,
- * and nothing else in the leg waits for it.
+ * its allowance makes the scenario fail at the bound. The failure's message gives what was measured: each part's
+ * time against its allowance, the step under way at the bound among them, whether the loop's write had shown, and
+ * the host's 1-minute load as a figure beside it. Where a part of the scenario's own is over its allowance, the
+ * failure says nothing of the view. It is no product deadline, and nothing else in the leg waits for it.
  *
- * What the scenario establishes inside it: after its baseline read of the view, the real server's loop wrote at a
- * real minute boundary of the server's clock, and the page listed a recorded point with a call, of a minute that
- * had not ended at the baseline read, and a higher Calls figure. What it does not establish: which call the new
- * figures count. The leg's earlier calls of the same minute are written at the same boundary and satisfy it as
- * well. That a query through the server is recorded as a call of its minute is the first case of
- * `PostgresModelsMountTest` (haystack/server/src/test/scala/haystack/ModelsMountTest.scala).
+ * What the scenario establishes inside it, and all it establishes: after its baseline read of the view the real
+ * server's loop wrote at a real minute boundary of the server's clock, and the page showed it, as a recorded point
+ * with a call that the baseline read did not list (a minute that is not among the baseline's recorded points, or is
+ * there with fewer calls) and a higher Calls figure. A point that the baseline read lists cannot satisfy it. What it
+ * does not establish: which call the new point counts, and whether the boundary came before or after the scenario's
+ * own search. A call of the leg that the recorder held at the baseline read is written at the first boundary after
+ * it, and a loop that wakes a little late at a boundary takes a call made just after it into the minute before. The
+ * scenario's search is there so that there is a call to write. That a query through the server is recorded as a call
+ * of its minute is the first case of `PostgresModelsMountTest`
+ * (haystack/server/src/test/scala/haystack/ModelsMountTest.scala).
  *
  * Whatever stalls, a wait for the page or a read of it that takes no timeout of its own, the scenario ends at this
  * bound (`bounded`), as a failure in its own words made of what it had noted until then: nothing is read of the page
@@ -77,13 +82,15 @@ const BUDGET = {
   baseline: READING_ALLOWANCE_MS,
   /** The scenario's own search. */
   search: SEARCH_ALLOWANCE_MS,
-  /** From the search's end to the boundary that ends the minute it ended in: at most a minute. */
+  /** From the search's end to the next minute boundary, where the loop's pass takes what the recorder holds, the
+   * search's call unless an earlier pass took it: at most a minute. */
   toBoundary: MINUTE_MS,
   /** The loop at the boundary: its probe of the index, then its wake and its write of the minute. */
   probe: PROBE_DEADLINE_MS,
   write: WRITE_ALLOWANCE_MS,
-  /** Until a reading shows the point: the reading under way when the write lands, the pause, the next reading. The
-   * last checks read the page as that reading left it. */
+  /** Until a reading shows the point and the index line: the reading under way when the write lands (it may have
+   * asked the summary before the write and the history after it), the pause, the next reading. The last checks read
+   * the page as that reading left it. */
   shown: READING_ALLOWANCE_MS + POLL_MS + READING_ALLOWANCE_MS,
 };
 const BUDGET_MS = Object.values(BUDGET).reduce((sum, term) => sum + term, 0);
@@ -91,8 +98,6 @@ assert.ok(BUDGET_MS < RECORDED_POINT_MS, `the bound's terms (${BUDGET_MS} ms) ar
 
 const seconds = (ms) => (ms / 1000).toFixed(1);
 const minuteOf = (ms) => Math.floor(ms / MINUTE_MS);
-/** A minute as the view's data tables name a point of the hour: its start, in UTC ("Dec 5 13:00"). */
-const minuteLabel = (minute) => formatDay(minute * MINUTE_MS);
 const loadAverage = () => readFileSync("/proc/loadavg", "utf8").split(" ")[0];
 /**
  * `run` under one outer bound: it ends with `run`'s own outcome, or at `ms` with a failure that `late` words. A `run`
@@ -353,34 +358,53 @@ export async function modelsScenarios({ check, browser, password, configured, le
   });
 
   // Last: it waits for a minute boundary of the real clock.
-  await check("Models, what the server's loop writes at a real minute boundary, shown on the page: the card of the declared model; then, after the scenario's baseline read of the view and one search by meaning of its own, the hour's history lists a recorded point with a call, of a minute that had not ended at the baseline read, the Latency chart of the hour is drawn and not empty, the Calls figure is higher than at the baseline read, and the index line counts every record of the leg as embedded with this model, within one bound of 90 s from the page's opening (which call the new point counts is not established here)", async () => {
+  await check("Models, what the server's loop writes at a real minute boundary, shown on the page: the card of the declared model; then, after the scenario's baseline read of the view and one search by meaning of its own, a reading of the view lists in the hour's history a recorded point with a call that the baseline read did not list, with a higher Calls figure than at the baseline read, a Latency chart of the hour that is drawn and not empty, and the index line of every record of the leg embedded with this model, within one bound of 90 s from the page's opening (which call the new point counts, and whether its boundary came before or after the scenario's search, is not established here)", async () => {
     const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view: "server" });
-    // The bound begins: the servers are ready and the page is open.
-    const began = Date.now();
-    /** What the scenario notes as it goes, for the failure at its bound: the step it is at, what each part took, and what the page listed. */
-    const seen = { step: "the baseline read", baselineMs: null, searchMs: null, searched: null, longestReadingMs: 0, before: null, last: null };
-    const over = (ms, allowed) => `${seconds(ms)} s of ${seconds(allowed)} s allowed${ms > allowed ? ", over its allowance" : ""}`;
+    // The bound begins here: the servers are ready and the page is open.
+    const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
+    const indexed = (reading) => JSON.stringify(reading.index) === JSON.stringify(all);
+    /** What the scenario notes as it goes, for the failure at its bound: the step under way and when it began, the
+     * steps that ended with what each took, when the search ended, and what the page listed at the baseline read and
+     * at the last reading that ended, with the points of that reading that the baseline read did not list. */
+    const seen = { under: null, ended: [], searched: null, before: null, last: null, fresh: [] };
+    /** One step of the scenario's own, with what it is allowed (null: no allowance of its own). */
+    const step = async (name, allowed, work) => {
+      const began = Date.now();
+      seen.under = { name, allowed, began };
+      const result = await work();
+      seen.ended.push({ name, allowed, ms: Date.now() - began });
+      seen.under = null;
+      return result;
+    };
+    const exceeds = (part) => part.allowed !== null && part.ms > part.allowed;
+    const measured = (part) => `${seconds(part.ms)} s${part.allowed === null ? "" : ` of ${seconds(part.allowed)} s allowed`}`;
     const listed = (reading) => reading === null ? "nothing read yet" : `Calls ${reading.calls}, the recorded points ${JSON.stringify([...reading.points])}, the index line ${JSON.stringify(reading.index)}`;
-    /** The scenario's failure at its bound, from what it had noted until then. */
+    /** The scenario's failure at its bound, from what it had noted until then: what was measured, and no cause. */
     const late = () => {
-      const parts = [`the baseline read took ${seen.baselineMs === null ? "longer than the bound" : over(seen.baselineMs, BUDGET.baseline)}`];
-      if (seen.baselineMs !== null) parts.push(`the search ${seen.searchMs === null ? "did not end" : over(seen.searchMs, BUDGET.search)}`);
-      if (seen.searched !== null) {
-        const boundary = (minuteOf(seen.searched) + 1) * MINUTE_MS;
-        parts.push(`the longest reading after it ${over(seen.longestReadingMs, READING_ALLOWANCE_MS)}`,
-          `${seconds(Date.now() - boundary)} s have passed since the boundary that ended the search's minute, where the loop's probe and write and the readings are allowed ${seconds(BUDGET.probe + BUDGET.write + BUDGET.shown)} s`);
-      }
-      const own = seen.baselineMs === null || seen.baselineMs > BUDGET.baseline || seen.searchMs === null || seen.searchMs > BUDGET.search || seen.longestReadingMs > READING_ALLOWANCE_MS;
-      return `within ${RECORDED_POINT_MS / 1000} s of the page's opening the hour's history lists no recorded point with a call of a minute that had not ended at the baseline read (the bound's terms come to ${BUDGET_MS / 1000} s). `
-        + `At the step "${seen.step}": ${parts.join("; ")}. `
-        + (own ? "A part of the scenario's own took longer than it is allowed: a failure by the host's load, which says nothing of the view. " : "The scenario's own parts kept their allowances: the loop's write did not show in what the terms allow it, by the host's load or by the loop. ")
-        + `The host's 1-minute load is ${loadAverage()}. At the baseline read: ${listed(seen.before)}. At the last reading: ${listed(seen.last)}`;
+      const now = Date.now();
+      const missing = seen.before === null ? "the baseline read has not ended"
+        : seen.last === null ? "no reading after the scenario's search has ended"
+        : seen.fresh.length === 0 ? "the last reading that ended lists no recorded point with a call that the baseline read did not list: the loop's write had not shown at that reading"
+        : `the last reading that ended lists a recorded point with a call that the baseline read did not list (${seen.fresh.join(", ")}), and its index line is not ${JSON.stringify(all)}: the loop's reading of the index had not shown at that reading`;
+      const readings = seen.ended.filter((part) => part.name.startsWith("reading "));
+      const ended = seen.ended.filter((part) => part.allowed !== null && !readings.includes(part)).map((part) => `${part.name} took ${measured(part)}`);
+      if (readings.length > 0) ended.push(`${readings.length} readings after the search ended, the longest in ${measured(readings.reduce((longest, part) => part.ms > longest.ms ? part : longest))}`);
+      const under = seen.under === null ? null : { ...seen.under, ms: now - seen.under.began };
+      const overdue = [...seen.ended.filter(exceeds).map((part) => part.name), ...(under !== null && exceeds(under) ? [`${under.name} (not ended)`] : [])];
+      const boundary = seen.searched === null ? null : (minuteOf(seen.searched) + 1) * MINUTE_MS;
+      const passed = boundary === null ? "" : now < boundary ? " The first minute boundary after the search has not come."
+        : ` ${seconds(now - boundary)} s have passed since the first minute boundary after the search, where the terms allow the loop's probe and write and the readings ${seconds(BUDGET.probe + BUDGET.write + BUDGET.shown)} s.`;
+      return `within ${RECORDED_POINT_MS / 1000} s of the page's opening ${missing} (the bound's terms come to ${BUDGET_MS / 1000} s). `
+        + `Ended: ${ended.length === 0 ? "no step" : ended.join("; ")}. `
+        + `Under way at the bound: ${under === null ? "no step" : `${under.name}, for ${measured(under)} so far, not ended`}. `
+        + (overdue.length > 0 ? `Over its allowance: ${overdue.join(", ")}. A part of the scenario's own that is over its allowance says nothing of the view.` : "Every step of the scenario's own was within its allowance, the one under way too: what the loop was to write did not show to the page.")
+        + passed
+        + ` The host's 1-minute load is ${loadAverage()}. At the baseline read: ${listed(seen.before)}. At the last reading that ended: ${listed(seen.last)}`;
     };
     await bounded(RECORDED_POINT_MS, late, async () => {
       const range = outlet(page).getByRole("group", { name: "Range", exact: true });
       const latency = outlet(page).locator('[data-chart="latency"]');
       const data = latency.locator("details.chart-data");
-      const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
       const number = (text) => { assert.match(text, /^[0-9][0-9,]*$/, "a count the page states exactly"); return Number(text.replaceAll(",", "")); };
       /** The view opened from the user menu at the hour, read as it is: the recorded points of the hour, each the
        * label of its minute with the calls that ended in it, the tile of the calls, and the index line. */
@@ -406,59 +430,52 @@ export async function modelsScenarios({ check, browser, password, configured, le
       const leave = async () => { await navLink(page, "Browse").click(); await page.waitForFunction(isClosed, OUTLET); };
 
       // The baseline read: the view as it is. The card of the model does not wait for the loop.
-      const before = await read();
-      const card = outlet(page).locator('[data-role="embedding"]');
-      await card.locator(".model-name").getByText(model, { exact: true }).waitFor();
-      assert.equal(await card.getAttribute("data-state"), "in-use");
-      assert.match(await card.innerText(), /Declared in configuration/);
-      await unstyled(page);
-      // The clock is the host's, which is the server's. A minute that has not ended now had not ended when the page
-      // read the history either, and the loop writes a minute at the boundary that ends it: the baseline lists none.
-      const baseline = Date.now();
-      const since = minuteOf(baseline);
+      const before = await step("the baseline read", BUDGET.baseline, async () => {
+        const reading = await read();
+        const card = outlet(page).locator('[data-role="embedding"]');
+        await card.locator(".model-name").getByText(model, { exact: true }).waitFor();
+        assert.equal(await card.getAttribute("data-state"), "in-use");
+        assert.match(await card.innerText(), /Declared in configuration/);
+        await unstyled(page);
+        return reading;
+      });
       seen.before = before;
-      seen.baselineMs = baseline - began;
-      assert.equal(before.points.has(minuteLabel(since)), false, "no recorded point of the minute in progress at the baseline read");
-      /** The recorded points with a call that a reading lists of the minutes which had not ended at the baseline read. */
-      const fresh = (reading) => {
-        const minutes = Array.from({ length: minuteOf(Date.now()) - since + 1 }, (_, index) => minuteLabel(since + index));
-        return minutes.filter((minute) => !before.points.has(minute) && (reading.points.get(minute) ?? 0) >= 1);
-      };
+      /** The recorded points with a call that a reading lists and the baseline read did not: a minute that is not
+       * among the baseline's recorded points, or is there with fewer calls. Such a point was written after the
+       * baseline read; of which minute it is, and whose calls it counts, is not asked. */
+      const fresh = (reading) => [...reading.points].filter(([minute, calls]) => calls > (before.points.get(minute) ?? 0)).map(([minute]) => minute);
 
-      // The scenario's own search, through the server. Its reason: it embeds one text, so a minute that had not ended
-      // at the baseline read is not empty, and the loop has a point with a call to write at the boundary that ends
-      // it. Which call the point then counts the scenario does not establish (RECORDED_POINT_MS).
-      seen.step = "the scenario's own search";
-      await leave();
-      await page.evaluate((hash) => { window.location.hash = hash; }, OWN_SEARCH);
-      await page.waitForFunction(() => [...document.querySelectorAll("section.retrieve")].some((view) => view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false"
-        && view.querySelector('[data-effective-mode="Semantic"]') !== null && view.querySelector("li[data-hit-key]") !== null));
-      seen.searched = Date.now();
-      seen.searchMs = seen.searched - baseline;
-
-      seen.step = "the readings that wait for the loop's write";
-      const reading = async () => {
-        const started = Date.now();
-        const now = await read();
-        seen.longestReadingMs = Math.max(seen.longestReadingMs, Date.now() - started);
-        seen.last = now;
-        return now;
-      };
-      let after = await reading();
-      while (fresh(after).length === 0) {
+      // The scenario's own search, through the server. Its reason: it embeds one text, so the recorder holds a call
+      // after the baseline read, and the loop has a point with a call to write at its next boundary. Which call the
+      // new point counts, and which boundary wrote it, the scenario does not establish (RECORDED_POINT_MS).
+      await step("the scenario's own search", BUDGET.search, async () => {
         await leave();
-        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-        after = await reading();
+        await page.evaluate((hash) => { window.location.hash = hash; }, OWN_SEARCH);
+        await page.waitForFunction(() => [...document.querySelectorAll("section.retrieve")].some((view) => view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false"
+          && view.querySelector('[data-effective-mode="Semantic"]') !== null && view.querySelector("li[data-hit-key]") !== null));
+      });
+      seen.searched = Date.now();
+
+      // The readings go on until one has both a point that the baseline read did not list and the index line of the
+      // leg's records. The page asks the summary, which holds the index line, before the history: a write that lands
+      // between the two gives the new point beside the earlier line, and the next reading has both.
+      let after = null;
+      for (let count = 1; after === null || seen.fresh.length === 0 || !indexed(after); count++) {
+        if (after !== null) await step("the pause between two readings", null, () => new Promise((resolve) => setTimeout(resolve, POLL_MS)));
+        const viewOpen = after !== null;
+        after = await step(`reading ${count} after the search`, READING_ALLOWANCE_MS, async () => { if (viewOpen) await leave(); return read(); });
+        seen.last = after;
+        seen.fresh = fresh(after);
       }
-      seen.step = "the last checks";
-      assert.ok(after.calls > before.calls, `the tile of the calls counts ${after.calls} after ${before.calls}`);
-      // The index line is the loop's last reading of the index, which it takes at each boundary before its write.
-      assert.deepEqual(after.index, all, `the index line as the loop read it; where the line is absent, the loop's probe of the index failed or was late at every boundary so far (its deadline is ${PROBE_DEADLINE_MS / 1000} s), and the host's 1-minute load is ${loadAverage()}`);
-      // Drawn, the plot holds a series: a point alone is a marker, which has no box to be seen by.
-      assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
-      assert.ok(await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0, "the Latency chart draws a point or a line");
-      await unstyled(page);
-      await done();
+      // What that reading listed.
+      await step("the last checks", null, async () => {
+        assert.ok(after.calls > before.calls, `the tile of the calls counts ${after.calls} after ${before.calls} at the baseline read`);
+        // Drawn, the plot holds a series: a point alone is a marker, which has no box to be seen by.
+        assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
+        assert.ok(await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0, "the Latency chart draws a point or a line");
+        await unstyled(page);
+        await done();
+      });
     });
   });
 }
