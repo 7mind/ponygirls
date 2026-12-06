@@ -151,8 +151,9 @@ async function run(world: World, journal: Journal): Promise<void> {
   const told: { step: string; before: Calls | null; last: Calls | null } = { step: "the start", before: null, last: null };
   const step = (text: string): void => { told.step = text; journal.step(text); };
   const listed = (calls: Calls | null): string => calls === null ? "nothing read yet" : `${calls.Documents} calls of documents and ${calls.Queries} of queries`;
-  const late = (): never => assert.fail(`the scenario's one bound of ${RECORDED_POINT_MS / 1000} s (one minute boundary, the loop's write and a read) passed at the step "${told.step}", ` +
-    `${Math.round((Date.now() - began) / 1000)} s after its start; for alice's minute the page listed before her posts: ${listed(told.before)}; at its last reading: ${listed(told.last)}`);
+  // The readings first: the driver's line shows the beginning of a failure, its journal all of it.
+  const late = (): never => assert.fail(`the scenario's one bound of ${RECORDED_POINT_MS / 1000} s passed: alice's minute listed ${listed(told.before)} before her posts, ${listed(told.last)} at the last reading; ` +
+    `${Math.round((Date.now() - began) / 1000)} s after the start, at the step "${told.step}" (the bound is for one minute boundary, the loop's write and a read)`);
   const bounded: Bounded = async (work) => {
     const left = deadline - Date.now();
     if (left <= 0) late();
