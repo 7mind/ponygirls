@@ -2,7 +2,7 @@ import {
   LEG_WINDOW, MAX_QUERY_UNITS, SearchRefusal, SemanticRefusal, embeddingService, nodeEmbeddingDependencies, nodeSearchSettingsDependencies, openSemanticSearch, readSearchSettings,
   type EmbeddingService, type RankedPage, type SearchIndex, type SemanticParts, type SemanticSearch, type TextSource,
 } from '@ponygirls/pi-search';
-import { askedForms, heldRevisions, holdsSuperseded, placeOf, revisionDigest, searchedTexts, type JournalSearch, type SearchedText } from './journal-search.ts';
+import { askedForms, heldRevisions, placeOf, revisionDigest, searchedTexts, type JournalSearch, type SearchedText } from './journal-search.ts';
 import type { Revision } from './model.ts';
 import type { JournalReader } from './store.ts';
 
@@ -85,7 +85,12 @@ function sessionTurn(): Promise<void> {
  *
  * Everything of it happens inside a `find` of this mode: the engine's semantic half is opened by the first one, each
  * call gives the engine steps (one request to the embedding service each) within a budget and then asks for its page.
- * The texts that are embedded are the titles and claims that the journal has as latest at the moment the engine asks.
+ *
+ * A text is handed to the engine only while the journal has its revision as the episode's latest. The engine keeps the
+ * one text it was handed last and sends it again only for a document that the index still holds under the same
+ * digest. So a request can carry a text of a revision that the journal has moved on from only until the index is
+ * brought up to date with the revision that replaced it, and only that one text; its vector goes with the replaced
+ * document. No passage of a superseded revision is returned: the journal is read again after the ranking.
  *
  * Nothing here reaches another mode or the Historian. A refusal of the engine is the refusal of the call. Anything
  * else that the semantic half throws, and a hold, ends the mode for the session.
@@ -155,7 +160,7 @@ export class JournalHybrid implements TextSource {
     this.journal = journal;
     try {
       const semantic = this.opened(index);
-      if (await this.stepped(semantic, journal, index, signal)) {
+      if (await this.stepped(semantic, signal)) {
         // The engine waits after a request that failed. Before a manifest is adopted its own refusal of the question
         // names the failure; after that, a ranking would be one by words because the service failed.
         const { adopted, lastFailure } = semantic.status();
@@ -197,16 +202,12 @@ export class JournalHybrid implements TextSource {
    * Steps until the engine has nothing left to embed, or waits after a failed request (the answer is true then), or
    * the budget of the call ends. A step that is running when the budget ends is waited for: its request is bounded
    * by the deadline of the service's configuration.
-   *
-   * No step begins while the index holds a document of a revision that the journal, read just before, no longer has
-   * as latest. The engine keeps the text it was given last and asks for it once; so it embeds only what was latest
-   * when its request began, and what the journal moved on from waits for the next bringing up to date.
    */
-  private async stepped(semantic: SemanticSearch, journal: JournalReader, index: SearchIndex, signal: AbortSignal): Promise<boolean> {
+  private async stepped(semantic: SemanticSearch, signal: AbortSignal): Promise<boolean> {
     const started = this.now();
     for (;;) {
       const left = HYBRID_BUDGET_MILLISECONDS - (this.now() - started);
-      if (left <= 0 || holdsSuperseded(index, journal.latest())) return false;
+      if (left <= 0) return false;
       const report = await semantic.step({ vectors: STEP_GRAPH_VECTORS, milliseconds: Math.min(STEP_WORK_MILLISECONDS, left) }, signal);
       if (report.cancelled || signal.aborted) throw new Error(CANCELLED);
       if (report.nextAttemptAt !== null) return true;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { CHUNKS_PER_REQUEST } from '@ponygirls/pi-search';
+import { CHUNKS_PER_REQUEST, openSearchIndex } from '@ponygirls/pi-search';
 import { HYBRID_BUDGET_MILLISECONDS } from '../src/journal-hybrid.ts';
 import { MAX_EPISODES_INDEXED_A_CALL } from '../src/journal-search.ts';
 import { EVIDENCE_BODY, JOURNAL_INTERPRETATION, OTHER_MANIFEST, ScriptedService, hybridToolOn, journalIn, manualClock, scratch, toolOn, watchedPorts, watchedSemantic } from './recall-fixtures.mjs';
@@ -73,7 +73,7 @@ test('a question in other words than a claim\'s finds the claim first, once the 
   assert.deepEqual(service.queries.slice(0, 1), ['reboot web daemon']);
 });
 
-test('only titles and claims of latest revisions are sent to the service, and the queries', async t => {
+test('what is sent to the service is titles and claims of latest revisions, and the queries: no evidence, and nothing of a revision that was replaced before the call', async t => {
   const { journal, service, tool } = fixture(t);
   subjects(journal);
   const long = `${'A long claim of many words about the cooling of the machine room. '.repeat(60)}`;
@@ -89,46 +89,106 @@ test('only titles and claims of latest revisions are sent to the service, and th
   assert.deepEqual(service.queries, service.requests.filter(kind => kind === 'query').map(() => 'reboot web daemon'));
 });
 
-test('no step begins while the index holds what the journal has moved on from; the next call indexes and embeds what replaced it', async t => {
+test('a text is handed to the engine only while the journal has its revision as latest: nothing of a revision that was replaced before the engine asked is sent', async t => {
   const { journal, service, tool } = fixture(t);
   const { latency } = subjects(journal);
+  // Each new text is as long as the one at its place: only its digest tells the engine's question apart.
   const REPLACED = ['Latency of the queue', 'Latency fell when the index was rebuilt', 'A greater batch brought the latency down'];
-  // The journal moves on after the call has brought the index up to date, while the manifest is asked for.
+  // The journal moves on after the call has brought the index up to date and before the engine asks for the texts.
   service.during = kind => {
     if (kind !== 'current') return;
     service.during = () => {};
     journal.revise('session-b', latency, REPLACED[0], REPLACED.slice(1));
   };
   const first = await tool.details(hybrid('reboot web daemon', {}));
-  assert.deepEqual([service.requests, service.documentTexts], [['current', 'query'], []], 'no text was sent');
-  assert.deepEqual([first.pending, first.unindexed, first.hits], [9, 1, []]);
+  assert.equal(service.documentTexts.length, 6, 'the texts of the two other episodes');
+  assert.ok(service.documentTexts.every(text => !text.includes('atency')), 'nothing of the episode that moved on: not what the index held, not what replaced it');
+  assert.deepEqual([first.pending, first.unindexed], [3, 1], 'the three texts that the index still held, and the episode whose latest revision took no part');
+  assert.ok(first.hits.length > 0 && !first.hits.some(hit => hit.episodeId === latency.episodeId));
   const second = await tool.details(hybrid('reboot web daemon', {}));
   assert.deepEqual([second.pending, second.unindexed], [0, 0]);
   assert.deepEqual(service.documentTexts.filter(text => text.includes('atency')).sort(), [...REPLACED].sort());
 });
 
-test('a text is not sent once the journal has moved on from it, also where the engine has it at hand from the request before', async t => {
-  const { journal, service, tool } = fixture(t);
-  const first = journal.begin('session-a', 'Old gateway', ['Restarted at noon']);
-  const other = journalIn(t, journal.directory, PROJECT);
+/** One episode whose revision 2, with another title, a second connection commits while the first request for texts is out. */
+function supersededDuringARequest(t) {
+  const set = fixture(t);
+  const first = set.journal.begin('session-a', 'Old gateway', ['Restarted at noon']);
+  const other = journalIn(t, set.journal.directory, PROJECT);
   const title = `title ${first.episodeId}`;
   const given = [];
-  // One text a request: the engine asks for the claim and the title, sends the claim, and keeps the title for its next
-  // request. Another session commits the second revision while the first request is out.
-  service.perRequest = 1;
-  service.during = kind => {
-    if (kind !== 'documents') return;
-    service.during = () => {};
-    given.push(tool.hybrid.text(title, '1:1'), tool.hybrid.text(title, '1:2'));
-    other.revise('session-b', first, 'New gateway', ['Restarted at noon']);
-    given.push(tool.hybrid.text(title, '1:1'), tool.hybrid.text(title, '1:2'));
+  // One text a request: the engine asks for the claim and the title, sends the claim, and keeps the title, the text
+  // it was handed last, for its next request.
+  set.service.perRequest = 1;
+  const committing = then => {
+    set.service.during = kind => {
+      if (kind !== 'documents') return;
+      set.service.during = () => {};
+      given.push(set.tool.hybrid.text(title, '1:1'), set.tool.hybrid.text(title, '1:2'));
+      other.revise('session-b', first, 'New gateway', ['Restarted at noon']);
+      given.push(set.tool.hybrid.text(title, '1:1'), set.tool.hybrid.text(title, '1:2'));
+      then(other);
+    };
   };
+  return { ...set, first, given, committing };
+}
+
+test('the one text the engine kept can be sent after the journal moved on, until the index holds the later revision; nothing of the revision before is handed over or returned', async t => {
+  const { service, tool, given, committing } = supersededDuringARequest(t);
+  committing(() => {});
   const answer = await tool.details(hybrid('gateway', {}));
-  assert.deepEqual(given, ['Old gateway', null, null, 'New gateway'], 'a text is given by its key and digest while the journal has it as latest');
-  assert.deepEqual(service.documentRequests, [['Restarted at noon']], 'no request for the title that was superseded');
-  assert.deepEqual([answer.hits, answer.unindexed], [[], 1], 'and nothing of the revision before is shown');
-  await settled(tool, 'gateway');
-  assert.deepEqual([...service.documentTexts].sort(), ['New gateway', 'Restarted at noon', 'Restarted at noon'], 'the texts of the second revision, and never the title before');
+  assert.deepEqual(given, ['Old gateway', null, null, 'New gateway'], 'a text is handed over by its key and digest, and only while the journal has it as latest');
+  assert.deepEqual(service.documentRequests, [['Restarted at noon'], ['Old gateway']], 'the kept text, and no other text of the revision before');
+  assert.deepEqual([answer.hits, answer.unindexed], [[], 1], 'no passage of the revision before is returned');
+  // The next call brings the index up to date: the document of the kept text is replaced, and the text is sent no more.
+  const next = await settled(tool, 'gateway');
+  assert.deepEqual(service.documentTexts.slice(2).sort(), ['New gateway', 'Restarted at noon']);
+  assert.deepEqual(next.hits.map(hit => hit.revision), [2, 2]);
+});
+
+test('the text the engine kept is not sent once the index holds the later revision', async t => {
+  const { journal, service, tool, committing } = supersededDuringARequest(t);
+  // Another session brings the index up to date while the request is out.
+  const another = toolOn(t, journal, watchedPorts(manualClock()).ports);
+  committing(other => { assert.equal(another.search.find(other.store.latest(), 'words', 'gateway', 0, 5).unindexed, 0); });
+  const answer = await tool.details(hybrid('gateway', {}));
+  assert.deepEqual([answer.hits, answer.unindexed], [[], 1], 'the call read the revision before, which took no part');
+  assert.deepEqual([...service.documentTexts].sort(), ['New gateway', 'Restarted at noon', 'Restarted at noon'], 'the title of the revision before was never sent');
+  assert.deepEqual((await settled(tool, 'gateway')).hits.map(hit => hit.revision), [2, 2]);
+});
+
+/** Moves the journal on by more than one call brings up to date: an episode's new revision, then as many new episodes as a call indexes. */
+function leftBehind(other, episode, special) {
+  other.revise('session-c', episode, 'Gateway restart, explained', ['The restart was planned']);
+  for (let at = 1; at < MAX_EPISODES_INDEXED_A_CALL; at++) other.begin('session-c', `Episode ${at}`, [`claim number ${at} about the cooling`]);
+  return other.begin('session-c', 'Proxy', [special]);
+}
+const digestIn = (journal, key) => { const index = openSearchIndex({ directory: journal.searchDirectory }); try { return index.digestOf(key); } finally { index.close(); } };
+
+test('while the engine waits after a failed request for texts every find is refused with the reason, also one whose bringing up to date leaves an older episode behind', async t => {
+  const { journal, service, tool } = fixture(t);
+  const { gateway } = subjects(journal);
+  const REFUSAL = `${JOURNAL_INTERPRETATION}\nfind refused: the embedding service failed a request for the journal's texts (status); the engine asks it again after its wait`;
+  service.fail('documents', { kind: 'status', status: 503 }, 1);
+  assert.equal(await refusal(tool, hybrid('gateway', {})), REFUSAL);
+  leftBehind(journalIn(t, journal.directory, PROJECT), gateway, 'a claim about the proxy');
+  assert.equal(await refusal(tool, hybrid('gateway', {})), REFUSAL);
+  assert.equal(digestIn(journal, `title ${gateway.episodeId}`), '1:2', 'the index still holds the revision before of the older episode');
+  assert.deepEqual(service.requests, ['current', 'documents'], 'no query was sent, and the texts were not asked for again inside the wait');
+  assert.match(tool.status(), / Search by meaning: the last find was refused \(find refused: the embedding service failed a request for the journal's texts \(status\); the engine asks it again after its wait\)\.$/);
+});
+
+test('with an older episode left behind by the bringing up to date, the texts that the index holds are embedded and found', async t => {
+  const { journal, service, tool } = fixture(t);
+  const { gateway } = subjects(journal);
+  await settled(tool, 'reboot web daemon');
+  const proxy = leftBehind(journalIn(t, journal.directory, PROJECT), gateway, 'The HTTPServer of the proxy was restarted');
+  const answer = await tool.details(hybrid('reboot web daemon proxy', {}));
+  assert.equal(digestIn(journal, `title ${gateway.episodeId}`), '1:2', 'the index still holds the revision before of the older episode');
+  assert.deepEqual([answer.pending, answer.unindexed], [0, 1]);
+  assert.deepEqual([answer.hits[0].episodeId, answer.hits[0].claim, answer.hits[0].excerpt], [proxy.episodeId, 1, 'The HTTPServer of the proxy was restarted']);
+  assert.ok(service.documentTexts.includes('The HTTPServer of the proxy was restarted'));
+  assert.ok(!answer.hits.some(hit => hit.episodeId === gateway.episodeId), 'nothing of the revision that was left behind');
 });
 
 test('what was committed while a call ran took no part, and the answer says so also where no hit of its page was dropped', async t => {
@@ -196,7 +256,7 @@ test('a call ends at its budget, with what is left counted in pending; a step ma
   service.takes = HYBRID_BUDGET_MILLISECONDS;
   const before = await tool.details(hybrid('claim of episode 7', {}));
   assert.deepEqual([before.pending, before.unindexed, service.requests], [texts, 0, ['current', 'query']]);
-  assert.equal(before.hits.length, 10, 'ranked by its words alone');
+  assert.deepEqual(before.hits.map(hit => hit.excerpt).sort(), ['first claim of episode 7', 'second claim of episode 7'], 'ranked by its words alone: the texts that hold every word');
   // In the middle: a request takes 600 ms, so a call of 2 s makes four of them, of 16 texts each.
   service.takes = 600;
   const requestsACall = Math.ceil(HYBRID_BUDGET_MILLISECONDS / service.takes);
