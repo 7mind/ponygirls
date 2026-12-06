@@ -173,3 +173,67 @@ shows them on synthetic episodes of the same shape (4 texts an episode, a common
 uniform, and its times are of this host under a load of 35 to 60. The part of the replay for the mode `hybrid` was
 not run: it still asks two finds for every episode's title, about ten minutes on journal 1 by these times. Why the
 journals grow at this rate was not looked into.
+
+## 6 December, 17:40 to 18:30 UTC: unit H1, a `find` in proportion to the journal
+
+Unit H1 (`unit-h1-historian-find-scaling.md`) on the base `0841f1775`. The engine gained `wordKeys` and `digests`;
+the Historian's `find` asks each once (the digests twice in a call that puts episodes), spends a call's time on the
+episodes it puts, and checks the word rule on a text's words before it cuts its parts. Numbers only left the
+processes. Host: 128 processors, load average 40 to 61; times are of single runs, the base and the unit side by side.
+
+**Synthetic journals** (`journal-find-scaling.mjs`, now of the real journals' shape as measured at 17:48 UTC: 3.9
+texts an episode, 35 words and 217 characters a text, the most frequent word in 72 to 73% of the texts; the search
+alone, without reading a journal). Milliseconds, after the filling the median of five calls:
+
+| Episodes (texts) | 1,700 (6,800) | 3,400 (13,600) | 17,000 (68,000) |
+|---|---:|---:|---:|
+| Base: first call on an empty index | 132 | 244 | 1,013 |
+| Base: calls until the filling ended; episodes never indexed | 28; 0 | 83; 152 | 134; 13,395 |
+| Base: two rare words | 74 | 165 | 723 |
+| Hits of the widest word | 4,920 | 9,936 | 49,917 |
+| Base: the widest word, first page / a page in the middle | 1,472 / 1,435 | 5,605 / 6,098 | 8,059 / 6,766 |
+| Base: a literal | 69 | 139 | 173 |
+| Unit: first call on an empty index | 70 | 76 | 206 |
+| Unit: calls until nothing is unindexed; episodes never indexed | 27; 0 | 54; 0 | 266; 0 |
+| Unit: two rare words | 9 | 21 | 120 |
+| Unit: the widest word, first page / a page in the middle | 20 / 20 | 97 / 42 | 240 / 256 |
+| Unit: a literal | 16 | 33 | 196 |
+
+The two requirements of the brief at 17,000 episodes hold: the widest word's `find` takes 240 to 256 ms (under
+500), and the index is whole after 266 calls (17,000 divided by 64 is 265.6; the bound was that plus one). On the
+base the filling stopped with 152 of 3,400 and 13,395 of 17,000 episodes never indexed, and its times at 17,000 are
+of that index: a fifth of the journal through the index, the rest read. The base's literal is not faster with
+fewer documents in the index because it asks a digest for every text twice.
+
+**The real journals, the tool's own calls** (a probe that drives `recallTool` as the replay does, each journal in
+a process of its own under a bound of 280 s, the base and the unit at the same time, 18:05 UTC; the probe is a
+scratch file and is not kept). Milliseconds, before / after; the last three with a full index, the median of five:
+
+| Journal | 1 | 2 | 3 | 4 to 6 |
+|---|---:|---:|---:|---:|
+| File, MB | 271.1 | 219.2 | 55.6 | at most 1.3 |
+| Episodes / revisions | 1,808 / 6,546 | 805 / 3,732 | 137 / 1,014 | at most 3 / 17 |
+| `list` | 21 / 27 | 12 / 16 | 5 / 4 | 1 / 1 |
+| `read` of the newest episode | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
+| First `find` by two words (fills) | 190 / 127 | 96 / 68 | 63 / 53 | 8 to 9 / 8 to 9 |
+| Second `find` by two words | 180 / 109 | 92 / 64 | 51 / 53 | 1 / 1 |
+| `find` by a literal | 77 / 73 | 55 / 54 | 21 / 17 | 1 / 1 |
+| Calls until nothing is unindexed; the longest | 30; 195 / 29; 159 | 13; 117 / 13; 80 | 3 / 3 | 3 / 3 |
+| Two words, full index | 115 / 38 | 47 / 15 | 11 / 5 | 1 / 1 |
+| A literal, full index | 101 / 42 | 48 / 18 | 11 / 6 | 0 to 1 / 0 to 1 |
+| Hits of the most frequent word, of the texts | 5,163 of 7,085 | 1,992 of 2,774 | 393 of 553 | 3 of 3 to 11 of 16 |
+| The most frequent word, first page | 1,838 / 54 | 330 / 26 | 27 / 6 | 1 to 2 / 0 to 1 |
+| The same, a page in the middle | 1,929 / 50 | 308 / 23 | 27 / 7 | 1 / 0 to 1 |
+
+`list` does not use the index; its difference is the noise of the host. Of the 38 ms of a `find` by two words on
+journal 1, about 25 are `JournalStore.latest`, which reads and parses every latest revision at every call: it is
+not part of this unit and grows with the journal too (23 ms at 1,700 episodes, so about a quarter of a second at
+17,000).
+
+**The replay on the real journals with the unit** (18:06 UTC, 31 s; journal 1 then 1,813 episodes and 7,096 texts):
+276 of 276 whole indexed answers equal to the scanned ones, the tool's pages equal in all 276 cases, no call threw,
+`list` joined, every read-back of a claim hit began with its claim (766 of 766). Filling journal 1 took 29 calls
+and 3.0 s (12.1 s at 17:31); the longest first page of a word case took 55 ms (1,696 ms at 17:31, another draw).
+
+**Not measured**: the mode `hybrid` on the real journals (it needs the embedding service); a session of Pi; two
+sessions of one project at one time on a real journal (the tests do that on generated ones).

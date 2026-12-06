@@ -1,4 +1,4 @@
-import { MAX_CHUNK_BYTES, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, fold, openSearchIndex, parts, runs, spaced, words, type Scope, type SearchIndex } from '@ponygirls/pi-search';
+import { MAX_CHUNK_BYTES, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, fold, openSearchIndex, parts, runs, spaced, words, type Scope, type SearchIndex, type Synchronous } from '@ponygirls/pi-search';
 import type { Revision } from './model.ts';
 
 /** The index of a project's journal lives in the directory of this name beside the journal. */
@@ -148,8 +148,8 @@ type IndexState = { readonly kind: 'unopened' } | { readonly kind: 'open'; reado
  *
  * The index is derived from the journal and shared by the sessions of the project. Which revision of an episode it
  * holds is the digest of the episode's documents, so every `find` asks the index itself what it holds, all digests in
- * one statement, and trusts no memory of its own. An episode whose latest revision the index does not hold when the question is asked is read
- * from the journal instead, so an answer never depends on how much the index holds.
+ * one statement, and trusts no memory of its own. An episode whose latest revision the index does not hold when the
+ * question is asked is read from the journal instead, so an answer never depends on how much the index holds.
  *
  * A failure of the index is kept here and never thrown: from then on every `find` of the session reads the journal.
  */
@@ -229,18 +229,24 @@ export class JournalSearch {
     }
     if (this.state.kind !== 'open') return null;
     const { index } = this.state;
-    try {
-      const first = index.read((): IndexRead<T> => {
-        const held = heldRevisions(index, latest);
-        return held.size < latest.length ? { kind: 'behind', held } : { kind: 'answered', held, answer: question(index, held) };
-      });
-      if (first.kind === 'answered') return { held: first.held, answer: first.answer };
-      this.bringUpToDate(index, latest, first.held);
-      return index.read(() => {
-        const held = heldRevisions(index, latest);
-        return { held, answer: question(index, held) };
-      });
-    } catch (error) {
+    const first = this.reading(index, (): IndexRead<T> => {
+      const held = heldRevisions(index, latest);
+      return held.size < latest.length ? { kind: 'behind', held } : { kind: 'answered', held, answer: question(index, held) };
+    });
+    if (first === null) return null;
+    if (first.kind === 'answered') return { held: first.held, answer: first.answer };
+    try { this.bringUpToDate(index, latest, first.held); }
+    catch (error) { this.fail(error); return null; }
+    return this.reading(index, () => {
+      const held = heldRevisions(index, latest);
+      return { held, answer: question(index, held) };
+    });
+  }
+
+  /** One read transaction of the index. A refusal of the question is thrown; any other failure is the index's, and the answer is null. */
+  private reading<R>(index: SearchIndex, body: () => Synchronous<R>): R | null {
+    try { return index.read(body); }
+    catch (error) {
       if (error instanceof SearchRefusal) throw error;
       this.fail(error);
       return null;

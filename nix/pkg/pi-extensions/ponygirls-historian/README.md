@@ -549,8 +549,8 @@ one that its group or others can enter.
   which, and in the read transaction of its question), and asks the index one
   question. Its time grows in proportion to the journal and to the texts that the
   index names, each of which is read: on synthetic episodes of the shape of a real
-  journal a search for a word that 73% of the texts hold took 69 ms at 1,700 episodes
-  and 291 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
+  journal a search for a word that 73% of the texts hold took 20 ms at 1,700 episodes
+  and about 250 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
   the tool as it first landed read the ranking in pages of a hundred and took time
   with the square of the journal). Reading the journal itself
   (`JournalStore.latest`) is not in these times and grows with it too.
