@@ -1,0 +1,2216 @@
+## the list | default | the list of reading c7
+Sort  (cost=234821.92..234854.58 rows=13067 width=34) (actual time=112.346..112.938 rows=13067.00 loops=1)
+  Sort Key: s.owner, s.id
+  Sort Method: quicksort  Memory: 1099kB
+  Buffers: shared hit=1086 read=2269
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=1.04..2.09 rows=1 width=165) (actual time=0.053..0.059 rows=1.00 loops=1)
+          Filter: (profile = (InitPlan 1).col1)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=5
+          InitPlan 1
+            ->  Limit  (cost=1.03..1.04 rows=1 width=73) (actual time=0.039..0.041 rows=1.00 loops=1)
+                  Buffers: shared hit=4
+                  ->  Sort  (cost=1.03..1.04 rows=1 width=73) (actual time=0.038..0.040 rows=1.00 loops=1)
+                        Sort Key: (count(*)) DESC, t.profile
+                        Sort Method: quicksort  Memory: 25kB
+                        Buffers: shared hit=4
+                        ->  HashAggregate  (cost=1.01..1.02 rows=1 width=73) (actual time=0.022..0.024 rows=1.00 loops=1)
+                              Group Key: t.profile
+                              Batches: 1  Memory Usage: 32kB
+                              Buffers: shared hit=1
+                              ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=65) (actual time=0.011..0.012 rows=1.00 loops=1)
+                                    Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.011..0.018 rows=1.00 loops=1)
+          Join Filter: ((t_1.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=2
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.006..0.008 rows=1.00 loops=1)
+                Join Filter: (t_1.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t_1  (cost=0.00..1.01 rows=1 width=73) (actual time=0.001..0.002 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.004..0.004 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.000..0.004 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+  ->  Hash Right Join  (cost=670.73..233924.32 rows=13067 width=34) (actual time=69.837..100.405 rows=13067.00 loops=1)
+        Hash Cond: ((j.session_id = s.id) AND (j.revision = s.revision) AND (j.profile = m.earlier))
+        Buffers: shared hit=1080 read=2269
+        ->  Seq Scan on ch_jobs j  (cost=0.00..1469.67 rows=40467 width=93) (actual time=0.109..12.126 rows=40467.00 loops=1)
+              Buffers: shared hit=3 read=1062
+        ->  Hash  (cost=442.06..442.06 rows=13067 width=172) (actual time=9.096..9.099 rows=13067.00 loops=1)
+              Buckets: 16384  Batches: 1  Memory Usage: 3242kB
+              Buffers: shared hit=10 read=145
+              ->  Nested Loop  (cost=0.00..442.06 rows=13067 width=172) (actual time=0.285..5.227 rows=13067.00 loops=1)
+                    Join Filter: (s.owner = m.owner)
+                    Buffers: shared hit=10 read=145
+                    ->  Nested Loop  (cost=0.00..0.05 rows=1 width=160) (actual time=0.069..0.077 rows=1.00 loops=1)
+                          Buffers: shared hit=7
+                          ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.056..0.057 rows=1.00 loops=1)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=5
+                          ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.011..0.017 rows=1.00 loops=1)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=2
+                    ->  Seq Scan on ch_sources s  (cost=0.00..278.67 rows=13067 width=44) (actual time=0.216..3.663 rows=13067.00 loops=1)
+                          Filter: (NOT tombstone)
+                          Buffers: shared hit=3 read=145
+        SubPlan 5
+          ->  Hash Join  (cost=1.09..1687.86 rows=40423 width=121) (actual time=0.116..20.128 rows=40423.00 loops=1)
+                Hash Cond: (g.profile = gp.profile)
+                Buffers: shared hit=3 read=1062
+                ->  Seq Scan on ch_generations g  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.086..12.349 rows=40423.00 loops=1)
+                      Buffers: shared hit=2 read=1062
+                ->  Hash  (cost=1.04..1.04 rows=4 width=166) (actual time=0.014..0.015 rows=4.00 loops=1)
+                      Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                      Buffers: shared hit=1
+                      ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.04 rows=4 width=166) (actual time=0.006..0.008 rows=4.00 loops=1)
+                            Buffers: shared hit=1
+        SubPlan 7
+          ->  Seq Scan on ch_generations g_1  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.013..5.143 rows=40423.00 loops=1)
+                Buffers: shared hit=1064
+Planning:
+  Buffers: shared hit=711 read=1
+Planning Time: 2.187 ms
+Execution Time: 114.706 ms
+## E windows=5 chain=1 | default | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.104..0.109 rows=1.00 loops=1)
+  Buffers: shared hit=17
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.002..0.004 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.017..0.018 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.011..0.012 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.005..0.005 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.003..0.003 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.003..0.004 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.079..0.081 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=10
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.045..0.046 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=6
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.018..0.019 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.026..0.026 rows=1.00 loops=1)
+                    Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.033..0.033 rows=1.00 loops=1)
+              Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.002 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.021..0.021 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=4
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.016..0.016 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=3
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.004..0.004 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.523 ms
+Execution Time: 0.149 ms
+## E windows=5 chain=1 | default | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.057..0.057 rows=1.00 loops=1)
+  Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=70
+Planning Time: 0.217 ms
+Execution Time: 0.064 ms
+## E windows=5 chain=1 | default | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=0.011..0.012 rows=1.00 loops=1)
+  Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=9
+Planning Time: 0.041 ms
+Serialization: time=0.003 ms  output=1kB  format=text
+Execution Time: 0.020 ms
+## E windows=5 chain=1 | default | published
+Result  (cost=17.58..24.38 rows=1 width=24) (actual time=0.043..0.047 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.004..0.004 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=17.58..24.38 rows=1 width=24) (actual time=0.037..0.041 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=17.17..23.28 rows=1 width=60) (actual time=0.034..0.038 rows=1.00 loops=1)
+              Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+              Buffers: shared hit=13
+              ->  Merge Join  (cost=17.17..22.22 rows=1 width=161) (actual time=0.029..0.033 rows=1.00 loops=1)
+                    Merge Cond: (held.profile = p.profile)
+                    Buffers: shared hit=12
+                    ->  Nested Loop  (cost=0.54..20.68 rows=4 width=206) (actual time=0.010..0.013 rows=2.00 loops=1)
+                          Buffers: shared hit=6
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..12.19 rows=4 width=166) (actual time=0.002..0.003 rows=2.00 loops=1)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                          ->  Materialize  (cost=0.41..8.44 rows=1 width=40) (actual time=0.003..0.004 rows=1.00 loops=2)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=4
+                                ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.005..0.005 rows=1.00 loops=1)
+                                      Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+                                      Index Searches: 1
+                                      Buffers: shared hit=4
+                    ->  Sort  (cost=16.62..16.63 rows=1 width=101) (actual time=0.017..0.017 rows=1.00 loops=1)
+                          Sort Key: p.profile
+                          Sort Method: quicksort  Memory: 25kB
+                          Buffers: shared hit=6
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.011..0.012 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.005..0.006 rows=1.00 loops=1)
+                                      Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.004..0.004 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+              ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                    Buffers: shared hit=1
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=62
+Planning Time: 1.351 ms
+Execution Time: 0.098 ms
+## E windows=5 chain=1 | default | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.012..0.014 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.008..0.010 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.006..0.007 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.179 ms
+Execution Time: 0.031 ms
+## E windows=5 chain=1 | default | sizes of 64 messages
+Limit  (cost=0.43..259.68 rows=64 width=8) (actual time=0.109..0.670 rows=64.00 loops=1)
+  Buffers: shared hit=284
+  ->  Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..389.30 rows=96 width=8) (actual time=0.108..0.663 rows=64.00 loops=1)
+        Index Cond: ((epoch = 'f0ba2b4f-545e-1fb2-5063-4c385ba345aa'::uuid) AND ("position" < 132) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=284
+Planning:
+  Buffers: shared hit=56
+Planning Time: 0.168 ms
+Execution Time: 0.680 ms
+## E windows=5 chain=1 | default | values of 64 messages
+Sort  (cost=219.13..219.27 rows=55 width=22) (actual time=0.037..0.040 rows=64.00 loops=1)
+  Sort Key: ch_epoch_messages."position"
+  Sort Method: quicksort  Memory: 27kB
+  Buffers: shared hit=8
+  ->  Bitmap Heap Scan on ch_epoch_messages  (cost=5.27..217.54 rows=55 width=22) (actual time=0.012..0.018 rows=64.00 loops=1)
+        Recheck Cond: ((epoch = 'f0ba2b4f-545e-1fb2-5063-4c385ba345aa'::uuid) AND ("position" < 132) AND ("position" >= 0) AND ("position" < 64))
+        Heap Blocks: exact=2
+        Buffers: shared hit=5
+        ->  Bitmap Index Scan on ch_epoch_messages_pkey  (cost=0.00..5.25 rows=55 width=0) (actual time=0.007..0.007 rows=64.00 loops=1)
+              Index Cond: ((epoch = 'f0ba2b4f-545e-1fb2-5063-4c385ba345aa'::uuid) AND ("position" < 132) AND ("position" >= 0) AND ("position" < 64))
+              Index Searches: 1
+              Buffers: shared hit=3
+Planning Time: 0.050 ms
+Serialization: time=0.336 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.391 ms
+## E windows=5 chain=1 | default | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=0.073..0.075 rows=1.00 loops=1)
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=19
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.064..0.067 rows=1.00 loops=1)
+        Buffers: shared hit=19
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.053..0.056 rows=1.00 loops=1)
+              Buffers: shared hit=15
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.048..0.050 rows=1.00 loops=1)
+                    Buffers: shared hit=11
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.047..0.049 rows=1.00 loops=1)
+                          Buffers: shared hit=11
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.031..0.033 rows=1.00 loops=1)
+                                Buffers: shared hit=8
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.006..0.007 rows=1.00 loops=1)
+                                      Index Cond: (id = '40daa18a-d810-dbdb-317c-300cdd48beb2'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.023..0.024 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=5
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.019..0.020 rows=0.00 loops=1)
+                                            Buffers: shared hit=4
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.002..0.002 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.017..0.017 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.015..0.015 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.000..0.001 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.008..0.008 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=97
+Planning Time: 1.094 ms
+Execution Time: 0.113 ms
+## E windows=5 chain=1 | default | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.080..0.081 rows=1.00 loops=1)
+  Index Cond: ((job_id = '2781710a-4f67-4f46-c9d6-ef407820ab78'::uuid) AND (run_id = 'd6fd03b0-3932-b539-d1ce-dfbc7bdc50c9'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 4) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=103
+Planning Time: 0.276 ms
+Serialization: time=0.007 ms  output=3kB  format=text
+Execution Time: 0.095 ms
+## E windows=5 chain=1 | default | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=0.026..0.028 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.023..0.025 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.020..0.021 rows=1.00 loops=1)
+              Buffers: shared hit=7
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.014..0.014 rows=1.00 loops=1)
+                    Index Cond: (id = '2781710a-4f67-4f46-c9d6-ef407820ab78'::uuid)
+                    Filter: (session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.003..0.003 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.250 ms
+Execution Time: 0.043 ms
+## E windows=5 chain=1 | held | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.040..0.044 rows=1.00 loops=1)
+  Buffers: shared hit=17
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.001..0.003 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.010..0.011 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.006..0.006 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.003..0.003 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.002..0.003 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.025..0.027 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=10
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.018..0.019 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=6
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.011..0.012 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.006..0.006 rows=1.00 loops=1)
+                    Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.006..0.006 rows=1.00 loops=1)
+              Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.002 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.010..0.011 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=4
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.004..0.004 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=3
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.006..0.006 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.399 ms
+Execution Time: 0.074 ms
+## E windows=5 chain=1 | held | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.006..0.006 rows=1.00 loops=1)
+  Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.033 ms
+Execution Time: 0.012 ms
+## E windows=5 chain=1 | held | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=0.005..0.005 rows=1.00 loops=1)
+  Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.019 ms
+Serialization: time=0.002 ms  output=1kB  format=text
+Execution Time: 0.012 ms
+## E windows=5 chain=1 | held | published
+Result  (cost=1.53..27.37 rows=1 width=24) (actual time=0.037..0.040 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=1.53..27.37 rows=1 width=24) (actual time=0.034..0.036 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=1.12..26.28 rows=1 width=60) (actual time=0.031..0.033 rows=1.00 loops=1)
+              Buffers: shared hit=13
+              ->  Nested Loop  (cost=0.70..17.83 rows=1 width=36) (actual time=0.027..0.028 rows=1.00 loops=1)
+                    Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+                    Buffers: shared hit=9
+                    ->  Nested Loop  (cost=0.70..16.77 rows=1 width=137) (actual time=0.022..0.023 rows=1.00 loops=1)
+                          Buffers: shared hit=8
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.020..0.020 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.014..0.015 rows=1.00 loops=1)
+                                      Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.004..0.004 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+                                Index Cond: (profile = p.profile)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                    ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.003..0.003 rows=1.00 loops=1)
+                          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                          Buffers: shared hit=1
+              ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = 1))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.149 ms
+Execution Time: 0.069 ms
+## E windows=5 chain=1 | held | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.010..0.012 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.007..0.008 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.005..0.006 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.002..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.163 ms
+Execution Time: 0.025 ms
+## E windows=5 chain=1 | held | sizes of 64 messages
+Limit  (cost=0.43..259.68 rows=64 width=8) (actual time=0.031..0.441 rows=64.00 loops=1)
+  Buffers: shared hit=261
+  ->  Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..389.30 rows=96 width=8) (actual time=0.030..0.434 rows=64.00 loops=1)
+        Index Cond: ((epoch = 'f0ba2b4f-545e-1fb2-5063-4c385ba345aa'::uuid) AND ("position" < 132) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=261
+Planning Time: 0.054 ms
+Execution Time: 0.449 ms
+## E windows=5 chain=1 | held | values of 64 messages
+Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..224.66 rows=55 width=22) (actual time=0.006..0.015 rows=64.00 loops=1)
+  Index Cond: ((epoch = 'f0ba2b4f-545e-1fb2-5063-4c385ba345aa'::uuid) AND ("position" < 132) AND ("position" >= 0) AND ("position" < 64))
+  Index Searches: 1
+  Buffers: shared hit=5
+Planning Time: 0.041 ms
+Serialization: time=0.345 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.370 ms
+## E windows=5 chain=1 | held | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=0.041..0.043 rows=1.00 loops=1)
+  Disabled: true
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=19
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.036..0.039 rows=1.00 loops=1)
+        Buffers: shared hit=19
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.029..0.031 rows=1.00 loops=1)
+              Buffers: shared hit=15
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.025..0.027 rows=1.00 loops=1)
+                    Buffers: shared hit=11
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.024..0.026 rows=1.00 loops=1)
+                          Buffers: shared hit=11
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.017..0.018 rows=1.00 loops=1)
+                                Buffers: shared hit=8
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.004..0.005 rows=1.00 loops=1)
+                                      Index Cond: (id = '40daa18a-d810-dbdb-317c-300cdd48beb2'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.011..0.012 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=5
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.008..0.008 rows=0.00 loops=1)
+                                            Buffers: shared hit=4
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.001 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.006..0.006 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.006..0.006 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.001..0.001 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.005..0.005 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.845 ms
+Execution Time: 0.073 ms
+## E windows=5 chain=1 | held | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.014..0.014 rows=1.00 loops=1)
+  Index Cond: ((job_id = '2781710a-4f67-4f46-c9d6-ef407820ab78'::uuid) AND (run_id = 'd6fd03b0-3932-b539-d1ce-dfbc7bdc50c9'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 4) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.050 ms
+Serialization: time=0.004 ms  output=3kB  format=text
+Execution Time: 0.024 ms
+## E windows=5 chain=1 | held | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=0.016..0.018 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.013..0.014 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.010..0.011 rows=1.00 loops=1)
+              Buffers: shared hit=7
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.006..0.006 rows=1.00 loops=1)
+                    Index Cond: (id = '2781710a-4f67-4f46-c9d6-ef407820ab78'::uuid)
+                    Filter: (session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '4609954d-3054-9433-3cfb-1038d285f257'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.231 ms
+Execution Time: 0.031 ms
+## E windows=1419 chain=1041 | default | row of U7.R5
+Nested Loop Left Join  (cost=3.89..4762.26 rows=268 width=34) (actual time=48.225..48.241 rows=1.00 loops=1)
+  Join Filter: (j.profile = m.earlier)
+  Buffers: shared hit=2137 read=2
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.004..0.007 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.005..0.012 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=2
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.003..0.005 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.001..0.002 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.000..0.004 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+  ->  Nested Loop  (cost=0.29..8.37 rows=1 width=172) (actual time=0.061..0.071 rows=1.00 loops=1)
+        Join Filter: (s.owner = m.owner)
+        Buffers: shared hit=5 read=1
+        ->  Nested Loop  (cost=0.00..0.05 rows=1 width=160) (actual time=0.011..0.020 rows=1.00 loops=1)
+              Buffers: shared hit=3
+              ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.005..0.005 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=1
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.005..0.013 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=2
+        ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.049..0.049 rows=1.00 loops=1)
+              Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+              Filter: (NOT tombstone)
+              Index Searches: 1
+              Buffers: shared hit=2 read=1
+  ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.031..0.032 rows=1.00 loops=1)
+        Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = s.revision))
+        Index Searches: 1
+        Buffers: shared hit=3 read=1
+  SubPlan 4
+    ->  Hash Join  (cost=1.09..1687.86 rows=40423 width=121) (actual time=0.019..12.677 rows=40423.00 loops=1)
+          Hash Cond: (g.profile = gp.profile)
+          Buffers: shared hit=1065
+          ->  Seq Scan on ch_generations g  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.006..5.135 rows=40423.00 loops=1)
+                Buffers: shared hit=1064
+          ->  Hash  (cost=1.04..1.04 rows=4 width=166) (actual time=0.005..0.006 rows=4.00 loops=1)
+                Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.04 rows=4 width=166) (actual time=0.001..0.003 rows=4.00 loops=1)
+                      Buffers: shared hit=1
+  SubPlan 6
+    ->  Seq Scan on ch_generations g_1  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.011..4.944 rows=40423.00 loops=1)
+          Buffers: shared hit=1064
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.380 ms
+Execution Time: 49.067 ms
+## E windows=1419 chain=1041 | default | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.051..0.052 rows=1.00 loops=1)
+  Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+  Index Searches: 1
+  Buffers: shared hit=3 read=1
+Planning Time: 0.064 ms
+Execution Time: 0.060 ms
+## E windows=1419 chain=1041 | default | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=0.006..0.006 rows=1.00 loops=1)
+  Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.025 ms
+Serialization: time=0.003 ms  output=1kB  format=text
+Execution Time: 0.014 ms
+## E windows=1419 chain=1041 | default | published
+Result  (cost=17.58..24.38 rows=15 width=24) (actual time=0.076..0.081 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=16 read=1
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.003..0.003 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=17.58..24.38 rows=15 width=24) (actual time=0.072..0.077 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=16 read=1
+        ->  Nested Loop  (cost=17.17..23.28 rows=1 width=60) (actual time=0.069..0.073 rows=1.00 loops=1)
+              Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+              Buffers: shared hit=12 read=1
+              ->  Merge Join  (cost=17.17..22.22 rows=1 width=161) (actual time=0.065..0.068 rows=1.00 loops=1)
+                    Merge Cond: (held.profile = p.profile)
+                    Buffers: shared hit=11 read=1
+                    ->  Nested Loop  (cost=0.54..20.68 rows=4 width=206) (actual time=0.013..0.015 rows=2.00 loops=1)
+                          Buffers: shared hit=6
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..12.19 rows=4 width=166) (actual time=0.004..0.005 rows=2.00 loops=1)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                          ->  Materialize  (cost=0.41..8.44 rows=1 width=40) (actual time=0.004..0.004 rows=1.00 loops=2)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=4
+                                ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.005..0.006 rows=1.00 loops=1)
+                                      Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+                                      Index Searches: 1
+                                      Buffers: shared hit=4
+                    ->  Sort  (cost=16.62..16.63 rows=1 width=101) (actual time=0.050..0.051 rows=1.00 loops=1)
+                          Sort Key: p.profile
+                          Sort Method: quicksort  Memory: 25kB
+                          Buffers: shared hit=5 read=1
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.039..0.040 rows=1.00 loops=1)
+                                Buffers: shared hit=5 read=1
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.012..0.012 rows=1.00 loops=1)
+                                      Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.027..0.027 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=2 read=1
+              ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                    Buffers: shared hit=1
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.340 ms
+Execution Time: 0.118 ms
+## E windows=1419 chain=1041 | default | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.012..0.013 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.008..0.010 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.006..0.007 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.002 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.180 ms
+Execution Time: 0.028 ms
+## E windows=1419 chain=1041 | default | sizes of 64 messages
+Limit  (cost=0.43..133.03 rows=64 width=8) (actual time=0.073..0.573 rows=64.00 loops=1)
+  Buffers: shared hit=261
+  ->  Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..77965.77 rows=37631 width=8) (actual time=0.073..0.566 rows=64.00 loops=1)
+        Index Cond: ((epoch = '1c8d37ef-0938-9872-7eda-875dc0a1855d'::uuid) AND ("position" < 37547) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=261
+Planning Time: 0.060 ms
+Execution Time: 0.582 ms
+## E windows=1419 chain=1041 | default | values of 64 messages
+Sort  (cost=18883.34..18911.94 rows=11439 width=22) (actual time=0.026..0.030 rows=64.00 loops=1)
+  Sort Key: ch_epoch_messages."position"
+  Sort Method: quicksort  Memory: 27kB
+  Buffers: shared hit=5
+  ->  Bitmap Heap Scan on ch_epoch_messages  (cost=530.87..18112.26 rows=11439 width=22) (actual time=0.012..0.018 rows=64.00 loops=1)
+        Recheck Cond: ((epoch = '1c8d37ef-0938-9872-7eda-875dc0a1855d'::uuid) AND ("position" < 37547) AND ("position" >= 0) AND ("position" < 64))
+        Heap Blocks: exact=2
+        Buffers: shared hit=5
+        ->  Bitmap Index Scan on ch_epoch_messages_pkey  (cost=0.00..528.01 rows=11439 width=0) (actual time=0.007..0.007 rows=64.00 loops=1)
+              Index Cond: ((epoch = '1c8d37ef-0938-9872-7eda-875dc0a1855d'::uuid) AND ("position" < 37547) AND ("position" >= 0) AND ("position" < 64))
+              Index Searches: 1
+              Buffers: shared hit=3
+Planning Time: 0.049 ms
+Serialization: time=0.337 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.380 ms
+## E windows=1419 chain=1041 | default | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=10.815..10.858 rows=1041.00 loops=1)
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 146kB
+  Buffers: shared hit=14206 read=406
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.231..10.618 rows=1041.00 loops=1)
+        Buffers: shared hit=14206 read=406
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.208..8.607 rows=1041.00 loops=1)
+              Buffers: shared hit=10057 read=391
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.175..5.484 rows=1041.00 loops=1)
+                    Buffers: shared hit=6071 read=213
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.174..4.382 rows=1041.00 loops=1)
+                          Buffers: shared hit=2951 read=213
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.143..0.530 rows=1041.00 loops=1)
+                                Buffers: shared hit=34 read=7
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.006..0.008 rows=1.00 loops=1)
+                                      Index Cond: (id = '049c6185-5014-5309-23c0-7fcc0521722f'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.135..0.397 rows=1041.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=28
+                                      Buffers: shared hit=31 read=7
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.123..0.124 rows=0.00 loops=1)
+                                            Buffers: shared hit=3 read=7
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.002 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.121..0.121 rows=1041.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=1 read=7
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.003..0.003 rows=1.00 loops=1041)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1041
+                                Buffers: shared hit=2917 read=206
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.001..0.001 rows=1.00 loops=1041)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 1040
+                          Buffers: shared hit=3120
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.003..0.003 rows=1.00 loops=1041)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1041
+                    Buffers: shared hit=3986 read=178
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1041)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1041
+              Buffers: shared hit=4149 read=15
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.933 ms
+Execution Time: 10.945 ms
+## E windows=1419 chain=1041 | default | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.053..0.054 rows=1.00 loops=1)
+  Index Cond: ((job_id = '24e32f2c-7f90-05c0-a1ee-a9da3d3df7d1'::uuid) AND (run_id = 'ba1cb0fb-2189-a534-fb08-3d6b91ccf0b6'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 1418) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.084 ms
+Serialization: time=0.005 ms  output=3kB  format=text
+Execution Time: 0.068 ms
+## E windows=1419 chain=1041 | default | verified
+Nested Loop  (cost=0.70..19.00 rows=17 width=113) (actual time=0.038..0.039 rows=1.00 loops=1)
+  Buffers: shared hit=8 read=1
+  ->  Nested Loop  (cost=0.29..10.46 rows=1 width=85) (actual time=0.031..0.033 rows=1.00 loops=1)
+        Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+        Buffers: shared hit=4 read=1
+        ->  Nested Loop  (cost=0.29..9.40 rows=1 width=186) (actual time=0.029..0.030 rows=1.00 loops=1)
+              Join Filter: (held.profile = j.profile)
+              Buffers: shared hit=3 read=1
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.024..0.025 rows=1.00 loops=1)
+                    Index Cond: (id = '24e32f2c-7f90-05c0-a1ee-a9da3d3df7d1'::uuid)
+                    Filter: (session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=2 read=1
+              ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Buffers: shared hit=1
+        ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+              Buffers: shared hit=1
+  ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+        Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = j.revision))
+        Index Searches: 1
+        Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.250 ms
+Execution Time: 0.056 ms
+## E windows=1419 chain=1041 | held | row of U7.R5
+Nested Loop Left Join  (cost=3.89..4762.26 rows=268 width=34) (actual time=49.112..49.127 rows=1.00 loops=1)
+  Join Filter: (j.profile = m.earlier)
+  Buffers: shared hit=2139
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.003..0.006 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.007..0.013 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=2
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.005..0.007 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.002..0.003 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.000..0.004 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+  ->  Nested Loop  (cost=0.29..8.37 rows=1 width=172) (actual time=0.023..0.033 rows=1.00 loops=1)
+        Join Filter: (s.owner = m.owner)
+        Buffers: shared hit=6
+        ->  Nested Loop  (cost=0.00..0.05 rows=1 width=160) (actual time=0.013..0.021 rows=1.00 loops=1)
+              Buffers: shared hit=3
+              ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.005..0.005 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=1
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.007..0.014 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=2
+        ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.009..0.010 rows=1.00 loops=1)
+              Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+              Filter: (NOT tombstone)
+              Index Searches: 1
+              Buffers: shared hit=3
+  ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.007..0.007 rows=1.00 loops=1)
+        Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = s.revision))
+        Index Searches: 1
+        Buffers: shared hit=4
+  SubPlan 4
+    ->  Hash Join  (cost=1.09..1687.86 rows=40423 width=121) (actual time=0.020..12.713 rows=40423.00 loops=1)
+          Hash Cond: (g.profile = gp.profile)
+          Buffers: shared hit=1065
+          ->  Seq Scan on ch_generations g  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.005..5.088 rows=40423.00 loops=1)
+                Buffers: shared hit=1064
+          ->  Hash  (cost=1.04..1.04 rows=4 width=166) (actual time=0.007..0.007 rows=4.00 loops=1)
+                Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.04 rows=4 width=166) (actual time=0.001..0.004 rows=4.00 loops=1)
+                      Buffers: shared hit=1
+  SubPlan 6
+    ->  Seq Scan on ch_generations g_1  (cost=0.00..1468.23 rows=40423 width=85) (actual time=0.011..4.990 rows=40423.00 loops=1)
+          Buffers: shared hit=1064
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.400 ms
+Execution Time: 49.873 ms
+## E windows=1419 chain=1041 | held | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.019..0.020 rows=1.00 loops=1)
+  Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.082 ms
+Execution Time: 0.029 ms
+## E windows=1419 chain=1041 | held | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=0.006..0.006 rows=1.00 loops=1)
+  Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.025 ms
+Serialization: time=0.003 ms  output=1kB  format=text
+Execution Time: 0.014 ms
+## E windows=1419 chain=1041 | held | published
+Result  (cost=2.84..24.67 rows=15 width=24) (actual time=0.096..0.099 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17 read=2
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.003..0.004 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=2.84..24.67 rows=15 width=24) (actual time=0.091..0.094 rows=1.00 loops=1)
+        Buffers: shared hit=17 read=2
+        ->  Nested Loop  (cost=0.70..17.83 rows=1 width=36) (actual time=0.031..0.033 rows=1.00 loops=1)
+              Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+              Buffers: shared hit=9
+              ->  Nested Loop  (cost=0.70..16.77 rows=1 width=137) (actual time=0.027..0.028 rows=1.00 loops=1)
+                    Buffers: shared hit=8
+                    ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.022..0.023 rows=1.00 loops=1)
+                          Buffers: shared hit=6
+                          ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.012..0.012 rows=1.00 loops=1)
+                                Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                          ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.009..0.009 rows=1.00 loops=1)
+                                Index Cond: (id = s.published)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=166) (actual time=0.004..0.004 rows=1.00 loops=1)
+                          Index Cond: (profile = p.profile)
+                          Index Searches: 1
+                          Buffers: shared hit=2
+              ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                    Buffers: shared hit=1
+        ->  Nested Loop  (cost=2.14..6.83 rows=1 width=80) (actual time=0.059..0.060 rows=1.00 loops=1)
+              Buffers: shared hit=8 read=2
+              ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.005..0.006 rows=1.00 loops=1)
+                    Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = p.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+              ->  Bitmap Heap Scan on ch_revisions cr  (cost=1.72..5.75 rows=1 width=40) (actual time=0.052..0.053 rows=1.00 loops=1)
+                    Recheck Cond: (((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (p.revision = revision) AND (revision = 1041)) OR ((pr.epoch = epoch) AND (pr.message_count <= message_count)))
+                    Filter: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = 1041))
+                    Heap Blocks: exact=1
+                    Buffers: shared hit=4 read=2
+                    ->  BitmapOr  (cost=1.72..1.72 rows=1 width=0) (actual time=0.049..0.049 rows=0.00 loops=1)
+                          Buffers: shared hit=3 read=2
+                          ->  Bitmap Index Scan on ch_revisions_pkey  (cost=0.00..0.45 rows=1 width=0) (actual time=0.002..0.002 rows=1.00 loops=1)
+                                Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = p.revision) AND (revision = 1041))
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                          ->  Bitmap Index Scan on ch_revisions_epoch  (cost=0.00..1.27 rows=1 width=0) (actual time=0.046..0.046 rows=1.00 loops=1)
+                                Index Cond: ((epoch = pr.epoch) AND (message_count >= pr.message_count))
+                                Index Searches: 1
+                                Buffers: shared read=2
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.349 ms
+Execution Time: 0.136 ms
+## E windows=1419 chain=1041 | held | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.013..0.014 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.009..0.010 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.007..0.008 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: (id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.188 ms
+Execution Time: 0.030 ms
+## E windows=1419 chain=1041 | held | sizes of 64 messages
+Limit  (cost=0.43..133.03 rows=64 width=8) (actual time=0.044..0.465 rows=64.00 loops=1)
+  Buffers: shared hit=261
+  ->  Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..77965.77 rows=37631 width=8) (actual time=0.043..0.458 rows=64.00 loops=1)
+        Index Cond: ((epoch = '1c8d37ef-0938-9872-7eda-875dc0a1855d'::uuid) AND ("position" < 37547) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=261
+Planning Time: 0.057 ms
+Execution Time: 0.474 ms
+## E windows=1419 chain=1041 | held | values of 64 messages
+Index Scan using ch_epoch_messages_pkey on ch_epoch_messages  (cost=0.43..35720.87 rows=11439 width=22) (actual time=0.005..0.015 rows=64.00 loops=1)
+  Index Cond: ((epoch = '1c8d37ef-0938-9872-7eda-875dc0a1855d'::uuid) AND ("position" < 37547) AND ("position" >= 0) AND ("position" < 64))
+  Index Searches: 1
+  Buffers: shared hit=5
+Planning Time: 0.040 ms
+Serialization: time=0.313 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.337 ms
+## E windows=1419 chain=1041 | held | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=7.484..7.526 rows=1041.00 loops=1)
+  Disabled: true
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 146kB
+  Buffers: shared hit=14612
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.101..7.303 rows=1041.00 loops=1)
+        Buffers: shared hit=14612
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.089..5.407 rows=1041.00 loops=1)
+              Buffers: shared hit=10448
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.080..3.673 rows=1041.00 loops=1)
+                    Buffers: shared hit=6284
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.079..2.620 rows=1041.00 loops=1)
+                          Buffers: shared hit=3164
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.069..0.441 rows=1041.00 loops=1)
+                                Buffers: shared hit=41
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.005..0.007 rows=1.00 loops=1)
+                                      Index Cond: (id = '049c6185-5014-5309-23c0-7fcc0521722f'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.062..0.305 rows=1041.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=28
+                                      Buffers: shared hit=38
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.051..0.052 rows=0.00 loops=1)
+                                            Buffers: shared hit=10
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.001 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.049..0.049 rows=1041.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=8
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.002..0.002 rows=1.00 loops=1041)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1041
+                                Buffers: shared hit=3123
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.001..0.001 rows=1.00 loops=1041)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 1040
+                          Buffers: shared hit=3120
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.001..0.001 rows=1.00 loops=1041)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1041
+                    Buffers: shared hit=4164
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1041)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1041
+              Buffers: shared hit=4164
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.871 ms
+Execution Time: 7.603 ms
+## E windows=1419 chain=1041 | held | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.017..0.018 rows=1.00 loops=1)
+  Index Cond: ((job_id = '24e32f2c-7f90-05c0-a1ee-a9da3d3df7d1'::uuid) AND (run_id = 'ba1cb0fb-2189-a534-fb08-3d6b91ccf0b6'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 1418) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.072 ms
+Serialization: time=0.006 ms  output=3kB  format=text
+Execution Time: 0.031 ms
+## E windows=1419 chain=1041 | held | verified
+Nested Loop  (cost=0.70..19.00 rows=17 width=113) (actual time=0.020..0.022 rows=1.00 loops=1)
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.29..10.46 rows=1 width=85) (actual time=0.014..0.016 rows=1.00 loops=1)
+        Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+        Buffers: shared hit=5
+        ->  Nested Loop  (cost=0.29..9.40 rows=1 width=186) (actual time=0.012..0.013 rows=1.00 loops=1)
+              Join Filter: (held.profile = j.profile)
+              Buffers: shared hit=4
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.008..0.009 rows=1.00 loops=1)
+                    Index Cond: (id = '24e32f2c-7f90-05c0-a1ee-a9da3d3df7d1'::uuid)
+                    Filter: (session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Buffers: shared hit=1
+        ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+              Buffers: shared hit=1
+  ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+        Index Cond: ((session_id = 'c49ccaea-a2c3-21b2-fe04-29307036d839'::uuid) AND (revision = j.revision))
+        Index Searches: 1
+        Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.242 ms
+Execution Time: 0.038 ms
+## L windows=4 chain=1 | default | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.064..0.069 rows=1.00 loops=1)
+  Buffers: shared hit=17
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.002..0.003 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.011..0.013 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.006..0.007 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.004..0.004 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.003..0.003 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.049..0.050 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=10
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.033..0.034 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=6
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.012..0.013 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.020..0.020 rows=1.00 loops=1)
+                    Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.015..0.015 rows=1.00 loops=1)
+              Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.002 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.011..0.011 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=4
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.008..0.008 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=3
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.002..0.002 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.398 ms
+Execution Time: 0.099 ms
+## L windows=4 chain=1 | default | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.025..0.026 rows=1.00 loops=1)
+  Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.031 ms
+Execution Time: 0.031 ms
+## L windows=4 chain=1 | default | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=1.017..1.018 rows=1.00 loops=1)
+  Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=85
+Planning Time: 0.023 ms
+Serialization: time=0.004 ms  output=1kB  format=text
+Execution Time: 1.028 ms
+## L windows=4 chain=1 | default | published
+Result  (cost=17.58..24.38 rows=1 width=24) (actual time=0.048..0.053 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.003..0.004 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=17.58..24.38 rows=1 width=24) (actual time=0.043..0.047 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=17.17..23.28 rows=1 width=60) (actual time=0.040..0.044 rows=1.00 loops=1)
+              Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+              Buffers: shared hit=13
+              ->  Merge Join  (cost=17.17..22.22 rows=1 width=161) (actual time=0.036..0.040 rows=1.00 loops=1)
+                    Merge Cond: (held.profile = p.profile)
+                    Buffers: shared hit=12
+                    ->  Nested Loop  (cost=0.54..20.68 rows=4 width=206) (actual time=0.015..0.017 rows=2.00 loops=1)
+                          Buffers: shared hit=6
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..12.19 rows=4 width=166) (actual time=0.004..0.004 rows=2.00 loops=1)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                          ->  Materialize  (cost=0.41..8.44 rows=1 width=40) (actual time=0.005..0.005 rows=1.00 loops=2)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=4
+                                ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.008..0.008 rows=1.00 loops=1)
+                                      Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+                                      Index Searches: 1
+                                      Buffers: shared hit=4
+                    ->  Sort  (cost=16.62..16.63 rows=1 width=101) (actual time=0.019..0.019 rows=1.00 loops=1)
+                          Sort Key: p.profile
+                          Sort Method: quicksort  Memory: 25kB
+                          Buffers: shared hit=6
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.014..0.015 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.006..0.006 rows=1.00 loops=1)
+                                      Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.006..0.006 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+              ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                    Buffers: shared hit=1
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.256 ms
+Execution Time: 0.089 ms
+## L windows=4 chain=1 | default | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.012..0.013 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.009..0.010 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.007..0.007 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.003..0.004 rows=1.00 loops=1)
+                    Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.175 ms
+Execution Time: 0.028 ms
+## L windows=4 chain=1 | default | sizes of 64 messages
+Limit  (cost=0.42..259.83 rows=64 width=8) (actual time=0.160..0.641 rows=64.00 loops=1)
+  Buffers: shared hit=285
+  ->  Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..632.72 rows=156 width=8) (actual time=0.159..0.634 rows=64.00 loops=1)
+        Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=285
+Planning:
+  Buffers: shared hit=59
+Planning Time: 0.190 ms
+Execution Time: 0.652 ms
+## L windows=4 chain=1 | default | values of 64 messages
+Sort  (cost=142.99..143.08 rows=36 width=22) (actual time=0.028..0.032 rows=64.00 loops=1)
+  Sort Key: ch_messages."position"
+  Sort Method: quicksort  Memory: 27kB
+  Buffers: shared hit=6
+  ->  Bitmap Heap Scan on ch_messages  (cost=4.97..142.06 rows=36 width=22) (actual time=0.014..0.019 rows=64.00 loops=1)
+        Recheck Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+        Heap Blocks: exact=2
+        Buffers: shared hit=6
+        ->  Bitmap Index Scan on ch_messages_pkey  (cost=0.00..4.96 rows=36 width=0) (actual time=0.008..0.008 rows=64.00 loops=1)
+              Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning Time: 0.052 ms
+Serialization: time=0.331 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.376 ms
+## L windows=4 chain=1 | default | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=0.908..0.910 rows=1.00 loops=1)
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=77
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.901..0.906 rows=1.00 loops=1)
+        Buffers: shared hit=77
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.043..0.047 rows=1.00 loops=1)
+              Buffers: shared hit=15
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.038..0.042 rows=1.00 loops=1)
+                    Buffers: shared hit=11
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.037..0.041 rows=1.00 loops=1)
+                          Buffers: shared hit=11
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.027..0.030 rows=1.00 loops=1)
+                                Buffers: shared hit=8
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.005..0.006 rows=1.00 loops=1)
+                                      Index Cond: (id = '24076607-6556-54a0-3eb2-fbd3011757cd'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.021..0.022 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=5
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.018..0.018 rows=0.00 loops=1)
+                                            Buffers: shared hit=4
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.001 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.016..0.016 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.010..0.010 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.000..0.000 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.006..0.006 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.883 ms
+Execution Time: 0.945 ms
+## L windows=4 chain=1 | default | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.059..0.059 rows=1.00 loops=1)
+  Index Cond: ((job_id = 'a05d0c87-977d-8334-b627-2fa0e1fc783f'::uuid) AND (run_id = '4e16891f-b46b-5be8-71d5-b0c12fd3bd25'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 3) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.065 ms
+Serialization: time=0.005 ms  output=3kB  format=text
+Execution Time: 0.071 ms
+## L windows=4 chain=1 | default | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=0.822..0.824 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=67
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.024..0.026 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.020..0.022 rows=1.00 loops=1)
+              Buffers: shared hit=7
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.014..0.015 rows=1.00 loops=1)
+                    Index Cond: (id = 'a05d0c87-977d-8334-b627-2fa0e1fc783f'::uuid)
+                    Filter: (session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.005..0.005 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.236 ms
+Execution Time: 0.841 ms
+## L windows=4 chain=1 | held | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.039..0.043 rows=1.00 loops=1)
+  Buffers: shared hit=17
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.001..0.003 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.012..0.013 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.007..0.008 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.004..0.004 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.003..0.003 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.028..0.030 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=10
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.021..0.022 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=6
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.013..0.014 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.007..0.008 rows=1.00 loops=1)
+                    Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.006..0.006 rows=1.00 loops=1)
+              Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.001 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.006..0.006 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=4
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.004..0.004 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=3
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.002..0.002 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.441 ms
+Execution Time: 0.075 ms
+## L windows=4 chain=1 | held | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.006..0.006 rows=1.00 loops=1)
+  Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.029 ms
+Execution Time: 0.011 ms
+## L windows=4 chain=1 | held | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=0.777..0.778 rows=1.00 loops=1)
+  Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=62
+Planning Time: 0.021 ms
+Serialization: time=0.003 ms  output=1kB  format=text
+Execution Time: 0.786 ms
+## L windows=4 chain=1 | held | published
+Result  (cost=1.53..27.37 rows=1 width=24) (actual time=0.031..0.034 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.003..0.003 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=1.53..27.37 rows=1 width=24) (actual time=0.026..0.028 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=1.12..26.28 rows=1 width=60) (actual time=0.023..0.026 rows=1.00 loops=1)
+              Buffers: shared hit=13
+              ->  Nested Loop  (cost=0.70..17.83 rows=1 width=36) (actual time=0.018..0.019 rows=1.00 loops=1)
+                    Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+                    Buffers: shared hit=9
+                    ->  Nested Loop  (cost=0.70..16.77 rows=1 width=137) (actual time=0.014..0.015 rows=1.00 loops=1)
+                          Buffers: shared hit=8
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.011..0.012 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.006..0.007 rows=1.00 loops=1)
+                                      Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.003..0.003 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+                                Index Cond: (profile = p.profile)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                    ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.003..0.003 rows=1.00 loops=1)
+                          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                          Buffers: shared hit=1
+              ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.005..0.005 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.195 ms
+Execution Time: 0.061 ms
+## L windows=4 chain=1 | held | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.011..0.013 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.007..0.009 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.006..0.007 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.002..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.176 ms
+Execution Time: 0.026 ms
+## L windows=4 chain=1 | held | sizes of 64 messages
+Limit  (cost=0.42..259.83 rows=64 width=8) (actual time=0.034..0.431 rows=64.00 loops=1)
+  Buffers: shared hit=262
+  ->  Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..632.72 rows=156 width=8) (actual time=0.033..0.424 rows=64.00 loops=1)
+        Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=262
+Planning Time: 0.055 ms
+Execution Time: 0.440 ms
+## L windows=4 chain=1 | held | values of 64 messages
+Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..149.24 rows=36 width=22) (actual time=0.006..0.017 rows=64.00 loops=1)
+  Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+  Index Searches: 1
+  Buffers: shared hit=6
+Planning Time: 0.041 ms
+Serialization: time=0.327 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.364 ms
+## L windows=4 chain=1 | held | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=0.798..0.801 rows=1.00 loops=1)
+  Disabled: true
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=77
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=0.791..0.796 rows=1.00 loops=1)
+        Buffers: shared hit=77
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.029..0.033 rows=1.00 loops=1)
+              Buffers: shared hit=15
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.025..0.029 rows=1.00 loops=1)
+                    Buffers: shared hit=11
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.024..0.028 rows=1.00 loops=1)
+                          Buffers: shared hit=11
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.018..0.021 rows=1.00 loops=1)
+                                Buffers: shared hit=8
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.005..0.006 rows=1.00 loops=1)
+                                      Index Cond: (id = '24076607-6556-54a0-3eb2-fbd3011757cd'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.012..0.013 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=5
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.008..0.009 rows=0.00 loops=1)
+                                            Buffers: shared hit=4
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.001 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.006..0.006 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.005..0.005 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.000..0.001 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.004..0.004 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.868 ms
+Execution Time: 0.834 ms
+## L windows=4 chain=1 | held | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.013..0.013 rows=1.00 loops=1)
+  Index Cond: ((job_id = 'a05d0c87-977d-8334-b627-2fa0e1fc783f'::uuid) AND (run_id = '4e16891f-b46b-5be8-71d5-b0c12fd3bd25'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 3) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.063 ms
+Serialization: time=0.004 ms  output=3kB  format=text
+Execution Time: 0.025 ms
+## L windows=4 chain=1 | held | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=0.756..0.758 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=67
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.016..0.018 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.012..0.014 rows=1.00 loops=1)
+              Buffers: shared hit=7
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.007..0.008 rows=1.00 loops=1)
+                    Index Cond: (id = 'a05d0c87-977d-8334-b627-2fa0e1fc783f'::uuid)
+                    Filter: (session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '0508a9b3-3413-1888-ddf2-b16f040a85c6'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.003..0.003 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.229 ms
+Execution Time: 0.774 ms
+## L windows=911 chain=1 | default | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.097..0.101 rows=1.00 loops=1)
+  Buffers: shared hit=14 read=3
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.001..0.003 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.011..0.012 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.006..0.007 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.003..0.003 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.003..0.003 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.072..0.074 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=8 read=2
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.049..0.051 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=5 read=1
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.012..0.013 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.037..0.037 rows=1.00 loops=1)
+                    Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=2 read=1
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.022..0.022 rows=1.00 loops=1)
+              Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=3 read=1
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.001 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.020..0.021 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=3 read=1
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.018..0.018 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=2 read=1
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.002..0.002 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.426 ms
+Execution Time: 0.132 ms
+## L windows=911 chain=1 | default | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.024..0.025 rows=1.00 loops=1)
+  Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.031 ms
+Execution Time: 0.030 ms
+## L windows=911 chain=1 | default | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=366.659..377.657 rows=1.00 loops=1)
+  Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=12773
+Planning Time: 0.021 ms
+Serialization: time=0.008 ms  output=1kB  format=text
+Execution Time: 377.677 ms
+## L windows=911 chain=1 | default | published
+Result  (cost=17.58..24.38 rows=1 width=24) (actual time=0.076..0.081 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.005..0.005 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=17.58..24.38 rows=1 width=24) (actual time=0.069..0.074 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=17.17..23.28 rows=1 width=60) (actual time=0.066..0.070 rows=1.00 loops=1)
+              Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+              Buffers: shared hit=13
+              ->  Merge Join  (cost=17.17..22.22 rows=1 width=161) (actual time=0.061..0.065 rows=1.00 loops=1)
+                    Merge Cond: (held.profile = p.profile)
+                    Buffers: shared hit=12
+                    ->  Nested Loop  (cost=0.54..20.68 rows=4 width=206) (actual time=0.029..0.031 rows=2.00 loops=1)
+                          Buffers: shared hit=6
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..12.19 rows=4 width=166) (actual time=0.007..0.007 rows=2.00 loops=1)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                          ->  Materialize  (cost=0.41..8.44 rows=1 width=40) (actual time=0.010..0.010 rows=1.00 loops=2)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=4
+                                ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.018..0.018 rows=1.00 loops=1)
+                                      Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+                                      Index Searches: 1
+                                      Buffers: shared hit=4
+                    ->  Sort  (cost=16.62..16.63 rows=1 width=101) (actual time=0.030..0.031 rows=1.00 loops=1)
+                          Sort Key: p.profile
+                          Sort Method: quicksort  Memory: 25kB
+                          Buffers: shared hit=6
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.025..0.026 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.013..0.013 rows=1.00 loops=1)
+                                      Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.011..0.011 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+              ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                    Buffers: shared hit=1
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.002..0.002 rows=1.00 loops=1)
+              Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.342 ms
+Execution Time: 0.132 ms
+## L windows=911 chain=1 | default | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.012..0.014 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.009..0.010 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.007..0.007 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.003..0.004 rows=1.00 loops=1)
+                    Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.002..0.002 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.203 ms
+Execution Time: 0.029 ms
+## L windows=911 chain=1 | default | sizes of 64 messages
+Limit  (cost=0.42..80.38 rows=64 width=8) (actual time=0.130..0.778 rows=64.00 loops=1)
+  Buffers: shared hit=238 read=24
+  ->  Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..30281.74 rows=24238 width=8) (actual time=0.129..0.770 rows=64.00 loops=1)
+        Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=238 read=24
+Planning Time: 0.175 ms
+Execution Time: 0.798 ms
+## L windows=911 chain=1 | default | values of 64 messages
+Sort  (cost=7800.85..7814.84 rows=5595 width=22) (actual time=0.073..0.078 rows=64.00 loops=1)
+  Sort Key: ch_messages."position"
+  Sort Method: quicksort  Memory: 27kB
+  Buffers: shared hit=6
+  ->  Bitmap Heap Scan on ch_messages  (cost=265.75..7452.57 rows=5595 width=22) (actual time=0.051..0.060 rows=64.00 loops=1)
+        Recheck Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+        Heap Blocks: exact=2
+        Buffers: shared hit=6
+        ->  Bitmap Index Scan on ch_messages_pkey  (cost=0.00..264.35 rows=5595 width=0) (actual time=0.032..0.033 rows=64.00 loops=1)
+              Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning Time: 0.127 ms
+Serialization: time=0.458 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.564 ms
+## L windows=911 chain=1 | default | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=378.459..378.526 rows=1.00 loops=1)
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=12786 read=2
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=361.377..378.432 rows=1.00 loops=1)
+        Buffers: shared hit=12786 read=2
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.090..0.284 rows=1.00 loops=1)
+              Buffers: shared hit=13 read=2
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.080..0.245 rows=1.00 loops=1)
+                    Buffers: shared hit=9 read=2
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.078..0.230 rows=1.00 loops=1)
+                          Buffers: shared hit=9 read=2
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.058..0.192 rows=1.00 loops=1)
+                                Buffers: shared hit=7 read=1
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.012..0.039 rows=1.00 loops=1)
+                                      Index Cond: (id = '586677f6-d3ae-3333-4e6a-288cba9e1863'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.044..0.120 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=4 read=1
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.040..0.062 rows=0.00 loops=1)
+                                            Buffers: shared hit=3 read=1
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.007 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.037..0.038 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=1 read=1
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.019..0.023 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=2 read=1
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.001..0.001 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.010..0.015 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.011..0.016 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=42
+Planning Time: 1.078 ms
+Execution Time: 378.769 ms
+## L windows=911 chain=1 | default | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.196..0.203 rows=1.00 loops=1)
+  Index Cond: ((job_id = '139be96b-4188-5410-2ab1-85bf96093c3d'::uuid) AND (run_id = 'f6af87a5-16ab-02e5-eac5-3f994231ee6f'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 910) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.862 ms
+Serialization: time=0.049 ms  output=3kB  format=text
+Execution Time: 0.288 ms
+## L windows=911 chain=1 | default | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=443.346..451.180 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=12777 read=1
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.231..0.246 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=7 read=1
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.217..0.230 rows=1.00 loops=1)
+              Buffers: shared hit=6 read=1
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.184..0.195 rows=1.00 loops=1)
+                    Index Cond: (id = '139be96b-4188-5410-2ab1-85bf96093c3d'::uuid)
+                    Filter: (session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=2 read=1
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.029..0.030 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.009..0.009 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.031..0.031 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 1.789 ms
+Execution Time: 451.341 ms
+## L windows=911 chain=1 | held | row of U7.R5
+Nested Loop  (cost=3.89..37.70 rows=1 width=34) (actual time=0.085..0.090 rows=1.00 loops=1)
+  Buffers: shared hit=17
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=0.00..1.05 rows=1 width=165) (actual time=0.003..0.004 rows=1.00 loops=1)
+          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.00..2.14 rows=1 width=73) (actual time=0.022..0.023 rows=1.00 loops=1)
+          Join Filter: ((t.profile IS DISTINCT FROM n_1.profile) AND (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space) AND (p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+          Buffers: shared hit=3
+          ->  Nested Loop  (cost=0.00..2.10 rows=1 width=239) (actual time=0.015..0.016 rows=1.00 loops=1)
+                Join Filter: (t.profile = p_1.profile)
+                Buffers: shared hit=2
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=73) (actual time=0.008..0.009 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.04 rows=4 width=231) (actual time=0.003..0.003 rows=1.00 loops=1)
+                      Buffers: shared hit=1
+          ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.004..0.005 rows=1.00 loops=1)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+  ->  Nested Loop Left Join  (cost=0.70..16.78 rows=1 width=52) (actual time=0.063..0.065 rows=1.00 loops=1)
+        Join Filter: (j.profile = m.earlier)
+        Buffers: shared hit=10
+        ->  Nested Loop  (cost=0.29..8.33 rows=1 width=76) (actual time=0.047..0.048 rows=1.00 loops=1)
+              Join Filter: (s.owner = m.owner)
+              Buffers: shared hit=6
+              ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.023..0.024 rows=1.00 loops=1)
+                    Storage: Memory  Maximum Storage: 17kB
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=44) (actual time=0.022..0.022 rows=1.00 loops=1)
+                    Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Filter: (NOT tombstone)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..8.43 rows=1 width=93) (actual time=0.016..0.016 rows=1.00 loops=1)
+              Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = s.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+  ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.000..0.002 rows=1.00 loops=1)
+        Storage: Memory  Maximum Storage: 17kB
+  SubPlan 3
+    ->  Nested Loop  (cost=0.29..9.38 rows=1 width=0) (actual time=0.016..0.017 rows=1.00 loops=1)
+          Join Filter: (gp.profile = g.profile)
+          Buffers: shared hit=4
+          ->  Index Scan using ch_generations_pkey on ch_generations g  (cost=0.29..8.31 rows=1 width=65) (actual time=0.013..0.013 rows=1.00 loops=1)
+                Index Cond: (id = s.published)
+                Filter: (revision = s.revision)
+                Index Searches: 1
+                Buffers: shared hit=3
+          ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=1 width=65) (actual time=0.002..0.002 rows=1.00 loops=1)
+                Filter: ((policy = n.policy) AND (descriptor = n.descriptor))
+                Buffers: shared hit=1
+  SubPlan 5
+    ->  Index Scan using ch_generations_pkey on ch_generations g_1  (cost=0.29..8.31 rows=1 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
+          Index Cond: (id = s.published)
+          Filter: ((profile = n.profile) AND (revision = s.revision))
+          Rows Removed by Filter: 1
+          Index Searches: 1
+          Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.674 ms
+Execution Time: 0.194 ms
+## L windows=911 chain=1 | held | resolve
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.43 rows=1 width=28) (actual time=0.016..0.017 rows=1.00 loops=1)
+  Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.048 ms
+Execution Time: 0.023 ms
+## L windows=911 chain=1 | held | claimed
+Index Scan using ch_revisions_pkey on ch_revisions  (cost=0.41..8.44 rows=1 width=48) (actual time=340.714..353.469 rows=1.00 loops=1)
+  Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+  Index Searches: 1
+  Buffers: shared hit=12773
+Planning Time: 0.022 ms
+Serialization: time=0.009 ms  output=1kB  format=text
+Execution Time: 353.494 ms
+## L windows=911 chain=1 | held | published
+Result  (cost=1.53..27.37 rows=1 width=24) (actual time=0.133..0.136 rows=1.00 loops=1)
+  One-Time Filter: (NOT (InitPlan 1).col1)
+  Buffers: shared hit=17
+  InitPlan 1
+    ->  Seq Scan on ch_reindex_members m  (cost=0.00..0.00 rows=1 width=0) (actual time=0.014..0.015 rows=0.00 loops=1)
+          Filter: ((job_id = 'd1e546aa-6c86-63c9-c5d4-ad645ca2b98a'::uuid) AND (run_id = 'd6771658-7fb8-a056-f0c8-c1a72284a97c'::uuid))
+  ->  Nested Loop  (cost=1.53..27.37 rows=1 width=24) (actual time=0.117..0.119 rows=1.00 loops=1)
+        Join Filter: ((p.revision = cr.revision) OR ((pr.epoch IS NOT NULL) AND (pr.epoch = cr.epoch) AND (pr.message_count <= cr.message_count)))
+        Buffers: shared hit=17
+        ->  Nested Loop  (cost=1.12..26.28 rows=1 width=60) (actual time=0.105..0.107 rows=1.00 loops=1)
+              Buffers: shared hit=13
+              ->  Nested Loop  (cost=0.70..17.83 rows=1 width=36) (actual time=0.076..0.077 rows=1.00 loops=1)
+                    Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+                    Buffers: shared hit=9
+                    ->  Nested Loop  (cost=0.70..16.77 rows=1 width=137) (actual time=0.061..0.062 rows=1.00 loops=1)
+                          Buffers: shared hit=8
+                          ->  Nested Loop  (cost=0.57..16.61 rows=1 width=101) (actual time=0.044..0.045 rows=1.00 loops=1)
+                                Buffers: shared hit=6
+                                ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=32) (actual time=0.024..0.025 rows=1.00 loops=1)
+                                      Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=85) (actual time=0.018..0.018 rows=1.00 loops=1)
+                                      Index Cond: (id = s.published)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                          ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=166) (actual time=0.016..0.016 rows=1.00 loops=1)
+                                Index Cond: (profile = p.profile)
+                                Index Searches: 1
+                                Buffers: shared hit=2
+                    ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.007..0.007 rows=1.00 loops=1)
+                          Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+                          Buffers: shared hit=1
+              ->  Index Scan using ch_revisions_pkey on ch_revisions cr  (cost=0.41..8.43 rows=1 width=40) (actual time=0.028..0.028 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_revisions_pkey on ch_revisions pr  (cost=0.41..1.08 rows=1 width=40) (actual time=0.011..0.011 rows=1.00 loops=1)
+              Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = p.revision))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=12
+Planning Time: 1.717 ms
+Execution Time: 0.237 ms
+## L windows=911 chain=1 | held | publication
+Nested Loop  (cost=0.70..17.83 rows=1 width=17) (actual time=0.014..0.016 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=9
+  ->  Nested Loop  (cost=0.70..16.77 rows=1 width=182) (actual time=0.010..0.012 rows=1.00 loops=1)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.57..16.61 rows=1 width=81) (actual time=0.008..0.009 rows=1.00 loops=1)
+              Buffers: shared hit=6
+              ->  Index Scan using ch_sources_pkey on ch_sources s  (cost=0.29..8.30 rows=1 width=16) (actual time=0.004..0.005 rows=1.00 loops=1)
+                    Index Cond: (id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=81) (actual time=0.003..0.003 rows=1.00 loops=1)
+                    Index Cond: (id = s.published)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+        ->  Index Scan using ch_index_profiles_pkey on ch_index_profiles held  (cost=0.13..0.15 rows=1 width=231) (actual time=0.001..0.001 rows=1.00 loops=1)
+              Index Cond: (profile = p.profile)
+              Index Searches: 1
+              Buffers: shared hit=2
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=166) (actual time=0.002..0.002 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=10
+Planning Time: 0.201 ms
+Execution Time: 0.040 ms
+## L windows=911 chain=1 | held | sizes of 64 messages
+Limit  (cost=0.42..80.38 rows=64 width=8) (actual time=0.049..0.482 rows=64.00 loops=1)
+  Buffers: shared hit=262
+  ->  Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..30281.74 rows=24238 width=8) (actual time=0.048..0.476 rows=64.00 loops=1)
+        Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1) AND ("position" >= 0))
+        Index Searches: 1
+        Buffers: shared hit=262
+Planning Time: 0.086 ms
+Execution Time: 0.491 ms
+## L windows=911 chain=1 | held | values of 64 messages
+Index Scan using ch_messages_pkey on ch_messages  (cost=0.42..16430.28 rows=5595 width=22) (actual time=0.006..0.017 rows=64.00 loops=1)
+  Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = 1) AND ("position" >= 0) AND ("position" < 64))
+  Index Searches: 1
+  Buffers: shared hit=6
+Planning Time: 0.051 ms
+Serialization: time=0.329 ms  output=219kB  format=text
+  Buffers: shared hit=256
+Execution Time: 0.357 ms
+## L windows=911 chain=1 | held | chain
+Sort  (cost=200.14..202.45 rows=923 width=74) (actual time=312.291..312.300 rows=1.00 loops=1)
+  Disabled: true
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=12788
+  ->  Nested Loop Left Join  (cost=10.30..154.69 rows=923 width=74) (actual time=302.861..312.290 rows=1.00 loops=1)
+        Buffers: shared hit=12788
+        ->  Nested Loop Left Join  (cost=9.88..61.07 rows=136 width=1206) (actual time=0.035..0.057 rows=1.00 loops=1)
+              Buffers: shared hit=15
+              ->  Nested Loop Left Join  (cost=9.47..39.51 rows=20 width=222) (actual time=0.030..0.049 rows=1.00 loops=1)
+                    Buffers: shared hit=11
+                    ->  Nested Loop Left Join  (cost=9.18..32.11 rows=20 width=218) (actual time=0.029..0.046 rows=1.00 loops=1)
+                          Buffers: shared hit=11
+                          ->  Nested Loop  (cost=8.89..24.70 rows=20 width=202) (actual time=0.021..0.036 rows=1.00 loops=1)
+                                Buffers: shared hit=8
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..8.31 rows=1 width=117) (actual time=0.006..0.011 rows=1.00 loops=1)
+                                      Index Cond: (id = '586677f6-d3ae-3333-4e6a-288cba9e1863'::uuid)
+                                      Index Searches: 1
+                                      Buffers: shared hit=3
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=8.60..16.37 rows=2 width=137) (actual time=0.014..0.023 rows=1.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=1
+                                      Buffers: shared hit=5
+                                      ->  BitmapOr  (cost=8.60..8.60 rows=2 width=0) (actual time=0.011..0.013 rows=0.00 loops=1)
+                                            Buffers: shared hit=4
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..4.30 rows=1 width=0) (actual time=0.001..0.002 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..4.30 rows=1 width=0) (actual time=0.008..0.008 rows=1.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.37 rows=1 width=32) (actual time=0.007..0.007 rows=1.00 loops=1)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1
+                                Buffers: shared hit=3
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.37 rows=1 width=20) (actual time=0.001..0.001 rows=0.00 loops=1)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 0
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..1.08 rows=1 width=1004) (actual time=0.004..0.004 rows=1.00 loops=1)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.62 rows=1 width=101) (actual time=0.010..0.011 rows=1.00 loops=1)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1
+              Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=42
+Planning Time: 0.926 ms
+Execution Time: 312.354 ms
+## L windows=911 chain=1 | held | decision
+Index Scan using ch_index_checkpoints_pkey on ch_index_checkpoints  (cost=0.42..8.45 rows=1 width=1279) (actual time=0.027..0.028 rows=1.00 loops=1)
+  Index Cond: ((job_id = '139be96b-4188-5410-2ab1-85bf96093c3d'::uuid) AND (run_id = 'f6af87a5-16ab-02e5-eac5-3f994231ee6f'::uuid) AND (stage = 'Annotation'::text) AND (window_ordinal = 910) AND (part = 0))
+  Index Searches: 1
+  Buffers: shared hit=4
+Planning Time: 0.092 ms
+Serialization: time=0.006 ms  output=3kB  format=text
+Execution Time: 0.043 ms
+## L windows=911 chain=1 | held | verified
+Nested Loop  (cost=0.70..22.91 rows=1 width=113) (actual time=288.510..296.914 rows=1.00 loops=1)
+  Join Filter: ((held.policy = claimed.policy) AND (held.descriptor = claimed.descriptor))
+  Buffers: shared hit=12778
+  ->  Nested Loop  (cost=0.70..21.84 rows=1 width=1150) (actual time=0.035..0.050 rows=1.00 loops=1)
+        Join Filter: (held.profile = j.profile)
+        Buffers: shared hit=8
+        ->  Nested Loop  (cost=0.70..20.75 rows=1 width=1049) (actual time=0.029..0.042 rows=1.00 loops=1)
+              Buffers: shared hit=7
+              ->  Index Scan using ch_jobs_pkey on ch_jobs j  (cost=0.29..8.31 rows=1 width=85) (actual time=0.014..0.024 rows=1.00 loops=1)
+                    Index Cond: (id = '139be96b-4188-5410-2ab1-85bf96093c3d'::uuid)
+                    Filter: (session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid)
+                    Index Searches: 1
+                    Buffers: shared hit=3
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..8.43 rows=1 width=1004) (actual time=0.014..0.014 rows=1.00 loops=1)
+                    Index Cond: ((session_id = '542a8429-63ac-80f4-2a17-1be93c6c408e'::uuid) AND (revision = j.revision))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Seq Scan on ch_index_profiles held  (cost=0.00..1.04 rows=4 width=166) (actual time=0.004..0.005 rows=1.00 loops=1)
+              Buffers: shared hit=1
+  ->  Seq Scan on ch_index_profiles claimed  (cost=0.00..1.05 rows=1 width=101) (actual time=0.001..0.001 rows=1.00 loops=1)
+        Filter: (profile = '1111111111111111111111111111111111111111111111111111111111111111'::text)
+        Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=6
+Planning Time: 0.293 ms
+Execution Time: 296.949 ms

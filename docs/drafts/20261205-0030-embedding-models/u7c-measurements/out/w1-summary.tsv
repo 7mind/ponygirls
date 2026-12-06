@@ -1,0 +1,82 @@
+session	settings	statement	planning_ms	execution_ms	buffers	nodes
+the list	default	the list of reading c7	2.187	114.706	shared hit=1086 read=2269	Sort > Seq Scan > Limit > Sort > HashAggregate > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Hash Right Join > Seq Scan > Hash > Nested Loop > Nested Loop > CTE Scan > CTE Scan > Seq Scan > Hash Join > Seq Scan > Hash > Seq Scan > Seq Scan
+E windows=5 chain=1	default	row of U7.R5	0.523	0.149	shared hit=17	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+E windows=5 chain=1	default	resolve	0.217	0.064	shared hit=4	Index Scan
+E windows=5 chain=1	default	claimed	0.041	0.02	shared hit=4	Index Scan
+E windows=5 chain=1	default	published	1.351	0.098	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Merge Join > Nested Loop > Index Scan > Materialize > Index Scan > Sort > Nested Loop > Index Scan > Index Scan > Seq Scan > Index Scan
+E windows=5 chain=1	default	publication	0.179	0.031	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+E windows=5 chain=1	default	sizes of 64 messages	0.168	0.68	shared hit=284	Limit > Index Scan
+E windows=5 chain=1	default	values of 64 messages	0.05	0.391	shared hit=8	Sort > Bitmap Heap Scan > Bitmap Index Scan
+E windows=5 chain=1	default	chain	1.094	0.113	shared hit=19	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+E windows=5 chain=1	default	decision	0.276	0.095	shared hit=4	Index Scan
+E windows=5 chain=1	default	verified	0.25	0.043	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
+E windows=5 chain=1	held	row of U7.R5	0.399	0.074	shared hit=17	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+E windows=5 chain=1	held	resolve	0.033	0.012	shared hit=4	Index Scan
+E windows=5 chain=1	held	claimed	0.019	0.012	shared hit=4	Index Scan
+E windows=5 chain=1	held	published	1.149	0.069	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan > Index Scan > Index Scan
+E windows=5 chain=1	held	publication	0.163	0.025	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+E windows=5 chain=1	held	sizes of 64 messages	0.054	0.449	shared hit=261	Limit > Index Scan
+E windows=5 chain=1	held	values of 64 messages	0.041	0.37	shared hit=5	Index Scan
+E windows=5 chain=1	held	chain	0.845	0.073	shared hit=19	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+E windows=5 chain=1	held	decision	0.05	0.024	shared hit=4	Index Scan
+E windows=5 chain=1	held	verified	0.231	0.031	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
+E windows=1419 chain=1041	default	row of U7.R5	0.38	49.067	shared hit=2137 read=2	Nested Loop Left Join > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop > Nested Loop > CTE Scan > CTE Scan > Index Scan > Index Scan > Hash Join > Seq Scan > Hash > Seq Scan > Seq Scan
+E windows=1419 chain=1041	default	resolve	0.064	0.06	shared hit=3 read=1	Index Scan
+E windows=1419 chain=1041	default	claimed	0.025	0.014	shared hit=4	Index Scan
+E windows=1419 chain=1041	default	published	1.34	0.118	shared hit=16 read=1	Result > Seq Scan > Nested Loop > Nested Loop > Merge Join > Nested Loop > Index Scan > Materialize > Index Scan > Sort > Nested Loop > Index Scan > Index Scan > Seq Scan > Index Scan
+E windows=1419 chain=1041	default	publication	0.18	0.028	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+E windows=1419 chain=1041	default	sizes of 64 messages	0.06	0.582	shared hit=261	Limit > Index Scan
+E windows=1419 chain=1041	default	values of 64 messages	0.049	0.38	shared hit=5	Sort > Bitmap Heap Scan > Bitmap Index Scan
+E windows=1419 chain=1041	default	chain	0.933	10.945	shared hit=14206 read=406	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+E windows=1419 chain=1041	default	decision	0.084	0.068	shared hit=4	Index Scan
+E windows=1419 chain=1041	default	verified	0.25	0.056	shared hit=8 read=1	Nested Loop > Nested Loop > Nested Loop > Index Scan > Seq Scan > Seq Scan > Index Scan
+E windows=1419 chain=1041	held	row of U7.R5	0.4	49.873	shared hit=2139	Nested Loop Left Join > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop > Nested Loop > CTE Scan > CTE Scan > Index Scan > Index Scan > Hash Join > Seq Scan > Hash > Seq Scan > Seq Scan
+E windows=1419 chain=1041	held	resolve	0.082	0.029	shared hit=4	Index Scan
+E windows=1419 chain=1041	held	claimed	0.025	0.014	shared hit=4	Index Scan
+E windows=1419 chain=1041	held	published	1.349	0.136	shared hit=17 read=2	Result > Seq Scan > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan
+E windows=1419 chain=1041	held	publication	0.188	0.03	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+E windows=1419 chain=1041	held	sizes of 64 messages	0.057	0.474	shared hit=261	Limit > Index Scan
+E windows=1419 chain=1041	held	values of 64 messages	0.04	0.337	shared hit=5	Index Scan
+E windows=1419 chain=1041	held	chain	0.871	7.603	shared hit=14612	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+E windows=1419 chain=1041	held	decision	0.072	0.031	shared hit=4	Index Scan
+E windows=1419 chain=1041	held	verified	0.242	0.038	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Seq Scan > Seq Scan > Index Scan
+L windows=4 chain=1	default	row of U7.R5	0.398	0.099	shared hit=17	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+L windows=4 chain=1	default	resolve	0.031	0.031	shared hit=4	Index Scan
+L windows=4 chain=1	default	claimed	0.023	1.028	shared hit=85	Index Scan
+L windows=4 chain=1	default	published	1.256	0.089	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Merge Join > Nested Loop > Index Scan > Materialize > Index Scan > Sort > Nested Loop > Index Scan > Index Scan > Seq Scan > Index Scan
+L windows=4 chain=1	default	publication	0.175	0.028	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+L windows=4 chain=1	default	sizes of 64 messages	0.19	0.652	shared hit=285	Limit > Index Scan
+L windows=4 chain=1	default	values of 64 messages	0.052	0.376	shared hit=6	Sort > Bitmap Heap Scan > Bitmap Index Scan
+L windows=4 chain=1	default	chain	0.883	0.945	shared hit=77	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+L windows=4 chain=1	default	decision	0.065	0.071	shared hit=4	Index Scan
+L windows=4 chain=1	default	verified	0.236	0.841	shared hit=67	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
+L windows=4 chain=1	held	row of U7.R5	0.441	0.075	shared hit=17	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+L windows=4 chain=1	held	resolve	0.029	0.011	shared hit=4	Index Scan
+L windows=4 chain=1	held	claimed	0.021	0.786	shared hit=62	Index Scan
+L windows=4 chain=1	held	published	1.195	0.061	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan > Index Scan > Index Scan
+L windows=4 chain=1	held	publication	0.176	0.026	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+L windows=4 chain=1	held	sizes of 64 messages	0.055	0.44	shared hit=262	Limit > Index Scan
+L windows=4 chain=1	held	values of 64 messages	0.041	0.364	shared hit=6	Index Scan
+L windows=4 chain=1	held	chain	0.868	0.834	shared hit=77	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+L windows=4 chain=1	held	decision	0.063	0.025	shared hit=4	Index Scan
+L windows=4 chain=1	held	verified	0.229	0.774	shared hit=67	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
+L windows=911 chain=1	default	row of U7.R5	0.426	0.132	shared hit=14 read=3	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+L windows=911 chain=1	default	resolve	0.031	0.03	shared hit=4	Index Scan
+L windows=911 chain=1	default	claimed	0.021	377.677	shared hit=12773	Index Scan
+L windows=911 chain=1	default	published	1.342	0.132	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Merge Join > Nested Loop > Index Scan > Materialize > Index Scan > Sort > Nested Loop > Index Scan > Index Scan > Seq Scan > Index Scan
+L windows=911 chain=1	default	publication	0.203	0.029	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+L windows=911 chain=1	default	sizes of 64 messages	0.175	0.798	shared hit=238 read=24	Limit > Index Scan
+L windows=911 chain=1	default	values of 64 messages	0.127	0.564	shared hit=6	Sort > Bitmap Heap Scan > Bitmap Index Scan
+L windows=911 chain=1	default	chain	1.078	378.769	shared hit=12786 read=2	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+L windows=911 chain=1	default	decision	0.862	0.288	shared hit=4	Index Scan
+L windows=911 chain=1	default	verified	1.789	451.341	shared hit=12777 read=1	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
+L windows=911 chain=1	held	row of U7.R5	0.674	0.194	shared hit=17	Nested Loop > Seq Scan > Nested Loop > Nested Loop > Seq Scan > Seq Scan > CTE Scan > Nested Loop Left Join > Nested Loop > CTE Scan > Index Scan > Index Scan > CTE Scan > Nested Loop > Index Scan > Seq Scan > Index Scan
+L windows=911 chain=1	held	resolve	0.048	0.023	shared hit=4	Index Scan
+L windows=911 chain=1	held	claimed	0.022	353.494	shared hit=12773	Index Scan
+L windows=911 chain=1	held	published	1.717	0.237	shared hit=17	Result > Seq Scan > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan > Index Scan > Index Scan
+L windows=911 chain=1	held	publication	0.201	0.04	shared hit=9	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Index Scan > Seq Scan
+L windows=911 chain=1	held	sizes of 64 messages	0.086	0.491	shared hit=262	Limit > Index Scan
+L windows=911 chain=1	held	values of 64 messages	0.051	0.357	shared hit=6	Index Scan
+L windows=911 chain=1	held	chain	0.926	312.354	shared hit=12788	Sort > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop Left Join > Nested Loop > Index Scan > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Index Scan > Index Scan > Index Scan > Index Scan
+L windows=911 chain=1	held	decision	0.092	0.043	shared hit=4	Index Scan
+L windows=911 chain=1	held	verified	0.293	296.949	shared hit=12778	Nested Loop > Nested Loop > Nested Loop > Index Scan > Index Scan > Seq Scan > Seq Scan
