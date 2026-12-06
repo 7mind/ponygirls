@@ -115,11 +115,11 @@ function build(engine, directory, dimensions, count) {
   say(`graph built: ${(built / 1000).toFixed(0)} s, ${(built / count).toFixed(2)} ms a vector; load ${load()}`);
   started = now();
   writer.advance(ADVANCE_SLICE);
-  say(`one advance with nothing to add: ${ms(now() - started)}`);
+  say(`one advance of the writer with nothing to add: ${ms(now() - started)}`);
   say(`writer's memory after building: ${memory()}`);
   started = now();
   const saved = writer.save();
-  say(`save: ${ms(now() - started)}; file ${megabytes(saved.bytes)} (${saved.bytes} bytes), ${saved.vectors} keys`);
+  say(`save (the count of the dead keys, the file, its sync, the row): ${ms(now() - started)}; file ${megabytes(saved.bytes)} (${saved.bytes} bytes), ${saved.vectors} keys`);
   writer.close();
   index.close();
 }
@@ -195,7 +195,8 @@ async function read(engine, directory, dimensions, parts, hold) {
     timed(`nearest, 10 groups (${10 * GROUP_DOCUMENTS} vectors)`, queries, (query) => reader.nearest(query, K, groups(10)));
     timed(`nearest, 100 groups (${100 * GROUP_DOCUMENTS} vectors)`, queries, (query) => reader.nearest(query, K, groups(100)));
     timed('nearest of 100, scope all', queries, (query) => reader.nearest(query, 100, EVERYWHERE));
-    timed(`nearest of 100, 100 groups`, queries, (query) => reader.nearest(query, 100, groups(100)));
+    timed('nearest of 100, 10 groups', queries, (query) => reader.nearest(query, 100, groups(10)));
+    timed('nearest of 100, 100 groups', queries, (query) => reader.nearest(query, 100, groups(100)));
     started = now();
     const counts = vectors.counts(EVERYWHERE);
     say(`  Vectors.counts, scope all: ${ms(now() - started)} (${counts.withVector} of ${counts.chunks})`);
@@ -224,6 +225,8 @@ async function read(engine, directory, dimensions, parts, hold) {
 /** Runs this script in a process of its own in `role`, and passes on what it says. */
 function child(role, engine, directory, dimensions, extra) {
   const process_ = spawn(process.execPath, [SELF, engine, String(dimensions), role, directory, ...extra], { stdio: ['pipe', 'pipe', 'inherit'] });
+  running.add(process_);
+  process_.on('exit', () => running.delete(process_));
   const lines = createInterface({ input: process_.stdout });
   let ready = () => undefined;
   const isReady = new Promise((resolve) => { ready = resolve; });
@@ -235,11 +238,22 @@ function child(role, engine, directory, dimensions, extra) {
   return { isReady, ended, report: () => process_.stdin.end('report\n') };
 }
 
+/** The processes of the trial that are running: ended with it. */
+const running = new Set();
+
 async function orchestrate(enginePath, dimensions, count) {
   const runtime = process.env.XDG_RUNTIME_DIR;
   if (runtime === undefined) throw new Error('XDG_RUNTIME_DIR is not set');
   const directory = mkdtempSync(join(runtime, 'graph-file-trial-'));
   chmodSync(directory, PRIVATE);
+  // A trial that is ended from outside removes its directory too.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      for (const process_ of running) process_.kill('SIGKILL');
+      rmSync(directory, { recursive: true, force: true });
+      process.exit(1);
+    });
+  }
   try {
     say(`# ${count} vectors of ${dimensions} dimensions in ${CLUSTERS} clusters, groups of ${GROUP_DOCUMENTS}; load ${load()}`);
     const run = (role, ...extra) => child(role, enginePath, directory, dimensions, extra).ended;
