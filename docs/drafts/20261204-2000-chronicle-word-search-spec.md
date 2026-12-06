@@ -2047,7 +2047,7 @@ nearest change to the code as built. The texts below are the coordinator's and w
 |---|---|---|---|
 | U9-A | The form as built: `matched` (one scan of the lists' index, one join with the corpus, rows untested), `whole`, `many`, `win`, `head`, `unfinished`, `rest`, `picked`; the window a literal of the text. The author's departures from the brief's sketch, accepted: after `matched` nothing joins (the planner estimates a few rows where millions match, so a join's method would be chosen blind); `whole` is a relation of its own, made only where a branch reads it; `win` and `rest` are not materialized; the compatible profiles of hybrid are selected once a statement | R79 | the author's report; review 1, answers 1 to 5 and 8 |
 | U9-B | The count of R74 stays exact. The coordinator's proposal to the owner had said that the test "at most 200,000 matching pieces of this reader" would move before the visibility test and become an upper bound, so that a few answers could differ; the brief asked for the exact count by three ways instead, and for the most frequent words no row is tested for it. No answer changes and `CONTRACT.md` is untouched. The owner was told | R79, R74 | the brief; decision Q89 |
-| U9-C | Review 1 blocked on one input. The pick asked whether a numbered row of step 2 had one of the places its session had left, of a set of K minus the session's rows in `head` for every unfinished session; with a K that only a test gives (`LexicalRanking(0,Int.MaxValue,-1,1)`) the set cannot be built, where the statement before the unit answers. Corrected by removing the set: `head` and `rest` are numbered together and the first K kept. A plan case with 100,000 pieces a session failed first on the uncorrected tree (a node returned 499,997 rows against a bound of 25); answer cases with the largest K ran on the corrected tree only | R79 | review 1; `…/campaign/rulings/U9-CORRECTIONS-1.md`; check 2 |
+| U9-C | Review 1 blocked on one input. The pick asked whether a numbered row of step 2 had one of the places its session had left, of a set of K minus the session's rows in `head` for every unfinished session; with a K that only a test gives (`LexicalRanking(0,Int.MaxValue,-1,1)`) the set would have K places for every such session and, by the reviewer's reading (not run), could not be built, where the statement before the unit answers. Corrected by removing the set: `head` and `rest` are numbered together and the first K kept. A plan case with 100,000 pieces a session failed first on the uncorrected tree (a node returned 499,997 rows against a bound of 25); answer cases with the largest K ran on the corrected tree only | R79 | review 1; `…/campaign/rulings/U9-CORRECTIONS-1.md`; check 2 |
 | U9-D | The case that holds "the set is hashed" pins both memory settings (64 MB and 4 MB of `work_mem`, `hash_mem_multiplier` 2). One commit of the coordinator's after the review, three lines of wording: a comment and a clue had called 64 MB "the service's" `work_mem`; it is one deployment's setting for the service's role (the coordinator's own wording in the corrections) | R79 | corrections 1, item 2; the landing |
 | U9-E | Recorded, not corrected: `matched` joins every matching row with the reader's sessions, which `own` and the exact count need, and is read three times (the count, step 1, step 2); a cheaper exact form may exist (the matching rows grouped by session and generation before the join) and was neither built nor measured. On production the read, the join and the count are 5.1 of 8.8 s for the most frequent word | R76, section 13 | review 1, answer 9; "Measured on production for U9" |
 | U9-F | The on-demand check `test-ann-budget.sh` was not run for this unit. By its script (read, not run) its searches match 5,000 pieces, so they take R65's statements and the count, which are byte for byte those of the release before (the extraction at the unit's head against the one before it: `…/campaign/measure4/STATEMENTS.md`); the unit changes no semantic leg, budget or second pass of them | section 12 | the extraction; `chronicle/README.md` |
@@ -2079,8 +2079,19 @@ a digest of their ids). The counts are of the minute of each run; the archive is
 The whole page (the total and the 20 hits with their scores) of the statement before the unit and of the corrected
 one in one snapshot: equal for `test`, `error`, `rollout` and `cursor`.
 
-*Times*, plain execution (no `EXPLAIN`; the page reduced to a count and a digest), old and new in alternating rounds,
-in both orders; all runs of the unit before and after its correction (the two differ in one sort of 133,300 rows):
+`many` (R79) can end in four ways, and these texts take three of them: more own rows than the number; no more rows
+of both kinds than the number; the pieces counted and more than the number. The fourth, the pieces counted and at
+most the number, needs a text whose matching rows exceed the number by fewer than those of them that are no visible
+pieces. For `rollout` every matching row was a visible piece in that minute (`whole` returned as many rows as
+`matched`), and no text tried reached the fourth way; `SearchManyMatchesTest` holds it. For `proxy` and `cursor` the
+product itself sends R65's statement: the count of R74 is 199,896 and 173,984 for them, under 200,001. The statement
+for many matches was run on them to take its second way, which the product takes for the phrase (the count of R74
+stops at 200,001 lists that hold both words).
+
+*Times*, plain execution (no `EXPLAIN`; the page reduced to a count and a digest), old and new in alternating rounds:
+old first for every search, and new first as well for `test`, `file` and `error` in lexical mode with the corrected
+statement. All runs of the unit before and after its correction are together (17 and 20 of the 37 pairs of the first
+six rows; the two statements differ in one sort of 133,300 rows):
 
 | Search | Before | U9 | Pairs in which U9 was the faster; U9 / before |
 |---|---|---|---|
@@ -2090,7 +2101,7 @@ in both orders; all runs of the unit before and after its correction (the two di
 | lexical `subagent` | 2.7 to 4.2 s (6 runs) | 2.4 to 2.6 s (6 runs) | 6 of 6; 0.61 to 0.89, median 0.73 |
 | hybrid `error` | 7.4 to 9.3 s (5 runs) | 5.3 to 5.6 s (5 runs) | 5 of 5; 0.60 to 0.75, median 0.66 |
 | hybrid `test` | 15.2, 17.0 s | 10.0, 10.2 s | 2 of 2 |
-| lexical `cursor` (every piece ranked) | 5.0 to 5.9 s (3 runs) | 2.7 to 4.6 s (3 runs) | 3 of 3; 0.47 to 0.92 |
+| lexical `cursor` (every piece ranked; the product sends R65's statement for this word, see above) | 5.0 to 5.9 s (3 runs) | 2.7 to 4.6 s (3 runs) | 3 of 3; 0.47 to 0.92 |
 | lexical `rollout` (the pieces counted) | 1.5 to 2.0 s (3 runs) | 1.5 to 1.6 s (3 runs) | 2 of 3: no difference outside the spread |
 | the phrase `error message` | 4.5 to 4.6 s (3 runs) | 3.9 to 5.9 s (3 runs) | 2 of 3: no difference outside the spread |
 | lexical `error` and `test` in a scope of three sessions | 1.4 to 3.2 s (4 runs) | 1.5 to 2.3 s (4 runs) | 2 of 4: no difference outside the spread |
@@ -2103,7 +2114,14 @@ subplan; the rows of `matched` take 0.3 GB of temporary files, where the stateme
 rows and their sort) and tested 483,000 rows of another generation.
 
 Not run: a negation alone (it reads every list and cannot finish at this size, as before), a filter, two words that
-are no phrase. Four runs were refused by the wrapper's guard before anything was sent. The earlier comparison of this
-section's kind under `EXPLAIN ANALYZE` alone (in the proposal to the owner: 15.4 to 16.9 s against 8.7 to 10.1 s for
-the most frequent word, with the coordinator's own derivation of the statement) gave the same direction; whether the
+are no phrase, a phrase that matches more pieces than the number. Four runs sent nothing: one was refused by the
+wrapper's guard, and three ended at the wrapper's first read, whose message is not kept (the guard's refusal is the
+likely cause). The earlier comparison of this section's kind (in the first proposal to the owner: 15.4 to 16.9 s
+against 8.7 to 10.1 s for the most frequent word) was two runs of each form under `EXPLAIN ANALYZE`, with the
+coordinator's own derivation of the statement, which did not count: it gave the same direction. Whether the
 instrumentation adds to a statement's time there was not established, and the times above are without it.
+
+Four sentences of this section were corrected on 2026-12-06 after an agent had read the coordinator's texts against
+their sources: the first version said "in both orders" of every search, "four runs were refused by the guard", "the
+set cannot be built" as if it had been run, and nothing of the fourth way of the count or of the two words that the
+product answers with its other statement.
