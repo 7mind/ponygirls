@@ -84,14 +84,14 @@ const readText = ({ tool, always }: SourceRead): string => `${tool}${Object.entr
 export type RecallRequest = { readonly kind: 'search'; readonly query: Omit<RecallQuery, 'project'> } | { readonly kind: 'read'; readonly call: ToolCall };
 
 /**
- * What the arguments ask for, or the refusal of a call that asks for neither or for both, or for a read that is no
- * read call of a source: nothing is called for a call that is refused here. A null is an argument left out, and so
- * is a query of nothing but white space: some models fill every optional field of a flat schema.
+ * What the arguments ask for, or the refusal of a call that gives neither a query nor a read or gives both, or a read
+ * that is no read call of a source: nothing is called for a call that is refused here. A null is an argument left
+ * out: some models fill every optional field of a flat schema. A query that is given is given, whatever it holds:
+ * beside a read it is refused, and alone a query of nothing but white space is refused as it was before there was a read.
  */
 export function requestOf(params: RecallParameters, sources: readonly RecallSource[]): RecallRequest {
   const query = given(params.query), read = given(params.read);
-  const searching = query !== null && query.trim() !== '';
-  if (searching === (read !== null)) throw new Error(`recall takes either query, to search, or read, to read a hit: this call has ${searching ? 'both' : 'neither'}`);
+  if ((query !== null) === (read !== null)) throw new Error(`recall takes either query, to search, or read, to read a hit: this call has ${query !== null ? 'both' : 'neither'}`);
   if (read === null) return { kind: 'search', query: queryOf(params, sources) };
   const args: unknown = read.args;
   if (typeof read.tool !== 'string' || typeof args !== 'object' || args === null || Array.isArray(args)) throw new Error('read must be the tool and the args of a hit\'s "read:" line: {"tool": …, "args": {…}}');

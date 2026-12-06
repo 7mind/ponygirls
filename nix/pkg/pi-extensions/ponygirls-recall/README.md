@@ -10,7 +10,8 @@ with a status for every source that gave none.
 - **Nothing is merged.** Each source's hits keep that source's order. The sources hold unlike things and their
   scores have no common scale.
 - **The sources' own tools stay as they are**: registered, declared and answering as before. `recall` has no
-  further page and no reading of its own; a hit names the call of the source's tool that reads it.
+  further page, and it reads a record only by calling the source's own tool: a hit names that call, and `recall`
+  makes it where it is given the call as `read` ([below](#reading-a-hit)).
 - **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool,
   the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
   no event, has no setting and keeps nothing on disk.
@@ -37,7 +38,7 @@ Its annotations say that it only reads; `reachesTools` names the tools of the so
 
 The parameters are one flat object, and a `null` is an argument left out, as in the sources' own tools. A call
 is refused only for what is wrong with the call itself: neither a query nor a read, or both; a read that is no
-read call of a source; an unknown source id (the refusal names
+read call of a source; a blank query; an unknown source id (the refusal names
 the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form or one that the calendar does not have.
 
 ### What a call does
@@ -405,9 +406,9 @@ alone) gives the line's tool and arguments to `recall` as `read`, without a quer
 from inside its own, through `ctx.executeTool`, as it makes a search's.
 
 - **Either `query` or `read`.** A call with both, or with neither, is refused before anything is called:
-  `recall takes either query, to search, or read, to read a hit: this call has both`. A `null`, and a query of
-  nothing but white space, is an argument left out, so a model that fills every field beside a read still
-  reads; the other parameters are not used with a read.
+  `recall takes either query, to search, or read, to read a hit: this call has both`. A `null` is an argument
+  left out, so a model that fills every field with `null` beside a read still reads; a query that is given is
+  given, also an empty one, and beside a read it is "both". The other parameters are not used with a read.
 - **Only a source's read call is taken.** Each source says what its read call is (`reads`: `historian_recall`
   with `action` `read`; `mcp__haystack__get`; and so on), in the place its hits' read lines are made of. A
   `read` that is none of them is refused before anything is called, with the read calls named:
@@ -425,8 +426,9 @@ from inside its own, through `ctx.executeTool`, as it makes a search's.
   text as it gave it: not laid out again, not made one line, not bounded line by line. It is a record's text and
   can hold anything, as it does when the tool is called directly. Where the text is longer than 12,000
   characters (`ANSWER_MAX_CHARS`, measured on the tool's text alone, so that a full page of a local tool's read
-  stays whole) it is cut there, and a last line says how many characters follow and that the tool itself gives
-  the whole. A read that gave no text is one line: `Not read by <source> (<id>) with <tool>: <status>; <reason>`,
+  stays whole) it is cut there, and a last line says how many characters follow and that a call of the tool
+  itself gives the whole. That count is of `recall`'s own cut: the text of an MCP server's tool above 20 KB has
+  been cut by pi before, for a direct call and for this one alike, and says so in pi's own words. A read that gave no text is one line: `Not read by <source> (<id>) with <tool>: <status>; <reason>`,
   the reason one line of at most 300 characters: an error result of the tool, a hook's refusal, a timeout, or
   why the source cannot be called. The `details` name the source, the tool, the status and how many characters
   were left out, and hold nothing of the text.
@@ -434,8 +436,10 @@ from inside its own, through `ctx.executeTool`, as it makes a search's.
   loaded, and not a direct tool that is not active (it answers "Tool … not found"). So where the active tools
   are `recall` alone, the sources whose tools are deferred are searched and read through it (Chronicle and
   Manure in the shipped configuration; Haystack only where its tools are deferred too), and the Historian, the
-  session index, the context archive and Blabber, whose tools are direct, are `unavailable` for a search and for
-  a read, with the reason that the tool is not active. `recall` changes no tool's exposure.
+  session index, the context archive and Blabber are `unavailable` for a search and for a read: their tools are
+  direct ones while their extensions offer them, and then the reason is that the tool is not active; while an
+  extension does not offer its tool (the Historian without an episode, Blabber not enabled, the session index
+  switched off) it is hidden, and the reason is that it is withdrawn. `recall` changes no tool's exposure.
 - **Not counted.** The statistics and the pane count searches; a read is in neither.
 
 ## Statistics

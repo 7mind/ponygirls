@@ -95,16 +95,20 @@ test("a source says what its read call is, and its hits' read lines are made of 
 const BOTH_OR_NEITHER = which => new RegExp(`^Error: recall takes either query, to search, or read, to read a hit: this call has ${which}$`);
 const NO_READ = /^Error: recall reads only with a read call of one of its sources, and this is none\. They are: mcp__haystack__get; historian_recall with action "read"; session_recall with action "read"; mcp__chronicle__read_message_context; context_recall with action "read"; mcp__manure__get_artifact$/;
 
-test('exactly one of query and read: a call with both or with neither is refused, and a null or a blank query is an argument left out', () => {
+test('exactly one of query and read: a call with both or with neither is refused; a null is an argument left out, and a query that is given is given, blank or not', () => {
   const aRead = { tool: HAYSTACK_GET, args: { key: 'p:i' } };
-  for (const params of [{}, { query: null }, { query: '' }, { query: ' \n' }, { read: null }, { query: null, read: null }, { query: '  ', read: null, limit: 3 }, { sources: ['haystack'] }]) {
+  for (const params of [{}, { query: null }, { read: null }, { query: null, read: null }, { query: null, read: null, limit: 3 }, { sources: ['haystack'] }]) {
     assert.throws(() => requestOf(params, SOURCES), BOTH_OR_NEITHER('neither'), JSON.stringify(params));
   }
-  for (const params of [{ query: 'kestrel', read: aRead }, { query: 'k', read: { tool: 'bash', args: {} } }, { query: 'kestrel', read: {} }]) {
+  // A query beside a read is both, also a query of nothing: what was given is not judged by what it holds.
+  for (const params of [{ query: 'kestrel', read: aRead }, { query: 'k', read: { tool: 'bash', args: {} } }, { query: 'kestrel', read: {} }, { query: '', read: aRead }, { query: ' \n', read: aRead }, { query: '  ', read: aRead, limit: 3 }]) {
     assert.throws(() => requestOf(params, SOURCES), BOTH_OR_NEITHER('both'), JSON.stringify(params));
   }
-  // A model that fills every field: a read with the other parameters at null, at nothing or at their defaults is that read.
-  for (const params of [{ read: aRead }, { read: aRead, query: null }, { read: aRead, query: '', sources: null, scope: null, after: null, before: null, mode: null, limit: null }, { read: aRead, query: ' ', scope: 'project', limit: 3 }]) {
+  // Alone, a query of nothing is refused as it was before there was a read.
+  for (const query of ['', ' \n', '\t']) assert.throws(() => requestOf({ query }, SOURCES), /^Error: query must hold something to look for$/);
+  for (const query of ['', '  ']) assert.throws(() => requestOf({ query, read: null }, SOURCES), /^Error: query must hold something to look for$/);
+  // A model that fills every field with null: a read with the other parameters at null, or at their defaults, is that read.
+  for (const params of [{ read: aRead }, { read: aRead, query: null }, { read: aRead, query: null, sources: null, scope: null, after: null, before: null, mode: null, limit: null }, { read: aRead, scope: 'project', limit: 3 }]) {
     assert.deepEqual(requestOf(params, SOURCES), { kind: 'read', call: aRead }, JSON.stringify(params));
   }
   assert.equal(requestOf({ query: 'kestrel', read: null }, SOURCES).kind, 'search');
@@ -157,6 +161,7 @@ const textResult = (text, isError = false) => ({ isError, result: { content: [{ 
 test('the tool: a refused call reaches nothing; a read is one nested call with its own signal, answers with the text, names the tool it may reach, and is not counted', async () => {
   const f = toolOf(() => textResult('the record, as its tool gave it\n  with its own lines\n'));
   for (const [params, message] of [[{}, BOTH_OR_NEITHER('neither')], [{ query: 'q', read: { tool: 'a_tool', args: {} } }, BOTH_OR_NEITHER('both')],
+    [{ query: ' \n', read: { tool: 'a_tool', args: { read: 'a hit 1' } } }, BOTH_OR_NEITHER('both')], [{ query: '', read: { tool: 'a_tool', args: {} } }, BOTH_OR_NEITHER('both')],
     [{ read: { tool: 'bash', args: { command: 'id' } } }, /^Error: recall reads only with a read call of one of its sources, and this is none\. They are: a_tool; b_tool$/], [{ read: { tool: 'a_tool' } }, /^Error: read must be the tool and the args/]]) {
     await assert.rejects(f.call(params), message, JSON.stringify(params));
   }
@@ -248,7 +253,7 @@ test('the text of a read is the tool\'s, as it gave it; one longer than the boun
   assert.deepEqual([whole.text, whole.details.read.leftOut], [`${head(HAYSTACK, HAYSTACK_GET)}${'r'.repeat(12000)}`, 0]);
   for (const [text, kept, leftOut] of [['r'.repeat(12001), 'r'.repeat(12000), 1], [`${'r'.repeat(11999)}\n${'s'.repeat(30000)}`, `${'r'.repeat(11999)}\n`, 30000], [`${'r'.repeat(11999)}😀tail`, 'r'.repeat(11999), 6]]) {
     const cut = await answerOf(text);
-    assert.equal(cut.text, `${head(HAYSTACK, HAYSTACK_GET)}${kept}${kept.endsWith('\n') ? '' : '\n'}[recall left out the ${leftOut} characters that follow; mcp__haystack__get, called itself with these arguments, gives the whole]\n`, `${text.length} characters`);
+    assert.equal(cut.text, `${head(HAYSTACK, HAYSTACK_GET)}${kept}${kept.endsWith('\n') ? '' : '\n'}[recall left out the ${leftOut} characters that follow; a call of mcp__haystack__get itself, with these arguments, gives the whole]\n`, `${text.length} characters`);
     assert.deepEqual(cut.details, { notice: RECALL_FIRST_LINE, read: { id: 'haystack', title: 'Haystack', tool: HAYSTACK_GET, status: 'read', leftOut } });
     assert.equal(kept.length + leftOut, text.length, 'what is shown and what is counted are the whole');
   }
@@ -337,6 +342,10 @@ test('real Pi, a model that has recall alone: it searches the sources whose tool
   }
   assert.deepEqual(f.declared.at(-1).map(tool => tool.name), [RECALL_TOOL], 'the reads loaded no tool for the model');
 
+  // The model itself cannot call the tools that recall called for it: pi knows no such tool of the model's.
+  const chronicleRead = search.details.groups[1].hits[0].read;
+  const own = await f.turn([{ id: 'own-deferred', name: chronicleRead.tool, arguments: chronicleRead.args }, { id: 'own-direct', name: SESSIONS_TOOL, arguments: { action: 'list' } }]);
+  assert.deepEqual(own.map(message => [message.isError, message.content[0].text]), [[true, `Tool ${CHRONICLE_READ} not found`], [true, `Tool ${SESSIONS_TOOL} not found`]]);
   // A read of a local source, whose tool is not active: its status and the reason, and no call.
   const local = await recalled(f, 'read-local', { read: { tool: SESSIONS_TOOL, args: { action: 'read', session: 'kestrel-rollout', place: '4:167:0:27' } } });
   assert.equal(local.content[0].text, `${notRead(SESSIONS, SESSIONS_TOOL)}unavailable; ${inactive(SESSIONS_TOOL)}\n`);
@@ -395,8 +404,13 @@ test('real Pi, the local sources with their tools active: each hit\'s read line 
   assert.equal(refusedRead.content[0].text, `${notRead(HISTORIAN, HISTORIAN_TOOL)}failed; reads of records are not approved here\n`);
   assert.deepEqual(refusedSearch.details.silent.map(source => [source.status, source.reason]), [['failed', 'reads of records are not approved here']]);
   assert.deepEqual(['blocked-read', 'blocked-search'].map(id => f.seen.filter(call => call.parent === id).map(call => call.tool)), [[HISTORIAN_TOOL], [HISTORIAN_TOOL]]);
-  // A read with a null beside it, as a model that fills every field sends it, is that read.
+  // A blank query beside a valid read is both: refused with the reason that names both, and nothing is called.
   blocked = false;
+  const seenBefore = f.seen.length;
+  const both = await recalled(f, 'both', { query: ' \n', read: hit.read });
+  assert.deepEqual([both.isError, both.content[0].text.includes('recall takes either query, to search, or read, to read a hit: this call has both')], [true, true], both.content[0].text);
+  assert.deepEqual(f.seen.slice(seenBefore).map(call => [call.tool, call.parent]), [[RECALL_TOOL, undefined]], 'no nested call');
+  // A read with a null beside it, as a model that fills every field sends it, is that read.
   const filled = await recalled(f, 'filled', { query: null, read: hit.read, sources: null, scope: null, after: null, before: null, mode: null, limit: null });
   assert.ok(filled.content[0].text.startsWith(head(HISTORIAN, HISTORIAN_TOOL)), filled.content[0].text);
   assert.deepEqual(f.errors, []);

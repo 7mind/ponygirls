@@ -143,6 +143,6 @@ export function readAnswerOf(result: ReadResult, most: number): { readonly text:
   }
   const shown = upTo(result.text, most);
   const leftOut = result.text.length - shown.length;
-  const cut = leftOut === 0 ? '' : `${shown.endsWith('\n') ? '' : '\n'}[recall left out the ${leftOut} characters that follow; ${result.tool}, called itself with these arguments, gives the whole]\n`;
+  const cut = leftOut === 0 ? '' : `${shown.endsWith('\n') ? '' : '\n'}[recall left out the ${leftOut} characters that follow; a call of ${result.tool} itself, with these arguments, gives the whole]\n`;
   return { text: `${RECALL_FIRST_LINE}\nRead by ${by}:\n${shown}${cut}`, details: details(leftOut) };
 }
