@@ -32,3 +32,6 @@ abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.Fu
 }
 class DummyRebuildRetirementTest extends RebuildRetirementContract(MemoryAdapter)
 class PostgresRebuildRetirementTest extends RebuildRetirementContract(PostgresAdapter)
+/** The same on a space of the form `text` (SV.R26): a rebuild's retirement deletes the chunks, whose references go
+  * with them. */
+class PostgresTextRebuildRetirementTest extends RebuildRetirementContract(new PostgresFormAdapter(SpaceForm.Text))

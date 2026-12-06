@@ -260,6 +260,15 @@ object PostgresAdapter extends StoreAdapter {
     RevisionContent.request(c,RevisionContent.resolve(c,id,revision).get)
   }
 }
+/** [[PostgresAdapter]] with the configured embedding space of every store registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): the PostgreSQL leg of a contract suite on
+  * a stated form, whichever form a start registers a space in. The Activity and the hint fixtures are the adapter's:
+  * they hold no vector. */
+final class PostgresFormAdapter(form: SpaceForm) extends StoreAdapter {
+  def store(config: Config)(run: ContractStore => Unit): Unit = PostgresAdapter.database(config,form)(run)
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = PostgresAdapter.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = PostgresAdapter.hints(seed)(run)
+}
 extension (archive: PostgresArchive) {
   /** The head revision as it was stored (no production read materializes a whole revision). */
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(archive,reader,id)

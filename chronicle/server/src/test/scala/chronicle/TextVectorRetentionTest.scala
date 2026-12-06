@@ -139,6 +139,24 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertEquals(broken(f),Nil)
   }}
 
+  test("N14, SV.R18: a staged generation whose pieces are written again leaves the keys of the references that go with the deleted chunks in the queue, and the pieces written again have their references") { text { (f,space) =>
+    f.archive.ingest("a",request(steady(4),None,0))
+    val claim=ArchiveStateFixtures.claim(f.store,"a")
+    val rows=ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(claim))
+    f.store.failing(StoreFault(StoreOperation.SearchEntries(0),StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
+    intercept[StorageFailure](f.archive.publishProblems(claim,rows))
+    val staged=f.store.staged(claim.jobId).getOrElse(fail("the stopped publication staged nothing"))
+    val written=pieces(f,space,staged)
+    assert(written.size==4 && written.forall(_._3.nonEmpty) && queue(f).isEmpty,written.toString)
+    // Phase W discarded embedding parts that the staged pieces may come from: the publication writes them again.
+    f.db.transaction(PassageStorage.invalidatePieces(_,claim))
+    assert(f.archive.publishProblems(claim,rows))
+    assertEquals(f.published("a",claim.sessionId),staged)
+    assertEquals(queue(f).sorted,written.map(row => (space.space,"a",row._3.get)).sorted)
+    assertEquals(pieces(f,space,staged),written.map((ordinal,_,key) => (ordinal,true,key)))
+    assertEquals(broken(f),Nil)
+  }}
+
   test("SV.R18: two transactions that remove references of one text of one owner at once both commit, neither waiting for the other under a lock timeout of 250 ms; the queue has the key twice") { text { (f,space) =>
     // Two sessions of the owner with the one text: a vector row, two references.
     val sessions=List.fill(2) { val session=f.first("a",steady(1)); drain(f.worker); session }
