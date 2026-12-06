@@ -7,8 +7,11 @@ chosen, over queries that nothing before the choice has read.
     scan      the scan of the final test: scan_transcripts.py into <student-dir>/scans/final, with the window's end as
               its limit. The command takes no limit and no tree: the window's end is the constant WINDOW_END, and
               while the host's clock is before it the scan refuses before it lists or opens anything; the
-              transcripts are the host's (TRANSCRIPT_ROOTS). A rehearsal does not use this command: its driver
-              scans the made-up tree in the rehearsal's own directory, which is no argument either.
+              transcripts are the host's (TRANSCRIPT_ROOTS). The output directory is no argument either: it is
+              <student-dir>/scans/final, and it must be the unit's own, with no symbolic link on the way from
+              <student-dir> and none in it (own_directory), or the scan refuses before it lists, reads or writes
+              anything. A rehearsal does not use this command: its driver scans the made-up tree in the rehearsal's
+              own directory, which is no argument either, into that directory's own `scan`, by the same rule.
     queries   refuses without the recorded choice, and unless the scan it reads was made for the window's end and
               began after it (a file read before the end can lack calls made before the end). Everything it takes
               from transcripts it takes from that scan's outputs, the campaign's family among it (the scan's own
@@ -269,13 +272,38 @@ def scan_gate(record, end, end_ms):
 TRANSCRIPT_ROOTS = ("~/.pi/agent/sessions", "~/.pi/agent/subagents")
 
 
+def own_directory(owner, names, what):
+    """The directory <owner>/<names...> that a scan of the unit writes its outputs to and opens its cache in
+    (transcripts/files.jsonl), which must be its owner's own. `owner`: the real path of the directory the scan
+    belongs to: the unit's directory for the final test's scan, a rehearsal's own directory for a rehearsal's;
+    `what`: the directory's name in a refusal. Refused, naming the path, when a component of `names` is a symbolic
+    link or is there and no directory, or when anything below the directory is a symbolic link.
+
+    scan_transcripts.py resolves the directory it is given: with a symbolic link in the place of a scan's
+    directory, the scan replaced the outputs of the scan the link led to and opened that scan's cache (the
+    reviewer's second check, Y3). This is the one rule of both scans. It looks at the names of the scan's own
+    directory and at nothing a link leads to, and a scan passes it before it lists, reads or writes anything."""
+    path = owner
+    for name in names:
+        path = os.path.join(path, name)
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            raise SystemExit("refused: %s is a symbolic link, or no directory; %s is a directory of %s itself, with no link on the way" % (path, what, owner))
+    for directory, below, files in os.walk(path):
+        for name in below + files:
+            if os.path.islink(os.path.join(directory, name)):
+                raise SystemExit("refused: %s is a symbolic link; a scan writes inside its own directory only, and %s holds no link" % (os.path.join(directory, name), what))
+    return path
+
+
 def scan(arguments):
-    """The scan of the final test (the command `scan`). The limit is no argument: it is the window's end."""
+    """The scan of the final test (the command `scan`). The limit is no argument: it is the window's end. Nor is
+    the output directory: it is scans/<the final run> below the unit's directory, and must be the unit's own
+    (own_directory)."""
     import scan_transcripts
     student = unit_dir(arguments.student_dir, FINAL)
     if scan_transcripts.clock() * 1000 < WINDOW_END_MS:
         raise SystemExit("refused: the window of the final test ends at %s; before that instant its scan lists and opens nothing" % WINDOW_END)
-    directory = os.path.join(student, "scans", FINAL.whole)
+    directory = own_directory(student, ("scans", FINAL.whole), "the output directory of the final test's scan")
     os.makedirs(directory, mode=0o700, exist_ok=True)
     os.chmod(directory, 0o700)
     scan_transcripts.scan(argparse.Namespace(data_dir=directory, main_root=TRANSCRIPT_ROOTS[0], subagents_root=TRANSCRIPT_ROOTS[1], until=WINDOW_END, workers=arguments.workers,
