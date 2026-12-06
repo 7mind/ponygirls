@@ -23,7 +23,7 @@
      ```
      The `EXIT` trap writes the exit status before touching the completion marker, including on command failure or prompt cancellation; the signal handlers ensure interruptions record a nonzero status. `.done` means the script finished, NOT that it succeeded. Keep all host commands synchronous and capture each command's output with `tee -a`, so the marker cannot precede unfinished work or overwrite earlier output. Uncatchable termination (such as `SIGKILL`) cannot create a marker; if the script is killed that way, use explicit user input to report it and stop the watcher.
   4. Arm the resumption BEFORE asking the user to run the script, with the first of these that the session has:
-     - **An `inbox` tool.** Request the run as an operator action that carries the script's marker. This one call asks the user and arms the resumption: when the marker appears, the inbox closes the item and resumes the session. Arm no watcher beside it and do not close the item yourself. Substitute the same absolute paths and unique name in:
+     - **An `inbox` tool whose `request` takes a `marker`.** Request the run as an operator action that carries the script's marker. This one call asks the user and arms the resumption: when the marker appears, the inbox closes the item and resumes the session. Arm no watcher beside it and do not close the item yourself. Substitute the same absolute paths and unique name in:
        ```json
        {
          "action": "request",
@@ -33,7 +33,7 @@
          "marker": "{exchange}/{name}.done"
        }
        ```
-     - **A background-task tool, and no inbox.** Arm a completion-notifying watcher. Use the tool, not a detached shell process; the latter cannot wake an idle agent. For `bg_task`, substitute the same absolute paths and unique name in:
+     - **A background-task tool, and no such inbox.** Arm a completion-notifying watcher. Use the tool, not a detached shell process; the latter cannot wake an idle agent. For `bg_task`, substitute the same absolute paths and unique name in:
        ```json
        {
          "action": "spawn",
