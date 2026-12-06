@@ -282,7 +282,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
     } yield ()
   }
 
-  check("who reads the view: a request without a credential is refused unauthorized and a bearer token, configured or issued, forbidden in the words of every route that serves a browser session, and a token beside the session's cookie unauthorized, the view's reads not made; a browser session is answered without X-Account-Actor, and the same with the actor of another account, its cookie renewed and its account in the request log under the route models") { world =>
+  check("who reads the view: a request without a credential is refused unauthorized and a bearer token, configured or issued, forbidden in the words of every route that serves a browser session, and a token beside the session's cookie unauthorized; a session that names another version, another host or another origin is refused as on every route; the view's reads not made for any of them; a browser session is answered without X-Account-Actor, and the same with the actor of another account, its cookie renewed and its account in the request log under the route models") { world =>
     world.service.serve(First) *> serving(world, reported(world)).use { server => for {
       // The loop has done what it does at its start: nothing of the server moves.
       _ <- waiting(world, world.boundary)
@@ -296,6 +296,12 @@ final class PostgresModelsMountSuite extends ChatSuite {
       _ = assertEquals(tokens.distinct, List((403, "forbidden", "this operation needs a browser session", NoStore)))
       both <- server.asked(Method.GET, Summary, "Cookie" -> alice.cookie, "Authorization" -> ("Bearer " + Accounts.Alice)).map(refusal)
       _ = assertEquals(both, Unauthorized)
+      // The route's admission is every route's: the version, then the transport, before the credential. Each of the
+      // three is looked at, so that one that is answered is named beside the others.
+      elsewhere <- List(Http.VersionHeader -> "9.9.9", "Host" -> "other.test", "Origin" -> "http://evil.test").traverse(header =>
+        server.asked(Method.GET, Summary, "Cookie" -> alice.cookie, header).map(reply => if (reply.status == 200) (200, "answered", header._1, Nil) else unrenewed(reply)))
+      _ = assertEquals(elsewhere, List((400, "version-mismatch", "unsupported API version", NoStore), (403, "forbidden", "disallowed host", NoStore),
+        (403, "forbidden", "disallowed origin", NoStore)))
       _ = assertEquals(server.reads.get, 0, "none of them read anything of the readings or of the record of manifests")
       before <- server.said.map(_.size)
       plain <- server.signedIn(alice, Summary)
