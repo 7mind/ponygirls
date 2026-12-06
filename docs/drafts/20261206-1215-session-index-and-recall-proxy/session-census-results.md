@@ -420,8 +420,8 @@ files' bytes were read, started another, and counted the same files again with t
 (`session-parts.mjs`) in seven threads, up to the offsets the catalogue holds. The index lived in memory-backed
 storage under `$XDG_RUNTIME_DIR` and was removed at the end. Numbers only. Run on 2026-12-06, the trial itself at
 nice 10; load average 37 to 55 throughout. The session files grew while it ran. It is the third run of the
-script on this host, after each change of the worker; the three agree within 3 % in every time and size, and
-each ended with the same equality.
+script on this host, one after each change of the worker: the builds took 1,553, 1,587 and 1,586 s, and each
+run ended with the same equality.
 
 | | |
 |---|---:|
