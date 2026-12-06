@@ -205,7 +205,7 @@ test('two sessions of a project share the index: what one put the other finds he
   const latestOfOne = journal.store.latest();
   let replaced = false;
   one.before = name => {
-    if (name !== 'transaction' || replaced) return;
+    if (name !== 'read' || replaced) return;
     replaced = true;
     journal.revise('session-b', first, 'Shared, revised', ['a claim about the proxy']);
     two.calls = {};
@@ -223,10 +223,35 @@ test('two sessions of a project share the index: what one put the other finds he
   }
 });
 
+test('a find that is reading the index keeps no other session from reading it or from writing to it', async t => {
+  const journal = journalIn(t, scratch(t, 'recall-readers'), PROJECT);
+  const first = journal.begin('session-a', 'Readers', ['a claim about the gateway']);
+  journal.begin('session-a', 'Others', ['a claim about the cache']);
+  const one = watchedPorts(steppingClock(0)), two = watchedPorts(steppingClock(0)), three = watchedPorts(steppingClock(0));
+  const toolOne = toolOn(t, journal, one.ports), toolTwo = toolOn(t, journal, two.ports), toolThree = toolOn(t, journal, three.ports);
+  assert.equal((await toolOne.details({ action: 'find', query: 'gateway' })).unindexed, 0);
+  // While the first session's question is open on its connection, a second session asks and a third puts a new revision.
+  let inside = false;
+  one.before = name => {
+    if (name !== 'words' || inside) return;
+    inside = true;
+    const read = toolTwo.search.find(journal.store.latest(), 'words', 'gateway', 0, 5);
+    assert.deepEqual([read.total, read.unindexed], [1, 0], 'the second session read the index');
+    journal.revise('session-b', first, 'Readers, revised', ['a claim about the proxy']);
+    const written = toolThree.search.find(journal.store.latest(), 'literal', 'proxy', 0, 5);
+    assert.deepEqual([written.total, written.unindexed, three.calls.put], [1, 0, 2], 'the third session wrote to the index');
+  };
+  const open = await toolOne.details({ action: 'find', query: 'gateway' });
+  assert.equal(inside, true);
+  assert.deepEqual([open.total, open.unindexed], [1, 0], 'the first session read the state its question began with');
+  for (const tool of [toolOne, toolTwo, toolThree]) assert.doesNotMatch(tool.search.statusLine(), /failed/);
+  assert.equal((await toolOne.details({ action: 'find', query: 'gateway' })).total, 0);
+});
+
 test('a failure of the index in the middle of a session leaves find with the journal, and the index closed', async t => {
   const journal = journalIn(t, scratch(t, 'recall-midway'), PROJECT);
   const episode = journal.begin('session-a', 'Midway', ['a claim about the gateway']);
-  for (const broken of ['digestOf', 'put', 'transaction', 'words', 'literalCandidates']) {
+  for (const broken of ['digestOf', 'put', 'read', 'words', 'literalCandidates']) {
     const watch = watchedPorts(steppingClock(0));
     const tool = toolOn(t, journal, watch.ports);
     if (broken !== 'put') assert.equal((await tool.details({ action: 'find', query: 'gateway' })).unindexed, 0);
