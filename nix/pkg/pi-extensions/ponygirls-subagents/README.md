@@ -911,6 +911,8 @@ nix build .#checks.x86_64-linux.ponygirls-subagents   # tsc + the suite, in the 
 
 Locally, link `node_modules` as the check does and run
 `node --test tests/*.test.ts`. Most tests need no credentials;
-`tests/sdk-worker.test.ts` needs `PI_SUBAGENTS_SDK_ROOT` pointing at the
-pi 1.0.0 monorepo (deterministic provider; still no network). Live-provider
-runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.
+the tests on real workers need `PI_SUBAGENTS_SDK_ROOT` pointing at the
+Pi monorepo the flake builds (deterministic provider; still no network).
+`tests/verified-sdk.ts` states the SDK version the suite was verified against;
+three files fail on any other, and its message says what to do after an upgrade.
+Live-provider runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.

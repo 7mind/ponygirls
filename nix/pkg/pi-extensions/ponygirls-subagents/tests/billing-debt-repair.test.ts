@@ -18,7 +18,7 @@ import { bindChannel } from "../src/protocol.ts";
 import { DummyWorkspaceManager } from "../src/workspace.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { Supervisor } from "../src/supervisor.ts";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DummyToolExecutor } from "../src/sandbox.ts";
@@ -26,8 +26,8 @@ import { InMemoryRunStore, FileRunStore, type JournalRecord, type JournalKind, t
 import type { AgentId, TaskRunId } from "../src/types.ts";
 import type { GoverningToolResult } from "../src/governing-runtime.ts";
 import { CtlWorker } from "./ctl-worker.ts";
+import { requireSdkRoot } from "./verified-sdk.ts";
 
-const SDK_ROOT = process.env["PI_SUBAGENTS_SDK_ROOT"] ?? null;
 const CG = "mcp__codegraph__codegraph_explore";
 const OUTER = "mcp__codegraph__outer_probe";
 const INNER = "mcp__codegraph__inner_charge";
@@ -41,17 +41,6 @@ const READ_PATH = "hello.txt";
 const HOLD_CODE = "RECOVERY_OWNER_UNCONFIRMED";
 
 const tick = (ms = 20): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-function requireSdkRoot(): string {
-  assert.ok(SDK_ROOT, "PI_SUBAGENTS_SDK_ROOT must be set (pinned production SDK 1.7.0)");
-  const root: string = SDK_ROOT;
-  assert.ok(existsSync(root), `pinned SDK root missing: ${root}`);
-  const pkgPath = join(root, "package.json");
-  assert.ok(existsSync(pkgPath), `pinned SDK package.json missing: ${pkgPath}`);
-  const version = (JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown }).version;
-  assert.equal(version, "1.7.0", `pinned SDK must be 1.7.0 (got ${String(version)})`);
-  return root;
-}
 
 function records(sup: Supervisor): JournalRecord[] {
   return sup.runStore.readSince(0, 100000).records;

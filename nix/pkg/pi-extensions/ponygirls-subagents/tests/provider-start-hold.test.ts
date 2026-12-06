@@ -47,8 +47,8 @@ import { InMemoryRunStore, type JournalRecord, type JournalKind, type RunStore }
 import type { TaskRunId } from "../src/types.ts";
 import { CtlWorker, gateSpec } from "./ctl-worker.ts";
 import { decodeLatch } from "../src/deterministic.ts";
+import { requireSdkRoot } from "./verified-sdk.ts";
 
-const SDK_ROOT = process.env["PI_SUBAGENTS_SDK_ROOT"] ?? null;
 const CG = "mcp__codegraph__codegraph_explore";
 const HOLD_CODE = "RECOVERY_OWNER_UNCONFIRMED";
 const UNSUPPORTED_CODE = "UNSUPPORTED";
@@ -93,17 +93,6 @@ const NONZERO_SUMMARY_USAGE = JSON.stringify({
 });
 
 const tick = (ms = 20): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-function requireSdkRoot(): string {
-  assert.ok(SDK_ROOT, "PI_SUBAGENTS_SDK_ROOT must be set (pinned production SDK 1.7.0)");
-  const root: string = SDK_ROOT;
-  assert.ok(existsSync(root), `pinned SDK root missing: ${root}`);
-  const pkgPath = join(root, "package.json");
-  assert.ok(existsSync(pkgPath), `pinned SDK package.json missing: ${pkgPath}`);
-  const version: unknown = (JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown }).version;
-  assert.equal(version, "1.7.0", `pinned SDK must be 1.7.0 (got ${String(version)})`);
-  return root;
-}
 
 function records(sup: Supervisor): JournalRecord[] {
   return sup.runStore.readSince(0, 100000).records;
