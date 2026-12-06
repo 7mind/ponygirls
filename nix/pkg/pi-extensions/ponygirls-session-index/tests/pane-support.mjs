@@ -149,7 +149,7 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
     return { showing, record, pane: record.component };
   };
   const h = {
-    agentDir, cwd, root, manager, commands, handlers, notices, panes, written, asked, entriesAppended, selections, state, ctx, bus, used, command, open,
+    agentDir, cwd, root, manager, scripted, commands, handlers, notices, panes, written, asked, entriesAppended, selections, state, ctx, bus, used, command, open,
     /** The status pane's lines at a width, then the pane is closed and its command awaited. */
     status: async (widths = [WIDE]) => {
       const { showing, pane } = await open('');
