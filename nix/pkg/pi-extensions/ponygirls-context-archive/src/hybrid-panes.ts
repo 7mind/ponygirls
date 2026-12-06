@@ -73,7 +73,6 @@ export function systemHybridPanes(agentDirectory: string): HybridPanes {
   };
 }
 
-
 /** The Home Manager option that names the embedding service. */
 const SERVICE_OPTION = "programs.pi.search.embedding";
 export const HYBRID_LABEL = "Hybrid search (experiment)";
@@ -98,6 +97,8 @@ export function hybridFacts(state: HybridPaneState): Fact[] {
   if (session === null) {
     if (place.read.kind === "faulty") mode.push({ text: "off", state: "attention" }, { text: `${HYBRID_SWITCH_FILENAME} is faulty: ${place.read.reason}`, state: "attention" });
     else if (saved) mode.push({ text: "off in this session", state: "settled" }, { text: "on after /reload and in new sessions" });
+    // Where the path is a link the pane cannot switch it on, and does not say that it can.
+    else if (place.link) mode.push({ text: "off", state: "settled" });
     else mode.push({ text: "off", state: "settled" }, { text: "an experiment: /context-archive settings switches it on" });
   } else {
     const on = saved ? "on" : "on in this session";
