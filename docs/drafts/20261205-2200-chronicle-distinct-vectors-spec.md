@@ -247,8 +247,8 @@ locks). In every state the server produces:
 4. a vector row is inserted once and deleted, **never updated**.
 
 *Why:* 1 is [V E2.R3]'s I1 with "has a reference" for "has a vector", in both directions: without the one a served
-piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427); 2: Q475. 4: an
-update that is not HOT makes a second heap row of the element and, after ten, a second
+piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427). 2's last
+part is Q475. 4: an update that is not HOT makes a second heap row of the element and, after ten, a second
 element of the same value (2.4), which is how equal values make the groups this unit removes; the row lock that
 a reference's insertion takes through the foreign key writes no row version [X M5 C9]. *Fails without it:* the
 helper `TextVectorInvariant.broken`, which counts the rows that break 1 to 3, computed from the `published`
