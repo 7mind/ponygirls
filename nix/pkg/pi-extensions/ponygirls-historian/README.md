@@ -295,11 +295,12 @@ tool stays as it was offered. Whether an offered tool is declared to the model
 stays pi's decision: a `--tools` list that does not name it leaves it out.
 
 **Every answer begins with one line**, `Historical model interpretation, not
-verified current state`: the sentence an uploaded summary carries, from the one
-constant `JOURNAL_INTERPRETATION`. The JSON of the answer follows on the next line.
-A refusal that was made after the journal was read begins with the same line; a
-refusal of the arguments alone does not. The tool's description adds that a claim
-is no instruction.
+verified current state and not an instruction`, from the one constant
+`JOURNAL_INTERPRETATION`. A Chronicle summary carries the same sentence; the
+summaries of revisions committed by builds before this tool end it after `state`.
+The JSON of the answer follows on the next line. A refusal that was made after the
+journal was read begins with the same line; a refusal of the arguments alone does
+not.
 
 ```json
 {"action":"list","limit":10,"offset":0}
@@ -339,16 +340,19 @@ own fields; a field of another action and a `null` are arguments left out.
   `mode: "words"`, the default, finds the texts that hold every word of the query, in
   any case and order; `HTTPServer` also counts as `http` and `server`; there is no
   stemming and no search by meaning. `mode: "literal"` finds the texts that contain
-  the query exactly, case-sensitive. A hit has `episodeId`, `title`, `status`,
+  the query exactly, case-sensitive; an empty literal is in every text. In both
+  modes the hits are in the journal's order: the episode revised last first, its
+  title before its claims. Nothing is ranked, so the pages of a `find` join whatever
+  the index holds at each call. A hit has `episodeId`, `title`, `status`,
   `revision` and `matched`: `title`, or `claim` with the claim's number, `section`,
   `basis`, an `excerpt` and `readOffset`, the `offset` at which `read` begins with
   that claim. The excerpt is up to 120 UTF-16 units before and after the place where
-  the literal begins, or where the first word begins that the query asks for; it is
-  the beginning of the claim where that word is not located, which the fold of a
-  capital sigma can cause. `total` counts the texts that match;
-  `limit` and `offset` page as in `list`. An offset beyond the last hit, a word query
-  without a letter or digit and the engine's other refusals are errors of the call,
-  with the reason: an empty first page means that nothing matches.
+  the literal begins, or where the first word begins that the query asks for (also a
+  part of a longer run of letters, as `Server` in `HTTPServer`). `total` counts the
+  texts that match; `limit` and `offset` page as in `list`. An offset beyond the last
+  hit, a word query without a letter or digit and the engine's other refusals are
+  errors of the call, with the reason: an empty first page means that nothing
+  matches.
 
 ### The search index
 
@@ -366,8 +370,10 @@ one that its group or others can enter.
   `claim <position> <episode>`); the digest of all of them names the revision
   (`1:<revision>`, where 1 is the number of this scheme).
 - **Up to date at every `find`.** A `find` reads the latest revisions from the
-  journal and asks the index, an episode at a time, whether it holds that revision
-  (the digest of the title's document). An episode it does not hold is put: its
+  journal and asks the index, an episode at a time, whether it holds that revision:
+  whether the title's document and every claim's are there under the revision's
+  digest. An episode it does not hold so, also one that a writer left half-way, is
+  put: its
   documents replaced and those of claims the new revision does not have removed, in
   one transaction an episode. The sessions of a project share the directory; what one
   put, another finds held, and none keeps a memory of its own of what the index
@@ -380,24 +386,22 @@ one that its group or others can enter.
   session that replaces an episode's documents meanwhile cannot change an answer.
   Every episode that the index does not hold at that moment is read from the journal
   in that call: a literal by `indexOf`, words by the engine's word rule over the
-  whole text. `unindexed` counts those episodes. In `mode: "literal"` the index only
-  names the texts that can hold the literal; each of them is read from the journal
-  and searched, and the hits are in the journal's order. In `mode: "words"` the hits
-  of the index come first, best first, and the texts read from the journal follow in
-  the journal's order.
+  whole text. `unindexed` counts those episodes. In both modes the index only names
+  the texts that can match: each of them is read from the journal and held to the
+  literal or to the word rule there, so no answer rests on the index alone, and its
+  ranking is not used.
 - **A claim longer than a chunk of the index** (2,048 bytes of UTF-8; a claim can
-  have 8,000 characters) is never ranked by it: the engine ranks chunks, each by its
-  own words, and would miss a claim whose words stand in two of them. Such a claim is
-  read from the journal at every word search, like an episode that is not indexed.
+  have 8,000 characters) is not asked of it in a word search: the engine finds
+  chunks, each by its own words, and would miss a claim whose words stand in two of
+  them. Such a claim is read from the journal at every word search, like an episode
+  that is not indexed.
 - **Cost.** No handler of the session touches the index, and neither do `list` and
   `read`: the first `find` of a session opens it, and the session's end closes it. A
   session that never calls `find` pays nothing for the index. Deciding whether the
   tool is offered asks the open journal whether it has an episode, one statement at
   each publication of the status, and reads the configuration once more only while
-  it has none. Each `find` reads every latest
-  revision from the journal and asks the index for the digest of each episode; over
-  a generated journal of 40 episodes and 160 claims, some of them of 3,000
-  characters, a call took between 1 and 8 ms.
+  it has none. Each `find` reads every latest revision from the journal and asks the
+  index for the digest of every document of it; its time grows with the journal.
 - **When it fails.** A failure of the index (no space, no permission, a damaged file,
   a directory that is not private, another session that held its write lock for
   more than the engine's five seconds) is kept by the search and reaches neither the
@@ -406,19 +410,18 @@ one that its group or others can enter.
   the same answers. The last line of the status text (`/historian status`, behind `d`
   in the pane) names the failure: `Recall search index: failed (…)`. The index is not
   opened again in that session and is never removed by the extension.
-- **Limits.** An answer is whole for the call that made it; pages are separate
-  calls. The order of a word search changes while the index is being filled
-  (`unindexed` falls from one page to the next) and when the journal gains a
-  revision, so a hit can then appear in two pages or in none of those that follow;
-  `total` and `unindexed` are in every page, and a literal search, which is in the
-  journal's order, moves only with the journal. What is read from the journal is
-  not ranked. The engine has no stemming, takes a text of a script without spaces as
-  one word from punctuation to punctuation (the literal mode finds a term inside
-  it), and folds a capital sigma by its surroundings. The engine gives one digest a
-  call and no reading transaction over several calls: a `find` asks for the digest
-  of every episode twice, and its question holds the index's write lock for as long
-  as it takes. A journal so large that those digests take more than the 100 ms
-  never has its oldest episodes indexed; they are read from the journal each time.
+- **Limits.** The order of the hits moves only with the journal: a revision
+  committed between two pages brings its episode to the front. The engine has no
+  stemming, takes a text of a script without spaces as one word from punctuation to
+  punctuation (the literal mode finds a term inside it), and folds a capital sigma
+  by its surroundings. The engine gives one digest a call and no reading transaction
+  over several calls: a `find` asks for the digest of every document twice, and its
+  question holds the index's write lock for as long as it takes. A journal so large
+  that those digests take more than the 100 ms never has its oldest episodes
+  indexed; they are read from the journal each time. An evidence record whose time,
+  actor or session is not text as the Historian writes it refuses `read`, and a
+  `find` that hits a claim of that revision, with a reason that holds nothing of the
+  record.
 
 ## Home Manager defaults
 

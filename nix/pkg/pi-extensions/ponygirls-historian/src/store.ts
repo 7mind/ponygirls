@@ -56,13 +56,18 @@ export function acquireSettingsLock(directory: string, key: string, scope: Setti
 
 /** Where a piece of evidence came from, as the journal's Markdown names it; never its body. */
 export interface EvidenceSource { at: string; actor: string; session: string }
+export interface EpisodeRevision { readonly latest: number; readonly revision: Revision | null }
 /** The episodes of a journal as a reader of them sees it; nothing here writes. */
 export interface JournalReader {
   /** The latest revision of every episode, the newest first. */
   latest(): Revision[];
-  /** The number of the latest revision of an episode; 0 for an episode the journal does not have. */
-  revisionCount(episodeId: string): number;
-  revision(episodeId: string, revision: number): Revision | null;
+  /**
+   * One revision of an episode, the latest for null, with the number of the episode's latest revision, both of one
+   * state of the journal. `revision` is null where the episode has no such revision; the answer is null for an
+   * episode that the journal does not have.
+   */
+  episodeRevision(episodeId: string, revision: number | null): EpisodeRevision | null;
+  /** Throws, naming nothing of the record, where the journal holds no well-formed source for the reference. */
   evidenceSource(ref: string): EvidenceSource;
 }
 
@@ -218,19 +223,22 @@ export class JournalStore implements JournalReader {
   latest(): Revision[] {
     return this.db.prepare('SELECT body FROM revisions r WHERE revision=(SELECT max(revision) FROM revisions x WHERE x.episode=r.episode) ORDER BY seq DESC').all().map(row => JSON.parse(String(row.body)) as Revision);
   }
-  revisionCount(episodeId: string): number {
-    const latest = this.db.prepare('SELECT max(revision) AS n FROM revisions WHERE episode=?').get(episodeId)!.n;
-    return latest === null ? 0 : Number(latest);
-  }
-  revision(episodeId: string, revision: number): Revision | null {
-    const row = this.db.prepare('SELECT body FROM revisions WHERE episode=? AND revision=?').get(episodeId, revision);
-    return row === undefined ? null : JSON.parse(String(row.body)) as Revision;
+  episodeRevision(episodeId: string, revision: number | null): EpisodeRevision | null {
+    // One statement, so that the latest number and the revision are of one state of the journal.
+    const row = this.db.prepare(`SELECT head.latest AS latest, r.body AS body FROM (SELECT max(revision) AS latest FROM revisions WHERE episode=?) head
+      LEFT JOIN revisions r ON r.episode=? AND r.revision=coalesce(?, head.latest)`).get(episodeId, episodeId, revision)!;
+    if (row.latest === null) return null;
+    return { latest: Number(row.latest), revision: row.body === null ? null : JSON.parse(String(row.body)) as Revision };
   }
   evidenceSource(ref: string): EvidenceSource {
-    // The body is read inside SQLite: the text of the evidence is never brought into the process.
-    const row = this.db.prepare("SELECT json_extract(body,'$.at') AS at, json_extract(body,'$.actor') AS actor, json_extract(body,'$.nativeSessionId') AS session FROM evidence WHERE ref=?").get(ref);
-    if (row === undefined || row.at === null) throw new Error('Journal evidence unavailable');
-    return { at: String(row.at), actor: String(row.actor), session: String(row.session) };
+    // The body is read inside SQLite: the text of the evidence is never brought into the process. A member that is
+    // no JSON string is no source: json_extract would hand an object over as its JSON, with whatever it holds.
+    const member = (name: string): string => `CASE WHEN json_type(body,'$.${name}')='text' THEN json_extract(body,'$.${name}') END AS ${name}`;
+    const row = this.db.prepare(`SELECT ${member('at')}, ${member('actor')}, ${member('nativeSessionId')} FROM evidence WHERE ref=?`).get(ref);
+    if (row === undefined) throw new Error('Journal evidence unavailable');
+    const source: EvidenceSource = { at: text(row.at, 'evidence time', 100), actor: text(row.actor, 'evidence actor', 2000), session: text(row.nativeSessionId, 'evidence session', 200) };
+    if (!Number.isFinite(Date.parse(source.at))) throw new Error('Invalid evidence time');
+    return source;
   }
   commit(batch: Batch, proposals: Proposal[], meta: ReceiptMeta): Revision[] {
     return this.transaction(() => {

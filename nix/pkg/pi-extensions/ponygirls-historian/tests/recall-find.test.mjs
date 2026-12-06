@@ -84,7 +84,7 @@ test('find leaves nothing out and adds nothing: with the index empty, half fille
   assert.equal(await unindexed(half), 25);
   assert.equal(await equalsTheReferences(half, latest, queries, 20), hits);
   assert.equal(await unindexed(half), 25);
-  // In smaller pages, a few of the queries: a page begins where the one before ended, in the ranking or after it.
+  // In smaller pages, a few of the queries: a page begins where the one before ended.
   const few = { words: queries.words.slice(0, 6), literals: queries.literals.slice(0, 6) };
   for (const limit of [1, 7]) await equalsTheReferences(half, latest, few, limit);
 
@@ -112,20 +112,49 @@ test('one find puts a bounded number of episodes into the index, and further fin
   assert.equal(documentsIn(journal.searchDirectory), 2 * episodes);
 });
 
-test('the hits of the index come first, best first; what was read from the journal follows, and the pages join', async t => {
+test('the hits are in the order of the journal, whatever the index holds: the pages of a find join while the index is being filled', async t => {
   const journal = journalIn(t, scratch(t, 'recall-order'), PROJECT);
-  const old = journal.begin('session-a', 'An old episode', ['needle in the old episode']);
-  const long = journal.begin('session-a', 'A long claim', [`needle ${'and much else '.repeat(200)}`]);
-  const dense = journal.begin('session-a', 'Dense', ['needle needle needle']);
-  const sparse = journal.begin('session-a', 'Sparse', ['a needle among many other words that are none of them the one that was asked for']);
-  // Each call looks at the three newest episodes: the old one is never indexed, and the long claim never ranked.
-  const tool = toolOn(t, journal, watchedPorts(steppingClock(25)).ports);
-  const whole = await tool.details({ action: 'find', query: 'Needle' });
-  assert.deepEqual([whole.total, whole.unindexed, whole.nextOffset], [4, 1, null]);
-  assert.deepEqual(whole.hits.map(hit => hit.episodeId), [dense.episodeId, sparse.episodeId, long.episodeId, old.episodeId]);
-  for (const limit of [1, 2, 3]) assert.deepEqual((await everyHit(tool, { query: 'Needle' }, limit)).map(hit => hit.episodeId), whole.hits.map(hit => hit.episodeId), `pages of ${limit}`);
-  const literal = await tool.details({ action: 'find', mode: 'literal', query: 'needle' });
-  assert.deepEqual(literal.hits.map(hit => hit.episodeId), [sparse.episodeId, dense.episodeId, long.episodeId, old.episodeId], 'a literal is answered in the order of the journal, the newest first');
+  const episodes = MAX_EPISODES_INDEXED_A_CALL + 1;
+  const oldest = journal.begin('session-a', 'The oldest episode', ['needle needle needle']);
+  for (let at = 2; at < episodes; at++) journal.begin('session-a', `Episode ${at}`, ['nothing that is asked for']);
+  const newest = journal.begin('session-a', 'The newest episode', ['a needle among many unrelated words']);
+  for (const mode of ['words', 'literal']) {
+    // The first call puts all episodes but the oldest; the call for the second page puts that one too.
+    const tool = toolOn(t, { store: journal.store, searchDirectory: `${journal.searchDirectory}-${mode}` }, watchedPorts(steppingClock(0)).ports);
+    const first = await tool.details({ action: 'find', mode, query: 'needle', limit: 1 });
+    assert.deepEqual([first.total, first.unindexed, first.nextOffset, first.hits.map(hit => hit.episodeId)], [2, 1, 1, [newest.episodeId]], mode);
+    const second = await tool.details({ action: 'find', mode, query: 'needle', limit: 1, offset: first.nextOffset });
+    assert.deepEqual([second.total, second.unindexed, second.nextOffset, second.hits.map(hit => hit.episodeId)], [2, 0, null, [oldest.episodeId]], mode);
+  }
+});
+
+test('a claim longer than a chunk of the index is found by words that stand far apart in it', async t => {
+  const journal = journalIn(t, scratch(t, 'recall-long'), PROJECT);
+  const long = journal.begin('session-a', 'A long claim', [`needle ${'and much else '.repeat(200)} haystack`]);
+  const tool = toolOn(t, journal, watchedPorts(steppingClock(0)).ports);
+  const found = await tool.details({ action: 'find', query: 'haystack needle' });
+  assert.deepEqual([found.total, found.unindexed, found.hits.map(nameOf)], [1, 0, [named(long.episodeId, 0)]]);
+});
+
+test('an index that holds a claim of a revision before under the title of the latest is not taken for up to date', async t => {
+  for (const [state, step, unindexed] of [['repaired by the call', 0, 0], ['left as it is by a call without time', 1000, 1]]) {
+    const journal = journalIn(t, scratch(t, 'recall-mixed'), PROJECT);
+    const first = journal.begin('session-a', 'Gateway', ['droppedneedle']);
+    journal.revise('session-a', first, 'Gateway', ['freshneedle']);
+    // What a writer that stopped half-way leaves: the title of revision 2, the claim of revision 1.
+    const seeded = openSearchIndex({ directory: journal.searchDirectory });
+    seeded.put({ key: `title ${first.episodeId}`, digest: '1:2', text: 'Gateway' });
+    seeded.put({ key: `claim 0 ${first.episodeId}`, digest: '1:1', text: 'droppedneedle' });
+    seeded.close();
+    const tool = toolOn(t, journal, watchedPorts(steppingClock(step)).ports);
+    for (const mode of ['words', 'literal']) {
+      const fresh = await tool.details({ action: 'find', mode, query: 'freshneedle' });
+      assert.deepEqual([fresh.total, fresh.unindexed, fresh.hits.map(nameOf)], [1, unindexed, [named(first.episodeId, 0)]], `${state}, ${mode}`);
+      assert.equal((await tool.details({ action: 'find', mode, query: 'droppedneedle' })).total, 0, `${state}, ${mode}`);
+    }
+    const index = openSearchIndex({ directory: journal.searchDirectory });
+    try { assert.equal(index.digestOf(`claim 0 ${first.episodeId}`), unindexed === 0 ? '1:2' : '1:1', state); } finally { index.close(); }
+  }
 });
 
 test('only latest revisions are searched; a revision committed through another connection is found by the next call', async t => {
