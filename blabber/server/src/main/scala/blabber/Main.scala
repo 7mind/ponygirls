@@ -165,12 +165,17 @@ object Main extends IOApp {
     * projection, and for the projection at start the production bounds of one call of the index
     * ([[PartBounds.Production]]), whatever the configuration. The only place where the server builds one. */
   private[blabber] def messageIndexer(config: Config): MessageIndexer = new MessageIndexer(config.retrieval.policy, PartBounds.Production)
+  /** What a server says at its start on a store that keeps no readings of its models. */
+  private[blabber] val ModelsViewAbsent = "models view: not on this store"
   /** `index`: the open index of the start, whose binding of the embedding service (`index.embedding`) lives as long
     * as the server does. `fault`: what ends the process when the store cannot be continued from. */
   private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], index: Indexed,
     fault: IO[Nothing], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val storage = index.storage
+    // The Models view of the dashboard, where the storage keeps the models' readings (`BlabberStorage.models`): its
+    // loop, on the service's clock, and what its routes answer. A server on a store that keeps none has neither.
+    val models = storage.models.map(kept => new ServingModels(kept, index.embedding.flatMap(_.measured), time.now, time.sleep, notice))
     AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.declared), published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = messageIndexer(config)
@@ -185,6 +190,7 @@ object Main extends IOApp {
     // requests never wait behind it. It sends through the documents' client, whose admission is not the queries'.
     // Without an endpoint the index has no profile and there is no worker: nothing is embedded.
     val worker = index.worker(time.now).fold(IO.never[Unit])(_.run)
+    IO.whenA(models.isEmpty)(notice(ModelsViewAbsent)) *>
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
     } *>
@@ -196,7 +202,7 @@ object Main extends IOApp {
         make[LiveHub].fromValue(hub)
         make[Http].from((service: ChatService, search: SearchService, hub: LiveHub) =>
           new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(pages, accounts.origins),
-            Http.maxRequestBytes(config.limits), IO.println(_)))
+            models, Http.maxRequestBytes(config.limits), IO.println(_)))
         make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
         make[Services]
       }
@@ -207,8 +213,10 @@ object Main extends IOApp {
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
             IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *>
-              // Beside what serves, the store's fault: it ends the process when the store cannot be continued from.
-              stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice), fault).parTupled.void)
+              // Beside what serves, the store's fault: it ends the process when the store cannot be continued from; and
+              // the loop that writes the models' readings, where the server measures its embedding calls.
+              stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice), fault,
+                models.flatMap(_.loop).getOrElse(IO.never)).parTupled.void)
           }, Some(config.listenPort))
       })
     }

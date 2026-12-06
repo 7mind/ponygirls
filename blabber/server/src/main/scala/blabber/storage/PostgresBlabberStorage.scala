@@ -6,10 +6,12 @@ import blabber.retrieval.{ProjectionPolicy, SearchIndex}
 import cats.effect.IO
 import java.nio.charset.StandardCharsets
 import java.sql.Connection
+import java.time.Instant
 import ponygirls.auth.{AccountSql, ConnectionTransactions, DeclaredInstallation, IdentityHistory, ImperativeAccountSql, IndexingPolicy, IndexingPreferenceSql,
   IndexingService, SharedAccountStorage}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, EmbeddingSpace, IndexProbe, ManifestLedger, ModelReadingsStore, ModelReadingsWriter, RetrievalProfile,
+  RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.{JdbcDatabase, Migration}
 import scala.util.Using
 
@@ -37,6 +39,24 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
   val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(new RetrievalTransactions {
     def transaction[A](run: Connection => A): IO[A] = database.background.transaction(run)
   }))
+  private def transactions(of: JdbcDatabase): RetrievalTransactions = new RetrievalTransactions {
+    def transaction[A](run: Connection => A): IO[A] = of.transaction(run)
+  }
+  /** The models' readings are the rows of the library's own three tables (`PostgresModelReadings.AdapterTables`,
+    * the library's fifth migration, which every layout of the storage applies), under the index's namespace. The
+    * view reads them, and the record of manifests, on the request admission of the pool; the loop writes them and
+    * probes the index on its background admission, beside retention and the worker. */
+  val models: Option[ModelMeasurements] = Some(new ModelMeasurements {
+    val readings: ModelReadingsStore = PostgresBlabberStorage.modelReadings.units(transactions(database))
+    val recording: ModelReadingsStore = PostgresBlabberStorage.modelReadings.units(transactions(database.background))
+    /** One transaction that reads the rows of the ledger's table. */
+    val adoptions: AdoptionHistory = new AdoptionHistory {
+      def last(limit: Int): IO[List[AdoptedManifest]] = database.transaction(c => PostgresBlabberStorage.ledger.on(c).history(limit))
+    }
+    /** The library's own probe of the index (`PostgresRetrieval.probe`): one statement in a transaction of its own,
+      * whose statement timeout is the loop's wait for it. `config` for a storage without an embedding profile. */
+    def probe(clock: IO[Instant]): IndexProbe = retrieval.probe(transactions(database.background), clock, ModelReadingsWriter.ProbeDeadline)
+  })
   /** The service's schema, then the library's tables and its registered profile, as Haystack and Manure carry them:
     * the library's checksummed migration ledger. Its `CREATE EXTENSION IF NOT EXISTS vector` creates nothing where the
     * extension exists, which the database's provisioning creates (the role needs no superuser rights). */
@@ -74,6 +94,8 @@ object PostgresBlabberStorage {
   /** The record of the manifests the index was built with: the library's own ledger (`pony_retrieval_manifests`)
     * under the index's namespace. */
   private val ledger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, SearchIndex.Namespace)
+  /** The models' readings of the index: the library's own tables (`pony_retrieval_model_*`) under its namespace. */
+  private val modelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables, SearchIndex.Namespace)
   /** The database as a start opens its index ([[StoreOpening]]), with the storages of [[apply]]. `saved` is one
     * transaction that first brings the library's tables up to date as the library's README orders a start (the
     * preferences' lock of an account-controlled index, then the library's), so that it finds the ledger's table

@@ -63,6 +63,8 @@ final class MemoryBlabberStorage(clock: Clock, indexed: String => Boolean, stand
   /** The one store: nothing in memory separates capacity. */
   val background: ChatStore = store
   val index: Option[RetrievalStore] = None
+  /** Nothing in memory keeps the models' readings. */
+  val models: Option[ModelMeasurements] = None
   val migrate: IO[Unit] = IO.unit
 
   /** The record in the unit that is running, which holds the lock. */

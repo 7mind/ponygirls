@@ -28,7 +28,7 @@ final class WebRootSuite extends ChatSuite {
     Files.createDirectories(file.getParent)
     Files.writeString(file, text, StandardCharsets.UTF_8)
   }
-  /** A web root with an index, a hashed bundle, the shared module's entry points; beside it a directory outside it with a
+  /** A web root with an index, a hashed bundle, the shared modules' entry points; beside it a directory outside it with a
     * file and a subdirectory. */
   private def site: Resource[IO, (Path, Path)] = Resource.make(IO.blocking {
     val outside = Files.createTempDirectory("blabber-outside")
@@ -36,6 +36,9 @@ final class WebRootSuite extends ChatSuite {
     write(root, "index.html", "<!doctype html><title>Blabber</title>")
     write(root, Hashed, "export const bundle = 1;")
     write(root, "account.js", "export const account = 1;")
+    write(root, "models.js", "export const models = 1;")
+    write(root, "models-client.js", "export const client = 1;")
+    write(root, "models.css", ".models {}")
     write(root, "ui/tokens.css", ":root {}")
     write(outside, "secret.txt", Canary)
     write(outside, "ui/tokens.css", Canary)
@@ -98,8 +101,9 @@ final class WebRootSuite extends ChatSuite {
     _ = assertPageHeaders(weak)
     other <- routes.send(fromService("/" + Hashed).putHeaders(Header.Raw(CIString("If-None-Match"), "\"another\"")))
     _ = assertEquals((other.status, other.body), (200, "export const bundle = 1;"))
-    entries <- List("/account.js", "/ui/tokens.css").traverse(path => routes.send(fromService(path)))
-    _ = assertEquals(entries.map(_.all("Content-Type")), List(List("application/javascript"), List("text/css")))
+    // The Models view's three files among them: `models-client.js` has a hyphen and is no hashed name.
+    entries <- List("/account.js", "/models.js", "/models-client.js", "/models.css", "/ui/tokens.css").traverse(path => routes.send(fromService(path)))
+    _ = assertEquals(entries.map(_.all("Content-Type")), List.fill(3)(List("application/javascript")) ++ List.fill(2)(List("text/css")))
     _ = entries.foreach { reply =>
       assertEquals(reply.status, 200)
       assertPageHeaders(reply)
