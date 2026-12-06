@@ -49,7 +49,7 @@ const RECALL_STATES: Readonly<Record<string, Source[]>> = {
   used: sourcesOf(TYPICAL, [stats(9, 2, 0, 0, 0, "ok", "2m ago", 0.4), null, null, stats(7, 1, 3, 0, 0, "failed", "2m ago", 1.9), stats(4, 5, 0, 0, 2, "n/a", "2m ago", null),
     stats(6, 4, 0, 1, 0, "empty", "2m ago", 0.8), null]),
   // Every source installed and available, with every counter in use: the full table.
-  full: sourcesOf(SOURCES.map((_source, index) => [index % 2 === 0 ? "direct" : "deferred", index % 2 === 0]),
+  full: sourcesOf([["direct", true], ["direct", true], ["direct", true], ["deferred", false], ["direct", true], ["deferred", false], ["direct", true]],
     [stats(1204, 310, 12, 3, 0, "ok", "14s ago", 0.4), stats(980, 512, 0, 0, 22, "empty", "14s ago", 0.1), { ...stats(1100, 402, 8, 4, 0, "ok", "14s ago", 0.6), active: 1 },
       stats(900, 120, 301, 188, 0, "timeout", "14s ago", 15.0), stats(450, 1040, 2, 0, 22, "n/a", "14s ago", null), stats(610, 870, 20, 14, 0, "failed", "14s ago", 2.2),
       stats(77, 1433, 4, 0, 0, "ok", "14s ago", 0.9)]),
@@ -284,12 +284,14 @@ function indexFacts(state: IndexState): { title: { text: string; state: UiState 
 
 interface IndexValues { enabled: boolean; activity: Activity }
 const ACTIVITY_VALUE: Readonly<Record<Activity, string>> = { main: "main sessions", every: "every session", none: "none" };
-/** What each value costs on this host (proposal, decision 2), as the editor lists them. */
+/** The values as the editor lists them, each with what it costs on this host (proposal, decision 2). */
 const ACTIVITY_CHOICES: readonly [Activity, string][] = [
-  ["main", "main sessions (default): 2.1 GB of text, 13 min to build, about 2 GB more a month; what subagents did step by step is not searchable"],
-  ["every", "every session: 10 GB of text, an hour to build, about 7 GB more a month; a query of frequent words takes about 10 s"],
-  ["none", "none: the conversation only, 0.5 GB of text, 4 min to build; no tool call or output is searchable"],
+  ["main", "main sessions (default) · 2.1 GB of text · 13 min to build"],
+  ["every", "every session · 10 GB of text · an hour to build"],
+  ["none", "none · 0.5 GB of text · 4 min to build"],
 ];
+const ACTIVITY_COSTS = "main sessions, the default: 2.1 GB of text, 13 min to build, about 2 GB more a month. every session: 10 GB, an hour, about 7 GB more a month, and a query of " +
+  "frequent words takes about 10 s. none: 0.5 GB, 4 min, and no tool call or output is searchable.";
 const ACCOUNT_ONLY = "One index for the whole account: set it on the global tab.";
 interface SettingsState { global: Partial<IndexValues>; session: Partial<IndexValues>; carrying: { toward: "removing" | "indexing"; leftGb: number; ofGb: number } | null }
 const SETTINGS_STATES: Readonly<Record<string, SettingsState>> = {
@@ -317,22 +319,22 @@ function indexSettingsController(state: SettingsState, ctx: ExtensionContext): S
         get description(): string {
           const doing = carrying === null ? "" : `The worker is ${carrying.toward === "removing" ? "removing what this value leaves out" : "indexing what this value adds"} ` +
             `(${gb(carrying.leftGb)} of ${gb(carrying.ofGb)} of text left); answers say until then that the index is being changed. `;
-          return `${doing}The conversation of every session is always indexed: what was said, and the summaries. This sets whose activity is indexed too: thinking, tool calls ` +
-            `and tool results. On this host: ${ACTIVITY_CHOICES.map(([, text]) => text).join(". ")}. A change is carried out by the worker and takes minutes.`;
+          return `${doing}The conversation of every session is always indexed. This sets whose activity is indexed too: thinking, tool calls and tool results. ` +
+            `On this host: ${ACTIVITY_COSTS} A change takes the worker minutes.`;
         },
         decode: (value) => { if (value !== "main" && value !== "every" && value !== "none") throw new Error("Not a value of the setting"); return value; },
         equals: (left, right) => left === right,
         format: (value) => ACTIVITY_VALUE[value],
         closed: { session: ACCOUNT_ONLY, project: ACCOUNT_ONLY },
         async edit(request) {
-          const chosen = await ctx.ui.select("Activity indexed (the conversation of every session is always indexed)", ACTIVITY_CHOICES.map(([, text]) => text), { signal: request.signal });
+          const chosen = await ctx.ui.select("Activity indexed", ACTIVITY_CHOICES.map(([, text]) => text), { signal: request.signal });
           const choice = ACTIVITY_CHOICES.find(([, text]) => text === chosen);
           return choice === undefined ? { kind: "cancel" } : { kind: "set", value: choice[0] };
         },
       },
     },
     order: ["enabled", "activity"],
-    inactive: (key, effective) => key === "activity" ? carried() : effective.enabled || carrying === null ? "" : "",
+    inactive: (key) => key === "activity" ? carried() : "",
     adapter: {
       read,
       apply(scope: ScopedSettingsScope, changes: readonly ScopedSettingChange<IndexValues>[]): void {
