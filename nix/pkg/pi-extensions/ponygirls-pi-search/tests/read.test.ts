@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { MAX_PAGE_LIMIT, ReadBodyNotSynchronous, SearchRefusal, WriteInsideRead, dropVectorSpace, openSearchIndex, openVectors, vectorSpaces, type Page, type SearchIndex } from '../src/index.ts';
+import { MAX_PAGE_LIMIT, ReadBodyNotSynchronous, SearchRefusal, VectorRefusal, WriteInsideRead, dropVectorSpace, openSearchIndex, openVectors, vectorSpaces, type Page, type SearchIndex } from '../src/index.ts';
 import { EVERYWHERE, places, withIndex } from './support.ts';
 
 const FIRST: Page = { limit: MAX_PAGE_LIMIT, offset: 0 };
@@ -114,7 +114,13 @@ test('read: a body that returns a promise is refused, by the type and when it is
   // (The type knows a promise by its shape; a thing with a `then` of another shape is refused when it is run.)
   assert.throws(() => first.read(() => ({ then: (resolve: (value: number) => void) => resolve(1) })), ReadBodyNotSynchronous);
   await new Promise<void>((resolve) => { setImmediate(resolve); });
-  // What is no promise is returned as it is, a function and an object with a member `then` that is none included.
+  // A function with a callable `then` is awaited by the language as a promise is, and is refused as one.
+  const callable = Object.assign(() => 1, { then: (resolve: (value: number) => void) => resolve(1) });
+  assert.throws(() => first.read(() => callable), ReadBodyNotSynchronous);
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  // What is no promise is returned as it is: an ordinary function, and an object with a member `then` that is no function.
+  const ordinary = (): number => 1;
+  assert.equal(first.read(() => ordinary), ordinary);
   const plain = { then: 'a text' };
   assert.equal(first.read(() => plain), plain);
   assert.equal(first.read(() => first.counts().documents), 2);
@@ -151,7 +157,20 @@ for (const place of places()) {
         assert.throws(() => index.put({ key, digest: 'first', text: 'a text' }), WriteInsideRead, JSON.stringify(key.slice(0, 20)));
       }
       assert.throws(() => index.put({ key: 'one', digest: 'first', text: 'the digest that is held' }), WriteInsideRead);
+      // So are a vector put and a space dropped: a put of no vector, one that its own checks would refuse, and
+      // the drop of a space whose id no space can have.
+      assert.throws(() => vectors.put([]), WriteInsideRead);
+      assert.throws(() => vectors.put([{ chunk, vector: Float32Array.of(1, 2) }]), WriteInsideRead);
+      assert.throws(() => vectors.put([{ chunk: { ...chunk, key: 'not indexed' }, vector: Float32Array.of(1, 2, 3) }]), WriteInsideRead);
+      for (const id of ['\u0000', 'unpaired \ud800', 'no such space']) assert.throws(() => dropVectorSpace(index, id), WriteInsideRead, JSON.stringify(id));
     });
+    // Outside a read: a put of no vector stores nothing, the others are refused for what they were given, and the
+    // drop of a space that is none does nothing.
+    vectors.put([]);
+    assert.throws(() => vectors.put([{ chunk, vector: Float32Array.of(1, 2) }]), VectorRefusal);
+    assert.throws(() => vectors.put([{ chunk: { ...chunk, key: 'not indexed' }, vector: Float32Array.of(1, 2, 3) }]), VectorRefusal);
+    for (const id of ['\u0000', 'unpaired \ud800', 'no such space']) dropVectorSpace(index, id);
+    assert.deepEqual(vectorSpaces(index), [{ space: SPACE, vectors: 1 }]);
     // Outside a read those calls are what they were: nothing is removed, and a key that cannot be stored is refused.
     for (const key of ['\u0000', 'unpaired \ud800', 'not indexed', 'k'.repeat(2000)]) assert.equal(index.remove(key), false);
     assert.throws(() => index.put({ key: '\u0000', digest: 'first', text: 'a text' }), SearchRefusal);

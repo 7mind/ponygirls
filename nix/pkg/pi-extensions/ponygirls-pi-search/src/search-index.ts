@@ -121,8 +121,9 @@ export function text(row: Row, column: string): string {
   return value;
 }
 
+/** What the language takes for a promise when a value is awaited: an object or a function with a callable `then`. */
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return typeof value === 'object' && value !== null && 'then' in value && typeof value.then === 'function';
+  return (typeof value === 'object' || typeof value === 'function') && value !== null && 'then' in value && typeof value.then === 'function';
 }
 
 /** Why a key or a digest cannot be stored as it is, or null. SQLite would store an unpaired surrogate as U+FFFD,
@@ -258,6 +259,9 @@ export interface Store {
   writing<T>(body: () => T): T;
   /** Runs `body` so that its statements read one state of the database. */
   reading<T>(body: () => T): T;
+  /** Throws `WriteInsideRead` inside a consumer's read transaction: a member that writes calls it before it looks
+   *  at what it was given. */
+  refuseInsideRead(): void;
 }
 
 /** The store of an index that `openSearchIndex` returned. */
@@ -453,8 +457,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
     return this.within('IMMEDIATE', body);
   }
 
-  /** A member that writes is refused inside a consumer's read before it looks at what it was given. */
-  private refuseInsideRead(): void {
+  refuseInsideRead(): void {
     if (this.readers > 0) throw new WriteInsideRead();
   }
 
