@@ -136,21 +136,28 @@ object StoredVector {
       * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
       * space; a start that built it would do so over a filled table under its own statement timeout. An index of
       * the name on another relation is not the space's, whose own is then missing: refused alike, with the drop
-      * that frees the name before the build, which would find the name taken. A table or the trigger missing while
-      * another of the five is there: `internal`; a reference table given back empty would leave every vector of the
-      * space without a reference, and a missing trigger the erasure's queue without its rows. Before that: a second
-      * space of the form `text` whose id begins with the same digits would be named as this one is, and is refused,
-      * `internal`. */
+      * that frees the name before the build, which would find the name taken; and where the catalog has none of
+      * the five, with the drop alone, since the start's own statement would find the name taken and the start
+      * after the drop makes the index with its table. A table or the trigger missing while another of the five is
+      * there: `internal`; a reference table given back empty would leave every vector of the space without a
+      * reference, and a missing trigger the erasure's queue without its rows. Before that: a second space of the
+      * form `text` whose id begins with the same digits would be named as this one is, and is refused, `internal`. */
     def establish(c: Connection): Unit = {
       Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
         throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
       }
       val (vectorTable,vectorIndex,referenceTable,referenceIndex,queueing)=found(c)
       val indexes=List((index,vectors,vectorIndex,indexDefinition),(piecesIndex,pieces,referenceIndex,piecesIndexDefinition))
-      if(!vectorTable && !referenceTable && !queueing && indexes.forall(_._3=="missing")) definitions.foreach(Sql.exec(c,_))
+      val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+      // Without its table an index of the space's own is not there: its state is `missing`, or `elsewhere`.
+      if(!vectorTable && !referenceTable && !queueing) {
+        indexes.foreach { (name,_,state,_) =>
+          Check(state!="elsewhere","migration-required",s"index $name is not an index of the embedding space $space that it is named for, which has no table yet, but of another table; before starting this release, $psql DROP INDEX CONCURRENTLY $name;")
+        }
+        definitions.foreach(Sql.exec(c,_))
+      }
       else {
         Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
-        val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
         indexes.foreach { (name,table,state,definition) =>
           val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
           Check(state!="elsewhere","migration-required",s"index $name is not an index of $table, the table of the embedding space $space that it is named for, but of another table; before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")

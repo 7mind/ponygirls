@@ -112,7 +112,8 @@ private[chronicle] object StartLocks {
   * space's form adds to a transaction (StoredVector.ofProfile, ofGeneration: the registry's two tables) is first
   * named after the table that the statement after the read asked for first in that release, for which the
   * transaction now asks by a statement of its own. The transactions whose statements the forms left as they were
-  * name what they named. */
+  * name what they named. The last case has the two processes themselves: the unit of a superseded range, held
+  * between its read of the form and its statement, and a start beside it. */
 final class StartLockOrderTest extends munit.FunSuite {
   import VectorRetentionFixtures.*
   /** A store of a space of the form `piece` on the suite's database, on a pool that records, with the workers of a

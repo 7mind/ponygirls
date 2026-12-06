@@ -287,6 +287,24 @@ final class TextFormStartTest extends munit.FunSuite {
     }
   }}
 
+  test("SV.R21 as amended (A2): where none of the space's five objects is there and another table of the schema has an index of the name of one of the space's two, the start, which could not make its own index under the name, is refused, migration-required, with the operator's command, and makes nothing; after it the start makes the five") {
+    List[StoredVector.Text => (String,String)](text => (text.index,text.vectors),text => (text.piecesIndex,text.pieces)).foreach { named => started { (config,db) =>
+      val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
+      plantedText(db,next)
+      val (index,own)=named(text(next)); val registered=forms(db)
+      def table(): Option[String] = db.transaction(c => Sql.one(c,"SELECT i.indrelid::regclass::text FROM pg_index i WHERE i.indexrelid=to_regclass(?)",index)(_.getString(1)))
+      operator(next,s"CREATE INDEX $index ON ch_text_erasures(owner)")
+      val left=objects(db,text(next))
+      assertEquals((left.size,table()),(1,Some("ch_text_erasures")),left.toString)
+      val taken=refused("migration-required")(start(next,Database.startupSearchIndexBytes))
+      assertEquals(taken,s"index $index is not an index of the embedding space ${text(next).space} that it is named for, which has no table yet, but of another table; before starting this release, $psql DROP INDEX CONCURRENTLY $index;")
+      assertEquals((objects(db,text(next)),forms(db)),(left,registered))
+      operator(next,remedy(taken)*)
+      start(next,Database.startupSearchIndexBytes)
+      assertEquals((objects(db,text(next)).size,table(),forms(db)),(5,Some(own),registered))
+    }}
+  }
+
   test("SV.R21 as amended (A2): a start under a space of the form text one of whose tables, or whose trigger, is missing while another of its five objects is there is refused, internal, and makes nothing: neither an emptied reference table nor a trigger is given back") {
     val incomplete: StoredVector.Text => String = text => s"the embedding space ${text.space} of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back"
     List[StoredVector.Text => List[String]](text => List(s"DROP TRIGGER ${text.trigger} ON ${text.pieces}"),text => List(s"DROP TABLE ${text.pieces}"),
