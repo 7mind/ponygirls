@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { defineTool, getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -6,7 +6,7 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, parseItemId, type InboxItem, type InboxStore, type OperatorAction, type Resolution } from "./src/store.ts";
+import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, awaitsMarker, parseItemId, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
 import { completeInboxArguments } from "./src/complete.ts";
@@ -64,24 +64,30 @@ export interface InboxDependencies {
   openStore(path: string): InboxStore;
   projectFor(cwd: string): string;
   watch(refresh: () => void): () => void;
-  /** Whether the file of a marker is there, as this process sees the path. */
+  /** Whether a marker is there as a file, as this process sees the path. */
   fileExists(path: string): boolean;
   /** Where a sandboxed session leaves scripts for the user to run; null when the session has no such directory. */
   exchangeDirectory: string | null;
 }
 
-/** An operator action that its marker may still close: of this session, pending, never resolved or reopened. */
-type WatchedAction = OperatorAction & { marker: string };
+const QUOTES = ["\"", "'", "`"];
 
 /** The script of the exchange directory that a request names, when it names one: a path under it that ends in `.sh`. */
 function exchangeScript(exchangeDirectory: string, texts: readonly string[]): string | null {
+  const directory = `${exchangeDirectory}/`;
   for (const text of texts) {
-    let from = text.indexOf(`${exchangeDirectory}/`);
-    while (from !== -1) {
-      // The path as written in prose or in a command: up to a space, a quote or a bracket, without the sentence's punctuation.
-      const path = /^[^\s"'`<>()]+/.exec(text.slice(from))![0].replace(/[.,;:!?]+$/, "");
-      if (path.endsWith(".sh")) return path;
-      from = text.indexOf(`${exchangeDirectory}/`, from + 1);
+    for (let from = text.indexOf(directory); from !== -1; from = text.indexOf(directory, from + 1)) {
+      const before = from === 0 ? "" : text[from - 1]!;
+      // Inside a longer path (/var/tmp/exchange/u/...) these characters are not the session's directory.
+      if (/[\w./~-]/.test(before)) continue;
+      const rest = text.slice(from);
+      // In quotes the path runs to the closing quote and may hold spaces.
+      const closing = QUOTES.includes(before) ? rest.indexOf(before) : -1;
+      const quoted = closing === -1 ? null : rest.slice(0, closing);
+      if (quoted !== null && quoted.endsWith(".sh") && !/[\r\n]/.test(quoted)) return quoted;
+      // Otherwise as written in prose or in a command: up to a space, a quote or a bracket, without the sentence's punctuation.
+      const bare = /^[^\s"'`<>()]+/.exec(rest)![0].replace(/[.,;:!?]+$/, "");
+      if (bare.endsWith(".sh")) return bare;
     }
   }
   return null;
@@ -107,7 +113,7 @@ interface Snapshot {
   /** This session's items that left their first revision: the only ones a notice can be owed for. */
   resolved: readonly InboxItem[];
   /** This session's operator actions that wait for their marker. */
-  watched: readonly WatchedAction[];
+  watched: readonly MarkedAction[];
 }
 
 interface Binding {
@@ -275,8 +281,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         items: Object.freeze(items),
         ordered: Object.freeze(items.toSorted(currentSessionFirst(b.sessionId))),
         resolved: Object.freeze(items.filter((item) => item.sessionId === b.sessionId && item.revision !== 1)),
-        watched: Object.freeze(items.filter((item): item is WatchedAction =>
-          item.kind === "action" && item.marker !== null && item.sessionId === b.sessionId && item.status === "pending" && item.revision === 1)),
+        watched: Object.freeze(items.filter((item): item is MarkedAction => item.sessionId === b.sessionId && awaitsMarker(item))),
       };
     }
     return b.snapshot;
@@ -286,16 +291,19 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
 
   /**
    * Closes this session's operator actions whose marker has appeared; the session then gets the notice of each as of
-   * any resolution. An idle poll costs one file status call per action that waits for its marker.
+   * any resolution. An idle poll costs one file status call per action that waits for its marker. Every action is
+   * tried; the first fault of a closing is returned, for the caller to report once the rest of its poll is done.
    */
-  const closeOnMarkers = (b: Binding): void => {
+  const closeOnMarkers = (b: Binding): { error: unknown } | null => {
+    let fault: { error: unknown } | null = null;
     for (const item of snapshot(b).watched) {
       if (!deps.fileExists(item.marker)) continue;
       try { storeFor(b).closeOnMarker(b.project, item.id); } catch (error) {
-        // The user resolved it between the list and the write: their word stands.
-        if (!(error instanceof InboxStoreError && error.code === "conflict")) throw error;
+        // A conflict: the user resolved it between the list and the write, and their word stands.
+        if (!(error instanceof InboxStoreError && error.code === "conflict") && fault === null) fault = { error };
       }
     }
+    return fault;
   };
 
   const dispose = (b: Binding): void => {
@@ -323,7 +331,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     if (binding !== b) return;
     try {
       if (!refreshSettings(b.ctx, false)) { b.tick?.(); return; }
-      closeOnMarkers(b);
+      // A closing that fails must not keep what the store still gives from being shown and delivered.
+      const closingFault = closeOnMarkers(b);
       const hasUI = b.ctx.hasUI;
       const { here, other, resolved } = snapshot(b);
       if (hasUI) {
@@ -382,6 +391,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         admitted++;
       }
       b.tick?.();
+      if (closingFault !== null) throw closingFault.error;
       if (b.failure !== null) b.ctx.ui.notify("Inbox storage is available again.", "info");
       b.failure = null;
     } catch (error) {
@@ -750,7 +760,8 @@ export default function inboxExtension(pi: ExtensionAPI): void {
     databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
     openStore: (path) => new SqliteInboxStore(path), projectFor: resolveProject,
-    fileExists: existsSync,
+    // Any failure to look (no entry, no permission on the way) is a marker that is not there; a directory is not one.
+    fileExists: (path) => { try { return statSync(path).isFile(); } catch { return false; } },
     exchangeDirectory: process.env.SMIND_EXCHANGE_DIR === undefined || process.env.SMIND_EXCHANGE_DIR === "" ? null : process.env.SMIND_EXCHANGE_DIR,
     watch: (refresh) => {
       const timer = setInterval(refresh, POLL_MS);
