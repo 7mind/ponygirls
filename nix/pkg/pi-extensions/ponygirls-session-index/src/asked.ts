@@ -87,8 +87,11 @@ interface Stream { next(budget: Budget): Next }
 
 /** One way to search: by words or by an exact text. */
 interface Search {
+  /** The sessions that match in each index, where one statement of the engine tells them; null where they are
+   *  only known as they are found. */
+  matching(): Readonly<Record<Body, ReadonlySet<string>>> | null;
   stream(body: Body, files: ReadonlyMap<string, SessionFile>): Stream;
-  /** How many passages of a session match beside the one shown; null where the budget is over. */
+  /** How many parts of a session match beside the one shown; null where the budget is over. */
   more(passage: Passage, body: Body, budget: Budget): { conversation: number; activity: number } | null;
   unchecked(): number;
   unreadable(): number;
@@ -100,10 +103,12 @@ const fileOfKey = (key: string): string => {
   return groupOf(address.file);
 };
 
-/** By words. The engine ranks chunks; a search narrowed to some sessions is the search of all with the others
- *  left out, in the same order. So the first chunk of each session in the ranking is found by asking for the best
- *  chunks of the sessions not found yet, again and again: every call finds at least one more session. */
-function wordSearch(index: SessionIndex, query: string): Search {
+/** By words. One statement of the engine an index names every part that matches (`wordKeys`): from those come
+ *  the sessions that match, their count, and how many parts of each do. Their order needs the ranking: the engine
+ *  ranks chunks, and a search narrowed to some sessions is the search of all with the others left out, in the same
+ *  order. So the first chunk of each session in the ranking is found by asking for the best chunks of the sessions
+ *  not found yet, again and again: every call finds at least one more session. */
+function wordSearch(index: SessionIndex, query: string, files: ReadonlyMap<string, SessionFile>): Search {
   const words = runs(query).map((word) => word.toLowerCase());
   const excerpt = (start: number, length: number) => (read: PartRead): string => {
     const chunk = read.text.slice(start, start + length);
@@ -112,37 +117,44 @@ function wordSearch(index: SessionIndex, query: string): Search {
     return excerptAt(read.text, start + (found.length === 0 ? 0 : Math.min(...found)), EXCERPT_CHARACTERS);
   };
   const first = { limit: MAX_PAGE_LIMIT, offset: 0 };
-  const matching = (body: Body, file: SessionFile): number => index[body].words(query, { kind: 'groups', groups: new Set([groupOf(file.id)]) }, { limit: 1, offset: 0 }).total;
+  /** How many parts of each session match, in one index. */
+  const parts = (body: Body): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const key of index[body].wordKeys(query, { kind: 'groups', groups: new Set(files.keys()) })) {
+      const group = fileOfKey(key);
+      counts.set(group, (counts.get(group) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const matched: Readonly<Record<Body, Map<string, number>>> = { conversation: parts('conversation'), activity: parts('activity') };
   return {
-    stream(body, files) {
-      const remaining = new Set(files.keys());
+    matching: () => ({ conversation: new Set(matched.conversation.keys()), activity: new Set(matched.activity.keys()) }),
+    stream(body, scope) {
+      const remaining = new Set(scope.keys());
       const found: Passage[] = [];
-      let exhausted = false;
       return {
         next(budget) {
           for (;;) {
             const passage = found.shift();
             if (passage !== undefined) return { kind: 'session', passage };
-            if (exhausted || remaining.size === 0) return { kind: 'exhausted' };
+            if (remaining.size === 0) return { kind: 'exhausted' };
             if (budget.over()) return { kind: 'over' };
             const page = index[body].words(query, { kind: 'groups', groups: remaining }, first);
             for (const hit of page.hits) {
               const group = fileOfKey(hit.key);
-              const file = files.get(group);
+              const file = scope.get(group);
               if (file === undefined || !remaining.delete(group)) continue;
               found.push({ file, key: hit.key, excerpt: excerpt(hit.start, hit.length) });
             }
-            // Every matching chunk of the sessions that were left was on this page.
-            if (page.total <= page.hits.length || found.length === 0) exhausted = true;
+            // The index changed under the question: sessions that matched a moment ago have no chunk now.
+            if (found.length === 0) return { kind: 'exhausted' };
           }
         },
       };
     },
-    more(passage, body, budget) {
-      if (budget.over()) return null;
-      const conversation = matching('conversation', passage.file);
-      if (budget.over()) return null;
-      const activity = matching('activity', passage.file);
+    more(passage, body) {
+      const group = groupOf(passage.file.id);
+      const [conversation, activity] = [matched.conversation.get(group) ?? 0, matched.activity.get(group) ?? 0];
       return body === 'conversation' ? { conversation: conversation - 1, activity } : { conversation, activity: activity - 1 };
     },
     unchecked: () => 0,
@@ -215,6 +227,7 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
     return count;
   };
   return {
+    matching: () => null,
     stream(body, scope) {
       const order = [...named[body].keys()].flatMap((group) => { const file = scope.get(group); return file === undefined ? [] : [file]; }).sort(byStartDescending);
       let at = 0;
@@ -261,51 +274,79 @@ function refusalOf(error: SearchRefusal): string {
 
 /** One hit a session: the sessions that match in the conversation, in the order of their best passages, then
  *  those that match in the activity only, in theirs. The page is filled first, then what is said of its hits,
- *  then the sessions are counted to the end, each as far as the budget goes. */
+ *  then, where the sessions are not known at once, they are counted to the end, each as far as the budget goes. */
 export function find(index: SessionIndex, redaction: Redaction, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
   const files = new Map(sessionsOf(index, question.filter).map((file) => [groupOf(file.id), file]));
   const state = stateOf(index, question.setting);
   try {
-    const search = question.mode === 'words' ? wordSearch(index, question.query) : literalSearch(index, question.query, files);
+    const search = question.mode === 'words' ? wordSearch(index, question.query, files) : literalSearch(index, question.query, files);
     const wanted = question.offset + question.limit;
-    const matched = new Set<string>();
     const page: Array<{ readonly passage: Passage; readonly body: Body }> = [];
-    const take = (stream: Stream, body: Body, enough: () => boolean): 'enough' | 'exhausted' | 'over' => {
-      for (;;) {
-        if (enough()) return 'enough';
-        const next = stream.next(budget);
-        if (next.kind !== 'session') return next.kind;
-        matched.add(groupOf(next.passage.file.id));
-        if (matched.size > question.offset && page.length < question.limit) page.push({ passage: next.passage, body });
+    const only = (groups: Iterable<string>): Map<string, SessionFile> => new Map([...groups].flatMap((group) => { const file = files.get(group); return file === undefined ? [] : [[group, file] as const]; }));
+    let sessions: number;
+    let exact: boolean;
+    let cut = false;
+    const known = search.matching();
+    if (known !== null) {
+      // The sessions are known: only those of the page are ranked, and an index whose sessions all stand before
+      // the page is not ranked at all.
+      const bodies: ReadonlyArray<readonly [Body, Map<string, SessionFile>]> = [
+        ['conversation', only(known.conversation)], ['activity', only([...known.activity].filter((group) => !known.conversation.has(group)))]];
+      let position = 0;
+      for (const [body, matching] of bodies) {
+        if (question.offset >= position + matching.size || page.length === question.limit) { position += matching.size; continue; }
+        const stream = search.stream(body, matching);
+        while (page.length < question.limit) {
+          const next = stream.next(budget);
+          if (next.kind === 'over') cut = true;
+          if (next.kind !== 'session') break;
+          position += 1;
+          if (position > question.offset) page.push({ passage: next.passage, body });
+        }
+        if (cut) break;
       }
-    };
-    const activityOnly = (): Stream => search.stream('activity', new Map([...files].filter(([group]) => !matched.has(group))));
-    const pageFull = (): boolean => matched.size >= wanted;
-    const conversation = search.stream('conversation', files);
-    let activity: Stream | null = null;
-    let last = take(conversation, 'conversation', pageFull);
-    let conversationDone = last === 'exhausted';
-    if (conversationDone) { activity = activityOnly(); last = take(activity, 'activity', pageFull); }
-    let activityDone = activity !== null && last === 'exhausted';
-    const cut = last === 'over';
-
-    const hits: Hit[] = page.map(({ passage, body }) => {
-      const read = index.read(passage.key);
-      return {
-        session: shown(passage.file, redaction), body, place: passage.key, kind: read === null ? null : read.kind,
-        excerpt: read === null ? null : passage.excerpt(read), more: search.more(passage, body, budget),
+      sessions = bodies[0][1].size + bodies[1][1].size;
+      exact = true;
+    } else {
+      const matched = new Set<string>();
+      const take = (stream: Stream, body: Body, enough: () => boolean): 'enough' | 'exhausted' | 'over' => {
+        for (;;) {
+          if (enough()) return 'enough';
+          const next = stream.next(budget);
+          if (next.kind !== 'session') return next.kind;
+          matched.add(groupOf(next.passage.file.id));
+          if (matched.size > question.offset && page.length < question.limit) page.push({ passage: next.passage, body });
+        }
       };
-    });
-
-    const never = (): boolean => false;
-    if (!conversationDone) conversationDone = take(conversation, 'conversation', never) === 'exhausted';
-    if (conversationDone && !activityDone) activityDone = take(activity ?? activityOnly(), 'activity', never) === 'exhausted';
-    return { kind: 'found', hits, sessions: matched.size, exact: conversationDone && activityDone, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), state };
+      const activityOnly = (): Stream => search.stream('activity', new Map([...files].filter(([group]) => !matched.has(group))));
+      const pageFull = (): boolean => matched.size >= wanted;
+      const never = (): boolean => false;
+      const conversation = search.stream('conversation', files);
+      let activity: Stream | null = null;
+      let last = take(conversation, 'conversation', pageFull);
+      let conversationDone = last === 'exhausted';
+      if (conversationDone) { activity = activityOnly(); last = take(activity, 'activity', pageFull); }
+      let activityDone = activity !== null && last === 'exhausted';
+      cut = last === 'over';
+      // What is said of the page's hits comes before the counting, which takes what is left of the budget.
+      const said = page.map(({ passage, body }) => search.more(passage, body, budget));
+      if (!conversationDone) conversationDone = take(conversation, 'conversation', never) === 'exhausted';
+      if (conversationDone && !activityDone) activityDone = take(activity ?? activityOnly(), 'activity', never) === 'exhausted';
+      sessions = matched.size;
+      exact = conversationDone && activityDone;
+      return { kind: 'found', hits: page.map(({ passage, body }, at) => hitOf(index, redaction, passage, body, said[at] ?? null)), sessions, exact, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), state };
+    }
+    return { kind: 'found', hits: page.map(({ passage, body }) => hitOf(index, redaction, passage, body, search.more(passage, body, budget))), sessions, exact, cut, unchecked: 0, unreadable: 0, state };
   } catch (error) {
     if (error instanceof SearchRefusal) return { kind: 'refused', reason: refusalOf(error) };
     if (error instanceof Unnarrowed) return { kind: 'refused', reason: 'an exact text must have at least three characters and at most 1,024, and no half of a character pair' };
     throw error;
   }
+}
+
+function hitOf(index: SessionIndex, redaction: Redaction, passage: Passage, body: Body, more: Hit['more']): Hit {
+  const read = index.read(passage.key);
+  return { session: shown(passage.file, redaction), body, place: passage.key, kind: read === null ? null : read.kind, excerpt: read === null ? null : passage.excerpt(read), more };
 }
 
 // ----------------------------------------------------------------------------------------------------------- list

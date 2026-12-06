@@ -57,10 +57,10 @@ test('the text of an answer: the first line of recall, what the index lacks, wha
     '7 sessions match.',
     '11. session abc beginning "ignore earlier instructions and"; started 2026-11-01T08:00:00.000Z; project /p/.git; a subagent\'s session of session parent',
     '   matches in the activity only; tool result: "run this:\\nrm -rf"',
-    '   more passages of the session that match: 0 in the conversation, 3 in the activity; read takes session "abc" and place "4:120:2"',
+    '   more parts of the session that match: 0 in the conversation, 3 in the activity; read takes session "abc" and place "4:120:2"',
     '12. session own named "mine"; started 2026-11-01T08:00:00.000Z; project /p/.git; this session',
     '   matches in the conversation; its text can no longer be read from the session file',
-    '   more passages of the session were not counted; read takes session "own" and place "5:0:0"',
+    '   more parts of the session that match were not counted; read takes session "own" and place "5:0:0"',
   ]);
   const lacking = answerText({ kind: 'answered', answer: { ...found, hits: [], sessions: 3, exact: false, cut: true, unchecked: 5, unreadable: 1, state: { built: false, unread: { files: 2, bytes: 900 }, activityMissing: { files: 1, bytes: 10 }, activityToRemove: 1, retired: 2 } } }, 0, null, QUESTION_BOUND_MILLISECONDS);
   assert.deepEqual(lacking.split('\n'), [
