@@ -32,12 +32,23 @@ Refused, with status 2 and nothing printed on standard output: a member with a q
 outside U+0020 to U+007E (the JSON text of any other member is the member between two quotes); an address that is
 empty or has a character outside U+0021 to U+007E (an address is digested as its bytes, so a stray space or line end
 would change the ids unseen: give the hash instead); dimensions that are no integer; a sendDimensions that is neither
-`true` nor `false`; a hash that is not 64 lower-case hexadecimal digits.
+`true` nor `false`; a hash that is not 64 lower-case hexadecimal digits; an option that the script does not have, one
+without a value, one given twice, a missing member, and an argument that is no option.
+
+A refusal is one line on standard error, `embedding-profile-ids: refused: ...`. It names the option that it refuses
+and never an option's value: an address that the script is given is in no line that it writes, however its option
+was mistyped. So the script reads its arguments itself, and of an option that it does not have it writes the name's
+own characters alone.
 """
-import argparse
 import hashlib
 import re
 import sys
+
+MEMBERS = ("embedding-model", "embedding-revision", "dimensions", "send-dimensions", "query-prefix", "document-prefix",
+           "annotation-model", "annotation-revision", "request-policy", "response-bound", "passage-identity")
+ENDPOINTS = ("embedding-endpoint", "embedding-endpoint-hash", "annotation-endpoint", "annotation-endpoint-hash")
+USAGE = "usage: embedding-profile-ids.py " + " ".join(f"--{name}=VALUE" for name in MEMBERS) + " " + " ".join(
+    f"(--{name}=ADDRESS | --{name}-hash=HASH)" for name in ("embedding-endpoint", "annotation-endpoint"))
 
 
 class Refused(Exception):
@@ -81,6 +92,35 @@ def endpoint(name: str, address, given) -> str:
     return digest(address.encode("utf-8"))
 
 
+def options(arguments) -> dict:
+    """The options that `arguments` give, by name: each is --NAME=VALUE, or --NAME and VALUE as the next argument.
+    What is refused is named by an option's name or by an argument's place, never by anything that can be a value:
+    of an option that the script does not have, the lower-case letters and hyphens that its name begins with."""
+    given = {}
+    place = 0
+    while place < len(arguments):
+        argument = arguments[place]
+        if not argument.startswith("--"):
+            raise Refused(f"argument {place + 1}: no option (--NAME=VALUE)")
+        name, separator, value = argument[2:].partition("=")
+        if name not in MEMBERS + ENDPOINTS:
+            written = re.match(r"[a-z-]*", name).group(0)
+            raise Refused(f"--{written}: no option of this script" + ("" if written == name else " is written so (--NAME=VALUE)"))
+        if not separator:
+            place += 1
+            if place == len(arguments) or arguments[place].startswith("--"):
+                raise Refused(f"--{name}: no value")
+            value = arguments[place]
+        if name in given:
+            raise Refused(f"--{name}: given twice")
+        given[name] = value
+        place += 1
+    missing = [name for name in MEMBERS if name not in given]
+    if missing:
+        raise Refused("missing: " + ", ".join("--" + name for name in missing))
+    return given
+
+
 def array(*members: str) -> str:
     """The compact JSON text of an array of members that are JSON texts already."""
     return "[" + ",".join(members) + "]"
@@ -91,22 +131,19 @@ def identifier(compact: str) -> str:
 
 
 def main(arguments) -> int:
-    parser = argparse.ArgumentParser(description="The v1 and v2 ids of an index profile and of its embedding space.", allow_abbrev=False)
-    for name in ("embedding-model", "embedding-revision", "dimensions", "send-dimensions", "query-prefix", "document-prefix",
-                 "annotation-model", "annotation-revision", "request-policy", "response-bound", "passage-identity"):
-        parser.add_argument("--" + name, required=True)
-    for name in ("embedding-endpoint", "embedding-endpoint-hash", "annotation-endpoint", "annotation-endpoint-hash"):
-        parser.add_argument("--" + name)
-    given = parser.parse_args(arguments)
+    if arguments in (["--help"], ["-h"]):
+        print(USAGE)
+        return 0
     try:
-        space = [text("embedding-model", given.embedding_model), text("embedding-revision", given.embedding_revision),
-                 integer("dimensions", given.dimensions), boolean("send-dimensions", given.send_dimensions),
-                 text("query-prefix", given.query_prefix), text("document-prefix", given.document_prefix), '"cosine"']
-        annotation = [text("annotation-model", given.annotation_model), text("annotation-revision", given.annotation_revision),
-                      text("request-policy", given.request_policy), text("response-bound", given.response_bound)]
-        passages = text("passage-identity", given.passage_identity)
-        embedding_endpoint = endpoint("embedding-endpoint", given.embedding_endpoint, given.embedding_endpoint_hash)
-        annotation_endpoint = endpoint("annotation-endpoint", given.annotation_endpoint, given.annotation_endpoint_hash)
+        given = options(arguments)
+        space = [text("embedding-model", given["embedding-model"]), text("embedding-revision", given["embedding-revision"]),
+                 integer("dimensions", given["dimensions"]), boolean("send-dimensions", given["send-dimensions"]),
+                 text("query-prefix", given["query-prefix"]), text("document-prefix", given["document-prefix"]), '"cosine"']
+        annotation = [text("annotation-model", given["annotation-model"]), text("annotation-revision", given["annotation-revision"]),
+                      text("request-policy", given["request-policy"]), text("response-bound", given["response-bound"])]
+        passages = text("passage-identity", given["passage-identity"])
+        embedding_endpoint = endpoint("embedding-endpoint", given.get("embedding-endpoint"), given.get("embedding-endpoint-hash"))
+        annotation_endpoint = endpoint("annotation-endpoint", given.get("annotation-endpoint"), given.get("annotation-endpoint-hash"))
     except Refused as refused:
         print(f"embedding-profile-ids: refused: {refused}", file=sys.stderr)
         return 2
