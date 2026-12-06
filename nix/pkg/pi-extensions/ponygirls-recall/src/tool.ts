@@ -2,9 +2,9 @@
 import { Type, type Static } from 'typebox';
 import { defineTool, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
-import { ANSWER_MAX_CHARS, answerOf, answerText, guardedValues, type RecallAnswer } from './answer.ts';
+import { ANSWER_MAX_CHARS, answerOf, answerText, type RecallAnswer } from './answer.ts';
 import { recall, type RecallBounds, type RecallQuery, type RecallTimers, type ToolHost } from './call.ts';
-import { RECALL_MODES, RECALL_SCOPES, type ForwardedFrom, type RecallMode, type RecallSource, type SessionProject, type ToolOutcome } from './source.ts';
+import { RECALL_MODES, RECALL_SCOPES, type RecallMode, type RecallSource, type SessionProject, type ToolOutcome } from './source.ts';
 import type { RecallStatistics } from './statistics.ts';
 
 export const RECALL_TOOL = 'recall';
@@ -32,17 +32,10 @@ export interface RecallParts {
   readonly project: (cwd: string) => SessionProject;
 }
 
-/**
- * The details of a result: the answer's values, and `forwarded` where the content holds text under another tool's
- * guard: for each such source the tool and its result's own details. The hits of such a source have no text here.
- * This is the shape that the tool's extension reads in the details of any tool's result (README, "Text under another
- * tool's guard").
- */
-export type RecallDetails = RecallAnswer & { readonly forwarded?: readonly ForwardedFrom[] };
-
 /** What a nested call came to, as a source's adapter reads it. */
 export function outcomeOf(outcome: AgentToolCallOutcome): ToolOutcome {
   const text = outcome.result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
+  // The details are handed on for the source of the session index, whose tool gives its answer there as data.
   return { text, isError: outcome.isError, structured: outcome.result.structuredContent === undefined ? null : outcome.result.structuredContent, details: outcome.result.details };
 }
 
@@ -133,12 +126,7 @@ export function recallTool(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTool
       const results = await recall(sources, { ...query, project: project(ctx.cwd) }, host, timers, bounds, signal === undefined ? NEVER_ABORTED : signal);
       statistics.record(results, timers.now());
       const answer: RecallAnswer = answerOf(results, ANSWER_MAX_CHARS);
-      // The sources whose text in this answer stays under the guard of the tool it came from, in the order of the answer.
-      const guards = new Map(results.flatMap((result): [string, ForwardedFrom][] => 'forwarded' in result && result.forwarded !== undefined ? [[result.id, result.forwarded]] : []));
-      // The details of an answer without such a source are its values alone. With one they name it, for that tool's
-      // extension, which then withholds this result as a whole; and they hold nothing of what that source found.
-      const details: RecallDetails = guards.size === 0 ? answer : { ...guardedValues(answer, guards), forwarded: [...guards.values()] };
-      return { content: [{ type: 'text', text: answerText(answer) }], details };
+      return { content: [{ type: 'text', text: answerText(answer) }], details: answer };
     },
   });
 }

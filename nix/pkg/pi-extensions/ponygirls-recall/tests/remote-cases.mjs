@@ -310,15 +310,10 @@ export function verifyBlabber(cases, registered) {
   // A colon is no operator of the tool: `room:`, `mode:` and `sender:` are the web dashboard's, and here words to find.
   assert.deepEqual([hitsOf(readings, 'lexical, a colon').hits, hitsOf(readings, 'lexical, a colon').mode], [[], 'lexical']);
   assert.deepEqual(readings.get('a refused query'), { kind: 'failed', reason: 'blabber search: the query exceeds 2048 characters (UTF-16 units); shorten it' });
-  // Every reading of a search that was answered, with hits or without, is under the tool's guard: no hit has a read
-  // call, and the reading hands on the result's own details, in which Blabber's extension finds the membership.
+  // No hit of a search that was answered has a read call.
   for (const recorded of cases) {
     const reading = readings.get(recorded.name);
     if (reading.kind !== 'hits') { assert.equal(recorded.outcome.isError, true, recorded.name); continue; }
     assert.deepEqual(reading.hits.map(hit => hit.read), reading.hits.map(() => null), recorded.name);
-    assert.deepEqual(reading.forwarded, { tool: BLABBER_TOOL, details: recorded.outcome.details }, recorded.name);
-    const { action, v, endpoint, owner, room } = recorded.outcome.details;
-    assert.deepEqual([action, v, owner, room], ['search', 1, 'pavel', 'recall-fixture'], recorded.name);
-    assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/, recorded.name);
   }
 }
