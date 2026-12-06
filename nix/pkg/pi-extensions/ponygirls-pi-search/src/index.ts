@@ -5,7 +5,7 @@ export function openSearchIndex(options: { readonly directory: string | null }):
   return openSearchIndexOfVersions(options.directory, INDEX_VERSIONS);
 }
 
-export { MAX_NAME_UNITS, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT } from './search-index.ts';
+export { MAX_NAME_UNITS, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT, ReadBodyNotSynchronous, WriteInsideRead, type Synchronous } from './search-index.ts';
 export type { Candidates, IndexCounts, Page, Scope, SearchDocument, SearchIndex, WordHit, WordPage } from './search-index.ts';
 export { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal, type Refusal } from './errors.ts';
 export { MAX_CHUNK_BYTES } from './chunks.ts';
@@ -16,3 +16,4 @@ export * from './embedding/index.ts';
 export * from './vectors/index.ts';
 export * from './graph/index.ts';
 export * from './semantic/index.ts';
+export * from './settings/index.ts';

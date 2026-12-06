@@ -9,6 +9,10 @@ import { historianOverview, historianStatusView, styleHistorianJournal } from '.
 import { createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
+import { JournalHybrid, systemSemanticPorts, type SemanticPorts } from './src/journal-hybrid.ts';
+import { JournalSearch, SEARCH_DIRECTORY_NAME, SYSTEM_SEARCH_PORTS, type SearchPorts } from './src/journal-search.ts';
+import { NO_JOURNAL, hybridRecallTool, recallTool } from './src/recall.ts';
+import type { EmbeddingService } from '@ponygirls/pi-search';
 
 const HISTORIAN_GLYPH = '📜';
 /** Glyph alone while enabled and idle; a label only when it works or needs the user. */
@@ -19,8 +23,41 @@ const HISTORIAN_BADGE: Readonly<Record<'idle' | 'working' | 'attention', BorderB
 };
 
 export default function (pi: ExtensionAPI): void {
+  registerHistorianWith(pi, SYSTEM_SEARCH_PORTS, systemSemanticPorts(getAgentDir()));
+}
+
+export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts, semanticPorts: SemanticPorts): void {
   const preferences = new PreferenceStore(join(getAgentDir(), 'historian.json'));
   let controller: HistorianController | null = null;
+  /** The search over the journal of the controller's project. Its index is opened by the first `find` and closed with the controller. */
+  let search: JournalSearch | null = null;
+  /** The search by words and meaning of a session whose host names an embedding service; a `find` of that mode is all that uses it. */
+  let hybrid: JournalHybrid | null = null;
+  /** Why the host's settings give no embedding service though a settings file is there; null where they give one or there is none. */
+  let settingsFault: string | null = null;
+  const source = () => {
+    if (controller === null || search === null) throw new Error('Historian is unavailable for this session');
+    const journal = controller.journalReader();
+    return { journal: journal === null ? NO_JOURNAL : journal, search, hybrid };
+  };
+  const plainRecall = recallTool(source), rankingRecall = hybridRecallTool(source);
+  // Hidden until a session has a journal to offer, as `context_recall` is while a branch has no archives.
+  pi.registerTool({ ...plainRecall, exposure: 'hidden' });
+  let registered: { readonly tool: typeof plainRecall; readonly offered: boolean } = { tool: plainRecall, offered: false };
+  /** Whether the session's settings were read, so that it is known which of the two tools the session has. */
+  let toolKnown = false;
+  const offerRecall = (selected: HistorianController) => {
+    if (!toolKnown) return;
+    try {
+      const wanted = { tool: hybrid === null ? plainRecall : rankingRecall, offered: selected.recallOffered() };
+      if (wanted.tool === registered.tool && wanted.offered === registered.offered) return;
+      pi.registerTool({ ...wanted.tool, exposure: wanted.offered ? 'direct' : 'hidden' });
+      registered = wanted;
+    } catch {
+      // This runs where the Historian publishes its state, which the tool must not fail. A journal or a configuration
+      // that cannot be read now leaves the tool as it was offered; the Historian reports such a fault itself.
+    }
+  };
   let pane = new CustomViewToggle();
   let context: ExtensionContext | null = null;
   let settingsView = newHistorianSettingsView();
@@ -39,6 +76,7 @@ export default function (pi: ExtensionAPI): void {
   };
   const publish = () => {
     if (context === null || controller === null) return;
+    offerRecall(controller);
     const state = controller.badge();
     if (state === null) { context.ui.setWidget('historian', undefined); return; }
     const ctx = context;
@@ -52,10 +90,13 @@ export default function (pi: ExtensionAPI): void {
       },
     }), { placement: 'borderBottomLeft', order: BORDER_ORDER.historian });
   };
+  /** What the status line of the index says of the search by meaning; nothing on a host without settings for it. */
+  const meaningClause = (): string =>
+    hybrid !== null ? ` ${hybrid.statusClause()}` : settingsFault === null ? '' : ` Search by meaning: no embedding service (${settingsFault}).`;
   async function show(ctx: ExtensionContext, journal: boolean): Promise<void> {
     if (controller === null) { ctx.ui.notify('Historian is unavailable for this session', 'error'); return; }
     settingsView.dispose(); settingsView = newHistorianSettingsView(); cancelChronicleDialog();
-    const value = journal ? controller.journal() : controller.status();
+    const value = journal ? controller.journal() : `${controller.status()}${search === null ? '' : `\n${search.statusLine()}${meaningClause()}`}`;
     if (ctx.mode !== 'tui' || !ctx.hasUI) { ctx.ui.notify(value, 'info'); return; }
     if (journal) {
       await pane.toggle(ctx.ui, (tui, theme, keys, done) => new StatusView({ title: 'Historian project journal',
@@ -121,11 +162,16 @@ export default function (pi: ExtensionAPI): void {
     if (current()) { publish(); ctx.ui.notify(selected.chronicleStatus(), 'info'); }
   }
   async function retire(): Promise<void> {
-    const selected = controller, previous = context;
-    controller = null; context = null;
+    const selected = controller, previous = context, searched = search, ranking = hybrid;
+    controller = null; context = null; search = null; hybrid = null; settingsFault = null; toolKnown = false;
+    // A request to the embedding service that is out ends here, before the journal it would come back to is closed.
+    ranking?.close();
     settingsView.dispose(); pane.dispose(); cancelChronicleDialog();
     try { previous?.ui.setWidget('historian', undefined); }
-    finally { await selected?.dispose(); }
+    finally {
+      try { await selected?.dispose(); }
+      finally { searched?.close(); }
+    }
   }
   pi.registerCommand('historian', {
     description: 'Project journal: status, on/off, settings, Chronicle upload',
@@ -183,8 +229,21 @@ export default function (pi: ExtensionAPI): void {
     if (revision !== generation) return;
     settingsView = newHistorianSettingsView();
     context = ctx; pane = new CustomViewToggle();
-    controller = new HistorianController(pi, preferences, ctx, publish);
-    await controller.reconcile(); publish();
+    const started = new HistorianController(pi, preferences, ctx, publish);
+    const searching = new JournalSearch(searchPorts, join(started.directory, SEARCH_DIRECTORY_NAME));
+    controller = started; search = searching;
+    await started.reconcile();
+    // The host's settings for the search engine are read once a session, after the Historian has started: nothing of
+    // it waits for them. Faulty ones are no service, with the reason kept for the status.
+    let service: EmbeddingService | null = null;
+    let fault: string | null = null;
+    try { service = await semanticPorts.service(); }
+    catch (error) { fault = error instanceof Error ? error.message : String(error); }
+    if (controller !== started) return;
+    settingsFault = fault;
+    hybrid = service === null ? null : new JournalHybrid(searching, service, semanticPorts, searchPorts.now);
+    toolKnown = true;
+    publish();
   });
   pi.on('turn_end', () => controller?.schedule(0));
   pi.on('agent_settled', () => controller?.schedule(0));

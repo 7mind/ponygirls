@@ -591,7 +591,7 @@ pretending their revisions are identical. Summary is null for Literal and the
 selected stored chunk summary for Semantic.
 
 `ArchiveSearchPolicy` bounds page size to10 and matches per row to2. Mandatory
-cumulative source/locator admission is64KiB, including selected page metadata,
+cumulative source/locator admission is256KiB, including selected page metadata,
 lookahead, cursor-anchor materialization, view projections and selected complete
 chunk JSON; admission occurs before selected variable-sized fields are fetched
 or decoded. Caller source budgets are additionally charged, never enlarged.
