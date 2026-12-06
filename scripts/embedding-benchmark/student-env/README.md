@@ -28,26 +28,37 @@ With `NAME=trial` the stage 1 launchers run on a trial corpus of 100 sessions: t
 ## Stage 3: the final test, once
 
 By the coordinator's word and not before 2026-12-08T01:00:00Z, on the GPUs the coordinator names (never GPU 0).
-The plan's 12.8 says which command holds which sentence; this is what the operator does.
+The plan's 12.8 and 12.9 say which command holds which sentence; this is what the operator does.
 
 1. The scripts' directory has no uncommitted change, and stays so: no commit is made between the manifest and the
    scoring (the scoring refuses another commit of the scripts).
 2. The job list, with the number of instances of the judge of another family (each takes two GPUs; three on six
    GPUs), and the queue:
 
-       python3 stage3_jobs.py $S/tmp/stage3-jobs.json final 3
-       nohup setsid python3 $S/env/gpu_queue.py $S/tmp/stage3-jobs.json 1,2,3,4,5,6 $S/logs/stage3-queue.status 4 &
+       python3 stage3_jobs.py final 3
+       nohup setsid python3 $S/env/gpu_queue.py $S/final.jobs.json 1,2,3,4,5,6 $S/logs/stage3-queue.status 4 &
 
-   The first job scans the transcripts; `final_prepare.py queries` refuses a scan that began before the window's
-   end. The campaign's own sessions are those of the family of the session named in `$S/env/campaign_root.txt`.
-   Every job has `$S/logs/final-<name>.log` and `.status`; the queue's lines are in its status file.
+   The list is written once, to `$S/final.jobs.json`; a list that is there is not written again. The queue claims
+   the list (`$S/final.jobs.json.claim`) and a second queue on it is refused. The first job is the final test's
+   scan (`final_prepare.py scan`): it takes neither a limit nor a tree, and before the window's end it lists and
+   opens nothing. The campaign's own sessions are those of the family of the session named in
+   `$S/env/campaign_root.txt`. Every job has `$S/logs/final-<name>.log` and `.status`; the queue's lines are in
+   its status file.
 3. A failed job stops the queue; a queue started again goes on after the jobs that ended 0. Nothing is deleted to
-   make a job pass, with one exception: a part of a judge's grading that stopped half-way leaves its part file
-   (`<view>/judge/parts/…`), which holds no line of the store and is removed before the part is graded again.
-4. The last jobs are the scoring (`student_rule.py final`: `$S/final/final.json`, written once) and its tables
+   make a job pass, with two exceptions. A part of a judge's grading that stopped half-way leaves its part file
+   (`<view>/judge/parts/…`), which holds no line of the store and is removed before the part is graded again. A
+   claim that a killed job left (the queue's `<list>.claim`, a store's `<view>/judge/writing.claim`, the
+   scoring's `$S/final/final.claim`) is a refusal that names it: check that its process is gone and that what it
+   protects is whole (for a store: that its last line is whole and that the final run's record,
+   `$S/final/appended/<judge>.jsonl`, ends where the store's file does), then remove the claim's directory. A
+   store that holds bytes behind its last record is reported to the coordinator before anything else is done.
+4. Every grading, merge and re-asking goes through `final_writers.py`, which records what it appended to a
+   judge's store; the scoring admits a store only by those records. Nothing else writes to a judge's store
+   between the manifest and the scoring.
+5. The last jobs are the scoring (`student_rule.py final`: `$S/final/final.json`, written once) and its tables
    (`final-tables.log`). A scoring that refuses is reported to the coordinator with its message; the result of a
    scoring is never removed.
 
-A rehearsal runs the same list on scratch copies (`stage3_jobs.py <list> rehearsal <directory> <instances>` after
-`student_rehearsal.py scratch`); its five steps that are bound to a setting are the rehearsal's own, its runs are
+A rehearsal runs the same list on scratch copies (`stage3_jobs.py rehearsal <directory> <instances>` after
+`student_rehearsal.py scratch`; the list is `<directory>/jobs.json`); its five steps that are bound to a setting are the rehearsal's own, its runs are
 `rehearsal` and `rehearsal-reserved`, and its result is `rehearsal.json` in its own directory.

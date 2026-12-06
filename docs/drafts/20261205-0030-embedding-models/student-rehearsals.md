@@ -7,6 +7,13 @@ not by code, and named four dry runs that need no held-out query. This is the re
 after the corrections on 2026-12-06 between 00:32 and 03:58 UTC, with the scripts at `3339e8770` and, for what
 ran last, at `4e0857cfd` (section 8 says what lies between the two).
 
+**This record is of the code before the reviewer's check of it [D].** That check found eight things to correct
+(the plan's 12.9 lists them and what changed on each rehearsal's path). The four rehearsals are stale since: they
+are run again once, by the coordinator's word, after the reviewer's check of the corrections, and this record is
+then written again. The serving check is not stale. Two commands below are no longer the launchers': the list of
+jobs is written by `stage3_jobs.py rehearsal <directory> <instances>` to `<directory>/jobs.json`, and a judge's
+store is written through `final_writers.py`.
+
 Marks: **[R]** read or run here; **[D]** a definition; **[I]** inferred. Counts and aggregates only: no text of a
 query, a passage or an answer is in this file.
 
