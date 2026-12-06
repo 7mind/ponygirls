@@ -427,7 +427,7 @@ service reports the bound manifest again, `verified` and `rebuilding` true.
 "the hold, and no notice of a rebuild": obtained `(Some(changed), Some(<the reported id>), Some(true))` where the
 third is expected `None`: the hold with the notice.
 
-**The change**, `S/ServingModels.scala:57-63`: the binding's `rebuilding` is `ServingModels.rebuilding`, which asks
+**The change**, `S/ServingModels.scala:58-64,71`: the binding's `rebuilding` is `ServingModels.rebuilding`, which asks
 the identity whether it is held (`EmbeddingIdentity.held`) each time it is asked, answers false in a hold without
 asking the store, and otherwise what `ModelMeasurements.rebuilding` answers. `IndexProfiles.rebuilding` and
 `ModelMeasurements.rebuilding` are as they were: they say what is pending, and the three statements stay equal
@@ -461,7 +461,7 @@ the refusal, `McpTestModel.scala:177` without its `flatTap`): `ModelMarksTest`, 
 `"annotation/mcp-test/completed" -> 2`, `input_tokens -> 22`, `output_tokens -> 14` and no `failed/model-output`.
 
 **The change.**
-- `S/McpTestModel.scala:158-162`, `McpToolModelCodec.fresh(reply, used)`: the round's check of the ids, as it was
+- `S/McpTestModel.scala:160-162`, `McpToolModelCodec.fresh(reply, used)`: the round's check of the ids, as it was
   written in `McpTestRuns` (the same code and detail), now in one place. `:78-82`, the port:
   `McpTestModel.complete` takes a fourth parameter, `used`, the ids of the tool calls of the run's earlier rounds.
   `:165-179`, `OpenAIMcpTestModel.complete`: inside its call, after the decoder, it makes that check and tells its
@@ -481,14 +481,14 @@ check's), and one function decides both what the call is counted as and what the
 **Which refusals of a reply there are.** For a reply of `OpenAIMcpTestModel`: the decoder's
 (`McpToolModelCodec.reply`, inside the call since slice 2) and the round's check of the ids, and no other. The
 round's further `model-output` checks (`McpTestRuns.scala:207`, an empty tool reply; `:212`, an unknown tool;
-`:214-215`, the arguments) repeat the decoder's with the same definitions (`McpTestModel.scala:150, 140, 145-146`)
+`:214-215`, the arguments) repeat the decoder's with the same definitions (`McpTestModel.scala:154, 144, 149-150`)
 and cannot refuse a reply that it returned: they guard the port against another model, which has no marks.
 `mcp-call-limit` and `mcp-round-limit` (`McpTestRuns.scala:199-200`) are the run's limits: untouched, and their
 call is completed (the second case). A failure of a tool that the run then calls, a search by meaning whose
 embedding answer is refused among them, is that call's own.
 
 **Existing suites.** No assertion was changed or removed. Seven calls of `complete` gained `Set.empty`
-(`T/McpTestModelTest.scala` five, `T/ModelMarksTest.scala:49`, `T/ModelsMountTest.scala`'s case of the graph); one of
+(`T/McpTestModelTest.scala` five, `T/ModelMarksTest.scala:48`, `T/ModelsMountTest.scala`'s case of the graph); one of
 those lines holds an assertion (`McpTestModelTest.scala:158`), whose expected value is as it was. Fixtures:
 `McpTestFixtures.BehavioralModel.complete` takes the parameter and does nothing with it (the run refuses, as
 before); `ModelFixtures.unmarked` has the mark `refused`; `ProviderStub.chatReply` (the body of a 200 answer of
@@ -555,7 +555,7 @@ the block.
 
 ### C4 (finding 4): the cancellation case waits for the mark it needs
 
-**The case**, `T/ModelMarksTest.scala`, "a call whose caller cancels it is a cancelled call…" (`:169-200`): the marks
+**The case**, `T/ModelMarksTest.scala`, "a call whose caller cancels it is a cancelled call…" (`:170-204`): the marks
 the embedder is given are the recorder's, of which a query's `queued` also completes a signal of the case; the
 case cancels the query when that signal has come, and sleeps for nothing (the file has no wait left, and no
 import of durations). Its two assertions are as they were.
