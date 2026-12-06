@@ -7,6 +7,7 @@ import { RecordPage } from "./Record";
 import { LiveProvider, useLiveUpdates } from "./Live";
 import { Masthead, SignedOutMasthead, type Identity, type NavState } from "./Masthead";
 import { adoptItem, closeEdit, isModelsHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, readAddress, type ModelsView, type Origin, type Route } from "./router";
+import { MODELS_REQUEST_TIMEOUT_MS } from "models-web/models-client.js";
 
 type ListRoute = Extract<Route, { name: "list" }>;
 type SearchRoute = Extract<Route, { name: "search" }>;
@@ -103,12 +104,21 @@ async function readAdmin(userId: string): Promise<boolean> {
 /**
  * Whether the server has a Models view. Its store decides (a server whose store keeps no readings of its models has
  * none), and the page learns it from the view's own resource: only "no such operation" means no view. Any other
- * outcome, a refusal or a failed request among them, offers the view, which then shows its own state.
+ * outcome, a refusal, a failed request and a request without an answer among them, offers the view, which then
+ * shows its own state.
+ *
+ * The question has the view's own deadline for a request (`MODELS_REQUEST_TIMEOUT_MS` of the shared module), on the
+ * page's clock: a request that no answer has ended by then is ended by the page, and that too is an outcome which is
+ * not "no such operation". Without it a server that takes the request and never answers would leave the page
+ * without the entry and the outlet for as long as it stays open.
  */
 async function readModelsView(): Promise<boolean> {
-  let response: Response;
-  try { response = await fetch(MODELS_PATH, { headers: { Accept: "application/json" } }); } catch { return true; }
-  return response.status !== NO_SUCH_OPERATION;
+  const deadline = new AbortController();
+  const timer = window.setTimeout(() => deadline.abort(), MODELS_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(MODELS_PATH, { headers: { Accept: "application/json" }, signal: deadline.signal });
+    return response.status !== NO_SUCH_OPERATION;
+  } catch { return true; } finally { window.clearTimeout(timer); }
 }
 
 export function App() {
