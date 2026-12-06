@@ -759,7 +759,10 @@ whose owner is no longer selected, by the time the start reads it, the start cha
 session.)*
 
 **E14. The script's diagnostics (CC.R18; R5).** A refusal of the script names the option that it refuses and
-never an option's value: an address given to it is in no line that it writes.
+never an option's value: an address given to it is in no line that it writes. An argument that is no option of
+the script is named by its place among the arguments and by none of its own characters: what begins such an
+argument can be the beginning of an address (made exact after the last check of the build, 2026-12-06, which
+showed the first label of an address in the refusal of `--<address>`).
 
 **E15. CC.N10's `internal` states (CC.R11, CC.N10; R8).** CC.R11 and CC.N10 name three: a taken decision whose
 value does not hash to its output hash, one that does not decode, and one that cannot be applied. A stored row
