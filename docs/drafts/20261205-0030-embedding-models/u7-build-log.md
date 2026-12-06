@@ -1453,6 +1453,26 @@ Found by the author while the checks ran, and corrected by the same rule:
   the annotation model only for a window that no run decided" is "for a window for which it finds no such
   decision" (a decision that no lookup finds is asked for again).
 
+### After the last check
+
+The reviewer checked the corrected texts at `9e325d88a` once (`evidence/U7/review-S8-texts-check-1.md`: revise, 7
+blocking: A1, B2, B4 and B5 not closed, three new in sentences that the corrections had written; the rulings in
+`classification-S8-texts-check-1.md`). There is no third round: each is settled by narrowing the sentence or by
+deleting it where it described what a job, a retry or a read does internally and nobody acts on it. Lines are of
+the tree of the commit that holds this part. The rows of "After the first reading" for A1, B2, B4, B5 and the two
+bullets on the Activity reads and on "asks the annotation model" are superseded by these.
+
+| | The finding | Read again | The text now |
+|---|---|---|---|
+| A1 | the installation could precede the backup where the registry statement returns no row and "the identity is unchanged", said of the `embedding` block alone | `EmbeddingSpaceChange.scala:60-62`; `PostgresLifecycle.scala:315-316`, `:339` | the backup precedes the installation in every case: the preconditions' head (`operations.md:1375-1378`), precondition 2 (`:1401-1405`), the order's step 1 is the backup and step 2 the installation (`:1443-1448`), a backup again before the start that adopts (`:1463`). Said once, with its condition (`:1389-1393`): the first start retargets nobody if, and only if, no owner's target is a registered profile of the deployment's annotation identity on another embedding space; an unchanged `embedding` block does not establish that; the result is read in the record and the start's line. `CONTRACT.md:159` and `README.md:866` name the backup before the installation |
+| B2 | the job in the place of an interrupted rebuild's member "takes" that run's decisions | `PublishedDecisions.scala:131-144`, `:223-229` | deleted: the bullet says that the rebuild reports its uncompleted members as superseded and is asked for again (`:1696-1697`) |
+| B4 | an ended job "cannot be retried" | `Database.scala:235-242`; `RetryFailedJobs.scala:13-14`; `EmbeddingSpaceChange.scala:96-106` | `:1719-1723`: for as long as it is no job of its owner's target `RetryJob` answers `conflict` and **Retry failed** does not select it; after a return to its profile the retries treat it as any failed job. The two texts of the conflict and where a job stands in its place are deleted (the table of "The jobs of their sessions" has the latter). `CONTRACT.md:161` alike |
+| B5 | a switch from a declared to a reported identity of the same id "queues no job"; the summaries "queue the owner's published sessions" | `EmbeddingSpaceChange.scala:60-62`, `:96-125` | `:1344`: the switch of the block's form alone retargets nobody and queues nothing; a start decides that from the stored targets, and the first start of this release can retarget owners that an earlier release left behind. The summaries say "queues jobs that embed published sessions again" (`operations.md:1314`, `:1329`, `:1346`, `:1365`, `:1765`, `README.md:866`); in the module's `manifestUrl` and `revision` the clause is deleted |
+| new 1 | "the two claim-order reads … answer, with the reason `ProfileNotRun`" | `Activity.scala:105-110`, `:232-245`, `:427-442` | deleted (`:1683-1684`): the sentence names the `Activity` and `ActivityJobs` reads and the retries, which are refused, and says nothing of the claim-order reads |
+| new 2 | `CONTRACT.md:163`: a rebuild's member "reuses nothing" | `PublishedDecisions.scala:219-221` | "takes no work of another run" |
+| new 3 | the retried job of a carried failure "asks the annotation model for a window for which it finds neither"; an append into the unmatched window | `PublishedDecisions.scala:223-229`; `Models.scala:292-302` | `:1752-1754`: it asks the annotation model only for a window that is not wholly of published content; a window of published content whose decision does not verify fails `annotation-decision-unmatched`. `:1737-1738`: "unless the lookup finds a verified decision" |
+| recorded | the small-archive warning said that the start "adopts and retargets" | `PostgresLifecycle.scala:176-181`; `EmbeddingSpaceChange.scala:60-62` | `:1569-1570`: it builds the index itself and goes on, and it can adopt and retarget |
+
 ### Runs
 
 Inside `nix develop .#chronicle`, one sbt at a time, on one PostgreSQL cluster that the run made and removed; the
@@ -1465,8 +1485,9 @@ output is in the author's scratch directory (`/tmp/em-u7-s8.UCWV15`).
 - The three Nix checks that evaluate `nix/nixos/chronicle.nix`, each with stub packages (`nix build --no-link
   .#checks.x86_64-linux.<name>`), one after another, on the coordinator's word: `chronicle-modules`,
   `chronicle-models`, `chronicle-hm-server`. On `e8af3d5ed`, 03:59:47 to 04:00:52 UTC, and again on the tree of the
-  texts after their first reading, before its commit, 04:10:09 to 04:11:13: each exit 0 both times, and each
-  answered the store path that it had, without a build step. The derivations do not depend on a description's text,
+  texts after their first reading, before its commit, 04:10:09 to 04:11:13, and a third time on the tree of the
+  texts after the last check, before its commit, 04:21:33 to 04:22:47: each exit 0 every time, and each answered the
+  store path that it had, without a build step. The derivations do not depend on a description's text,
   so what the checks show of the slice is that the module evaluates with the changed file; `nix-instantiate --parse`
   of the file is ok. No check takes `docs/operations.md` or `CONTRACT.md` as input; `chronicle/README.md` is an
   input of the package `chronicle`, which needs the native artifact and is the coordinator's.
