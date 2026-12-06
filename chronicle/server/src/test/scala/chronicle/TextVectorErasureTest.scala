@@ -110,6 +110,18 @@ final class TextVectorErasureTest extends munit.FunSuite {
         Sql.one(c,"SELECT current_setting('lock_timeout')")(_.getString(1)).get
       }
       assertEquals(List(bound("35s",5.seconds),bound("0",5.seconds),bound("2s",5.seconds),bound("3ms",5.seconds),bound("35s",300.millis)),List("5s","5s","500ms","1ms","300ms"))
+      // A12: the wait is also never more than half of the session's statement timeout, so that the lock timeout ends
+      // the request of the lock before the statement timeout would. The fixtures' own sessions have a statement timeout
+      // of 30 s, half of which is above every bound of the rows above; a session without one has no such bound. The
+      // statement timeout itself is left as it is.
+      assertEquals(f.db.transaction(c => Sql.one(c,"SELECT current_setting('statement_timeout')")(_.getString(1))),Some("30s"))
+      def bounded(lock: String,statement: String,asked: FiniteDuration): String = f.db.transaction { c =>
+        Sql.exec(c,"SELECT set_config('lock_timeout',?,true),set_config('statement_timeout',?,true)",lock,statement)
+        assertEquals(TextVectorErasure.awaiting(c,asked),lock)
+        Sql.one(c,"SELECT current_setting('lock_timeout')||' of '||current_setting('statement_timeout')")(_.getString(1)).get
+      }
+      assertEquals(List(bounded("35s","2s",5.seconds),bounded("0","500ms",5.seconds),bounded("35s","0",5.seconds),bounded("2s","0",5.seconds),bounded("35s","30s",5.seconds),bounded("35s","2s",300.millis)),
+        List("1s of 2s","250ms of 500ms","5s of 0","500ms of 0","5s of 30s","300ms of 2s"))
     }
   }
 
@@ -466,6 +478,47 @@ final class TextVectorErasureTest extends munit.FunSuite {
     } finally stop.unsafeRunSync()
     assertEquals(f.db.transaction(TextVectorInvariant.broken),Nil)
   }}
+
+  test("SV.R29, A12: a unit behind a batch that outlasts the session's statement timeout is passed over, and the call goes on with its next owner: under a statement timeout of 2 s, below the 5 s that a unit may wait, the unit waits half of it for its owner's lock and no less, changes nothing of its owner and leaves its rows queued; the call erases the next owner's vectors, logs the owner passed over and does not fail") { text { (f,space) =>
+    val earlier=published(f,"a",0 until 4)
+    val other=published(f,"b",0 until 4)
+    f.store.purge(earlier); f.store.purge(other)
+    val (stored,queued)=(vectors(f,space),queue(f))
+    assertEquals(queued.map(_._2).distinct,List("a","b"))
+    // Owner a publishes the texts again: its batch finds their vectors and is held before it writes its references,
+    // under a's lock, shared, for as long as the case holds it.
+    val session=f.first("a",findingsOf(0 until 6))
+    val watch=watching(f)
+    // The pass of a process whose sessions have a statement timeout of 2 s, by its configuration as a deployment
+    // sets it, with the production bounds of the erasure: a unit may wait 5 s for its owner's lock.
+    val short=f.config.copy(databaseLimits=f.config.databaseLimits.copy(statementTimeout=2.seconds))
+    assert(short.databaseLimits.statementTimeout<TextVectorErasure.vectorLockWait)
+    holdingReferences(f,space,"a") { release =>
+      val batch=aside("erasure-a12-batch")(drain(f.worker))
+      eventually("the batch holds its owner's lock, shared",batch)(ownerLocks(watch,space,"a")==List(("ShareLock",true)))
+      eventually("the batch waits at its first reference",batch)(heldAtGate(watch)==1)
+      scala.util.Using.resource(new Database(short,IndexProfileCatalog.current(short))) { db =>
+        assertEquals(db.maintenance.transaction(c => Sql.one(c,"SELECT current_setting('statement_timeout')||' '||current_setting('lock_timeout')")(_.getString(1))),Some("2s 35s"))
+        val pass=new PostgresMaintenance(db.maintenance,f.log.logger)
+        val started=System.nanoTime()
+        val call=scala.util.Try(pass.deletePurged.unsafeRunSync())
+        val elapsed=(System.nanoTime()-started).nanos
+        // The lock timeout ends the request of a's lock, as a pass-over, before the statement timeout would end it as
+        // a cancellation, which fails the unit and with it the call: the call goes on with owner b.
+        assertEquals((call.failed.toOption.map(_.toString),queue(f).map(_._2).distinct,keys(f,space,"b")),(None,List("a"),Set.empty[String]))
+        assert(elapsed>=short.databaseLimits.statementTimeout/2,s"the call ended after ${elapsed.toMillis} ms: a unit under a statement timeout of ${short.databaseLimits.statementTimeout} waits half of it for its owner's lock before it is passed over")
+        assertEquals(erasures(f),List(s"text vectors erased space=${space.space} owners=2 erased=4 referred=0 passedOver=1"))
+        assertEquals((vectors(f,space),queue(f)),(stored.filter(_._1=="a"),queued.filter(_._2=="a")),"nothing of the owner passed over changed, and its rows are queued")
+      }
+      release()
+      ended(batch)
+    }
+    f.published("a",session)
+    // A later pass of the store's own process is granted the lock: a's keys are taken off the queue, its vectors kept.
+    maintenance(f).deletePurged.unsafeRunSync()
+    assertEquals((keys(f,space,"a"),queue(f),f.db.transaction(TextVectorInvariant.broken)),(findings(0 until 6),Nil,Nil))
+  }}
+
 }
 object TextVectorErasureTest {
   /** The key of the advisory lock at which the suite's fixture holds a batch. */
