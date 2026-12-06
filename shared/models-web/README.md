@@ -92,9 +92,12 @@ browser suite; confirm for the service the sentences of the hold and of a model 
   reader (the owner's decision; the mockups' "passages" is that dashboard's word for a session's problem passages,
   which is another thing). Two sentences are Chronicle's alone: "The figures cover the whole service, not only your
   conversations.", and the one under the notice of a model change, which says what its server does
-  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic and hybrid search is refused while a session
-  that the reader can read is of the class the view shows as "waiting", and for no session of the class it shows as
-  "failed", which is in no answer of such a search and which the word search finds.
+  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic and hybrid search is refused, with the change's
+  refusal, while a session that the reader can read is of the class the view shows as "waiting"; that refusal waits
+  for no session of the class it shows as "failed", which no search finds by its meaning and which the word search
+  finds. The sentence does not say what a hybrid search finds by words (Chronicle's search finds no such session
+  so, its archive search does), nor name the server's other refusal, for a session whose owner's target is no
+  registered profile.
 - **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
   server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
   lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
@@ -314,10 +317,10 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
     the chart of what waits;
   - the sentence under Chronicle's notice of a model change (1): "Semantic and hybrid search are refused while a
     session that you can read is waiting to be embedded again; word search is not affected. A session counted as
-    failed holds no search back: it is in no semantic or hybrid answer, and word search finds it, until it is
-    embedded again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded
-    again. Word search is not affected.", which was drawn before it was decided that no reader is refused for a
-    session that is embedded again only after a person acts.
+    failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
+    again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded again. Word
+    search is not affected.", which was drawn before it was decided that the change's refusal waits for no session
+    that is embedded again only after a person acts.
 - Not measured by the comparison, and different: the columns of an open "Data" are as wide as their content, where
   the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
   cut their headers and, with eight columns, their times.
