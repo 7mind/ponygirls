@@ -55,7 +55,7 @@ function read(structured: unknown, query: SourceQuery): SourceReading {
 export const MANURE: RecallSource = {
   id: 'manure',
   title: 'Manure',
-  holds: 'Manure: files and directories kept as artifacts, found by name, tags, host, project path and the paths inside them, never by their contents',
+  holds: 'files and directories kept as artifacts, found by their names, tags and paths, never by their contents',
   place: 'remote',
   tools: [MANURE_SEARCH, MANURE_GET],
   offered: mcpOffered('manure'),

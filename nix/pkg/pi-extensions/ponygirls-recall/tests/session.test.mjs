@@ -9,9 +9,9 @@ import { ARCHIVE_TOOL } from '../src/archive.ts';
 import { HISTORIAN_TOOL } from '../src/historian.ts';
 import { RECALL_TOOL } from '../src/tool.ts';
 import { RECALL_FIRST_LINE } from '../src/answer.ts';
-import { EXTENSION_NAMES, archivableHistory, archive, journalOf, realSession } from './fixtures.mjs';
+import { EXTENSION_NAMES, LOCAL_SOURCES, archivableHistory, archive, journalOf, realSession } from './fixtures.mjs';
 
-const recallCall = (id, args) => ({ id, name: RECALL_TOOL, arguments: args });
+const recallCall = (id, args) => ({ id, name: RECALL_TOOL, arguments: { sources: LOCAL_SOURCES, ...args } });
 const journalWithAnEpisode = t => (agentDir, cwd) => journalOf(t, agentDir, cwd).begin('an-earlier-session', 'Gateway restart', ['The KESTREL gateway was restarted at noon', 'The restart cleared the queue']);
 
 test('real Pi: one recall reaches the Historian and the context archive, and a tool_call handler sees the nested calls with their parent', { timeout: 60000 }, async t => {
@@ -34,7 +34,7 @@ test('real Pi: one recall reaches the Historian and the context archive, and a t
   assert.deepEqual(results.map(entry => entry.message.toolName), [RECALL_TOOL]);
   // What the model is told of the tool.
   const declared = f.declared.at(-1).find(tool => tool.name === RECALL_TOOL);
-  assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: historian ('));
+  assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: haystack ('));
   assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
   assert.deepEqual(f.errors, []);
 });

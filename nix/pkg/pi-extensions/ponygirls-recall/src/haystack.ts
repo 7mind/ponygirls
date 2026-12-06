@@ -45,7 +45,7 @@ function read(structured: unknown, query: SourceQuery): SourceReading {
 export const HAYSTACK: RecallSource = {
   id: 'haystack',
   title: 'Haystack',
-  holds: 'Haystack: short records of decisions, facts, pitfalls and handoffs that agents and people wrote down',
+  holds: 'short records of decisions, facts, pitfalls and handoffs that agents and people wrote down',
   place: 'remote',
   tools: [HAYSTACK_RETRIEVE, HAYSTACK_GET],
   offered: mcpOffered('haystack'),

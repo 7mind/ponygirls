@@ -65,7 +65,7 @@ function read(body: string): SourceReading {
 export const CHRONICLE: RecallSource = {
   id: 'chronicle',
   title: 'Chronicle',
-  holds: 'Chronicle: the archived transcripts of earlier agent sessions, one hit a session with its best passage',
+  holds: 'the archived transcripts of earlier agent sessions: one hit a session, with its best passage',
   place: 'remote',
   tools: [CHRONICLE_SEARCH, CHRONICLE_READ],
   offered: mcpOffered('chronicle'),

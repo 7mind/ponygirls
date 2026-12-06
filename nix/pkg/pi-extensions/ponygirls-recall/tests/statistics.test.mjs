@@ -4,7 +4,7 @@ import test from 'node:test';
 import { DEFAULT_BOUNDS } from '../src/call.ts';
 import { NO_CALLS, RecallStatistics } from '../src/statistics.ts';
 import { recallTool } from '../src/tool.ts';
-import { hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
+import { SESSION_PROJECT, hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
 
 const QUERY = 'UNIQUE_QUERY_MARKER';
 const DAY = 1_800_000_000_000;
@@ -16,7 +16,7 @@ function fixture(ids, answers) {
   const sources = ids.map(id => scriptedSource(id));
   const statistics = new RecallStatistics(ids);
   const registered = () => Object.keys(answers).map(name => ({ name, exposure: 'direct' }));
-  const tool = recallTool({ getAllTools: registered, getActiveTools: () => Object.keys(answers) }, { sources, timers, bounds: DEFAULT_BOUNDS, statistics });
+  const tool = recallTool({ getAllTools: registered, getActiveTools: () => Object.keys(answers) }, { sources, timers, bounds: DEFAULT_BOUNDS, statistics, project: () => SESSION_PROJECT });
   const ctx = { executeTool: async (name, args) => {
     const answer = await answers[name](args);
     return typeof answer === 'string' ? { isError: false, result: { content: [{ type: 'text', text: answer }] } } : { isError: true, result: { content: [{ type: 'text', text: answer.error }] } };
