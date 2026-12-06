@@ -1,0 +1,502 @@
+{
+ "batch": "counted",
+ "runs": 88,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2.875,
+      "tokensARun": 23365,
+      "outputARun": 360,
+      "goldInRecall": 6,
+      "routes": {
+       "loaded": 1,
+       "through recall": 0,
+       "searched again": 2,
+       "neither": 5
+      },
+      "toolSearch": 1,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 4.5,
+      "tokensARun": 44985,
+      "outputARun": 522,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 6,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 6,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 4,
+      "correct": 4,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2.5,
+      "tokensARun": 22197,
+      "outputARun": 362,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 1,
+       "neither": 3
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 13,
+      "tokensARun": 105273,
+      "outputARun": 1457,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 3,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 1
+      },
+      "toolSearch": 5,
+      "unloadedErrors": 0
+     },
+     "runs": 22,
+     "callsARun": 5.090909090909091,
+     "tokensARun": 43941,
+     "viaRecall": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "fromLine": 0,
+      "notFromLine": [],
+      "bad": [],
+      "refused": [],
+      "withOther": [],
+      "compared": {
+       "same": 0,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 20,
+      "deferred": 6,
+      "direct": 14,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__chronicle__get_messages": 4,
+      "mcp__chronicle__read_message_context": 1,
+      "mcp__chronicle__search_sessions": 5,
+      "mcp__manure__get_artifact": 5,
+      "mcp__manure__get_manifest": 2,
+      "mcp__manure__get_values": 1,
+      "mcp__manure__search": 3,
+      "mcp__manure__list_artifacts": 1
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 3.5,
+      "tokensARun": 22905,
+      "outputARun": 425,
+      "goldInRecall": 5,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 3,
+       "neither": 5
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 4.166666666666667,
+      "tokensARun": 29910,
+      "outputARun": 600,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 6,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 4,
+      "correct": 4,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2.25,
+      "tokensARun": 20664,
+      "outputARun": 324,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 4
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 11.25,
+      "tokensARun": 90302,
+      "outputARun": 1452,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 3,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 1
+      },
+      "toolSearch": 4,
+      "unloadedErrors": 0
+     },
+     "runs": 22,
+     "callsARun": 4.863636363636363,
+     "tokensARun": 36662,
+     "viaRecall": {
+      "all": 9,
+      "deferred": 9,
+      "direct": 0,
+      "fromLine": 8,
+      "notFromLine": [
+       "counted-fable-B-d-c3: mcp__chronicle__read_message_context (not read)"
+      ],
+      "bad": [],
+      "refused": [
+       "counted-fable-B-d-c3: mcp__chronicle__read_message_context: not read: failed; Validation failed for tool \"mcp__chronicle__read_message_context\": - afterBytes: expected <= 0 Received arguments: { \"sessionId\": \"838e251a-65ca-4c3e-b67e-73d8b1bb873d\", \"view\": { \"revision\": 1, \"generationId\": \"6ea78ce5-e976-4c94-9510-6fc30daceb78\" },"
+      ],
+      "withOther": [],
+      "compared": {
+       "same": 8,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 20,
+      "deferred": 1,
+      "direct": 19,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__manure__get_manifest": 3,
+      "mcp__chronicle__read_message_context": 1,
+      "mcp__manure__get_values": 1,
+      "mcp__chronicle__get_messages": 1,
+      "mcp__chronicle__search_sessions": 1,
+      "mcp__manure__list_artifacts": 2,
+      "mcp__manure__search": 1
+     }
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2.5,
+      "tokensARun": 14890,
+      "outputARun": 96,
+      "goldInRecall": 7,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 3,
+       "neither": 5
+      },
+      "toolSearch": 1,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 3.1666666666666665,
+      "tokensARun": 26434,
+      "outputARun": 157,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 6,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 6,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 4,
+      "correct": 4,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2,
+      "tokensARun": 12139,
+      "outputARun": 91,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 4
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 12,
+      "tokensARun": 110651,
+      "outputARun": 495,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 4,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 9,
+      "unloadedErrors": 0
+     },
+     "runs": 22,
+     "callsARun": 4.318181818181818,
+     "tokensARun": 34949,
+     "viaRecall": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "fromLine": 0,
+      "notFromLine": [],
+      "bad": [],
+      "refused": [],
+      "withOther": [],
+      "compared": {
+       "same": 0,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 25,
+      "deferred": 10,
+      "direct": 15,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__chronicle__read_message_context": 4,
+      "mcp__manure__get_artifact": 6,
+      "mcp__manure__get_manifest": 2,
+      "mcp__chronicle__get_messages": 3,
+      "mcp__manure__get_values": 1,
+      "mcp__chronicle__search_sessions": 1,
+      "mcp__manure__search": 2
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 8,
+      "correct": 8,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2,
+      "tokensARun": 14352,
+      "outputARun": 80,
+      "goldInRecall": 8,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 3,
+       "neither": 5
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2.1666666666666665,
+      "tokensARun": 14999,
+      "outputARun": 137,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 6,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 4,
+      "correct": 4,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2,
+      "tokensARun": 13178,
+      "outputARun": 91,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 4
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 14.25,
+      "tokensARun": 82011,
+      "outputARun": 644,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 3,
+       "through recall": 1,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 8,
+      "unloadedErrors": 0
+     },
+     "runs": 22,
+     "callsARun": 4.2727272727272725,
+     "tokensARun": 26616,
+     "viaRecall": {
+      "all": 12,
+      "deferred": 12,
+      "direct": 0,
+      "fromLine": 11,
+      "notFromLine": [
+       "counted-sol-B-n-n8: mcp__chronicle__read_message_context (not read)"
+      ],
+      "bad": [],
+      "refused": [
+       "counted-sol-B-n-n8: mcp__chronicle__read_message_context: not read: failed; Validation failed for tool \"mcp__chronicle__read_message_context\": - afterBytes: expected <= 0 Received arguments: { \"sessionId\": \"017f0d0a-dbcd-42ae-9e56-e8fa956d1f60\", \"view\": { \"revision\": 1, \"generationId\": \"2810429a-3c2b-4aad-b4b9-8fd025ee8a02\" },"
+      ],
+      "withOther": [],
+      "compared": {
+       "same": 11,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 17,
+      "deferred": 1,
+      "direct": 16,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__chronicle__read_message_context": 1,
+      "mcp__manure__get_values": 1,
+      "mcp__manure__get_manifest": 1,
+      "mcp__manure__search": 3,
+      "mcp__chronicle__get_messages": 2,
+      "mcp__chronicle__search_sessions": 1
+     }
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true
+    }
+   }
+  }
+ },
+ "verdict": "land"
+}

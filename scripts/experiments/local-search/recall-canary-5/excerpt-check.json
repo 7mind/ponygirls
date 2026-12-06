@@ -1,0 +1,187 @@
+{
+ "questions": [
+  {
+   "id": "d-c1",
+   "class": "D",
+   "source": "chronicle",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 5,
+   "passes": true
+  },
+  {
+   "id": "d-c2",
+   "class": "D",
+   "source": "chronicle",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 4,
+   "passes": true
+  },
+  {
+   "id": "d-c3",
+   "class": "D",
+   "source": "chronicle",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 5,
+   "passes": true
+  },
+  {
+   "id": "d-m1",
+   "class": "D",
+   "source": "manure",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 12,
+   "passes": true
+  },
+  {
+   "id": "d-m2",
+   "class": "D",
+   "source": "manure",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 12,
+   "passes": true
+  },
+  {
+   "id": "d-m3",
+   "class": "D",
+   "source": "manure",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 12,
+   "passes": true
+  },
+  {
+   "id": "l-a2",
+   "class": "L",
+   "source": "archive",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 6,
+   "passes": true
+  },
+  {
+   "id": "l-y7",
+   "class": "L",
+   "source": "haystack",
+   "probes": 4,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 10,
+   "passes": true
+  },
+  {
+   "id": "l-y4",
+   "class": "L",
+   "source": "haystack",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 9,
+   "passes": true
+  },
+  {
+   "id": "l-s1",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 2,
+   "passes": true
+  }
+ ],
+ "candidates": [
+  {
+   "id": "l-s2",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-s3",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-s4",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-t2",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-t4",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 1,
+   "readLinesOfItsSource": 2,
+   "passes": false
+  },
+  {
+   "id": "l-t5",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-t6",
+   "class": "L",
+   "source": "sessions",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 0,
+   "passes": false
+  },
+  {
+   "id": "l-a2",
+   "class": "L",
+   "source": "archive",
+   "probes": 3,
+   "missing": 0,
+   "answersHoldingTheToken": 0,
+   "readLinesOfItsSource": 6,
+   "passes": true
+  }
+ ],
+ "passes": true
+}
