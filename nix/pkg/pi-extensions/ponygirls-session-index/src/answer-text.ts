@@ -13,7 +13,7 @@ const count = (n: number, one: string, many: string): string => `${n} ${n === 1 
 /** What is missing of the index, a line each; none where the answer is whole. */
 function stateLines(state: IndexState): string[] {
   const lines: string[] = [];
-  if (!state.built) lines.push('The index is being built again: this answer is not whole.');
+  if (!state.built) lines.push('The index is not built yet, or is being built again: this answer is not whole.');
   if (state.unread.files > 0) lines.push(`Not read yet by the index: ${count(state.unread.files, 'session file', 'session files')}, ${state.unread.bytes} bytes.`);
   if (state.activityMissing.files > 0) lines.push(`The index is being changed: the tool calls, results and thinking of ${count(state.activityMissing.files, 'session', 'sessions')} are not indexed yet.`);
   if (state.activityToRemove > 0 || state.retired > 0) lines.push(`The index is being changed: what it holds of ${count(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed.`);
