@@ -33,6 +33,14 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
     case Nil => Nil
     case ports => Sql.rows(c,s"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND client_port IN (${ports.mkString(",")})")(_.getInt(1))
   }
+  /** Fails unless every connection through `relay` has ended. A start closes its connection before it returns, and
+    * the relay learns of that at once; the bound is short, so that a connection which a start left open and which
+    * its runtime's collector closes later is not taken for one the start closed. */
+  private def noneOpen(relay: SessionRelay,clue: String): Unit = {
+    val limit=5.seconds.fromNow
+    while(relay.open>0 && limit.hasTimeLeft()) Thread.sleep(10)
+    assertEquals(relay.open,0,clue)
+  }
   /** `connection`, with the calls recorded that make a statement, decide a transaction or end the connection. */
   private def recorded(connection: Connection,calls: ListBuffer[String]): Connection = {
     val kept=Set("prepareStatement","createStatement","prepareCall","setAutoCommit","commit","rollback","close","abort")
@@ -104,7 +112,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
             start.get(bound.toSeconds,java.util.concurrent.TimeUnit.SECONDS)
           }
         }
-        awaited(s"$name, $kind: the failed start left ${relay.open} connections open")(relay.open==0)
+        noneOpen(relay,s"$name, $kind: connections the failed start left open")
         (name,kind,exit,out,lines,relay.accepted,stub.manifestCalls.get-asked)
       }
       val starts=for { name <- List("serve","migrate"); kind <- List("declared","reported") } yield (name,kind)
@@ -140,7 +148,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
           seen.set(Some((relay.accepted,relay.open)))
         }
         val (exit,_,lines)=written(json(relayed,reported(relayed,stub.manifestUrl)))(path => command("migrate",path))
-        awaited(s"the command left ${relay.open} connections open")(relay.open==0)
+        noneOpen(relay,"connections the command left open")
         // When the manifest was asked: one connection opened, none open. The read had answered the adoption that the
         // fixture's start saved, so the manifest of the same id is kept. In all: the wait's connection and one of the
         // command's pool.
@@ -187,7 +195,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
             outcome <- start.join
           } yield outcome.isCanceled).unsafeRunSync()
         }
-        awaited(s"the cancelled start left ${relay.open} connections open")(relay.open==0)
+        noneOpen(relay,"connections the cancelled start left open")
         assertEquals((ended,relay.accepted),(true,1))
       }
     }
