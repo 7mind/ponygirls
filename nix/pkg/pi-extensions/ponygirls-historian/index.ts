@@ -9,6 +9,8 @@ import { historianOverview, historianStatusView, styleHistorianJournal } from '.
 import { createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
+import { JournalSearch, SEARCH_DIRECTORY_NAME, SYSTEM_SEARCH_PORTS, type SearchPorts } from './src/journal-search.ts';
+import { NO_JOURNAL, recallTool } from './src/recall.ts';
 
 const HISTORIAN_GLYPH = '📜';
 /** Glyph alone while enabled and idle; a label only when it works or needs the user. */
@@ -19,8 +21,33 @@ const HISTORIAN_BADGE: Readonly<Record<'idle' | 'working' | 'attention', BorderB
 };
 
 export default function (pi: ExtensionAPI): void {
+  registerHistorianWith(pi, SYSTEM_SEARCH_PORTS);
+}
+
+export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts): void {
   const preferences = new PreferenceStore(join(getAgentDir(), 'historian.json'));
   let controller: HistorianController | null = null;
+  /** The search over the journal of the controller's project. Its index is opened by the first `find` and closed with the controller. */
+  let search: JournalSearch | null = null;
+  const recall = recallTool(() => {
+    if (controller === null || search === null) throw new Error('Historian is unavailable for this session');
+    const journal = controller.journalReader();
+    return { journal: journal === null ? NO_JOURNAL : journal, search };
+  });
+  // Hidden until a session has a journal to offer, as `context_recall` is while a branch has no archives.
+  pi.registerTool({ ...recall, exposure: 'hidden' });
+  let offered = false;
+  const offerRecall = (selected: HistorianController) => {
+    try {
+      const wanted = selected.recallOffered();
+      if (wanted === offered) return;
+      pi.registerTool({ ...recall, exposure: wanted ? 'direct' : 'hidden' });
+      offered = wanted;
+    } catch {
+      // This runs where the Historian publishes its state, which the tool must not fail. A journal or a configuration
+      // that cannot be read now leaves the tool as it was offered; the Historian reports such a fault itself.
+    }
+  };
   let pane = new CustomViewToggle();
   let context: ExtensionContext | null = null;
   let settingsView = newHistorianSettingsView();
@@ -39,6 +66,7 @@ export default function (pi: ExtensionAPI): void {
   };
   const publish = () => {
     if (context === null || controller === null) return;
+    offerRecall(controller);
     const state = controller.badge();
     if (state === null) { context.ui.setWidget('historian', undefined); return; }
     const ctx = context;
@@ -55,7 +83,7 @@ export default function (pi: ExtensionAPI): void {
   async function show(ctx: ExtensionContext, journal: boolean): Promise<void> {
     if (controller === null) { ctx.ui.notify('Historian is unavailable for this session', 'error'); return; }
     settingsView.dispose(); settingsView = newHistorianSettingsView(); cancelChronicleDialog();
-    const value = journal ? controller.journal() : controller.status();
+    const value = journal ? controller.journal() : `${controller.status()}${search === null ? '' : `\n${search.statusLine()}`}`;
     if (ctx.mode !== 'tui' || !ctx.hasUI) { ctx.ui.notify(value, 'info'); return; }
     if (journal) {
       await pane.toggle(ctx.ui, (tui, theme, keys, done) => new StatusView({ title: 'Historian project journal',
@@ -121,11 +149,14 @@ export default function (pi: ExtensionAPI): void {
     if (current()) { publish(); ctx.ui.notify(selected.chronicleStatus(), 'info'); }
   }
   async function retire(): Promise<void> {
-    const selected = controller, previous = context;
-    controller = null; context = null;
+    const selected = controller, previous = context, searched = search;
+    controller = null; context = null; search = null;
     settingsView.dispose(); pane.dispose(); cancelChronicleDialog();
     try { previous?.ui.setWidget('historian', undefined); }
-    finally { await selected?.dispose(); }
+    finally {
+      try { await selected?.dispose(); }
+      finally { searched?.close(); }
+    }
   }
   pi.registerCommand('historian', {
     description: 'Project journal: status, on/off, settings, Chronicle upload',
@@ -184,6 +215,7 @@ export default function (pi: ExtensionAPI): void {
     settingsView = newHistorianSettingsView();
     context = ctx; pane = new CustomViewToggle();
     controller = new HistorianController(pi, preferences, ctx, publish);
+    search = new JournalSearch(searchPorts, join(controller.directory, SEARCH_DIRECTORY_NAME));
     await controller.reconcile(); publish();
   });
   pi.on('turn_end', () => controller?.schedule(0));
