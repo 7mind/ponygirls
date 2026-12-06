@@ -135,16 +135,17 @@ object PostgresAdapter extends StoreAdapter {
     *
     * What refers to a user, and goes here in this order. By a foreign key to ch_users: the members of its rebuild
     * requests and the requests, its memberships, the invitations to it, its groups (with their members and
-    * invitations), its tokens, mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
-    * its owner target. By the owner's id without a foreign key: its browser sessions, the enrollments of its name and
-    * its imperative account, and its fingerprint in the shared directory (ponygirls_account_users). By a hash of the
+    * invitations), its mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
+    * its owner target. By the owner's id without a foreign key: its browser sessions and its tokens (the shared
+    * account library's tables), the enrollments of its name and its imperative account, and its fingerprint in the
+    * shared directory (ponygirls_account_users). By a hash of the
     * owner's id: its indexing choice. Then its row of ch_users. Its sources refer to it too, with everything of
     * theirs: a reset calls this where the sources are emptied, and a source that is left refuses the removal (the
     * foreign key). */
   private def undeclared(c: java.sql.Connection,config: Config): Unit = {
     val declared=c.createArrayOf("text",config.users.map(_.id).toArray[AnyRef])
     def removed(statement: String): Unit = scala.util.Using.resource(c.prepareStatement(statement)) { delete => delete.setArray(1,declared); delete.executeUpdate(); () }
-    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ch_tokens" -> "owner","ch_mutations" -> "owner",
+    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ponygirls_account_tokens" -> "owner","ch_mutations" -> "owner",
       "ch_ingest_receipts" -> "owner","ch_collector_progress" -> "owner","ch_uploads" -> "owner","ch_owner_targets" -> "owner","ponygirls_account_sessions" -> "owner",
       "ponygirls_imperative_enrollments" -> "username","ponygirls_imperative_users" -> "id","ponygirls_account_users" -> "id")
       .foreach((table,column) => removed(s"DELETE FROM $table WHERE $column<>ALL(?::text[])"))
