@@ -14,7 +14,7 @@ const OVERVIEW_ORDER = PONY_ORDER.search + 5;
 
 /** The session's tools as a call of `recall` reads them when it begins. */
 export function toolsNow(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'>): ToolsNow {
-  return { registered: pi.getAllTools().map(({ name, exposure }) => ({ name, exposure })), active: new Set(pi.getActiveTools()) };
+  return { registered: pi.getAllTools().map(({ name, exposure, parameters }) => ({ name, exposure, parameters })), active: new Set(pi.getActiveTools()) };
 }
 
 /**

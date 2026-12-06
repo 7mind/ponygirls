@@ -6,7 +6,7 @@ export type Refusal =
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'offset-out-of-range'; readonly offset: number }
   | { readonly kind: 'offset-beyond-total'; readonly offset: number; readonly total: number }
-  | { readonly kind: 'name-not-storable'; readonly field: 'key' | 'digest'; readonly cause: 'unpaired-surrogate' | 'null-character' | 'too-long' };
+  | { readonly kind: 'name-not-storable'; readonly field: 'key' | 'digest' | 'group'; readonly cause: 'unpaired-surrogate' | 'null-character' | 'too-long' };
 
 export class SearchRefusal extends Error {
   readonly reason: Refusal;

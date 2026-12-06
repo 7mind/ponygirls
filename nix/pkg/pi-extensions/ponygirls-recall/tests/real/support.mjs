@@ -144,8 +144,8 @@ export function checkoutIdentity() {
  * `recall` is one call of the tool by the model.
  */
 export async function piSession({ extensions = [], prepare }) {
-  let calls = 0;
-  const recorder = pi => pi.registerTool({
+  let calls = 0, api = null;
+  const recorder = pi => { api = pi; pi.registerTool({
     name: 'record_call', label: 'Record', description: 'Runs one tool from inside a tool and returns its outcome.',
     parameters: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } }, required: ['tool', 'args'] },
     // As recall says of itself: pi then waits for the MCP servers a call may reach.
@@ -153,7 +153,7 @@ export async function piSession({ extensions = [], prepare }) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       return { content: [{ type: 'text', text: 'recorded' }], details: outcomeOf(await ctx.executeTool(params.tool, params.args)) };
     },
-  });
+  }); };
   const f = await realSession(lifetime, { extensions: ['ponygirls-recall', ...extensions], beside: [sdk.createMcpExtension(), recorder], prepare });
   const turn = async (name, args) => {
     const [message] = await f.turn([{ id: `call-${calls++}`, name, arguments: args }]);
@@ -161,6 +161,8 @@ export async function piSession({ extensions = [], prepare }) {
   };
   return {
     ...f,
+    /** The tools of these names as the session has them registered now: what the core gives a source's `plan`. */
+    registered: names => names.flatMap(name => api.getAllTools().filter(tool => tool.name === name).map(({ parameters }) => ({ name, parameters }))),
     async call(tool, args) {
       const message = await turn('record_call', { tool, args });
       assert.equal(message.isError, false, message.content[0].text);
@@ -169,7 +171,8 @@ export async function piSession({ extensions = [], prepare }) {
     async recall(args) {
       const message = await turn('recall', args);
       assert.equal(message.isError, false, message.content[0].text);
-      return message.content[0].text;
+      // An answer with a source under its tool's guard has that source's text in a block of its own.
+      return message.content.map(part => part.text).join('');
     },
   };
 }
@@ -186,21 +189,25 @@ export const projectOf = (name, directory) => ({ directory, repository: { kind: 
 export async function recordCases(source, cases, session) {
   const recorded = [];
   for (const { name, query, direct } of cases) {
-    const plan = direct === undefined ? source.plan(query) : { kind: 'call', call: direct };
+    const plan = direct === undefined ? source.plan(query, session.registered(source.tools)) : { kind: 'call', call: direct };
     assert.equal(plan.kind, 'call', `${name}: the adapter plans a call`);
     const outcome = await session.call(plan.call.tool, plan.call.args);
     const reading = source.read(outcome, query);
     const reads = [];
     if (reading.kind === 'hits') {
-      for (const hit of reading.hits) reads.push({ call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
+      // A hit without a read call has none to record.
+      for (const hit of reading.hits) reads.push(hit.read === null ? null : { call: hit.read, outcome: await session.call(hit.read.tool, hit.read.args) });
     }
     recorded.push({ name, query, call: plan.call, outcome, reads });
   }
   return recorded;
 }
 
-/** Writes a fixture file: where its answers came from, and the cases. */
-export function writeFixture(service, server, cases) {
-  const fixture = { service, recorded: { ...checkoutIdentity(), at: new Date().toISOString(), server, by: `tests/real/${service}.mjs` }, cases };
+/**
+ * Writes a fixture file: where its answers came from, and the cases. `registered` are the source's tools as the
+ * session had them when the cases were planned, for a source whose plan reads them; an empty list for any other.
+ */
+export function writeFixture(service, server, cases, registered) {
+  const fixture = { service, recorded: { ...checkoutIdentity(), at: new Date().toISOString(), server, by: `tests/real/${service}.mjs` }, ...(registered.length === 0 ? {} : { registered }), cases };
   writeFileSync(join(FIXTURES, `${service}.json`), `${JSON.stringify(fixture, null, 1)}\n`);
 }

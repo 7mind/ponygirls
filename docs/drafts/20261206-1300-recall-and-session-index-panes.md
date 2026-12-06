@@ -146,8 +146,8 @@ the section "The pane `/recall`") differs from the above in these points:
 4. **A fifth word of NOW, `unavailable`**: a tool that no tool can call for another reason than the three named
    (one declared to the model only). No source has such a tool. The legend defines it.
 5. **Seven sources became the list's sources**: five when the pane landed (the two local ones, Haystack,
-   Chronicle and Manure). The pane draws whatever the list holds. Blabber is in no list, so the legend does not
-   name it.
+   Chronicle and Manure). The pane draws whatever the list holds. Blabber joined the list afterwards (unit R6),
+   and the pane shows it with no change.
    **A source can name two tools** (the remote ones: the tool that searches and the tool that reads a hit), and
    a call needs both. The Sources table has a line a tool, each with its own exposure; the mockup had one tool
    a source. With the two on one line the table would not fit 100 columns.
