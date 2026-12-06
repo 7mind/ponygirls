@@ -330,22 +330,27 @@ Every arm: the start; N's flags of its K and LK runs (`--kl-weight 1 --mse-weigh
 - **Arms**: stock at 768 (the baseline) and 256; the chosen checkpoint at 768, 256 and 128; the October student at
   256; the index over the 256 prefix of stock 768 (`eg2-256>768`); the teacher at full width; the random control.
   The harness ranks every width of a model; the pool holds every list it wrote and the tables give them all.
+  (Amended: 12.8: the nine arms and the seventeen lists are held by the manifest; none can be added or left out.)
 - **The rule**: the same three conditions on these queries (primary R′+T′, confirming S2, guard H′), read for the
   chosen checkpoint at 256 and reported for it at 128. **The reserved run** of the same queries (candidates in the
   reserved corpus) with **S2r**, 3,000 pieces drawn from the reserved corpus alone: the same figures, beside them.
-  (Amended: 12, A5, A6, A7 and A11: the conditions are read on the clustered interval, over graded pairs only.)
+  (Amended: 12, A5, A6, A7 and A11: the conditions are read on the clustered interval, over graded pairs only.
+  Amended: 12.8, the owner's decision of 2026-12-06T00:37:36Z: the conditions must hold by the first judge's
+  grades and by the grades of the judge of another family; a third judge's figures are printed beside.)
 - **Reported whatever the outcome**: every arm's figures with intervals in both runs; R′ and T′ apart; the
   held-out queries and the later ones apart; the counts of queries scored and left out (fewer than 20 candidates,
   an ungraded pair, nothing relevant in the pool: likelier for the later queries, whose subject may be newer than
   the export); the benchmark's controls; and, counted afterwards, the training passages that hold a query's text.
 - **Once**: the script that lays out the run `final` refuses without the recorded choice and when the run exists
-  (amended: 12, A4: a manifest, and only an identical resume).
+  (amended: 12, A4: a manifest, and only an identical resume; 12.8: the scoring reads the manifest, computes it
+  again and writes its result once).
 - **What "passes" means.** At 256: on queries asked after everything the student was trained on, its 256-dimension
   vectors are within the rule's bounds of the stock model's 768 on the real queries, on fresh paraphrases and on
   Haystack's records; the benchmark then holds nothing against storing 256 with this student, and the reserved run
   says whether that also holds for families none of whose sessions was trained on (corrected: 12, A5). At 128: the
   same for its first 128 coordinates. (Amended: 12, A6, A7 and A10: by this judge; over the queries for which the
-  measure is defined; offline, on the sample, by exact search.)
+  measure is defined; offline, on the sample, by exact search. Amended: 12.8: by the grades of two judges, each
+  by itself.)
 - **If the interval is too wide** (the conditions do not hold and the primary interval still reaches −1.0): the
   unit reports "not decided at this number of queries", with the difference, the interval and the number of
   queries that would give ±2.0: an outcome, not a failure. A loss is "shown" only if the interval lies below −1.0.
@@ -393,7 +398,8 @@ That is 34 of the 168 GPU-hours a day of seven GPUs holds; the rest is reserve (
 `nvidia-smi` shows no memory in use on it; a stage waits otherwise; GPU 0 is never used. **Cut first when a stage
 overruns**: the second seeds (LK128's, K's, then LK's); the LK128 arm; the general screen; the reserved run of the
 tuning split (the final test keeps its own). Never cut: controls 1 and 2, K and LK at seed 1, the final test.
-(Amended: 12, A12: nothing the choice needs is cut; this order is withdrawn.)
+(Amended: 12, A12: nothing the choice needs is cut; this order is withdrawn. Amended: 12.8: the final test has
+three judges, and its GPU time is estimated again there: 8 to 10 GPU-hours.)
 
 ## 9. Where the code lives
 
@@ -689,6 +695,11 @@ shorten the choice. Section 8's order of cuts is withdrawn.
 | `benchmark_eval.py` | `clustered_bootstrap` (A11); nothing else of the harness changes |
 | `student_serving.py` | A10 (stage 3) |
 
+(Amended: 12.8: `final_prepare.py` holds the final test's setting, its queries, its slices and the manifest's
+fixed list; `student_rule.py final` the one scoring by three judges' grades; `student_regrade.py` the further
+requests of a pair; `student_rehearsal.py` the rehearsals; `student_final_tables.py` the result's tables;
+`student-env/stage3_jobs.py` the launcher of the final test and of a rehearsal of it.)
+
 The scripts of `student/plan/` stay as the record of part A. N's work tree is `student/src/` (commit `1461738`).
 
 ### 12.5 After the reviewer's one check of this section
@@ -770,3 +781,132 @@ arm) is not used. The amendment is admissible because of when it was made: what 
 nothing about any arm. "Withheld" would have discarded a stage whose every condition may hold whatever that one
 grade is; the envelope claims what holds under every grade the judge could have given and nothing more. The owner
 is told of it as one of this unit's rulings that can be struck.
+
+**Completed after the review of stage 2 (2026-12-06, before the final test's window closed) [D].** The review
+found that half of this ruling had no code. It has now, and three things are fixed that the ruling left open:
+
+- **"At most twice" is counted from the judge's store**, over every call: a pair has its first answer and at most
+  two further ones, ever (`student_regrade.FURTHER_REQUESTS`, a constant and no argument). A second call, or the
+  call for the other run whose pool holds the pair, asks nothing more. The passes of one store run one after the
+  other: the count is read without a lock, and two passes side by side could each take the same budget.
+- **The reading under each grade is the reading itself** (`student_rule.py`: `read` and `final`, by one code).
+  Where pairs of a judge stay without a grade after their requests, every assignment of the grades 0 to 3 to
+  them is measured (scratch copies of the judge's view, `measure.py` on both runs) and every figure that is
+  reported is computed under each: the three measures with both intervals, the conditions, the figures apart, a
+  recipe's eligibility. A figure that is the same under all is given as it is, one that is not with its least and
+  most; a condition, an eligibility, the choice and an outcome of the rule count as held only under every
+  assignment. `graded.json` says the state as it is. `student_regrade.py figures` is gone.
+- **The bound, and what happens above it.** The assignments are four to the power of the number of such pairs,
+  each a measure of both runs: 8 measures for one pair, 32 for two, 128 for three (a measure of a run takes six to
+  eight minutes on this host and four run side by side: a quarter of an hour, an hour, four and a half hours).
+  The reading is made for **at most three such pairs of a judge**. With more, that
+  judge's reading is **withheld**, as the first A7 withheld it: an outcome of its own kind, named as that, not
+  "the conditions do not hold". In the final test a width is then not proposed by that judge (12.8). The bound is
+  a matter of cost and is declared here, before the run: of the 37,844 pairs of the tuning runs the judge of
+  another family left three without a grade, and one after their further requests **[R]** (its store's log; the
+  first judge left one of 39,264 and none after one further request).
+
+### 12.8 The final test's code after the review of stage 2, and whose grades decide (2026-12-06)
+
+The review of stage 2 (another model family, at `91df06973`) recomputed the tuning figures and the choice and
+left them as they are. It found that sentences of this plan about the final test were held by the operator and
+not by code. They are held by code now; the corrections were made before the window of the later queries closed
+and without reading a held-out query **[R]**. Then the owner decided whose grades decide the final test. Both
+are fixed here, before the run. Where this section and an earlier one differ, this one holds.
+
+**Which command holds which sentence [D].**
+
+| The plan's sentence | Held by | How |
+|---|---|---|
+| "Scored once" (6) | `student_rule.py final` | It refuses when `student/final/final.json` exists. Before it measures, it records by SHA-256 what it reads beside the manifest's members (rankings, pools, each judge's store and log: `final.started.json`); a scoring that stopped before its result is completed only over those files as recorded, and is then the first scoring's completion; if one differs it refuses, and what is done is the coordinator's to say |
+| "The verdict is withheld if identity cannot be shown" (A4) | `final_prepare.py manifest`, `student_rule.py final` | The manifest is a fixed list (below), every member required and held by its SHA-256; it takes no list of inputs. `final` reads the manifest and nothing else for what to score, computes every member again and refuses on an absence or a difference, naming it. The chosen model's tables of vectors must say that they were embedded from the delivered directory |
+| "None added" (6, the arms; ruling 11) | `final_prepare.final_arms`, `final_rankings`; `final` | The nine arms, and the seventeen lists the harness writes of their models (every width: section 6), are functions of the recorded choice and no arguments. Each slice of both runs must hold a ranking of exactly those lists; `final` scores the nine arms and takes no arms |
+| "The campaign's calls are removed" (A4) | `scan_transcripts.py`, `final_prepare.py queries` | The scan writes the list of the files its outputs were made from; the campaign's family is taken from that list, not from the files that exist when the queries are laid out |
+| "Calls … until 2026-12-08T01:00:00Z" (ruling 5) | `scan_transcripts.py`, `queries` | The scan records when it began. A scan that began before the window's end, that ended before it, that is incomplete or that has another limit is refused |
+| "A text that equals … is dropped" (A3, A6) | `queries`, `write` | Every exclusion table must exist and hold as many lines as the record of the run that wrote it says; S2r reads the queries it may not repeat from S2's own table, which must be there with its record |
+| "Asked again, at most twice" (12.7) | `student_regrade.py again` | Counted from the store, a constant; the launcher runs the passes of one store one after the other |
+| "Every figure under each of the four grades" (12.7) | `student_rule.py` (`reading`) | 12.7's completion, above |
+| "By the first judge's grades and by those of the judge of another family" (below) | `final_prepare.JUDGES`, `final` | Below |
+
+**The manifest's fixed list [D]** (`final_prepare.manifest_now`): the recorded choice; every file of the chosen
+run's delivered directory, as `student_deliver.py` recorded it before the run was scored and as the choice
+recorded it; the scan's record, its list of files, its calls and its sessions; the benchmark's dataset of queries
+and its record; the export's `prepare.json`, sessions and records; the exclusion tables (the tuning queries of R,
+T and H, slice S, the written training queries), each as the lay-out of the queries and each written slice
+recorded it; the draw of S2 and S2r; of the whole run the tables R, T, H and S with their records, the table of
+cohorts and clusters, the corpus's sessions, `prepare.json` and the audit of A2; of the reserved run the tables R,
+T, H and S with S's record, `reserve.json` and `prepare.json`; the identity of the corpora's export; the nine arms
+and the seventeen lists; the three judges, each with its model's identity and its checked-in loading options; the
+judge's prompt; the commit of the repository whose scripts score, refused while the scripts' directory has an
+uncommitted change. It is written before anything is embedded, ranked or graded, and no commit is made between it
+and the scoring. Not in it: the vectors (a table of vectors names the directory it was embedded from, and `final`
+reads that of the chosen model's), and what does not exist yet (rankings, pools, grades: `final.started.json`).
+
+**Whose grades decide: the owner's decision [R]** (inbox Q477, answered 2026-12-06T00:37:36Z, read by the
+coordinator; it replaces "by this judge" of section 6 and of A6, for the final test only: the tuning stage's
+choice is recorded and is not read again):
+
+> Both: the rule must hold by the first judge's grades, as fixed, and its three conditions must also hold by the
+> grades of the judge of another family (the large Mistral). Qwen3.8's figures are printed beside. If the two
+> disagree, the student is not proposed and the report shows both.
+
+What it means, as built **[D]**:
+
+1. **Three judges grade the final pool**, each into a store of its own (`student/judges/<key>/`): the first judge
+   (`Qwen3-30B-A3B-Instruct-2507`, by whose grades the choice was made; its plain loading); the judge of another
+   family (`Mistral-Small-4-119B-2603`, **one sequence at a time**, never batched); the judge beside
+   (`Qwen3.8-27B`). The prompt, the sampling and the parsing are the same for all three. Each judge's loading
+   options are a checked-in file (`final_prepare.JUDGES`): unit J2's files under `judge-options/` for the first
+   judge and the judge beside; for the judge of another family that unit's file of the model with one sequence at
+   a time (`student-env/mistralai__Mistral-Small-4-119B-2603.one-sequence.json`), which is what the judge's view
+   holds: unit J2 made that its protocol with a file of its host, and its checked-in file is of the batched use.
+2. **The outcome of the rule is named for each judge and each width** (256 and 128), from the chosen checkpoint's
+   figures on the whole corpus by that judge's grades alone, on the clustered interval: **the conditions hold**
+   (all three, under every grade a pair without one could have); or **a loss is shown** (the primary interval lies
+   below −1.0 under every such grade); or **not shown either way** (neither of the two: a primary measure that is
+   not decided at this number of queries, and also a confirming measure or a guard that is not held, or a measure
+   of which no query has a value; the figures say which, and the report names it); or the judge's reading is
+   **withheld** (12.7's bound). The confirming measure reads no grade and is the same for every judge.
+3. **The verdict of a width**: the student is *proposed* only if the conditions hold by the first judge's grades
+   and hold by the grades of the judge of another family. Every other pair of outcomes is *not proposed*, and the
+   result names both outcomes. Nothing is averaged or pooled across judges, and no judge's grade fills another's
+   pair. The third judge's figures and outcome stand beside and decide nothing.
+4. **A pair without a grade** is handled for each judge by itself, as 12.7 says.
+5. **A judge's store is admitted only if its own log accounts for every answer of a pooled pair**
+   (`student_rule.accounted`): a grade that reached a store without a record of its log is bound to no model and
+   no loading options. The final test's queries are new, so no earlier grade can be of a pooled pair. For each
+   judge, among the records of `judge/runs.jsonl` for the two runs: each names the judge's model and its
+   checked-in options; the first grading sent every pooled pair of its run, and each later one exactly the pooled
+   pairs of its run that no earlier one sent (a record's `pairs_sent` is the pooled pairs the store lacked); from
+   the first on, the store held at each grading what it held at the one before and what that one sent (a record's
+   `pairs_already_graded` is the number of pairs of the whole store); every pooled pair has an answer; the further
+   answers of pooled pairs are as many as the requests of the records of asking again; no pair has more than
+   three answers. Anything else is a refusal that names the judge and the count, and no result is written.
+   Therefore the launcher grades every judge into part files and appends a grading to the store whole, with its
+   record (`judge_parts.py grade` and `merge`): a grading that died half-way leaves nothing in the store.
+6. **`final` refuses when a part is missing**: a judge without its view, with a view of another model or without
+   its checked-in options, a pooled pair without an answer, a pair that can still be asked again, a store that is
+   not accounted for, or a result that exists. It writes one result, once, with the three judges' figures, each
+   judge's outcomes and the verdict of each width.
+
+**A rehearsal is not the final test [D].** Every function of the final test takes a setting. The final test's
+(`final_prepare.FINAL`: the window's two instants, the runs `final` and `final-reserved`, the result `final.json`,
+stores admitted by their logs) is a constant, and the commands of `final_prepare.py` and `student_rule.py final`
+use no other and take no argument that could name another. A rehearsal's driver (`student_rehearsal.py`) makes a
+setting of its own (another window, the runs `rehearsal` and `rehearsal-reserved`, the result `rehearsal.json`)
+and scratch copies of the unit's directory and of the benchmark's data directory, each marked by a file
+`REHEARSAL`. The final test's functions refuse a marked directory and a rehearsal's an unmarked one; the scan's
+gate refuses a scan made for another window's end; a manifest says which of the two it is of, and the scoring
+refuses the other's. A rehearsal's calls and its dataset of queries are made up; none reads a held-out query.
+
+**The final run's GPU time, estimated again [I].** Section 8 had 1.5 GPU-hours for the final test with one judge.
+With three, and the judge of another family one sequence at a time on two GPUs: unit J2 graded 18,941 pairs by
+the judge beside and by the judge of another family in 4.16 GPU-hours together (the latter in three instances),
+0.79 GPU-seconds a pair for the two. The final pool of seventeen lists a slice over about 250 queries and their
+reserved run is estimated at 25,000 to 35,000 pairs: 5.5 to 7.7 GPU-hours for those two judges, under one for the
+first, and about one for the written slices, the queries' vectors and the rankings: **8 to 10 GPU-hours**, three
+to four hours of wall time on six GPUs. The rehearsal of the whole list on made-up queries then gave this unit's
+own rates **[R]** ([student-rehearsals.md](student-rehearsals.md), section 4): 7,795 pairs a judge in 2.25
+GPU-hours for everything; without the loading 11 ms a pair for the first judge, 64 ms for the judge beside and a
+quarter of a second an instance (two GPUs) for the judge of another family. For 40,000 pairs a judge that is 7 to
+10 GPU-hours **[I]**: the estimate stands.

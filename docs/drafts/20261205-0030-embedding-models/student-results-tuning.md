@@ -43,7 +43,9 @@ start" is the October stage-1 student. Values of measures are points of the 0 to
 - **The price**: on 27 public tasks the chosen checkpoint is 0.4 below the start at 256, 1.4 on retrieval
   (section 10).
 - **One answer of the judge held no grade.** The reading stopped (A7); the coordinator amended A7 before any
-  figure was read; the pair's second answer has a grade (section 9; plan 12.7).
+  figure of an arm was read, and not blind: it was known which arms the pair touches and by how much a value
+  could move, from a comparison that printed counts and spreads and no figure of an arm. The pair's second answer
+  has a grade (section 9; plan 12.7).
 - **Nothing was cut.** 28.4 GPU-hours so far (section 11). The unit stops here; stage 3 is by the coordinator's
   word, not before 2026-12-08T01:00:00Z.
 
@@ -318,7 +320,8 @@ value in 32 clusters, 27 scored queries without one, baseline 29.72.
 | eg2-128 | -8.31 (-12.11 to -4.40; clustered -12.40 to -4.00) | -7.28 (-10.30 to -4.35; clustered -9.96 to -4.45) |
 
 **R and T apart**, for the chosen checkpoint (section 6), the start and the stock model at 256, from the same
-per-query values (`student_rule.py final` on the tuning runs with a table of cohorts made for it; section 12):
+per-query values (a rehearsal of the final test's reading on the tuning runs, with a table of cohorts made for
+it; section 12):
 
 | Arm | R, Chronicle's 46 queries in 18 clusters (baseline 25.74) | T, Haystack's 170 in 35 clusters (baseline 49.43) |
 |---|---|---|
@@ -346,8 +349,9 @@ per-query values (`student_rule.py final` on the tuning runs with a table of coh
   the whole corpus and by 0.4 to 0.95 on the reserved run. LK's mean is 2.2 above K's and 0.84 above LK128's. No
   interval between two recipes was computed: LK's lead over LK128 is of the size of the seeds' spread.
 - **The written slice (no grade).** S recall@10 at 256 (baseline 68.7): LK 80.8 and 80.9 (+12.1, +12.2), LK128
-  +11.8 and +12.1, K 71.7 (+3.0), the start 68.0 (−0.66). The label term is what finds the passage a written
-  query was written from (section 8).
+  +11.8 and +12.1, K 71.7 (+3.0), the start 68.0 (−0.66). What was measured: on S the passage a query was written
+  from is recovered 12 points more often than by the baseline with the label term, and 3 points more often
+  without it (K, which recovers targets too); no more than that is shown (section 8).
 - **The guard.** H nDCG@10 at 256: +16.7 to +18.4 for the six (the start: +13.9), over the 143 of 170 scored
   queries that have a value; with the 27 others as zero for every arm, +14.0 to +15.5.
 - **The reserved run.** At 256 each model's difference is 0.3 to 1.0 below its whole-corpus one (LK: +10.66 and
@@ -503,11 +507,13 @@ Without them: 202 queries with a value in 47 clusters; those alone: 14 in 9.
   characters, no "GRADE"). `student_rule.py graded` stopped both runs before any measure. The coordinator then
   amended A7, **before any figure of an arm was read** (plan 12.7, 21:53 UTC): such a pair is asked again, at most
   twice, with the same prompt, options and sampling; if it still has no grade, every figure is given under each of
-  the four grades and a condition holds only under all four. What was known at that moment came from measures in
-  scratch copies under each grade, of which only "differs or not, and how far" was printed: in the whole-corpus
-  run the pair (one scored query of T) is in six top lists, all LK or LK128 at 768 or 512, and no value at 256
-  or 128 depends on it; in the reserved run it is in 13 top lists, among them LK and LK128 at 256 (both seeds)
-  and LK128 seed 1 at 128, where the primary difference moves by at most 0.04 points with the grade.
+  the four grades and a condition holds only under all four. The amendment was not made blind: **it was known
+  which arms the pair touches and by how much a value could move**, from a comparison that printed counts and
+  spreads and no figure of an arm (measures in scratch copies under each grade, of which only "differs or not,
+  and how far" was printed; scratch figures existed at 21:42 and 21:46, the regular measures from 22:04). In the
+  whole-corpus run the pair (one scored query of T) is in six top lists, all LK or LK128 at 768 or 512, and no
+  value at 256 or 128 depends on it; in the reserved run it is in 13 top lists, among them LK and LK128 at 256
+  (both seeds) and LK128 seed 1 at 128, where the primary difference moves by at most 0.04 points with the grade.
   **The first further request gave an answer with a grade (3)** (`student_regrade.py again`; 21:57 UTC). The
   answer without a grade is kept in the store, whose readers take a pair's last answer. The envelope over the
   four grades was not needed. **Pairs without a grade in every table of this report: none.**
@@ -515,11 +521,14 @@ Without them: 202 queries with a value in 47 clusters; those alone: 14 in 9.
   pairs); nothing is merged. Of the 20,417 pairs in both stores all 20,417 have the same grade; 9 of them each
   store graded for itself, and those 9 agree (`student_judge.py same`, 21:58 UTC).
 - **Two more judges** were decided by the owner on 2026-12-05 (`Qwen/Qwen3.8-27B` and
-  `mistralai/Mistral-Small-4-119B-2603`, local); another unit makes the harness run them and grades the
-  benchmark's 13 arms. This unit's six models are not graded by them yet: their columns below say so. When that
-  work is merged, the grown pool is graded by each (a judge's store is keyed by the judge, so pairs already graded
-  are not sent again) and the columns are filled. The rule's verdict stays with the first judge. Pairs without a
-  grade in the tables below: none.
+  `mistralai/Mistral-Small-4-119B-2603`, local); another unit made the harness run them and graded the
+  benchmark's 13 arms. When this report was written this unit's six models were not graded by them: the columns
+  below say so and are left as they were. Since then that unit graded this unit's two tuning runs, frozen at 37
+  lists a slice, by both further judges; the figures by the three judges are in its document
+  ([benchmark-second-judges.md](benchmark-second-judges.md), section 10). The choice was made by the first
+  judge's grades and is not read again. For the final test the owner decided on 2026-12-06 that the rule must
+  hold by the first judge's grades and by those of the judge of another family (section 12; plan 12.8). Pairs
+  without a grade in the tables below: none.
 
 **256 dimensions, whole corpus, by judge: R+T nDCG@10 and H nDCG@10 (difference to eg2-768, 95 % interval), and the
 conditions**
@@ -600,9 +609,10 @@ repository's own record of it to within 0.04 (at 256: 69.99, 62.37 and 40.45 her
 - **K keeps more of the start** (−0.22 over tasks at 256, −0.11 at 128; three tasks fall by over a point at 256,
   none at 128); LK128 is as LK. The two seed-1 checkpoints that were not chosen were screened because the screen
   started while the measures still ran and the choice was not read; the screen is no part of the choice.
-- **What it says**: the domain stage moves the student towards our texts at a cost of about 1.4 points on public
-  retrieval tasks at 256 (2.2 at 128) and next to nothing elsewhere. Whether that matters is the final test's
-  question on our own queries, not this screen's.
+- **What it says**: the screen measures a cost on public tasks and nothing else: after the domain stage the chosen
+  checkpoint is about 1.4 points below the start on public retrieval tasks at 256 (2.2 at 128) and next to nothing
+  elsewhere. The gain on the archive's own queries is not this screen's figure: it is the tuning split's
+  (sections 5 and 8), a selection figure and no claim; whether it holds is the final test's question.
 - **Its first start failed** after 72 seconds on four GPUs: that script does not turn off the cuDNN attention
   backend, which fails on this host's driver. It was started again through a wrapper that turns the backend off,
   as the harness's `embed.py` does (`student-env/without_cudnn_attention.py`); the script itself is unchanged.
@@ -642,33 +652,61 @@ Stage 0 took 15:10 to 15:57 UTC (no GPU), stage 1 16:08 to 18:05, stage 2 18:05 
 
 ## 12. What stage 3 does, and what it still needs
 
-One run, by the coordinator's word, not before 2026-12-08T01:00:00Z (plan 6 and 12; A3, A4, A6, A7, A10, A11):
+One run, by the coordinator's word, not before 2026-12-08T01:00:00Z (plan 6 and 12; A3, A4, A6, A7, A10, A11;
+12.7 and 12.8, which say which command holds which sentence). Its launcher is one list of jobs
+(`student-env/stage3_jobs.py`, run by `student-env/gpu_queue.py`); the operator starts it and commits nothing
+between the manifest and the scoring (`student-env/README.md`). The steps:
 
-1. A new scan of the transcripts with `--until 2026-12-08T01:00:00Z`, made after that instant; `final_prepare.py
-   queries` refuses a scan that is incomplete, made earlier or made with another end **[R]** (its test).
+1. A new scan of the transcripts with `--until 2026-12-08T01:00:00Z`, begun after that instant. `final_prepare.py
+   queries` refuses a scan that began or ended before the window's end, that is incomplete or that has another
+   limit, and takes everything of the transcripts from the scan's own outputs **[R]** (its tests).
 2. `final_prepare.py queries`: the held-out queries and the queries of calls from 2026-12-05T01:00:00Z to the
    window's end; the campaign's own calls leave both cohorts before equal texts are made one (5 held-out queries
    leave with them, 1 of Chronicle and 4 of Haystack; plan 12.2); a query equal to a tuning query, a query of S
-   or a written training query is dropped and counted (A3).
+   or a written training query is dropped and counted (A3). An exclusion table that is not there, or that holds
+   another number of lines than its record says, is a refusal.
 3. `final_prepare.py draw` and `write`: S2 (3,000 pieces of the corpus, seed 20261207) and S2r (3,000 of the
-   reserved corpus, seed 20261208), slice S's prompt and filters. Checked today on the tuning run, without
-   reading a held-out query **[R]**: slice S's draw is found again from its seed (1,500 of 1,559,801 pieces of 400
-   bytes or more, all 1,219 written queries among them); 546,650 such pieces are of the reserved corpus; S2 and
-   S2r share no piece with S or with each other; 1,089 of S2's 3,000 pieces are of the reserved corpus.
-4. `final_prepare.py manifest` before anything is scored: the choice, every file of the delivered directory with
-   its SHA-256, the scan, the query tables, the corpus export; the verdict is withheld if identity cannot be shown.
-5. The arms (none added): the stock model at 768 (baseline) and 256; the chosen checkpoint at 768, 256 and 128;
-   the October student at 256; the two-stage arm; the teacher; the random control. Whole corpus and reserved run.
-6. `student_rule.py final`: the rule's conditions on the interval that resamples clusters, the interval over
-   single queries beside; Chronicle's and Haystack's queries apart, the two cohorts apart; the primary figure
-   once over all scored queries (the verdict) and once without the queries a training passage holds (A2).
-7. The serving check (A10): the chosen directory served by the model server, 303 public texts at 768, 256 and
-   128 against the harness's vectors; a reported figure without a threshold.
+   reserved corpus, seed 20261208), slice S's prompt and filters; S2r is a table of its own in the reserved run
+   (`student_runs.py reserved` lays out its R, T and H), written after S2, whose queries it may not repeat.
+   Checked on the real corpus without reading a held-out query **[R]**: slice S's draw is found again from its
+   seed (1,500 of 1,559,801 pieces of 400 bytes or more, all 1,219 written queries among them); 546,650 such pieces
+   are of the reserved corpus; S2 and S2r share no piece with S or with each other; 1,089 of S2's 3,000 pieces
+   are of the reserved corpus.
+4. `student_audit.py queries` on the final run (A2), then `final_prepare.py manifest`, before anything is
+   embedded, ranked or graded: a fixed list of what the run consists of, every member required and held by its
+   SHA-256 (plan 12.8); the verdict is withheld if identity cannot be shown.
+5. The arms (none added, none left out): the stock model at 768 (baseline) and 256; the chosen checkpoint at 768,
+   256 and 128; the October student at 256; the two-stage arm; the teacher; the random control. The harness
+   ranks every width of their models (seventeen lists a slice); a run must hold those lists and no other. Whole
+   corpus and reserved run.
+6. **Three judges grade the pools** (the owner's decision of 2026-12-06T00:37:36Z; plan 12.8), each into a store
+   of its own: the first judge; the judge of another family (`Mistral-Small-4-119B-2603`), one sequence at a time;
+   the judge beside (`Qwen3.8-27B`). A grading is appended to a store whole, with its record; a pair without a
+   grade is asked again at most twice, ever, for each judge by itself (plan 12.7).
+7. `student_rule.py final`, once: it reads the manifest and computes it again; it admits a judge's store only if
+   the store's own log accounts for every answer of a pooled pair; it scores the nine arms by each judge's grades
+   alone (the rule's conditions on the interval that resamples clusters, the interval over single queries beside;
+   Chronicle's and Haystack's queries apart, the two cohorts apart; the primary figure once over all scored
+   queries and once without the queries a training passage holds, A2). It names the outcome of the rule for each
+   judge at 256 and at 128 (the conditions hold; a loss is shown; not shown either way; withheld) and the
+   verdict of each width: **proposed only if the conditions hold by the first judge's grades and by those of the
+   judge of another family**; the third judge's outcome stands beside. The result is `student/final/final.json`;
+   `student_final_tables.py` prints its tables.
+8. The serving check (A10; `student_serving.py`): the chosen directory served by the campaign's model server
+   under an identity made for the check, unit U2's 303 public texts with six long texts and six texts with a
+   placeholder, at 768, 256 and 128, against the harness's vectors; a reported figure without a threshold.
 
-Not written or not run yet: `student_serving.py` (stage 3 writes it); the grading of this unit's grown pool by
-the second judges (section 9). `student_rule.py final` was run once on the tuning runs with
-a table of cohorts made for it (every query in one cohort): it runs on real tables, and section 5's R and T come
-from it. `final_prepare.py`'s steps are tested on fabricated runs only.
+**Rehearsed on 2026-12-06, without reading a held-out query** ([student-rehearsals.md](student-rehearsals.md)):
+the queries from a scan of made-up transcripts against the real export and exclusion tables; the written slices
+with a stub in the writer's place and a stop between a slice's table and its record; the launcher's whole list of
+jobs on made-up queries, with the writer, the four models and the three judges on GPUs, to a result and its
+tables; the scoring on the tuning split's frozen runs through copies of the three judges' stores, with its
+refusals, a pair without a grade and a slice without a value; the serving check on the public texts. Section 5's
+figures of R and T apart were made in stage 2 by a dry run of the final reading on the tuning runs; the rehearsal
+on the frozen runs gives them again to the printed digit **[R]** (its result is a rehearsal's, `rehearsal.json`
+in a scratch copy, which the final test never reads). Not rehearsed: the scan of the real transcripts (it reads
+the window's calls), the three judges' existing stores as the targets of a grading, and the final test's own
+queries.
 
 ## 13. Evidence
 
