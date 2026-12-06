@@ -65,7 +65,7 @@ export const MIN_PAGE_LIMIT = 1;
 export const MAX_PAGE_LIMIT = 100;
 /** How many chunks the documents that one `removeGroup` removes have together, at least: it bounds how long the
  *  call holds the write lock. A document without a chunk counts as one. */
-export const REMOVE_GROUP_CHUNKS = 4096;
+export const REMOVE_GROUP_CHUNKS = 256;
 
 const DIRECTORY_MODE = 0o700;
 const ACCESS_OF_OTHERS = 0o077;
