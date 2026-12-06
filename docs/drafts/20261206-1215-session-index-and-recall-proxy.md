@@ -1,7 +1,8 @@
 # A local session index and one recall tool for the Pi extensions
 
-Proposal, 6 December 2026. Nothing of it is built. Section 9 lists what the owner is asked to decide; everything
-else the coordinator decided and the owner may strike. Facts carry their source; figures are in section 3.
+Proposal, 6 December 2026. Nothing of it is built. Section 9 lists what the owner was asked to decide, with the
+owner's answers of the same day; everything else the coordinator decided and the owner may strike. Facts carry
+their source; figures are in section 3.
 
 ## 1. What was asked
 
@@ -517,6 +518,9 @@ The recall tool and the session index do not wait for each other, except R3.
   verify, under the checks of the owner's standing rule for the search work, if decision 5 extends it.
 
 ## 9. Decisions for the owner
+
+Answered on 6 December 2026: decision 2 in inbox Q488 (quoted below); decisions 1, 3, 4 and 5 in inbox Q489 with
+"All four as proposed.", so the choice marked (a) holds for each of them.
 
 1. **What "global off by default" means.** (a, assumed) The session index is off unless switched on for an
    account, a project or a session; once on, it searches this project or all. (b) The index is on, and only the
