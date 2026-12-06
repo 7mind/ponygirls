@@ -44,7 +44,10 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
   // Hidden until a session has a journal to offer, as `context_recall` is while a branch has no archives.
   pi.registerTool({ ...plainRecall, exposure: 'hidden' });
   let registered: { readonly tool: typeof plainRecall; readonly offered: boolean } = { tool: plainRecall, offered: false };
+  /** Whether the session's settings were read, so that it is known which of the two tools the session has. */
+  let toolKnown = false;
   const offerRecall = (selected: HistorianController) => {
+    if (!toolKnown) return;
     try {
       const wanted = { tool: hybrid === null ? plainRecall : rankingRecall, offered: selected.recallOffered() };
       if (wanted.tool === registered.tool && wanted.offered === registered.offered) return;
@@ -160,7 +163,7 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
   }
   async function retire(): Promise<void> {
     const selected = controller, previous = context, searched = search, ranking = hybrid;
-    controller = null; context = null; search = null; hybrid = null;
+    controller = null; context = null; search = null; hybrid = null; settingsFault = null; toolKnown = false;
     // A request to the embedding service that is out ends here, before the journal it would come back to is closed.
     ranking?.close();
     settingsView.dispose(); pane.dispose(); cancelChronicleDialog();
@@ -224,18 +227,23 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
     const revision = ++generation;
     await retire();
     if (revision !== generation) return;
-    // The host's settings for the search engine are read once a session. Faulty ones are no service, with the reason kept for the status.
-    let service: EmbeddingService | null = null;
-    settingsFault = null;
-    try { service = await semanticPorts.service(); }
-    catch (error) { settingsFault = error instanceof Error ? error.message : String(error); }
-    if (revision !== generation) return;
     settingsView = newHistorianSettingsView();
     context = ctx; pane = new CustomViewToggle();
-    controller = new HistorianController(pi, preferences, ctx, publish);
-    search = new JournalSearch(searchPorts, join(controller.directory, SEARCH_DIRECTORY_NAME));
-    hybrid = service === null ? null : new JournalHybrid(search, service, semanticPorts, searchPorts.now);
-    await controller.reconcile(); publish();
+    const started = new HistorianController(pi, preferences, ctx, publish);
+    const searching = new JournalSearch(searchPorts, join(started.directory, SEARCH_DIRECTORY_NAME));
+    controller = started; search = searching;
+    await started.reconcile();
+    // The host's settings for the search engine are read once a session, after the Historian has started: nothing of
+    // it waits for them. Faulty ones are no service, with the reason kept for the status.
+    let service: EmbeddingService | null = null;
+    let fault: string | null = null;
+    try { service = await semanticPorts.service(); }
+    catch (error) { fault = error instanceof Error ? error.message : String(error); }
+    if (controller !== started) return;
+    settingsFault = fault;
+    hybrid = service === null ? null : new JournalHybrid(searching, service, semanticPorts, searchPorts.now);
+    toolKnown = true;
+    publish();
   });
   pi.on('turn_end', () => controller?.schedule(0));
   pi.on('agent_settled', () => controller?.schedule(0));
