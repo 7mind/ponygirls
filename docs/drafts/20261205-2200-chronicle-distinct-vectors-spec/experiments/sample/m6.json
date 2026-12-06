@@ -1,0 +1,109 @@
+{
+ "at": "2026-12-06T01:12:40Z",
+ "load": [
+  32.23,
+  36.71,
+  35.21
+ ],
+ "owner_id_characters": 36,
+ "relations": {
+  "chunks": {
+   "bytes": 82280448,
+   "its_indexes_bytes": 41754624,
+   "kind": "r",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "chunks_pkey": {
+   "bytes": 41754624,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "pieces": {
+   "bytes": 112197632,
+   "its_indexes_bytes": 3352281088,
+   "kind": "r",
+   "out_of_line_bytes": 7610851328,
+   "rows": 1858117
+  },
+  "pieces_hnsw": {
+   "bytes": 3310526464,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "pieces_id": {
+   "bytes": 41754624,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "tp": {
+   "bytes": 202956800,
+   "its_indexes_bytes": 198656000,
+   "kind": "r",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "tp_pkey": {
+   "bytes": 41754624,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "tp_text": {
+   "bytes": 156901376,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1858117
+  },
+  "tv": {
+   "bytes": 3282083840,
+   "its_indexes_bytes": 3437043712,
+   "kind": "r",
+   "out_of_line_bytes": 0,
+   "rows": 1602580
+  },
+  "tv256": {
+   "bytes": 1009876992,
+   "its_indexes_bytes": 1488609280,
+   "kind": "r",
+   "out_of_line_bytes": 0,
+   "rows": 1602588
+  },
+  "tv256_hnsw": {
+   "bytes": 1333657600,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1602588
+  },
+  "tv256_pkey": {
+   "bytes": 154951680,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1602588
+  },
+  "tv_hnsw": {
+   "bytes": 3282092032,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1602580
+  },
+  "tv_pkey": {
+   "bytes": 154951680,
+   "its_indexes_bytes": 0,
+   "kind": "i",
+   "out_of_line_bytes": 0,
+   "rows": 1602580
+  }
+ }
+}
