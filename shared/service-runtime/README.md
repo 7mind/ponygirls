@@ -212,6 +212,18 @@ step that uses the database (operator commands such as `check-config` do not wai
 `backgroundConnections` beside them size the service's pool (`JdbcPoolSizing.partitioned`; Chronicle's background at
 least 3); an invalid pair is a configuration error.
 
+`DatabaseWait.connection(config, bound, report)` is the same wait for a start that reads the database before it has its
+pool: the connection whose probe was answered is not closed but returned, and the start reads on it, so that it logs in
+once where a connection of its own for the read would be a second session before the pool. The connection is the
+production login's, open and in autocommit, and has run `SELECT 1` alone; its socket timeout is the configured one, as a
+pooled connection's (its login's was at most the time the wait had left). From the return on it is the caller's, to use
+and to close. A wait that returns no connection leaves none open: the bound, a refusal and an interrupt end it as they
+end `await`, and a connection whose probe was answered after the deadline, or in time while `report` throws, is closed
+by the wait. What the caller reads on it is no part of the wait and outside the pool: the wait does not repeat it, and
+the caller bounds it and reports its failure (Chronicle's stage `identity` reads its saved embedding manifest so, in one
+transaction after `ServerTimeout.tightenSession` with the configured statement, lock and idle-in-transaction timeouts,
+the statement of the pool's reset). Haystack, Manure and Blabber call `await`.
+
 Migrations are append-only, namespace-scoped, ordered positive versions. The
 per-database ledger `ponygirls_runtime_migrations` records name and SHA256 of exact
 SQL bytes. A transaction advisory lock serializes ledger bootstrap and application;

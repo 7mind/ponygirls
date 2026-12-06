@@ -9,7 +9,8 @@ import scala.util.control.NonFatal
 /** A start waits, bounded, until PostgreSQL accepts queries: a new connection through the production login, then
   * `SELECT 1` returns a row. One monotonic deadline bounds every sleep, credential read, login and probe; a state that
   * passes by itself ([[JdbcTransient.connection]]) is waited out, any other failure ends the wait at once. Report lines
-  * carry codes only. */
+  * carry codes only. The connection whose probe was answered is closed ([[await]]), or it is handed to a start that
+  * reads the database before it has a pool, so that the start logs in once for both ([[connection]]). */
 object DatabaseWait {
   val defaultBound: FiniteDuration = 120.seconds
   /** The accepted `startWaitMs` range; its lower end leaves the first attempt its [[minimumAttempt]]. */
@@ -28,7 +29,8 @@ object DatabaseWait {
   private[runtime] val threadSleep: FiniteDuration => Unit = pause => TimeUnit.NANOSECONDS.sleep(pause.toNanos)
 
   private enum Attempt {
-    case Ready
+    /** The probe was answered on `connection`: closed by the attempt, or open for the wait that hands it over. */
+    case Ready(connection: Connection)
     case Waited(sqlState: String)
     /** The deadline came first: no time left to log in or to probe, or the caller stopped waiting. */
     case Expired
@@ -62,6 +64,32 @@ object DatabaseWait {
 
   private[runtime] def await(config: JdbcConfig, bound: FiniteDuration, report: String => Unit, factory: JdbcConnectionFactory,
       monotonicNanos: () => Long, sleep: FiniteDuration => Unit): Unit = {
+    waited(config, bound, report, factory, monotonicNanos, sleep, handOver = false)
+    ()
+  }
+
+  /** [[await]], but the connection whose probe was answered is not closed: it is returned, for a start that reads the
+    * database before it has a pool and so needs no login of its own for that. From then on it is the caller's, to use and
+    * to close. It is the production login's, in autocommit, and has run the probe and nothing else; its socket timeout is
+    * the configured one, as a pooled connection's (the login's own was at most the time the wait had left). A wait that
+    * ends in any other way returns no connection and leaves none open: at the bound and on an interrupt the connection
+    * of the attempt in flight is aborted, on a refusal its attempt has closed it, and one whose probe was answered after
+    * the deadline is closed here, as is the one answered in time when `report` throws. The waiting, its bound, its
+    * failures and its report lines are [[await]]'s. */
+  def connection(config: JdbcConfig, bound: FiniteDuration, report: String => Unit): Connection =
+    connection(config, bound, report, JdbcConnectionFactory.driverManager, systemNanos, threadSleep)
+
+  private[runtime] def connection(config: JdbcConfig, bound: FiniteDuration, report: String => Unit, factory: JdbcConnectionFactory,
+      monotonicNanos: () => Long, sleep: FiniteDuration => Unit): Connection =
+    waited(config, bound, report, factory, monotonicNanos, sleep, handOver = true)
+
+  /** Closes a connection that was handed over by its attempt and does not reach the wait's caller. */
+  private def discard(connection: Connection): Unit = try connection.close() catch { case NonFatal(_) => () }
+
+  /** The wait. `handOver`: the attempt whose probe was answered leaves its connection open, and the wait returns it
+    * ([[connection]]); otherwise every attempt closes its own, and what is returned is closed ([[await]]). */
+  private def waited(config: JdbcConfig, bound: FiniteDuration, report: String => Unit, factory: JdbcConnectionFactory,
+      monotonicNanos: () => Long, sleep: FiniteDuration => Unit, handOver: Boolean): Connection = {
     config.validate()
     require(bound >= minimumBound && bound <= maximumBound, "invalid database wait bound")
     Class.forName("org.postgresql.Driver")
@@ -76,14 +104,24 @@ object DatabaseWait {
       else {
         val limits = config.limits
         val login = (limits.connectTimeout min left) max minimumAttempt
+        // Set once the attempt hands its connection over: every other connection of an attempt is closed by it.
+        var handed = false
         Using.resource(JdbcTransactionEngine.login(config, factory, password, java.math.BigDecimal.valueOf(login.toMillis, 3).toPlainString,
             limits.connectTimeout min left, limits.socketTimeout min left)) { connection =>
           if (!watch.attach(connection) || remaining < minimumProbe) Right(Attempt.Expired)
           else {
             val row = Using.resource(connection.createStatement())(statement => Using.resource(statement.executeQuery(Probe))(_.next()))
-            if (row) Right(Attempt.Ready) else Left(JdbcFailure(UnavailableCode, None))
+            if (!row) Left(JdbcFailure(UnavailableCode, None))
+            else {
+              if (handOver) {
+                // The login bounded its reads by the time the wait had left; the caller's reads have the configured bound.
+                connection.setNetworkTimeout(direct, (JdbcTransactionEngine.wholeSeconds(limits.socketTimeout) * 1000L).toInt)
+                handed = true
+              }
+              Right(Attempt.Ready(connection))
+            }
           }
-        }
+        }(using connection => if (!handed) connection.close())
       }
     } catch {
       case error: SQLException =>
@@ -103,19 +141,24 @@ object DatabaseWait {
         case interrupted: InterruptedException => watch.end(); throw interrupted
       }
       result match {
-        case Right(Attempt.Ready) if monotonicNanos() > deadline => Attempt.Expired
+        case Right(Attempt.Ready(connection)) if monotonicNanos() > deadline =>
+          if (handOver) discard(connection)
+          Attempt.Expired
         case Right(attempt) => attempt
         case Left(error) => throw error
       }
     }
-    @annotation.tailrec def loop(last: Option[String]): Unit = {
+    @annotation.tailrec def loop(last: Option[String]): Connection = {
       val left = remaining
       if (left < minimumAttempt) {
         if (left > Duration.Zero) sleep(left)
         throw JdbcFailure(TimeoutCode, last)
       }
       attempt() match {
-        case Attempt.Ready => if (last.nonEmpty) report(s"database-wait ready seconds=${(monotonicNanos() - start).nanos.toSeconds}")
+        case Attempt.Ready(connection) =>
+          try { if (last.nonEmpty) report(s"database-wait ready seconds=${(monotonicNanos() - start).nanos.toSeconds}") }
+          catch { case error: Throwable => if (handOver) discard(connection); throw error }
+          connection
         case Attempt.Expired => loop(last)
         case Attempt.Waited(state) =>
           if (last.isEmpty) report(s"database-wait code=jdbc-$state")
