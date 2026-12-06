@@ -46,8 +46,14 @@ interface Asker { readonly setting: Setting; readonly ownFile: string | null }
  *  repeat or skip sessions. */
 interface Paged { readonly filter: Filter; readonly limit: number; readonly offset: number; readonly view: string | null }
 
+/** The mode of `find` that ranks by meaning and words together. It is a question of its own kind (`rank`): it
+ *  needs the account's embedding service and claims other things than a search by words or by an exact text. */
+export const RANKING_MODE = 'hybrid';
+
 export type Question =
   | ({ readonly kind: 'find'; readonly query: string; readonly mode: Mode } & Paged & Asker)
+  /** `agentDirectory`: the directory whose search settings name the embedding service. */
+  | ({ readonly kind: 'rank'; readonly query: string; readonly agentDirectory: string } & Paged & Asker)
   | ({ readonly kind: 'list' } & Paged & Asker)
   | ({ readonly kind: 'read'; readonly session: string; readonly place: string | null; readonly direction: Direction } & Asker);
 
@@ -110,6 +116,38 @@ export interface Found {
   readonly state: IndexState;
 }
 
+/** A session of a ranking, with its best passage there. */
+export interface RankedHit {
+  readonly session: SessionShown;
+  /** What `read` takes to show the passage in its place, as a hit of `find` has it. */
+  readonly place: string;
+  /** Null where the passage's text can no longer be read from the session file. */
+  readonly kind: PartKind | null;
+  readonly excerpt: string | null;
+  /** How many of the ranked passages are of this session, the one shown among them. */
+  readonly passages: number;
+}
+
+/** The answer of the mode `hybrid`: a ranking of passages of the conversation, a session placed by its best one.
+ *  It is no count of what matches: it holds the best `passages` passages, at most `window`, and their sessions. */
+export interface Ranked {
+  readonly kind: 'ranked';
+  readonly hits: readonly RankedHit[];
+  /** The sessions that the ranked passages are of. */
+  readonly sessions: number;
+  readonly passages: number;
+  readonly window: number;
+  /** The session that asks is one of the `sessions`, on this page or another. */
+  readonly ownAmong: boolean;
+  readonly view: string;
+  /** Passages of the sessions asked about that took no part in the ranking by meaning: they have no vector of
+   *  the model yet, or the saved graph does not hold it. Where they hold the query's words they are ranked by those. */
+  readonly withoutVector: number;
+  /** The model that the vectors are of, as the embedding service names it. */
+  readonly model: string;
+  readonly state: IndexState;
+}
+
 export interface Listed {
   readonly kind: 'listed';
   readonly sessions: readonly SessionShown[];
@@ -138,4 +176,4 @@ export interface ReadOut {
 }
 
 export interface Refused { readonly kind: 'refused'; readonly reason: string }
-export type Answer = Found | Listed | ReadOut | Refused;
+export type Answer = Found | Ranked | Listed | ReadOut | Refused;

@@ -1,6 +1,6 @@
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import type { Outcome } from './asking.ts';
-import { CHECKING_SHARE, type Answer, type EntryShown, type Found, type Hit, type IndexState, type Listed, type PartShown, type ReadOut, type SessionShown } from './question.ts';
+import { CHECKING_SHARE, RANKING_MODE, type Answer, type EntryShown, type Found, type Hit, type IndexState, type Listed, type PartShown, type Ranked, type RankedHit, type ReadOut, type SessionShown } from './question.ts';
 
 // The text of an answer as a model reads it. Its first line is that of the tool `recall`, whose words for records
 // of the past these are; nothing below it is worded as something to do.
@@ -60,6 +60,22 @@ function foundText(found: Found, offset: number, bound: number): string[] {
   return lines;
 }
 
+function rankedHitLines(hit: RankedHit, at: number): string[] {
+  const passage = hit.excerpt === null ? 'its text can no longer be read from the session file' : `${hit.kind === null ? '' : `${KIND_NAMES[hit.kind]}: `}${quotedExcerpt(hit.excerpt)}`;
+  return [`${at}. ${sessionLine(hit.session)}`, `   its best passage; ${passage}`,
+    `   ${count(hit.passages, 'of the ranked passages is', 'of the ranked passages are')} of this session; read takes session ${quoted(hit.session.session)} and place ${quoted(hit.place)}`];
+}
+
+function rankedText(ranked: Ranked, offset: number): string[] {
+  const lines = stateLines(ranked.state);
+  lines.push(`Ranked by meaning and by words together (mode "${RANKING_MODE}"), in the conversation only: what the user and the assistant wrote and summaries of compactions.`);
+  lines.push(`A ranking, not a count of matches: the best ${count(ranked.passages, 'passage is', 'passages are')} of ${count(ranked.sessions, 'session', 'sessions')}${ownClause(ranked.ownAmong, ranked.sessions)}, each placed by its best passage; ${ranked.hits.length} of them on this page. At most ${ranked.window} passages are ranked.`);
+  if (ranked.withoutVector > 0) lines.push(`${count(ranked.withoutVector, 'passage of the sessions asked about has', 'passages of the sessions asked about have')} no vector of the model yet, or one that the saved graph does not hold: the ranking by meaning was made without them.`);
+  ranked.hits.forEach((hit, at) => lines.push(...rankedHitLines(hit, offset + at + 1)));
+  if (offset + ranked.hits.length < ranked.sessions) lines.push(`The next page: offset ${offset + ranked.hits.length} with view ${quoted(ranked.view)}.`);
+  return lines;
+}
+
 function listedText(listed: Listed, offset: number): string[] {
   const lines = stateLines(listed.state);
   lines.push(`${count(listed.total, 'session', 'sessions')}${ownClause(listed.ownAmong, listed.total)}, newest first by the last entry.`);
@@ -95,6 +111,7 @@ function readText(read: ReadOut): string[] {
 function answerLines(answer: Answer, offset: number, bound: number): string[] {
   switch (answer.kind) {
     case 'found': return foundText(answer, offset, bound);
+    case 'ranked': return rankedText(answer, offset);
     case 'listed': return listedText(answer, offset);
     case 'read': return readText(answer);
     case 'refused': return [`Not answered: ${answer.reason}.`];
