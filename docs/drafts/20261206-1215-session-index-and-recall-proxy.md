@@ -454,7 +454,8 @@ The proposal is (a), as a second unit after the search.
 - The sources' own tools stay registered and work as today. `recall` is the broad first look; a source's own
   tool is the precise one (Haystack's Boolean `search`, a literal search of the archive, a session's pages).
 - Nothing of a source's extension, server, command-line program or wire contract changes.
-- The tool is on wherever its extension is installed. It costs every session its description, about 300 tokens.
+- The tool is on wherever its extension is installed. It costs every session its declaration: 2,472
+  characters, about 600 tokens, with the first two sources (measured on unit R1; this proposal first said 300).
 
 ### 5.6 How it is tested
 

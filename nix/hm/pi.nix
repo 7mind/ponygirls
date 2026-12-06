@@ -1175,6 +1175,9 @@ in
             "${piExtensions}/ponygirls-subagents"
             # Shared project journals outside repositories; explicitly selected model, default off.
             "${piExtensions}/ponygirls-historian"
+            # One `recall` tool over the recall sources of a session (the Historian's journal, the context
+            # archive): it calls their own tools and answers with each source's hits under its own heading.
+            "${piExtensions}/ponygirls-recall"
             # The local Chronicle collector daemon in /pony and /chronicle: its
             # state, pause/resume of uploads, exclusion of the current project.
             # It runs `chronicle-collector` from PATH, which reads

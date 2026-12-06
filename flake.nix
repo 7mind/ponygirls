@@ -627,6 +627,43 @@
             PI_HISTORIAN_EXTENSION=${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-historian/index.ts node --test tests/host.test.mjs
             touch $out
           '';
+          # The recall tool: type check, then its Node suites. They run the real historian_recall and context_recall,
+          # so the two extensions stand beside it as in the bundle, under one node_modules; the sessions of Pi load
+          # the three from the packaged tree.
+          ponygirls-recall = pkgs.runCommand "ponygirls-recall-test" {
+            # git: the Historian takes the session's project from the repository's common directory.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            PI_RECALL_EXTENSIONS = "${self.packages.${system}.ponygirls-pi-extensions}";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            # The suites keep their fixtures under the runtime directory, which the sandbox does not have.
+            export XDG_RUNTIME_DIR=$TMPDIR/runtime
+            mkdir -m 700 "$XDG_RUNTIME_DIR"
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-recall} ponygirls-recall
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
+            mkdir -p ponygirls-inbox/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-api node_modules/@ponygirls/chronicle-api
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            cd ponygirls-recall
+            tsc -p tsconfig.json
+            # A case that waits for ever fails at this bound instead of holding the build.
+            node --test --test-timeout=60000 tests/*.test.mjs
+            touch $out
+          '';
           ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
             PI_INBOX_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";

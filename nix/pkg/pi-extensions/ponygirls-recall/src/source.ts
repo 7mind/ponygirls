@@ -1,0 +1,96 @@
+// The contract of a recall source: one module a source, named in the one list of `sources.ts`.
+import { Type } from 'typebox';
+
+/** The modes a caller of `recall` can choose. A source names its own mode for each one it can search in. */
+export const RECALL_MODES = ['lexical', 'semantic', 'hybrid', 'literal'] as const;
+export type RecallMode = typeof RECALL_MODES[number];
+export const RECALL_SCOPES = ['project', 'all'] as const;
+export type RecallScope = typeof RECALL_SCOPES[number];
+
+/** The arguments of a tool call, as JSON. */
+export type ToolArguments = Readonly<Record<string, string | number | boolean | null>>;
+export interface ToolCall { readonly tool: string; readonly args: ToolArguments }
+
+/** What a source can apply of a query. The core asks nothing of a source that cannot apply what was chosen. */
+export interface SourceAbilities {
+  /** For each mode of `recall`, the name of that mode in the source's own tool, or null where it has none. */
+  readonly modes: Readonly<Record<RecallMode, string | null>>;
+  /** Whether it narrows a search to the session's project, and so can also search every project. */
+  readonly project: boolean;
+  /** Whether it applies `after` and `before`. */
+  readonly dates: boolean;
+  /** The longest query its tool takes, in UTF-16 units; null where the tool sets no bound. */
+  readonly longestQuery: number | null;
+}
+
+/** One query as the core puts it to one source: every member is one that the source said it can apply. */
+export interface SourceQuery {
+  readonly query: string;
+  /** The source's own name of the mode: the chosen one, or `ownMode` where none was chosen. */
+  readonly mode: string;
+  readonly scope: RecallScope;
+  readonly after: string | null;
+  readonly before: string | null;
+  readonly limit: number;
+}
+
+export type SourcePlan =
+  /** `searched` says what the call searches, for the heading: "this project's journal". */
+  | { readonly kind: 'call'; readonly call: ToolCall; readonly searched: string }
+  | { readonly kind: 'not-applicable'; readonly reason: string };
+
+/** What a tool call came to, as the calling tool gets it: the text of its content and whether it is an error. */
+export interface ToolOutcome { readonly text: string; readonly isError: boolean }
+
+export interface RecallHit {
+  /** What the hit is, in one line: a title, a key, a session and a time. */
+  readonly what: string;
+  /** The passage the source showed, as it gave it; null where it gave none. */
+  readonly excerpt: string | null;
+  /** The call that reads the hit in full. */
+  readonly read: ToolCall;
+}
+
+export type SourceReading =
+  /**
+   * `total`: how many the source says match; null where it says only that there are more than it returned.
+   * `partial`: the source's own statement that it did not search everything, or null.
+   */
+  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null }
+  | { readonly kind: 'failed'; readonly reason: string }
+  /** The outcome is no answer the adapter knows: the core reports it with the beginning of the text, and guesses nothing. */
+  | { readonly kind: 'unreadable' };
+
+/**
+ * A recall source. The core decides from `tools` whether it is installed and available, from `abilities` whether a
+ * query can be put to it, and calls `tools` only through the session's own tool pipeline.
+ */
+export interface RecallSource {
+  readonly id: string;
+  readonly title: string;
+  /** What it holds, for the tool's description. */
+  readonly holds: string;
+  /** Local sources and remote ones have different bounds of time. */
+  readonly place: 'local' | 'remote';
+  /** The tools its calls name. All of them must be registered and callable for the source to be asked. */
+  readonly tools: readonly string[];
+  /** When its extension offers those tools and when it withdraws them, as that extension documents it. */
+  readonly offered: string;
+  readonly abilities: SourceAbilities;
+  /** The source's own name of the mode it searches in when the caller chose none. */
+  readonly ownMode: string;
+  /** How a query becomes a call of its tool, or the reason this query cannot be put to it. */
+  plan(query: SourceQuery): SourcePlan;
+  /** How the outcome of that call becomes hits, or a failure. */
+  read(outcome: ToolOutcome, query: SourceQuery): SourceReading;
+}
+
+/** A whole number that a tool takes as an offset or a count from `least` on. */
+export function wholeFrom(least: number) {
+  return Type.Integer({ minimum: least, maximum: Number.MAX_SAFE_INTEGER });
+}
+
+/** The text of an error outcome as a reason: one line. */
+export function errorReason(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}

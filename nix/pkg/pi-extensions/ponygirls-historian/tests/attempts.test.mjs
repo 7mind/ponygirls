@@ -10,7 +10,7 @@ import { digest, evidenceFromEntry } from '../src/evidence.ts';
 
 const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
 const context = digest('PRIVATE_FOCUS');
-const completion = { outcome: 'failed', failure: 'invalid-json', endedAt: '2026-11-06T18:00:00Z', durationMs: 10, responseChars: 23, usage: null };
+const completion = { outcome: 'failed', failure: 'invalid-proposals', endedAt: '2026-11-06T18:00:00Z', durationMs: 10, responseChars: 23, usage: null };
 function fixture(t, memory) {
   const dir = mkdtempSync(join(tmpdir(), 'historian-attempts-'));
   const path = memory ? ':memory:' : join(dir, 'journal.sqlite');
@@ -36,7 +36,7 @@ for (const memory of [true, false]) {
     assert.deepEqual(store.attemptSummary('other'), { total: 0, running: 0, failed: 0, validated: 0, recovered: 0, cancelled: 0, interrupted: 0 });
     const receipts = store.attempts('root', 10);
     assert.deepEqual(receipts.map(a => a.id), [second.id, first.id]);
-    assert.equal(receipts[1].failure, 'invalid-json'); assert.equal(receipts[1].contextDigest, context);
+    assert.equal(receipts[1].failure, 'invalid-proposals'); assert.equal(receipts[1].contextDigest, context);
     assert.equal(receipts[1].batchId, batch.id); assert.equal(receipts[1].durationMs, 10);
     assert.doesNotMatch(JSON.stringify(receipts), /PRIVATE_/);
     assert.equal(store.pending('root'), 1, 'validated response does not imply publication');
@@ -56,20 +56,19 @@ for (const memory of [true, false]) {
   });
 }
 
-test('validation receipts copy only the known rule and schema location, not arbitrary strings', t => {
+test('validation receipts copy only a rule of the contract and the number of a line, not arbitrary strings', t => {
   const { store, batch } = fixture(t, true);
   const { id } = store.beginAttempt(batch, model, 'v1', context);
-  const detail = { rule: 'invalid-evidence-reference', path: '$.proposals[0].claims[0].evidence[0]' };
-  const failure = { ...completion, failure: 'invalid-proposals' };
-  store.finishAttempt(id, { ...failure, validation: { ...detail, received: 'PRIVATE_RESPONSE' } });
+  const detail = { rule: 'invalid-evidence-reference', path: 'line 4' };
+  store.finishAttempt(id, { ...completion, validation: { ...detail, received: 'PRIVATE_RESPONSE' } });
   assert.deepEqual(store.attempts('root', 1)[0].validation, detail);
 
   const next = store.beginAttempt(batch, model, 'v1', context);
-  for (const validation of [{ ...detail, path: '$.proposals[0].PRIVATE_FIELD' }, { ...detail, rule: 'PRIVATE_RULE' }]) {
-    assert.throws(() => store.finishAttempt(next.id, { ...failure, validation }), /Invalid response validation diagnostic/);
+  for (const validation of [{ ...detail, path: 'line 4 PRIVATE_TEXT' }, { ...detail, path: '$.proposals[0].claims[0]' }, { ...detail, path: 'line 0' }, { ...detail, rule: 'PRIVATE_RULE' }]) {
+    assert.throws(() => store.finishAttempt(next.id, { ...completion, validation }), /Invalid response validation diagnostic/);
   }
-  assert.throws(() => store.finishAttempt(next.id, { ...failure, outcome: 'validated', failure: null, validation: detail }), /Invalid response validation diagnostic/);
-  assert.throws(() => store.finishAttempt(next.id, { ...completion, validation: detail }), /Invalid response validation diagnostic/);
+  assert.throws(() => store.finishAttempt(next.id, { ...completion, outcome: 'validated', failure: null, validation: detail }), /Invalid response validation diagnostic/);
+  assert.throws(() => store.finishAttempt(next.id, { ...completion, failure: 'provider-error', validation: detail }), /Invalid response validation diagnostic/);
   assert.equal(store.attempts('root', 1)[0].outcome, 'running');
 });
 
@@ -79,7 +78,7 @@ test('the project keeps at most ten recent validation details across sessions, s
   const peer = new JournalStore(path, '/repo/.git'); t.after(() => peer.close());
   peer.capture('other', true, [], [other], []);
   const delayed = peer.beginAttempt(peer.batch('other', MAX_BATCH_EVENTS), model, 'v1', context);
-  const details = { ...completion, validation: { rule: 'json-syntax', path: '$' } };
+  const details = { ...completion, validation: { rule: 'unknown-line', path: 'line 1' } };
   const failed = [];
   for (let n = 0; n < 11; n++) {
     const { id } = store.beginAttempt(batch, model, 'v1', context);
@@ -100,7 +99,7 @@ test('the project keeps at most ten recent validation details across sessions, s
   assert.equal(reopened.attemptSummary('root').failed, 11);
   for (const id of failed.slice(0, 2)) {
     const receipt = persisted.find(a => a.id === id);
-    assert.equal(receipt.failure, 'invalid-json'); assert.equal(receipt.responseChars, 23);
+    assert.equal(receipt.failure, 'invalid-proposals'); assert.equal(receipt.responseChars, 23);
   }
 });
 
