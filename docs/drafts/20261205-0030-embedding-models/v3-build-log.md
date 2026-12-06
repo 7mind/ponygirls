@@ -416,3 +416,61 @@ changes can have the state of the one moment and the notice of the next. Both ar
 
 **Runs** (`C/c2-pass.log`): `ModelsMountTest` 7 cases, `ModelMeasurementsTest` 6, `EmbeddingHoldTest` 4: 17 cases,
 0 failed.
+
+### C5 (finding 5, ruling Q5): a reply that Chronicle refuses adds no tokens, wherever it is refused
+
+**The cases.**
+- `T/ModelsMountTest.scala`, "S2 through the server": an MCP test asked through a browser's socket of a server
+  without workers (the server's own dispatch: `BrowserRpc`, `McpTestRuns`, the graph's model client and tools).
+  The stub's model answers every round with one search under the same tool call id, and a usage of 11 and 7
+  tokens: the first reply is taken and its search made, the second uses that id again. The run ends `Failed` with
+  the code `model-output`, as it did; a minute later `history/1h` has for `annotation/mcp-test` one completed call,
+  `failed` `{"model-output":1}`, 11 and 7 tokens and one call with usage.
+- `T/ModelMarksTest.scala`, "what a run of the MCP test refuses of a reply that the model's client accepted" (no
+  database: `McpTestRuns` over `OpenAIMcpTestModel` and a recorder): the same run, with the recorder's numbers; and
+  a run whose rounds each ask for four searches under ids of their own, which ends `mcp-call-limit` at its
+  thirty-second reply: every one of its 32 calls is completed, with its tokens.
+
+**Failed first.** `C/c5-failfirst.log` (the first case alone added to the tree of C2's commit): `ModelsMountTest`,
+1 failed of 8, at the history: obtained `(2, {}, 22, 14, 2)` for `(1, {"model-output":1}, 11, 7, 1)`; the run's own
+end, `Failed` and `model-output`, had passed. `C/c5-unit-failfirst.log` (the change in place but for the telling of
+the refusal, `McpTestModel.scala:177` without its `flatTap`): `ModelMarksTest`, 1 failed of 7:
+`"annotation/mcp-test/completed" -> 2`, `input_tokens -> 22`, `output_tokens -> 14` and no `failed/model-output`.
+
+**The change.**
+- `S/McpTestModel.scala:158-162`, `McpToolModelCodec.fresh(reply, used)`: the round's check of the ids, as it was
+  written in `McpTestRuns` (the same code and detail), now in one place. `:78-82`, the port:
+  `McpTestModel.complete` takes a fourth parameter, `used`, the ids of the tool calls of the run's earlier rounds.
+  `:165-179`, `OpenAIMcpTestModel.complete`: inside its call, after the decoder, it makes that check and tells its
+  failure to the call (`ModelCall.refused`); the reply is returned.
+- `S/ModelMarks.scala:15-24` (`ModelCall.refused`), `:83-93`: a call whose request succeeded and which was told a
+  refusal ends failed under the refusal's name, at the moment it ended before; a failed call has no tokens.
+- `S/McpTestRuns.scala:195,198`: the round hands the model its `callIds` and calls `McpToolModelCodec.fresh` where
+  its check stood, after `guard`; the two limits follow it as they did.
+
+**Why the refusal is told to the call and raised by the run, not raised in the call.** Between the reply and the
+check of its ids the run checks its caller (`McpTestRuns.scala:196`, `guard`: the authority, the run's state, its
+deadline), and a failure there ends a run otherwise than a refused reply does (`AuthorizationLost` or `Expired`,
+the trace erased). A refusal raised inside the call would reach the run before that check. So the order of the
+run's failures is as it was, the call ends when it ended before (its times are the request's, not the run's
+check's), and one function decides both what the call is counted as and what the run raises.
+
+**Which refusals of a reply there are.** For a reply of `OpenAIMcpTestModel`: the decoder's
+(`McpToolModelCodec.reply`, inside the call since slice 2) and the round's check of the ids, and no other. The
+round's further `model-output` checks (`McpTestRuns.scala:207`, an empty tool reply; `:212`, an unknown tool;
+`:214-215`, the arguments) repeat the decoder's with the same definitions (`McpTestModel.scala:150, 140, 145-146`)
+and cannot refuse a reply that it returned: they guard the port against another model, which has no marks.
+`mcp-call-limit` and `mcp-round-limit` (`McpTestRuns.scala:199-200`) are the run's limits: untouched, and their
+call is completed (the second case). A failure of a tool that the run then calls, a search by meaning whose
+embedding answer is refused among them, is that call's own.
+
+**Existing suites.** No assertion was changed or removed. Seven calls of `complete` gained `Set.empty`
+(`T/McpTestModelTest.scala` five, `T/ModelMarksTest.scala:49`, `T/ModelsMountTest.scala`'s case of the graph); one of
+those lines holds an assertion (`McpTestModelTest.scala:158`), whose expected value is as it was. Fixtures:
+`McpTestFixtures.BehavioralModel.complete` takes the parameter and does nothing with it (the run refuses, as
+before); `ModelFixtures.unmarked` has the mark `refused`; `ProviderStub.chatReply` (the body of a 200 answer of
+`/chat` where a case gives one; unset, the annotation as before); `ModelsMountCases.BrowserSocket` and `mcpTest`.
+
+**Runs** (`C/c5-pass.log`): `ModelsMountTest` 8, `ModelMarksTest` 7, `McpTestModelTest` 9, `McpTestRunsTest` 23,
+`McpTestLimitsTest` 11, `BrowserWebSocketTest` 22, `LiveMcpGraphTest` 2, `McpSearchGuidanceTest` 10, `ModelHttpTest`
+6, `InProcessModelAccountingTest` 8, `LoopbackModelAccountingTest` 6: 112 cases, 0 failed.
