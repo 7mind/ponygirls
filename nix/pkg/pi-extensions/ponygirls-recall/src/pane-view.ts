@@ -66,7 +66,9 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
       exposure: row.tools.map(tool => tool.exposure === null ? quiet : t.fg('muted', tool.exposure)).join(t.fg('dim', ', ')),
       now: row.now === 'not installed' ? t.fg('dim', row.now) : t.fg(stateColor(NOW_STATES[row.now]), row.now),
     }));
-    return { columns: SOURCE_COLUMNS, rows: cells, dropOrder: ['exposure'], record: index => [cells[index].source, cells[index].tool, cells[index].now].join(t.fg('dim', ' · ')) };
+    return { columns: SOURCE_COLUMNS, rows: cells, dropOrder: ['exposure'],
+      // In a record the state stays one word, so that a record that wraps does not part it.
+      record: index => [cells[index].source, cells[index].tool, cells[index].now.replaceAll(' ', NO_BREAK_SPACE)].join(t.fg('dim', ' · ')) };
   }
 
   private statsTable(rows: readonly StatsRow[], at: number): Table {
@@ -97,10 +99,13 @@ export class RecallView extends ReadOnlyBodyPager<RecallViewOptions> {
     };
   }
 
-  /** A paragraph in the row gutter; a line it wraps onto is indented once more. */
+  /** A paragraph in the row gutter; when it wraps, the lines after the first are indented once more. */
   private inGutter(text: string, width: number): string[] {
     const roomy = width > MARKER_WIDTH * 2;
-    return wrapTextWithAnsi(text, Math.max(1, width - (roomy ? MARKER_WIDTH * 2 : 0))).map((line, index) => `${' '.repeat(roomy ? MARKER_WIDTH * (index > 0 ? 2 : 1) : 0)}${line}`);
+    const gutter = roomy ? MARKER_WIDTH : 0;
+    const unhung = wrapTextWithAnsi(text, Math.max(1, width - gutter));
+    const lines = unhung.length === 1 || !roomy ? unhung : wrapTextWithAnsi(text, width - gutter - MARKER_WIDTH);
+    return lines.map((line, index) => `${' '.repeat(gutter + (roomy && index > 0 ? MARKER_WIDTH : 0))}${line}`);
   }
 
   /** The web search pane's rule: a column is shown whole or dropped and named; below the narrowest table each source is a wrapped record. */

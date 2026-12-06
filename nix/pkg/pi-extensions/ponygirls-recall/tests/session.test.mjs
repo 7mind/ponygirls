@@ -82,12 +82,13 @@ test('real Pi: a hook that refuses a nested call fails that source alone, and a 
   assert.deepEqual(f.errors, []);
 });
 
-test('real Pi: in a session that never calls recall the extension has registered the tool and done nothing else', { timeout: 60000 }, async t => {
+test('real Pi: in a session that never calls recall the extension has registered the tool and the command of its pane, and done nothing else', { timeout: 60000 }, async t => {
   const f = await realSession(t, { history: archivableHistory, prepare: journalWithAnEpisode(t) });
   const extension = f.loader.getExtensions().extensions.find(each => each.path.endsWith('ponygirls-recall'));
   assert.deepEqual([...extension.tools.keys()], [RECALL_TOOL]);
-  assert.deepEqual([extension.handlers.size, extension.commands.size, extension.flags.size, extension.shortcuts.size, extension.messageRenderers.size], [0, 0, 0, 0, 0],
-    'no handler of any event, no command, no flag, no shortcut, no renderer');
+  assert.deepEqual([...extension.commands.keys()], ['recall']);
+  assert.deepEqual([extension.handlers.size, extension.flags.size, extension.shortcuts.size, extension.messageRenderers.size], [0, 0, 0, 0],
+    'no handler of any event, no flag, no shortcut, no renderer');
   await archive(f);
   const [read] = await f.turn([{ id: 'own', name: HISTORIAN_TOOL, arguments: { action: 'list' } }]);
   assert.equal(read.isError, false, "a source's own tool works as before");
