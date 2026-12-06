@@ -3,7 +3,7 @@ package haystack
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import haystack.application.ItemService
-import haystack.auth.{AccountService, Auth}
+import haystack.auth.{AccountService, Auth, RequestHeaders}
 import haystack.http.{Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.{ContractSuite, ModelMeasurements, PostgresStorageAdapter, StoreUnderTest}
@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import org.http4s.{Header, Method, Request, Response, Status, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingService}
+import ponygirls.auth.{AccountJson, IndexingChoice, IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.runtime.RuntimeFailure
 import scala.concurrent.duration.*
@@ -56,6 +56,10 @@ final class PostgresModelsMountTest extends ContractSuite {
   private val Summary = ModelsPlane.Root
   private val Hour = ModelsPlane.Root + "/history/1h"
   private val MinutesTable = "pony_retrieval_model_minutes"
+  private val Host = "ts.test:8445"
+  private val SessionCookie = "__Host-haystack="
+  /** The route of a handler that cannot wait, which either credential reads. */
+  private val Whoami = "/api/v1/whoami"
 
   /** A wall clock and a sleep that the case moves: a sleeper wakes when the clock has reached its time, and not
     * before; one that is cancelled is no sleeper any more. */
@@ -121,7 +125,7 @@ final class PostgresModelsMountTest extends ContractSuite {
   /** A serving process over the case's store: what its start decided, its storage, its binding, its retrieval, the
     * composition of its Models view, and its routes as a signed-in user, a token and nobody ask them. */
   private final class Server(val start: Option[EmbeddingStart], val storage: PostgresStorage, val embedding: Option[ServingEmbedding], val retrieval: HaystackRetrieval,
-      val models: ServingModels, http: Http, session: String, val reads: AtomicInteger) {
+      val models: ServingModels, http: Http, accounts: AccountService, session: String, val reads: AtomicInteger) {
     /** One poll of the production worker. */
     def once: IO[Boolean] = retrieval.worker(_ => IO.unit).getOrElse(fail("the server has no worker")).once
     def commit(key: String, title: String): IO[Unit] = committed(Alice, key, title)
@@ -135,14 +139,23 @@ final class PostgresModelsMountTest extends ContractSuite {
     }
     def search(text: String): IO[RetrievalPage] = retrieval.search(text, RetrievalMode.Semantic, Some("p"), false, 0, 20)
     private def asked(method: Method, target: String, credential: Option[Header.Raw]): IO[Response[IO]] = WebSocketBuilder2[IO].flatMap { ws =>
-      http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), "ts.test:8445"), Header.Raw(CIString("Accept"), "application/json")) ++ credential)
+      http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), "application/json")) ++ credential)
         .foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) => request.putHeaders(header)))
     }
-    private val cookie = Header.Raw(CIString("Cookie"), "__Host-haystack=" + session)
+    private val cookie = Header.Raw(CIString("Cookie"), SessionCookie + session)
     /** The dashboard's request: a `GET` with the session's cookie and `Accept`, and nothing else. */
     def signedIn(target: String): IO[Response[IO]] = asked(Method.GET, target, Some(cookie))
     def posted(target: String): IO[Response[IO]] = asked(Method.POST, target, Some(cookie))
-    def token(target: String): IO[Response[IO]] = asked(Method.GET, target, Some(Header.Raw(CIString("Authorization"), "Bearer " + BotToken)))
+    def token(target: String): IO[Response[IO]] = bearer(BotToken, target)
+    /** A request with the bearer token `secret` and no cookie. */
+    def bearer(secret: String, target: String): IO[Response[IO]] = asked(Method.GET, target, Some(Header.Raw(CIString("Authorization"), "Bearer " + secret)))
+    /** A token the signed-in user issues for themselves, as the account page issues one: its secret. */
+    def issued: IO[String] = accounts.resolve(RequestHeaders(Host, cookie = Vector(SessionCookie + session)))
+      .flatMap(owner => accounts.issue(owner, "terminal", Vector("api"), Vector(AccountJson.actor("alice")))).map(_.secret)
+    /** A request with the session's cookie under a value that no session has: a well-formed secret, the session's own
+      * with its first character changed. */
+    def forged(target: String): IO[Response[IO]] =
+      asked(Method.GET, target, Some(Header.Raw(CIString("Cookie"), SessionCookie + (if (session.head == 'A') 'B' else 'A') + session.tail)))
     def signedOut(target: String): IO[Response[IO]] = asked(Method.GET, target, None)
     /** An answer of the view to the signed-in user. */
     def answer(target: String): IO[Json] = signedIn(target).flatMap(response => response.as[String].map { text =>
@@ -172,7 +185,7 @@ final class PostgresModelsMountTest extends ContractSuite {
     signed <- Resource.eval(signIn(accounts, "alice", AlicePassword, None))
     // As `Main` runs it beside its other loops: started once the server is composed, cancelled before its store closes.
     _ <- Resource.make(models.loop.getOrElse(IO.never).start)(_.cancel)
-  } yield new Server(start, storage, embedding, retrieval, models, http, signed.session.secret, reads)
+  } yield new Server(start, storage, embedding, retrieval, models, http, accounts, signed.session.secret, reads)
   private def serving(world: World, config: RetrievalConfig): Resource[IO, Server] = serving(world, config, Unwatched, IO.unit)
 
   private def eventually(what: String)(holds: IO[Boolean]): IO[Unit] = {
@@ -283,7 +296,7 @@ final class PostgresModelsMountTest extends ContractSuite {
     } yield ()
   }
 
-  check("a request without a credential is refused unauthorized before anything is read: the database sees no statement and the view's reads are not made; a bearer token is refused unauthorized after its own lookup, the view's reads not made; both with the one no-store") { world =>
+  check("a request without a credential is refused unauthorized before anything is read: the database sees no statement and the view's reads are not made; a bearer token is refused unauthorized after its own lookup, the view's reads not made; so are a token the signed-in user issued, which another route admits, offered without a cookie, and the session's cookie under a forged value; each with the one no-store") { world =>
     world.service.serve(First)
     PostgresStorageAdapter.counted.use { (counted, counts) =>
       val own = new World(world.dir, world.service, postgres(counted), world.auth, world.time)
@@ -298,6 +311,16 @@ final class PostgresModelsMountTest extends ContractSuite {
         agent <- List(Summary, Hour).traverse(server.token(_).flatMap(refusal))
         _ = assertEquals(agent.distinct, List((Status.Unauthorized, "unauthorized", NoStore)))
         _ = assertEquals(server.reads.get, 0, "a token read nothing of the readings or the ledger")
+        // Two more that are no signed-in browser: a token the user issued for themselves, and the session's cookie
+        // under a value that no session has.
+        secret <- server.issued
+        admitted <- server.bearer(secret, Whoami)
+        _ = assertEquals(admitted.status, Status.Ok, "the issued token authenticates: a route that reads either credential admits it")
+        issued <- List(Summary, Hour).traverse(server.bearer(secret, _).flatMap(refusal))
+        _ = assertEquals(issued.distinct, List((Status.Unauthorized, "unauthorized", NoStore)), "an issued token without a cookie")
+        forged <- List(Summary, Hour).traverse(server.forged(_).flatMap(refusal))
+        _ = assertEquals(forged.distinct, List((Status.Unauthorized, "unauthorized", NoStore)), "the session's cookie under a forged value")
+        _ = assertEquals(server.reads.get, 0, "neither read the readings or the ledger")
         allowed <- server.signedIn(Summary)
         _ = assertEquals((allowed.status, allowed.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value), allowed.headers.get(CIString("Set-Cookie")).nonEmpty, server.reads.get > 0),
           (Status.Ok, NoStore, true, true), "the signed-in user is answered, and the session's cookie is renewed as on every route")
