@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { SESSION_SETTING_TYPE } from "../index.ts";
 import { sessionEnabled } from "@ponygirls/pi-settings";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
@@ -524,5 +524,56 @@ test("real Pi: an operator action is requested through the declared schema; the 
   await f.session.prompt("Check the resumed inbox");
   assert.equal(receipts().length, 1);
   assert.doesNotMatch(f.contexts[3], /Pending operator actions/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: an action requested with a marker is closed when the file appears, and that wakes the idle agent once", { timeout: 15000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
+  const marker = join(dir, "exchange", "job-1.done");
+  const request = { type: "toolCall", id: "request-1", name: "inbox", arguments: { action: "request", request: "Run the exchange script job-1",
+    instructions: `bash "${join(dir, "exchange", "job-1.sh")}"`, context: "The log is outside the sandbox.", marker } };
+  const f = await fixture(t, [[request], "Waiting for the script", "Read the result"], { dir });
+  await f.session.prompt("Ask me to run the script");
+  assert.equal(f.calls(), 2);
+  const result = f.manager.getEntries().filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "inbox").map((e) => e.message)[0];
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.ok(result.content[0].text.startsWith(`OA1 created (pending). When ${marker} appears, the inbox closes it and resumes this session`), result.content[0].text);
+  const schema = JSON.parse(f.contexts[0]).messages.filter((m) => m.role === "system").flatMap((m) => m.toolsAdded ?? []).find((tool) => tool.name === "inbox");
+  assert.match(schema.parameters.properties.marker.description, /^request: absolute path of a file that the action creates when it ends/);
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal(f.calls(), 2, "polls that find no marker wake nobody");
+
+  mkdirSync(join(dir, "exchange"));
+  writeFileSync(marker, "");
+  await eventually(() => f.calls() === 3, "the marker must wake the idle agent");
+  await f.session.waitForIdle();
+  assert.match(f.contexts[2], /Operator action update/);
+  assert.ok(f.contexts[2].includes(`The inbox closed this request itself: its completion marker appeared (${marker}). The user reported nothing.`));
+  assert.match(f.contexts[2], /The marker says that the action ended, not that it succeeded\./);
+  const store = new SqliteInboxStore(join(dir, "decisions", "questions.sqlite"));
+  try {
+    const action = store.get(dir, "OA1");
+    assert.deepEqual([action.status, action.note, action.revision, action.closedOnMarker], ["done", null, 2, true]);
+  } finally { store.close(); }
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal(f.calls(), 3, "a delivered closing must not wake the agent again");
+  assert.equal(f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice").length, 1);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: in a session with an exchange directory the tool refuses a script without its marker, and the agent's next call passes it", { timeout: 15000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
+  const exchange = join(dir, "exchange");
+  const previous = process.env.SMIND_EXCHANGE_DIR;
+  process.env.SMIND_EXCHANGE_DIR = exchange;
+  t.after(() => { if (previous === undefined) delete process.env.SMIND_EXCHANGE_DIR; else process.env.SMIND_EXCHANGE_DIR = previous; });
+  const base = { action: "request", request: "Run the exchange script job-1", instructions: `bash "${exchange}/job-1.sh"` };
+  const f = await fixture(t, [[{ type: "toolCall", id: "request-1", name: "inbox", arguments: base }],
+    [{ type: "toolCall", id: "request-2", name: "inbox", arguments: { ...base, marker: `${exchange}/job-1.done` } }], "Requested"], { dir });
+  await f.session.prompt("Ask me to run the script");
+  const results = f.manager.getEntries().filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "inbox").map((e) => e.message);
+  assert.deepEqual(results.map((result) => result.isError), [true, false]);
+  assert.ok(results[0].content[0].text.includes(`This request names the exchange script ${exchange}/job-1.sh and gives no marker. Pass marker with the file the script creates when it ends (${exchange}/job-1.done by the environment skill)`), results[0].content[0].text);
+  assert.deepEqual([results[1].details.id, results[1].details.marker], ["OA1", `${exchange}/job-1.done`], "the refused call stored nothing");
   assert.deepEqual(f.errors, []);
 });

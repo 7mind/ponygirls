@@ -11,7 +11,7 @@ function decision(number: number, patch: Partial<Question>): Question {
 }
 function action(number: number, patch: Partial<OperatorAction>): OperatorAction {
   return { kind: "action", project: "p", number, id: `OA${number}`, revision: 1, status: "pending", request: `SECRET REQUEST ${number}`,
-    instructions: "steps", context: "scope", note: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    instructions: "steps", context: "scope", marker: null, note: null, closedOnMarker: false, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
     sessionId: "other", toolCallId: `request-${number}`, ...patch };
 }
 function persisted(update: IndexMessage, customType: string = INDEX_TYPE): JournalEntry {
@@ -204,6 +204,18 @@ test("changes of operator actions say what happened to them", () => {
   assert.match(update.content, /OA4: reopened; previous report withdrawn/);
   assert.match(update.content, /OA5: reported done \(revision 4/);
   assert.doesNotMatch(update.content, /SECRET/);
+});
+
+test("an action closed on its marker is listed as that, and as a report once somebody reported on it", () => {
+  const initial = indexMessage([action(1, { marker: "/x/job.done" }), action(2, { marker: "/x/other.done" })], "s", empty()); assert.ok(initial);
+  const history = deliveryHistory([persisted(initial)], "p", "s");
+  const closed = indexMessage([action(1, { marker: "/x/job.done", status: "done", revision: 2, closedOnMarker: true }), action(2, { marker: "/x/other.done", status: "done", revision: 3, note: "SECRET NOTE" })], "s", history);
+  assert.ok(closed);
+  assert.match(closed.content, /OA1: closed on its completion marker; nobody reported it \(revision 2; origin: other session\)/);
+  assert.match(closed.content, /OA2: pending → reported done \(revision 3; origin: other session\)/);
+  assert.doesNotMatch(closed.content, /SECRET|job\.done/);
+  const first = indexMessage([action(3, { marker: "/x/third.done", status: "done", revision: 2, closedOnMarker: true })], "s", empty()); assert.ok(first);
+  assert.match(first.content, /^Inbox — same project, index only\nDone in other sessions: OA3\n/);
 });
 
 test("a tool result counts as a full reading of an action only as the complete JSON of that action", () => {
