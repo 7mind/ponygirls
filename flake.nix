@@ -412,6 +412,8 @@
             EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
             # The settings files that the evaluation of programs.pi.search.embedding produced, for the engine's reader.
             PI_SEARCH_SETTINGS_FILES = "${self.checks.${system}.pi-search-hm-eval}";
+            # The package as it was before a document could name a group, built from its sources at 3ff457ff8 as the tests keep them.
+            PI_SEARCH_LANDED = "${pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/tests/landed-3ff457ff8/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; }}";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
@@ -614,6 +616,18 @@
             export XDG_RUNTIME_DIR=$TMPDIR/runtime
             mkdir -m 700 "$XDG_RUNTIME_DIR"
             sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            # The Blabber extension's tests reach the in-memory service of the shared client contract by its path in the
+            # repository, and recall's test of a session with both extensions uses that service: the extensions stand
+            # where they do in the repository, the suite under blabber/contract-suite as in the check ponygirls-blabber.
+            mkdir -p nix/pkg/pi-extensions blabber
+            cp -r ${./blabber/contract-suite} blabber/contract-suite
+            cp -r ${./blabber/api-shapes} blabber/api-shapes
+            chmod -R u+w blabber/contract-suite blabber/api-shapes
+            mkdir -p blabber/contract-suite/node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
+            ln -s "$sdk/node_modules/@types" blabber/contract-suite/node_modules/@types
+            cd nix/pkg/pi-extensions
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
             cp -r ${./nix/pkg/pi-extensions/ponygirls-recall} ponygirls-recall
             cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
             cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
@@ -623,6 +637,7 @@
             cp -r ${./manure/manure} manure-source/manure
             export RECALL_MANURE_SOURCE=$PWD/manure-source
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-api node_modules/@ponygirls/chronicle-api
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
             ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search

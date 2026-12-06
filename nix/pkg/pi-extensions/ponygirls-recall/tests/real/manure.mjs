@@ -62,7 +62,7 @@ try {
 
   const cases = await recordCases(MANURE, MANURE_CASES, session);
   verifyManure(cases);
-  writeFixture('manure', executable, cases);
+  writeFixture('manure', executable, cases, []);
   console.log(await session.recall({ query: 'kestrel gateway', sources: ['manure'], scope: 'all', limit: 2 }));
   assert.deepEqual(session.errors, []);
 } finally {

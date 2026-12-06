@@ -57,7 +57,7 @@ for (const place of places()) {
       let ties = 0;
       for (const query of queries) {
         for (const scope of scopes) {
-          const inScope = stored.filter(({ chunk }) => scope.kind === 'all' || scope.keys.has(chunk.key));
+          const inScope = stored.filter(({ chunk }) => scope.kind === 'all' || (scope.kind === 'keys' && scope.keys.has(chunk.key)));
           for (const k of [1, 10, MAX_NEAREST]) {
             const expected = nearestByLoop(query, inScope, k);
             assert.deepEqual(vectors.exact(query, k, scope), expected);

@@ -20,6 +20,8 @@ export type SemanticRefusalReason =
   | { readonly kind: 'embedding-failed'; readonly failure: EmbeddingFailure }
   /** The word leg of a hybrid search refuses the query. */
   | { readonly kind: 'words-refused'; readonly refusal: Refusal }
+  /** The search by meaning is not narrowed to groups: a scope of groups is refused, not ignored. */
+  | { readonly kind: 'scope-of-groups' }
   | { readonly kind: 'blank-query' }
   | { readonly kind: 'query-too-long'; readonly units: number; readonly limit: number }
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
@@ -49,6 +51,7 @@ function describe(reason: SemanticRefusalReason): string {
     case 'held': return reason.hold.kind === 'another-identity' ? 'the embedding service answers under another identity than the adopted one' : 'the index has adopted another manifest since';
     case 'embedding-failed': return `the query could not be embedded (${reason.failure.kind})`;
     case 'words-refused': return `the word search refuses the query (${reason.refusal.kind})`;
+    case 'scope-of-groups': return 'the search by meaning is not narrowed to groups';
     case 'blank-query': return 'the query is blank';
     case 'query-too-long': return `the query has ${reason.units} UTF-16 units, above the limit of ${reason.limit}`;
     case 'limit-out-of-range': return `the limit ${reason.limit} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
