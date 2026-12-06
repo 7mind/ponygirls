@@ -75,7 +75,6 @@ Server: `ModelsMountPostgresSuite` (new): `Main.resourcesWatching`, `ControlledE
 ## 4. Runs, on-demand checks, rulings
 `manure/scripts/test-backend.sh` (JVM, both legs); `manure/scripts/test-target.sh` (the target suite: Python cases,
 Node units, every browser class): `jvm` for single cases, `native` through `manure/scripts/test.sh target` for the
-three timed runs, against 1800 s (`test-target.sh:73`) and the check's 420 s at eight shards
-(`nix/tests/manure-native.nix:47`). No on-demand check guards what changes: no module, no edge rule (nginx passes
-`/` whole, `nix/nixos/manure.nix:606,615`), no root authority, no Baboon setting. **No ruling is needed.** Two
-readings of the author go into the report: the account read's `Origin` rule, and a question every server answers.
+three timed runs, against 1800 s (`test-target.sh:73`) and the check's 420 s (`nix/tests/manure-native.nix:47`). No
+on-demand check guards what changes: no module, no edge rule (`nix/nixos/manure.nix:606,615`), no root authority.
+**No ruling is needed.** In the report: the account read's `Origin` rule, and a question every server answers.
