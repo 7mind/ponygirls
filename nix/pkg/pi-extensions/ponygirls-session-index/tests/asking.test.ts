@@ -48,7 +48,7 @@ test('a question asked in its process is answered as the same question asked in 
         // Narrowed to the project of a working directory, which the question's process asks Git for.
         const narrowed = { ...question, filter: { ...filter, project: files[0]!.project } } as Question;
         const outcome = await ask({ root, question, projectOf: files[0]!.project, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
-        const asking = { index: built.index, redaction, ownFile: null };
+        const asking = { index: built.index, redaction, own: null };
         const inPlace = narrowed.kind === 'find' ? find(asking, narrowed, { over: () => false }) : narrowed.kind === 'list' ? list(asking, narrowed) : null;
         assert.ok(inPlace !== null);
         assert.deepEqual(outcome, { kind: 'answered', answer: inPlace });

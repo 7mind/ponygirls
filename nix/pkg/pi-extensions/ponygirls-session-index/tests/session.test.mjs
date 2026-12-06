@@ -159,6 +159,19 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   // An exact text of spaces is a question, not a missing query: the fixture's texts have no three spaces in a row.
   assert.equal(spaces.isError, false);
   assert.deepEqual({ kind: spaces.details.kind, sessions: spaces.details.sessions, exact: spaces.details.exact }, { kind: 'found', sessions: 0, exact: true });
+  // The worker, a process of its own, indexes a newer session between two pages: the page after the one that was
+  // given would repeat a session, and is refused; from offset 0 the new session stands first.
+  const [exact] = await f.turn([{ action: 'find', query: 'alpha bravo', mode: 'literal', scope: 'all', limit: 2 }]);
+  assert.equal(exact.details.hits.length, 2);
+  mkdirSync(join(f.agentDir, 'sessions', '--later--'), { recursive: true });
+  write(join(f.agentDir, 'sessions', '--later--', '2027-01-01T10-00-00-000Z_written-later.jsonl'), [{ type: 'session', version: 3, id: 'written-later', timestamp: '2027-01-01T10:00:00.000Z', cwd: f.cwd }, user(1, 'alpha bravo once more')]);
+  await until('the worker to have indexed the new session', () => index.catalogue.files().length === files.length + 2 && index.catalogue.progress('everything').unread.files === 0);
+  const [stale, fresh] = await f.turn([{ action: 'find', query: 'alpha bravo', mode: 'literal', scope: 'all', limit: 2, offset: 2, view: exact.details.view }, { action: 'find', query: 'alpha bravo', mode: 'literal', scope: 'all', limit: 2 }]);
+  assert.equal(stale.isError, true);
+  assert.match(stale.content[0].text, /Not answered: the sessions that stand before this page are no longer the ones that the earlier pages gave/);
+  assert.deepEqual(fresh.details.hits.map(later => later.session.session), ['written-later', exact.details.hits[0].session.session]);
+  const [onward] = await f.turn([{ action: 'find', query: 'alpha bravo', mode: 'literal', scope: 'all', limit: 2, offset: 2, view: fresh.details.view }]);
+  assert.equal(onward.details.hits[0].session.session, exact.details.hits[1].session.session, 'and its next page goes on with the session that comes next');
   if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [found, listed, read]) console.error(`${result.content[0].text}\n`);
 
   // The account's setting changes: the worker is told at the end of the next turn.

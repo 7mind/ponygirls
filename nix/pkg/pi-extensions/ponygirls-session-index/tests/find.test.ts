@@ -41,7 +41,7 @@ function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, s
   const answers: Found[] = [];
   let view: string | null = null;
   for (let offset = 0; ; offset += PAGE) {
-    const answer = find({ index: index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query, mode, filter, limit: PAGE, offset, setting, ownFile: null, view }, UNBOUNDED);
+    const answer = find({ index: index, redaction: NO_REDACTION, own: null }, { kind: 'find', query, mode, filter, limit: PAGE, offset, setting, ownFile: null, view }, UNBOUNDED);
     assert.equal(answer.kind, 'found');
     if (answer.kind !== 'found') break;
     // A page is asked with the view that the page before it gave.
@@ -138,7 +138,7 @@ test('literal: a candidate that does not hold the text is no hit; the sessions c
     }
     const expected = scanned(files, NO_REDACTION, 'everything', 'literal', 'alpha bravo', all);
     assert.equal(hits.length, expected.conversation.length + expected.activity.length);
-    assert.equal(find({ index: index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query: 'ab', mode: 'literal', filter: all, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED).kind, 'refused', 'a text the index cannot narrow is refused, not scanned');
+    assert.equal(find({ index: index, redaction: NO_REDACTION, own: null }, { kind: 'find', query: 'ab', mode: 'literal', filter: all, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED).kind, 'refused', 'a text the index cannot narrow is refused, not scanned');
   });
 });
 
@@ -146,7 +146,7 @@ test('literal: where the budget ends the comparing, the hits are the first of th
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
     const question = { kind: 'find', query: 'alpha', mode: 'literal', filter: all, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
-    const whole = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, UNBOUNDED);
+    const whole = find({ index: index, redaction: NO_REDACTION, own: null }, question, UNBOUNDED);
     assert.ok(whole.kind === 'found' && whole.exact && whole.sessions > 8);
     const candidates = [index.conversation, index.activity].flatMap((body) => { const named = body.literalCandidates('alpha', { kind: 'all' }); return named.kind === 'narrowed' ? [...named.keys] : []; });
     assert.ok(candidates.length > 20);
@@ -157,7 +157,7 @@ test('literal: where the budget ends the comparing, the hits are the first of th
       const compared = new Set<string>();
       let asked = false;
       const counting: SessionIndex = { ...index, read: (key) => { if (asked) compared.add(key); asked = false; return index.read(key); } };
-      const answer = find({ index: counting, redaction: NO_REDACTION, ownFile: null }, question, { over: () => { asked = compared.size < allowed; return !asked; } });
+      const answer = find({ index: counting, redaction: NO_REDACTION, own: null }, question, { over: () => { asked = compared.size < allowed; return !asked; } });
       assert.ok(answer.kind === 'found');
       // By the files: the sessions of which a compared text holds the literal are decided; of the others, each
       // candidate that was not compared could still be a session.
@@ -179,11 +179,11 @@ test('words: where the budget ends the ranking, the hits are the first of their 
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
     const question = { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit: 20, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
-    const whole = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, UNBOUNDED);
+    const whole = find({ index: index, redaction: NO_REDACTION, own: null }, question, UNBOUNDED);
     assert.ok(whole.kind === 'found' && whole.exact && whole.sessions > 8);
     for (const allowed of [0, 1, 2, 3]) {
       let asked = 0;
-      const answer = find({ index: index, redaction: NO_REDACTION, ownFile: null }, question, { over: () => { asked += 1; return asked > allowed; } });
+      const answer = find({ index: index, redaction: NO_REDACTION, own: null }, question, { over: () => { asked += 1; return asked > allowed; } });
       assert.ok(answer.kind === 'found');
       assert.deepEqual(answer.hits.map((hit) => hit.place), whole.hits.slice(0, answer.hits.length).map((hit) => hit.place));
       assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut }, { sessions: whole.sessions, exact: true, cut: answer.hits.length < whole.hits.length });
@@ -205,7 +205,7 @@ test('words: the engine ranks only for the sessions of the page: one statement a
     const counting: SessionIndex = { ...index, conversation: counted('conversation'), activity: counted('activity') };
     const ask = (offset: number, limit: number, view: string | null = null) => {
       for (const body of ['conversation', 'activity'] as const) calls[body] = { words: 0, wordKeys: 0 };
-      const answer = find({ index: counting, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything', ownFile: null, view }, UNBOUNDED);
+      const answer = find({ index: counting, redaction: NO_REDACTION, own: null }, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything', ownFile: null, view }, UNBOUNDED);
       assert.ok(answer.kind === 'found');
       return answer;
     };
@@ -244,7 +244,7 @@ test('a passage whose line changed in the file is said to be unreadable, and is 
       await bench.pass('everything');
       const all: Filter = { project: null, session: null, after: null, before: null };
       const question = { kind: 'find', query: 'harbour told', mode: 'words', filter: all, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE } as const;
-      const before = find({ index: bench.index, redaction: redaction, ownFile: null }, question, UNBOUNDED);
+      const before = find({ index: bench.index, redaction: redaction, own: null }, question, UNBOUNDED);
       assert.ok(before.kind === 'found' && before.hits.length === 1);
       assert.equal(before.hits[0]!.excerpt, 'the harbour password=[REDACTED] is told here', 'the excerpt is the redacted text that was indexed');
       assert.deepEqual(before.hits[0]!.more, { conversation: 0, activity: 0 });
@@ -253,10 +253,10 @@ test('a passage whose line changed in the file is said to be unreadable, and is 
       const descriptor = openSync(path, 'r+');
       writeSync(descriptor, 'HARBOUR', addressOf(keyOfPlace(before.hits[0]!.place))!.offset + JSON.stringify(user(1, 'the harbour')).indexOf('harbour'));
       closeSync(descriptor);
-      const after = find({ index: bench.index, redaction: redaction, ownFile: null }, question, UNBOUNDED);
+      const after = find({ index: bench.index, redaction: redaction, own: null }, question, UNBOUNDED);
       assert.ok(after.kind === 'found' && after.hits.length === 1);
       assert.deepEqual({ excerpt: after.hits[0]!.excerpt, kind: after.hits[0]!.kind, place: after.hits[0]!.place }, { excerpt: null, kind: null, place: keyOfPlace(before.hits[0]!.place) });
-      const literal = find({ index: bench.index, redaction: redaction, ownFile: null }, { ...question, mode: 'literal', query: 'harbour password' }, UNBOUNDED);
+      const literal = find({ index: bench.index, redaction: redaction, own: null }, { ...question, mode: 'literal', query: 'harbour password' }, UNBOUNDED);
       assert.ok(literal.kind === 'found');
       assert.deepEqual({ hits: literal.hits.length, sessions: literal.sessions, exact: literal.exact, unreadable: literal.unreadable, unchecked: literal.unchecked, undecided: literal.undecided },
         { hits: 0, sessions: 0, exact: false, unreadable: 1, unchecked: 0, undecided: 1 }, 'a text that cannot be read back confirms nothing and denies nothing: the session may match');

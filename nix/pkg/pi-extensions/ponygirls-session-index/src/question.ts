@@ -41,8 +41,9 @@ export interface Filter {
 
 /** What every question carries: the account's setting, and the file of the session that asks, where it has one. */
 interface Asker { readonly setting: Setting; readonly ownFile: string | null }
-/** A page after the first names the view that the first page gave: the same question on a changed index would
- *  repeat or skip sessions, and is refused. */
+/** A page after the first names the view that the page before it gave, which names the sessions given so far.
+ *  The page is given where those are the sessions that stand before it now, and refused otherwise: it would
+ *  repeat or skip sessions. */
 interface Paged { readonly filter: Filter; readonly limit: number; readonly offset: number; readonly view: string | null }
 
 export type Question =
@@ -92,7 +93,7 @@ export interface Found {
   /** Sessions that match: all of them where `exact`, else those found. */
   readonly sessions: number;
   readonly exact: boolean;
-  /** What a later page of this question names. */
+  /** What the next page of this question names: the sessions given up to this page's end. */
   readonly view: string;
   /** The bound ended the search before this page was full: the hits are the first of the page, in their order. */
   readonly cut: boolean;

@@ -2,11 +2,11 @@
 // neither repeat nor skip, one state of each index a question, candidates that are neither hits nor misses, a
 // first prompt and a name that are only given as indexed and redacted, and the bounds of `read`.
 import assert from 'node:assert/strict';
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import test from 'node:test';
 import { openSearchIndex } from '@ponygirls/pi-search';
-import { find, list, read, type Budget } from '../src/asked.ts';
+import { find, identityOfFile, list, read, type Budget } from '../src/asked.ts';
 import { instantOf } from '../src/dates.ts';
 import { PARTS_AN_ENTRY, READ_BYTES_EACH_WAY, RESULT_BYTES, type Filter, type Found, type Listed, type Question, type ReadOut } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
@@ -27,7 +27,7 @@ async function withBench(redaction: 'none' | 'repository', body: (scene: { scrat
   });
 }
 const found = (index: SessionIndex, question: Partial<Extract<Question, { kind: 'find' }>> & { query: string }, budget: Budget = UNBOUNDED): Found => {
-  const answer = find({ index, redaction: NO_REDACTION, ownFile: null }, { kind: 'find', mode: 'words', filter: ALL, limit: 10, offset: 0, setting: 'everything', ...FIRST_PAGE, ...question }, budget);
+  const answer = find({ index, redaction: NO_REDACTION, own: null }, { kind: 'find', mode: 'words', filter: ALL, limit: 10, offset: 0, setting: 'everything', ...FIRST_PAGE, ...question }, budget);
   if (answer.kind !== 'found') throw new Error(`not found: ${answer.reason}`);
   return answer;
 };
@@ -37,7 +37,7 @@ test('pages neither repeat nor skip while the worker indexes: a page goes on whe
     const last = (n: number): Entry => ({ type: 'custom', id: 'x', parentId: null, timestamp: day(n), customType: 'x', data: {} });
     for (const [at, name] of ['a', 'b', 'c'].entries()) write(corpus.mainPath('--p--', name), [header(name, scratch, day(10 - at)), user(1, 'the needle lies here'), last(20 - at)]);
     await bench.pass('everything');
-    const asking = { index, redaction: NO_REDACTION, ownFile: null };
+    const asking = { index, redaction: NO_REDACTION, own: null };
     const kinds = ['words', 'literal', 'list'] as const;
     const page = (kind: typeof kinds[number], offset: number, view: string | null) => kind === 'list'
       ? list(asking, { kind: 'list', filter: ALL, limit: 1, offset, setting: 'everything', ownFile: null, view })
@@ -196,7 +196,7 @@ test('a bound of time finer than a millisecond is on the side of a start that it
   await withBench('none', async ({ scratch, corpus, bench, index }) => {
     write(corpus.mainPath('--p--', 'at-ten'), [header('at-ten', scratch, '2026-12-06T10:00:00.000Z'), user(1, 'the needle')]);
     await bench.pass('everything');
-    const asking = { index, redaction: NO_REDACTION, ownFile: null };
+    const asking = { index, redaction: NO_REDACTION, own: null };
     const sessions = (filter: Partial<Filter>): number[] => {
       const listed = list(asking, { kind: 'list', filter: { ...ALL, ...filter }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE });
       assert.ok(listed.kind === 'listed');
@@ -217,7 +217,7 @@ test('the beginning of a first prompt is given only as it was indexed: not of a 
     for (const [at, path] of [changed, replaced, kept].entries()) write(path!, [header(['changed', 'replaced', 'kept'][at]!, scratch, day(at + 1)), ...filler.slice(0, 40), user(1, 'the first prompt holds a needle'), ...filler.slice(40)]);
     await bench.pass('everything');
     const prompts = (): Record<string, string | null> => {
-      const listed = list({ index, redaction: NO_REDACTION, ownFile: null }, { kind: 'list', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE });
+      const listed = list({ index, redaction: NO_REDACTION, own: null }, { kind: 'list', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE });
       assert.ok(listed.kind === 'listed');
       return Object.fromEntries(listed.sessions.map((session) => [session.session, session.prompt]));
     };
@@ -233,7 +233,7 @@ test('the beginning of a first prompt is given only as it was indexed: not of a 
     const hits = found(index, { query: 'needle' }).hits;
     assert.deepEqual(Object.fromEntries(hits.map((hit) => [hit.session.session, [hit.session.prompt, hit.excerpt]])),
       { changed: [null, null], replaced: [null, null], kept: ['the first prompt holds a needle', 'the first prompt holds a needle'] }, 'neither the excerpt nor the prompt is other text than the indexed one');
-    const out = read({ index, redaction: NO_REDACTION, ownFile: null }, { kind: 'read', session: 'replaced', place: null, direction: 'around', setting: 'everything', ownFile: null });
+    const out = read({ index, redaction: NO_REDACTION, own: null }, { kind: 'read', session: 'replaced', place: null, direction: 'around', setting: 'everything', ownFile: null });
     assert.ok(out.kind === 'refused' && /was replaced/.test(out.reason));
   });
 });
@@ -242,7 +242,7 @@ test('a session\'s name is redacted as every text is, in list, find and read', a
   await withBench('repository', async ({ scratch, corpus, bench, index }) => {
     write(corpus.mainPath('--p--', 'named'), [header('named', scratch, day(1)), user(1, 'the needle'), { type: 'session_info', id: 'n', parentId: null, timestamp: day(1), name: 'rotate token=abcd1234efgh5678 today' }]);
     await bench.pass('everything');
-    const asking = { index, redaction: repositoryRedaction(), ownFile: null };
+    const asking = { index, redaction: repositoryRedaction(), own: null };
     const listed = list(asking, { kind: 'list', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE });
     const hit = find(asking, { kind: 'find', query: 'needle', mode: 'words', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED);
     const out = read(asking, { kind: 'read', session: 'named', place: null, direction: 'around', setting: 'everything', ownFile: null });
@@ -259,7 +259,7 @@ test('two files of one session id: both are found, each is read at its own place
     write(here, [header('shared', join(scratch, 'here'), day(2)), user(1, 'the needle of this project')]);
     write(there, [header('shared', join(scratch, 'there'), day(1)), user(1, 'the needle of the other project')]);
     await bench.pass('everything');
-    const asking = { index, redaction: NO_REDACTION, ownFile: here };
+    const asking = { index, redaction: NO_REDACTION, own: identityOfFile(here) };
     const ask = (filter: Partial<Filter>) => {
       const answer = find(asking, { kind: 'find', query: 'needle', mode: 'words', filter: { ...ALL, ...filter }, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: here }, UNBOUNDED);
       assert.ok(answer.kind === 'found');
@@ -276,6 +276,14 @@ test('two files of one session id: both are found, each is read at its own place
     const listed = list(asking, { kind: 'list', filter: ALL, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: here });
     assert.ok(listed.kind === 'listed');
     assert.deepEqual(listed.sessions.map((session) => session.own), [true, false]);
+    // The same file under a path written another way is this session's all the same; no file, or another, is not.
+    const linked = join(scratch, 'linked');
+    symlinkSync(corpus.agentDirectory, linked);
+    const other = (own: string | null) => { const answer = list({ ...asking, own: identityOfFile(own) }, { kind: 'list', filter: ALL, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: own }); assert.ok(answer.kind === 'listed'); return answer.sessions.map((session) => session.own); };
+    assert.deepEqual(other(join(linked, relative(corpus.agentDirectory, here))), [true, false]);
+    assert.deepEqual(other(there), [false, true]);
+    assert.deepEqual(other(join(scratch, 'no-such-file')), [false, false]);
+    assert.deepEqual(other(null), [false, false]);
   });
 });
 
@@ -285,7 +293,7 @@ test('read: each way within its bound also where the first entry alone is larger
     const path = corpus.mainPath('--p--', 'big');
     write(path, [header('big', scratch, day(1)), big(1), big(2), user(3, 'the needle between'), big(4), big(5)]);
     await bench.pass('everything');
-    const asking = { index, redaction: NO_REDACTION, ownFile: null };
+    const asking = { index, redaction: NO_REDACTION, own: null };
     const out = (place: string | null, direction: 'around' | 'before' | 'after'): ReadOut => {
       const answer = read(asking, { kind: 'read', session: 'big', place, direction, setting: 'everything', ownFile: null });
       if (answer.kind !== 'read') throw new Error('not read');
@@ -329,7 +337,7 @@ test('read at a hit shows the passage that was found: a later block of an entry 
       toolResult(2, `${'output line '.repeat(1500)}and far down the haystack word stands ${'more output '.repeat(500)}`),
     ]);
     await bench.pass('everything');
-    const asking = { index, redaction: NO_REDACTION, ownFile: null };
+    const asking = { index, redaction: NO_REDACTION, own: null };
     for (const [query, mode] of [['needle', 'words'], ['holds the needle', 'literal'], ['haystack', 'words'], ['the haystack word', 'literal']] as const) {
       const hit = found(index, { query, mode }).hits[0]!;
       const out = read(asking, { kind: 'read', session: 'deep', place: hit.place, direction: 'around', setting: 'everything', ownFile: null });

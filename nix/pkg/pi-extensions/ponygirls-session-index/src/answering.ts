@@ -1,5 +1,5 @@
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
-import { answer } from './asked.ts';
+import { answer, identityOfFile } from './asked.ts';
 import { projectOf } from './projects.ts';
 import type { Answer, Question } from './question.ts';
 import { repositoryRedaction } from './redaction.ts';
@@ -21,7 +21,7 @@ export function answerAsked(asked: Asked): Answer {
   const redaction = repositoryRedaction();
   const index = openSessionIndex(asked.root, redaction);
   try {
-    return answer({ index, redaction, ownFile: question.ownFile }, question, { over: () => Date.now() >= asked.checkUntil });
+    return answer({ index, redaction, own: identityOfFile(question.ownFile) }, question, { over: () => Date.now() >= asked.checkUntil });
   } finally {
     index.close();
   }
