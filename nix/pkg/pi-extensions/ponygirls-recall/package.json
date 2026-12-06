@@ -1,0 +1,9 @@
+{
+  "name": "ponygirls-recall",
+  "version": "0.1.0",
+  "description": "One recall tool over the recall sources of a Pi session",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*", "typebox": "*" },
+  "scripts": { "test": "node --test tests/*.test.mjs" }
+}
