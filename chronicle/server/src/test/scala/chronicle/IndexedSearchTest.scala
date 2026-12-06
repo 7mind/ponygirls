@@ -223,7 +223,7 @@ class IndexedSearchTest extends munit.FunSuite {
       // A session of this corpus has one piece, at ordinal 0: under every window the first step takes every matching
       // piece of thousands of sessions and the second finds every session without one unfinished.
       val windows=List(1,SearchPolicy.rankedWindow,RankedSearches.wide)
-      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(corpusSize,1))
+      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(corpusSize,1),(0,Int.MaxValue))
       val totals=for((reader,mode,text,filter) <- List(("a",SearchMode.Lexical,"commonterm",emptyFilter),("b",SearchMode.Lexical,"commonterm",needle),("c",SearchMode.Lexical,"targetterm",emptyFilter),("a",SearchMode.Hybrid,"commonterm",emptyFilter))) yield
         (reader,mode,text) -> searches.unchanged(reader,SearchQuery(text,mode,filter,resultSize,0),Nil,Option.when(mode==SearchMode.Hybrid)(vector(100,testDimensions)))(numbers,windows).view.mapValues(_._1).toMap
       // The fixture's classes, as in the case above: reader `a` reads its own sessions and those of `b`.
