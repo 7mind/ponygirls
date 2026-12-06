@@ -180,6 +180,24 @@ test('an answer that comes after a bound is a timeout, also where the timer of t
   }
 });
 
+test('a step of the time of day while a source is out does not time it out: the bounds are measured on the clock that does not step', async () => {
+  for (const bounds of [DEFAULT_BOUNDS, { localSourceMs: 900, remoteSourceMs: 900, callMs: 400 }]) {
+    const timers = manualTimers();
+    const slow = held(hitsOf('slow', 1));
+    const host = scriptedHost({ slow_tool: slow });
+    const call = recall([scriptedSource('slow')], plainQuery(), host, timers, bounds, NEVER);
+    await settled();
+    // A time correction, or a virtual machine that was resumed: the time of day is more than every bound ahead, and 100 ms have passed.
+    timers.dayOffset += CALL_BOUND_MS + 1_000;
+    timers.time = 100;
+    slow.release();
+    const results = await finished(call);
+    assert.deepEqual([results[0].status, results[0].durationMs, slow.signal.aborted], ['answered', 100, false]);
+    assert.deepEqual(results[0].hits.map(hit => hit.what), ['slow hit 1'], 'the valid hit is kept');
+    assert.equal(timers.waiting(), 0);
+  }
+});
+
 test("a caller's signal that ends the call while the sources are being called leaves the rest uncalled", async () => {
   const timers = manualTimers();
   const caller = new AbortController();
