@@ -224,6 +224,33 @@ describe('the native server', () => {
     assert.equal(bearer.status, 401);
   });
 
+  // The dashboard's Models view under native image: the shared plane behind the server's own admission, on a server
+  // without an embedding endpoint (this run's configuration). The view's module sends the session's cookie and Accept,
+  // and nothing else: no actor, no origin, no version. What a server with an endpoint records is the JVM suites'
+  // subject (PostgresModelsMountSuite, PostgresMainSuite) and the integration driver's.
+  it('under native image, answers the Models view to a browser session that sends no actor: no embedding configured, no index, an hour in which nothing was recorded, and nothing stored; a bearer token is forbidden and nobody unauthorized', async () => {
+    const signed = await fetch(`${origin()}/api/account/v1/login`, { method: 'POST',
+      headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify({ login: 'alice', password: alicePassword }) });
+    const cookie = signed.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev='));
+    assert.ok(signed.status === 200 && cookie !== undefined && cookie !== 'blabber-dev=', 'a session cookie');
+    const view = async (resource, credential) => {
+      const response = await fetch(`${origin()}/api/models/v1${resource}`, { headers: { accept: 'application/json', ...credential } });
+      return { status: response.status, body: await response.json(), caching: response.headers.get('cache-control'),
+        renewed: response.headers.getSetCookie().some(line => line.startsWith(`${cookie};`)) };
+    };
+    const summary = await view('', { cookie });
+    assert.deepEqual([summary.status, summary.body.version, summary.body.embedding, summary.body.index, summary.caching, summary.renewed], [200, 1, null, null, 'no-store', true]);
+    const hour = await view('/history/1h', { cookie });
+    assert.deepEqual([hour.status, hour.body.range, hour.body.covered.length, hour.body.covered.some(minutes => minutes !== 0), hour.body.calls], [200, '1h', 60, false, []]);
+    const bearer = await view('', { authorization: `Bearer ${tokens.alice}` });
+    assert.deepEqual([bearer.status, bearer.body.code, bearer.body.message === 'this operation needs a browser session', bearer.renewed], [403, 'forbidden', true, false]);
+    const nobody = await view('', {});
+    assert.deepEqual([nobody.status, nobody.body.code], [401, 'unauthorized']);
+    const requests = await logged('the four requests of the view are logged', 'models', 4);
+    assert.deepEqual(requests.map(event => [event.status, event.userId ?? null]), [[200, 'alice'], [200, 'alice'], [403, null], [401, null]]);
+    assert.equal(await sql('SELECT (SELECT count(*) FROM pony_retrieval_model_minutes) + (SELECT count(*) FROM pony_retrieval_model_hours)'), '0');
+  });
+
   // What this case shows under native image: the client's disconnect reaches the pull's handler through the proxied
   // listener sockets (an early 499, attributable to this pull alone), and afterwards no pull of that session reads (the
   // roster's record of it stays as the pull left it, through a waking post and past the pull's deadline) or logs.

@@ -2,9 +2,10 @@
 
 The browser side of Blabber (design `docs/drafts/20261127-1430-blabber-product-design.md`, section 9; the confirmed
 mockup and its build brief `docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`). React, TypeScript and Vite, as
-Haystack's and Chronicle's dashboards; the shared design system (`shared/ui-web`) and account module (`shared/account-web`)
-are emitted beside the bundle under `/ui/` and `/account*.{js,css}` (`vite.config.ts`, `sharedAssets`). The server serves
-the built files from its web root (`blabber/README.md`, "The web root").
+Haystack's and Chronicle's dashboards; the shared design system (`shared/ui-web`), account module (`shared/account-web`)
+and Models view (`shared/models-web`) are emitted beside the bundle under `/ui/`, `/account*.{js,css}` and
+`/models.js`, `/models-client.js`, `/models.css` (`vite.config.ts`, `sharedAssets`). The server serves the built files
+from its web root (`blabber/README.md`, "The web root").
 
 Units U15 (the reading part: the shell with masthead, room switcher, connection indicator, theme and account menus,
 sign-in and the account pages through the shared module, the room list, the room page with rail, timeline and roster,
@@ -26,6 +27,7 @@ room at its message, or "Back to results" when retention removed it).
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
 | `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |
 | `src/App.tsx` | The shell's views (booting, unreachable, refused, signed out, signed in), routes (`src/router.ts`) |
+| `src/models-view.ts` | The page's one question of the server, whether it has a Models view ("The Models view" below) |
 | `src/Masthead.tsx`, `RoomList.tsx`, `RoomPage.tsx`, `Timeline.tsx`, `Roster.tsx`, `MessageBody.tsx`, `Connect.tsx`, `Retry.tsx`, `Composer.tsx`, `JoinDialog.tsx` | The views |
 | `src/Moderation.tsx` | The administrator's banner and its switch, the line of P10, the dialogs of the moderation acts (U17) |
 | `src/format.ts`, `src/words.ts` | The safe Markdown subset; the confirmed words of wire values, of the outlook line, of the composer's lines and refusals |
@@ -67,6 +69,38 @@ room at its message, or "Back to results" when retention removed it).
   had data or a list entry under the epoch and is lost (`not-found`, or no longer listed) reduces the whole epoch and
   reads the identity again. Every reduction of authority mounts the account outlet anew (the shared module has no
   unmount of its own; it ends the area of an outlet that left the document).
+- **The Models view (unit V6 of the embedding models).** The page "Models" is the shared module's
+  (`shared/models-web/README.md` is its host contract): which embedding model the server uses, what its index holds
+  and how its calls went. Blabber mounts it and draws nothing of it. `index.html` links `/models.css` after
+  `/account.css` and loads `/models.js` after `/account.js`; the module finds its outlet, `<div
+  data-models-outlet="routed" hidden>`, which `App.tsx` renders after the account's, a sibling of `<main>` under the
+  same parent, the same node for as long as it is rendered.
+  - *Whether the server has it* is asked once for each signed-in workspace, by one `GET /api/models/v1` with the
+    session's cookie and `Accept` alone, as the module asks (`src/models-view.ts`; the resource is no route of the
+    contract and is not asked through `Api`). Only `404` means that it has none (a server on a store that keeps no
+    readings: `blabber/README.md`, "The Models view"): then neither the entry nor the outlet is rendered. Every other
+    outcome (an answer, a refusal, no answer) offers the view, which shows its own state and reads again by itself.
+    The question has the module's own deadline for a request (`MODELS_REQUEST_TIMEOUT_MS` of
+    `shared/models-web/models-client.js`, 15 s), on the page's clock: a request that nothing has answered by then is
+    ended by the page, and that is one of the other outcomes. Until the question has an outcome there is no entry and
+    no outlet, and a page loaded at `#models` shows its room list under that address; with the outcome the view opens
+    there by itself. Nothing asks again on a timer; a new workspace asks again. A hold has no outlet for it.
+  - *The entry* is "Models" in the user menu, in a group of its own before "Sign out", a link to `#models`.
+  - *The router* leaves a fragment that begins with `#models` to the module, as it leaves `#account…`, from the first
+    load on and while the answer is awaited; once the server is known to have no view, such a fragment is replaced by
+    `#/rooms`, as every fragment that is no route (`isForeignHash`, `src/router.ts`).
+  - *The document under it.* The module hides `<main>` and says so with the document event `models:route`
+    (`detail.open`). While it is open the body is `on-canvas`, also when the page under it is a room, whose split
+    shell (`split-shell bb-room`) does not scroll: a view taller than the window scrolls with the document; Back
+    restores the room's shell. An account page opened over a room is as it was before this unit: the page does not
+    handle the account module's `account:route`, the body stays the room's shell there and the account page is cut
+    where the window ends (observed at a window 300 px high: 309 px of page in 252 px, and a wheel scrolls nothing).
+  - *What it asks while it is open* is the module's: the summary every 30 s and, where the server has an embedding
+    model, the chosen range's history every minute (1 h), five minutes (24 h) or hour (7 d, 30 d); nothing while the
+    tab is hidden or the view is left. On a
+    `401` or `403` the module says that the session is no longer authorized and dispatches `account:invalidate`; the
+    account module then reads its authority, and the page follows that module's `account:changed` as it does for a
+    sign-out there.
 - **Identity reads without an answer.** Signed in and signed out follow only a definitive answer (an identity, 401,
   403). A read without one (no answer, another refusal, none within 15 s) is read again after a back-off of 1 s doubling
   to 30 s, not before the server's `Retry-After`, and at once on the browser's `online` event; meanwhile nothing old is
@@ -433,6 +467,34 @@ effect of an applied answer (helpers: `tests/participating.ts`). The Chromium ca
 keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was sent from the service: its log of `say`
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
+The Models view (`models.browser.ts`, `tests/models-view.test.ts` with the question's deadline on a clock of the case,
+`tests/router.test.ts`). The in-memory service has no such view, as a server on a store without readings: it answers
+the path `not-found`. Where a case's server has it, the page's origin itself answers `/api/models/v1` and its
+histories with **example answers of the shared plane**
+(`shared/model-http/src/test/resources/models-answer-examples.json`, the file the plane's own suite holds its answers
+to; `World.models` in `harness.ts`): 401 without a live session, the named example, a refusal, or no answer. So the
+Chromium cases hold the mounting and not what a server measures: a server without the view (no entry, no outlet, one
+question, `#models` replaced, set later or loaded first); a question that is never answered (held by the case; the
+page's clock moved to the deadline: before it the room list under `#models` without entry or outlet, at it the entry,
+the outlet and the view opened on what the server answers the view); 503 and no answer (the entry all the same, the
+view's own notices); a server without an endpoint (the confirmed page "Not configured: word search only", the entry's
+group, no request for a history); a declared model (the card, the index line in messages, the range and the calls, six
+tiles and four charts drawn, no choice of a model); navigation (a first load at `#models…`, the scroll position kept
+across the view and Back, and across the view, an account page and the brand's link, which holds only in the order of
+the two modules' scripts in `index.html`; the document that scrolls over a room at a low window, the outlet the same
+node, sign-out); and the shared module's own scenario (`shared/models-web/tests/e2e/view.mjs`, `modelsViewFlow`) in
+Blabber's page. In the two cases that draw the view, nothing in it carries a `style` attribute and the page reports no
+violation of its content security policy. The view draws its plots in an animation frame, which the paused clock holds
+back: such a case runs the clock for a frame first. **Where the page meets a real server's answers** is the
+integration driver's scenario `models-view` (`blabber/integration/README.md`, part C), which runs alone as the check
+of the mounting (`blabber/integration/run.sh models-view`): the packaged executable with the scripted embedding
+endpoint behind the rendered proxy. After its setup (the server ready, the page open) one bound of 90 s is around all
+it checks: one round of its own calls (the view's reading of the current minute, three posts, one search by meaning)
+that lies wholly within one minute of the clock, or the scenario fails; then, once the server's loop has written that
+minute at its boundary, the point of exactly that minute in the view, with exactly the round's one call of the
+queries' client more than before the round. It is run by hand and on the landing tree of a change of the mounting, not
+by a flake check. What the server answers and to whom is `PostgresModelsMountSuite`'s (`blabber/README.md`, "Tests").
+
 A room id of the greatest length (`layout.browser.ts`): at 390 px the member's room page does not overflow sideways with
 the composer's room chip nor with "Choose the room" of a direct draft without a recipient, the chip inside its row's
 content box with the whole id in its text and title; with the room switcher open the document does not overflow either,
@@ -457,7 +519,8 @@ unembedded; it answers the whole body as the chunk, has no indexing preference p
 Hybrid's lexical leg and is no oracle for Hybrid hits or capped rankings; `blabber/contract-suite/README.md`, "Limits of the
 in-memory service's search by meaning" and "For the dashboard"; the page's chunk offsets and pending notice are covered
 by Node cases on its own excerpt and view, not by a server; the in-memory service matches each piece of the query
-between white space by substring, so it is no oracle for the server's reading of a quoted text as a phrase). An
+between white space by substring, so it is no oracle for the server's reading of a quoted text as a phrase); the Models
+view's answers as a server computes them (the cases answer from the shared plane's examples; above). An
 end-to-end browser run against the real server belongs to the integration unit.
 
 Checks: the package `nix/pkg/blabber/web.nix` (type check, build, Node cases gated through JUnit) and

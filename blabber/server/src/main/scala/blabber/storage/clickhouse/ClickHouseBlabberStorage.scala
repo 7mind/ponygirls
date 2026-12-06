@@ -2,7 +2,7 @@ package blabber.storage.clickhouse
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
-import blabber.storage.{BlabberStorage, ChatStore, StoreOpening}
+import blabber.storage.{BlabberStorage, ChatStore, ModelMeasurements, StoreOpening}
 import cats.effect.IO
 import java.time.Clock
 import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
@@ -55,6 +55,8 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
   /** The index's units of work, each a unit of the engine: beside the chat units in the one queue of units that
     * write. */
   val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(engine))
+  /** None: the store for the models' readings is not built on this engine, so a server here has no Models view. */
+  val models: Option[ModelMeasurements] = None
   /** The engine's tables and the staged tables of the index, where they do not exist yet (several statements, each
     * repeatable); then one unit that records the layout of the chat rows with the size of a bucket and the shape's
     * limit of a body, the layout of the account kinds and the index's, or finds all three as this binary writes

@@ -7,8 +7,9 @@ import blabber.storage.{BlabberStorage, StoreOpening}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.time.Instant
-import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, HttpEmbeddingService, IndexingWorker,
-  ManifestEvent, RetrievalError, RetrievalStore}
+import java.util.concurrent.atomic.AtomicReference
+import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingTelemetry, HttpEmbeddingService,
+  IndexingWorker, ManifestEvent, RetrievalError, RetrievalStore}
 import scala.concurrent.duration.FiniteDuration
 
 /** How a serving process asks an embedding service that reports its identity: `watchInterval`, after which the
@@ -21,8 +22,11 @@ object ManifestTiming {
 /** The embedding of an open index. `binding`: the server's one binding of its embedding service to the manifest its
   * index is built with, for the life of the server; its manifest, its source and its state are what a status view
   * reads. `adoption`: what the start made of the manifest saved last and of the service's answer. `clients`: the
-  * binding's two clients. `index`: the storage's index for the worker. */
-final class IndexEmbedding(val binding: BoundEmbedding, val adoption: Adoption, val clients: EmbeddingClients, val index: RetrievalStore) {
+  * binding's two clients. `index`: the storage's index for the worker. `measured`: the same embedding as the Models
+  * view takes it, where the start's storage keeps the models' readings; none where it keeps none, and then the
+  * clients are told nothing of their calls. */
+final class IndexEmbedding(val binding: BoundEmbedding, val adoption: Adoption, val clients: EmbeddingClients, val index: RetrievalStore,
+  val measured: Option[MeasuredEmbedding]) {
   /** Whether the start adopted a manifest in place of another one: what the index holds under the earlier embedding
     * space is then embedded again. */
   def replaced: Boolean = adoption match {
@@ -73,9 +77,14 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
   *     adoption is written there, a kept and an unverified manifest write nothing. A start that is refused or fails
   *     in that unit leaves the record as it was. Where the record no longer holds the adoption the decision was made
   *     on (another start adopted while the service was asked) the start fails `conflict` and writes nothing; made
-  *     again, it decides on what it finds. Then the decision is one line of the log (`ManifestEvent`).
+  *     again, it decides on what it finds. The adoption the record then holds as its last is read in the same unit:
+  *     the one this start made, or the one it found and kept. Then the decision is one line of the log
+  *     (`ManifestEvent`).
+  *  1. Where the storage keeps the models' readings (`BlabberStorage.models`), the start draws the recorder of its
+  *     embedding calls and its writer id ([[ModelsRecording]]).
   *  1. The service is bound to the manifest for the life of the resource, verified unless the start goes on
-  *     unverified, and the two clients are the binding's. The binding's transitions are lines of the log.
+  *     unverified, and the two clients are the binding's, both told the marks of their calls by that one recorder,
+  *     or by none. The binding's transitions are lines of the log.
   *
   * The projection at start follows once the services stand ([[Indexed.project]]).
   *
@@ -103,11 +112,13 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
       case Some(configured) => for {
         service <- IndexStart.service(configured, timing, event => notice(event.line), clock).adaptError(unusable).adaptError(identity)
         (saved, adoption) <- Resource.eval(decided(configured, service).adaptError(identity))
-        built <- Resource.eval(profiled(saved, adoption, service))
+        (built, adopted) <- Resource.eval(profiled(saved, adoption, service))
         index <- Resource.eval(IO.fromOption(built.index)(new IllegalStateException("start invariant: a storage with an embedding profile has no index for the worker")))
+        recording <- Resource.eval(built.models.traverse(_ => ModelsRecording.draw))
         binding <- service.bind(adoption.manifest, adoption.verified).adaptError(unusable).adaptError(identity)
-        clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued).adaptError(unusable).adaptError(identity))
-      } yield new Indexed(built, Some(new IndexEmbedding(binding, adoption, clients, index)), retrieval, notice)
+        clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued, recording.fold(EmbeddingTelemetry.noop)(_.recorder.embedding))
+          .adaptError(unusable).adaptError(identity))
+      } yield new Indexed(built, Some(new IndexEmbedding(binding, adoption, clients, index, recording.map(new MeasuredEmbedding(binding, adopted, _)))), retrieval, notice)
     }
   }
 
@@ -128,10 +139,17 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
   } yield (saved, adoption)
 
   /** Step 5: the storage under the decided manifest's profile, laid out, with the decision made durable in the unit
-    * that initialises its index; then the decision's line. The refusal of a record that changed is the identity's;
-    * every other failure is the layout's. */
-  private def profiled(saved: Option[AdoptedManifest], adoption: Adoption, service: EmbeddingService): IO[BlabberStorage] = clock.flatMap { at =>
-    opening.profiled(adoption.manifest.space, ledger => Adoption.record(ledger, saved, adoption, service.source, at))
+    * that initialises its index, and the adoption of the manifest the record holds as its last when that unit has
+    * recorded the decision; then the decision's line. The adoption's time is the record's, cut as the record cuts
+    * it, so it is the key the readings of the index are kept under (`AdoptionKey.of`). The refusal of a record that
+    * changed is the identity's; every other failure is the layout's. */
+  private def profiled(saved: Option[AdoptedManifest], adoption: Adoption, service: EmbeddingService): IO[(BlabberStorage, AdoptedManifest)] = clock.flatMap { at =>
+    val recorded = new AtomicReference(Option.empty[AdoptedManifest])
+    opening.profiled(adoption.manifest.space, ledger => {
+      Adoption.record(ledger, saved, adoption, service.source, at)
+      recorded.set(ledger.current)
+    }).flatMap(built => IO.fromOption(recorded.get)(new IllegalStateException("start invariant: the record of manifests holds no adoption after the unit that recorded the start's decision"))
+      .map(built -> _))
   }.adaptError { case changed @ RetrievalError(RecordChanged, _, _) => identity.applyOrElse(changed, (other: Throwable) => other) }
     .adaptError(staged(MigrateStage)) <* notice(event(adoption).line)
 }
