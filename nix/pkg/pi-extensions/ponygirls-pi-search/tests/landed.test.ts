@@ -89,7 +89,7 @@ test('an index that the landed store wrote opens, keeps its documents and vector
     index.put({ key: 'three', digest: 'digest of three', text: TEXTS.get('three') as string, group: 'bulk' });
     assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), written.vectors);
     assert.deepEqual(index.words('bulky', groupsOf('bulk'), FIRST_PAGE), index.words('bulky', { kind: 'all' }, FIRST_PAGE));
-    assert.deepEqual(index.removeGroup('bulk'), { removed: 1, left: 0 });
+    assert.deepEqual(index.removeGroup('bulk'), { removed: 1, more: false });
     assert.deepEqual(index.counts(), { documents: TEXTS.size - 1, chunks: 3 });
     assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH).map((vector) => vector.chunk.key), ['one', 'two', 'four']);
   });
@@ -127,7 +127,7 @@ test('the landed store works on an index that the present one has opened and wri
     assert.deepEqual(keysIn('server', groupsOf('rest')), [], 'the document replaced, which was in this group, is in none; nor is the one added');
     assert.deepEqual(keysIn('server', groupsOf('first', 'rest')), ['one'], 'the text held again kept its group');
     assert.deepEqual([...new Set(keysIn('bulky', groupsOf('rest')))], ['three'], 'a document left alone kept its group');
-    assert.deepEqual(index.removeGroup('rest'), { removed: 1, left: 0 }, 'of the group, the document replaced and the one removed are gone from it');
+    assert.deepEqual(index.removeGroup('rest'), { removed: 1, more: false }, 'of the group, the document replaced and the one removed are gone from it');
     assert.deepEqual(index.counts(), { documents: 4, chunks: 3 });
     assert.equal(index.digestOf('two'), 'another digest');
   });
@@ -145,7 +145,7 @@ test('the landed store and the present one write one index in turn, each open th
     assert.deepEqual(index.words('plain grouped', { kind: 'all' }, FIRST_PAGE).total, 0);
     assert.deepEqual(index.anyWords('plain grouped', { kind: 'all' }, FIRST_PAGE).hits.map((hit) => hit.key).sort(), ['grouped', 'plain']);
     assert.equal(landed.remove('grouped'), true);
-    assert.deepEqual(index.removeGroup('g'), { removed: 0, left: 0 });
+    assert.deepEqual(index.removeGroup('g'), { removed: 0, more: false });
     assert.deepEqual(textAnswers(index, ['plain', 'grouped', 'one']), textAnswers(landed, ['plain', 'grouped', 'one']));
   } finally { landed.close(); index.close(); }
 }));
