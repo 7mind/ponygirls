@@ -145,7 +145,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
   }
-  /** The vector index of the configured dimensions ([[StoredVector.index]]) is built inside the start's transaction
+  /** The vector index of the configured dimensions ([[StoredVector.Piece.index]]) is built inside the start's transaction
     * only over search rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing
     * index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql
     * commands (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R7). The build evaluates the
@@ -172,13 +172,27 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     *
     * The index is found by its name and its validity: a valid index of the name with another definition is not
     * detected. The name is the start's own, and the command of the refusal builds the definition a start builds
-    * ([[StoredVector.indexBuild]]). */
+    * ([[StoredVector.Piece.indexBuild]]). */
   private def requireSearchIndex(c: Connection,dimensions: Int,inlineBytes: Long): Unit = {
-    val name=StoredVector.index(dimensions); val build=StoredVector.indexBuild(dimensions)
+    val name=StoredVector.Piece.index(dimensions); val build=StoredVector.Piece.indexBuild(dimensions)
     val (index,bytes)=indexAndSize(c,name,"ch_search_chunks","pg_table_size")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_chunks has $bytes bytes, more than the $inlineBytes a start builds index $name on; before starting this release, $psql $build;")
+  }
+  /** The form of the configured embedding space `space` as the database has it before this start's migrations, or as
+    * this start will make it (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R21 as its section 17
+    * amends it, A1). The form of the space's row; `piece` for a row of a registry that has no column of forms, which
+    * a release before migration 042 wrote; and for a space without a row, also where the start's schema has no
+    * registry yet, the form in which this start registers it ([[IndexProfiles.registers]]). The registry and its
+    * column are looked for in the schema where the start makes its relations, as [[indexAndSize]] looks. Read under
+    * the start lock, which every writer of the registry's forms holds: a start reads the row again once it has
+    * registered the space, and fails, `internal`, where the two differ. */
+  private def configuredForm(c: Connection,space: EmbeddingSpaceDescriptor): StoredVector = {
+    val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='ch_embedding_spaces' AND n.nspname=current_schema()"
+    val (registry,forms)=Sql.one(c,s"SELECT EXISTS(SELECT 1 $own),EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=(SELECT r.oid $own) AND a.attname='vector_form' AND NOT a.attisdropped)")(r => (r.getBoolean(1),r.getBoolean(2))).get
+    val recorded=if(forms) StoredVector.of(c,space.id) else if(registry) Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=?",space.id)(_ => StoredVector.Piece) else None
+    recorded.getOrElse(IndexProfiles.registers(space))
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -246,7 +260,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     val dimensions=SearchPolicy.dimensions(config)
-    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+    // The vector index over the search rows, with its gate, is of a configured space of the form `piece` alone.
+    val space=EmbeddingSpaceDescriptor.from(config.embedding)
+    val form=configuredForm(c,space)
+    if(form==StoredVector.Piece) requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -269,18 +286,23 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
     migrate(c,"040_embedding_space_change.sql")
+    migrate(c,"042_text_vectors.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
     AnnotationPartials.supersededAtStart(c)
     // Again: the index can have been dropped, and the table have grown, since the first ask. Within the bound, or the
     // index is there: the build, or nothing.
-    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
-    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
+    if(form==StoredVector.Piece) {
+      requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+      Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.Piece.index(dimensions)} ${StoredVector.Piece.indexDefinition(dimensions)}")
+    }
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
+    // The configured space has a row now: in the form that the gate above was decided on.
+    Check(StoredVector.of(c,space.id).contains(form),"internal","the configured embedding space is not registered in the form that the start read before its migrations")
     val configured=declaration.users
     // Refused before a user is written (the phase leaves nothing either way): the rule of every store's start.
     DeclaredDirectoryRule(configured.map(user => user.id -> user.login))

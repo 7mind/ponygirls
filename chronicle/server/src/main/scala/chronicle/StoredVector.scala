@@ -1,30 +1,121 @@
 package chronicle
 
-/** The stored form of a piece's vector, decided in this one place
-  * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R29): the column that holds the vector, the
-  * function that reads a stored value's number of dimensions, and the vector index of the search rows of a number of
-  * dimensions, by its name and its definition. It has one value: 4-byte floats in a column of pgvector's type
-  * `vector`, of ch_chunks and of ch_search_chunks, searched through an index over their normalized 2-byte form.
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.sql.Connection
+
+/** The stored form of an embedding space's vectors, decided in this one place
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R25, which takes the place of U7.R29 of
+  * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md). A space has one form, recorded with its row
+  * for good (`ch_embedding_spaces.vector_form`, migration 042, SV.R1): [[StoredVector.Piece]] for every space that
+  * was registered without a form, [[StoredVector.Text]] for a space whose row says `text`. A value of this type
+  * answers, for one space, what the start and the statements that write, copy, read, test, rank, clear and erase its
+  * vectors take from the form.
   *
-  * The index statement of a start and the operator's command that a refused start names take the name and the
-  * definition from here ([[PostgresLifecycle]]). The statements that write, copy, read, test, rank and clear a stored
-  * vector (PassageStorage, Search, ArchiveIndex, and the shared CandidateSql) name the column, the function and the
-  * type to which they cast a vector that they are given as a parameter (`vector`) in their own texts, which agree
-  * with these values: a unit that changes the stored form changes this object and those statements, and no
-  * requirement that is stated over "the stored vector". The type of a parameter's cast is no value of this object:
-  * no statement takes it from here. */
+  * Where a form is read (the specification's section 17, A1). Every transaction whose statements depend on the form
+  * of a space reads it from the space's row, by the space's id, in that transaction ([[StoredVector.of]]); one that
+  * reads that row anyway takes the form from the same read. The form of a registered space never changes, so the
+  * read is exact, and no value of it is kept in the process. */
+sealed trait StoredVector {
+  /** The form's name in `ch_embedding_spaces.vector_form`. */
+  def form: String
+}
 object StoredVector {
-  /** The column of ch_chunks and of ch_search_chunks that holds a piece's vector. */
-  val column = "embedding"
-  /** The function that answers the number of dimensions of a stored value. */
-  val dimensionsOf = "vector_dims"
-  /** The name of the vector index of the search rows of `dimensions` dimensions. */
-  def index(dimensions: Int): String = s"ch_search_hnsw_d$dimensions"
-  /** What the index of `dimensions` dimensions is built on and of: the search rows whose vector has that many
-    * dimensions, by the cosine distance of the normalized vector in its 2-byte form. */
-  def indexDefinition(dimensions: Int): String =
-    s"ON ch_search_chunks USING hnsw ((l2_normalize($column)::halfvec($dimensions)) halfvec_cosine_ops) WHERE $dimensionsOf($column)=$dimensions"
-  /** The operator's build of [[index]] beside a serving release (psql, autocommit): the index a start would build, by
-    * the same name and definition. */
-  def indexBuild(dimensions: Int): String = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index(dimensions)} ${indexDefinition(dimensions)}"
+  /** The form `piece`: a piece's vector is in its own rows, 4-byte floats in a column of pgvector's type `vector`,
+    * of ch_chunks and of ch_search_chunks, searched through an index over the search rows' normalized 2-byte form,
+    * one index for each number of dimensions. Its values are the column that holds the vector, the function that
+    * reads a stored value's number of dimensions, and that index by its name and its definition.
+    *
+    * The index statement of a start and the operator's command that a refused start names take the name and the
+    * definition from here ([[PostgresLifecycle]]). The statements that write, copy, read, test, rank and clear a
+    * stored vector of this form (PassageStorage, Search, ArchiveIndex, and the shared CandidateSql) name the column,
+    * the function and the type to which they cast a vector that they are given as a parameter (`vector`) in their own
+    * texts, which agree with these values and are the texts of the release before the form `text` (SV.R22). The type
+    * of a parameter's cast is no value of this object: no statement takes it from here. */
+  case object Piece extends StoredVector {
+    val form = "piece"
+    /** The column of ch_chunks and of ch_search_chunks that holds a piece's vector. */
+    val column = "embedding"
+    /** The function that answers the number of dimensions of a stored value. */
+    val dimensionsOf = "vector_dims"
+    /** The name of the vector index of the search rows of `dimensions` dimensions. */
+    def index(dimensions: Int): String = s"ch_search_hnsw_d$dimensions"
+    /** What the index of `dimensions` dimensions is built on and of: the search rows whose vector has that many
+      * dimensions, by the cosine distance of the normalized vector in its 2-byte form. */
+    def indexDefinition(dimensions: Int): String =
+      s"ON ch_search_chunks USING hnsw ((l2_normalize($column)::halfvec($dimensions)) halfvec_cosine_ops) WHERE $dimensionsOf($column)=$dimensions"
+    /** The operator's build of [[index]] beside a serving release (psql, autocommit): the index a start would build,
+      * by the same name and definition. */
+    def indexBuild(dimensions: Int): String = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index(dimensions)} ${indexDefinition(dimensions)}"
+  }
+  /** The form `text` of the space whose id is `space`, of `dimensions` dimensions: one stored vector, 2-byte floats
+    * of pgvector's type `halfvec`, and one entry of the space's one vector index for each distinct text of an owner,
+    * in a table of the space's own; and a reference from each piece that has a vector, in a second one (SV.R2). A
+    * piece's rows of ch_chunks and of ch_search_chunks hold no vector (NULL, SV.R5), and no index over the search
+    * rows belongs to the space: a start asks for none and builds none ([[PostgresLifecycle]], SV.R21).
+    *
+    * The relations are named by the first 32 hexadecimal digits of the id, and the names and `dimensions` are
+    * literals of the statements that take them from here: a value is made only of an id of 64 hexadecimal digits, as
+    * a registered space has (the SHA-256 of its descriptor), and of a number of dimensions that the index admits;
+    * anything else is refused, `internal`. */
+  final case class Text(space: String,dimensions: Int) extends StoredVector {
+    Check(Text.id.matches(space) && dimensions>=1 && dimensions<=ponygirls.retrieval.Vectors.maxDimensions,"internal","the form text is of a registered embedding space: an id of 64 hexadecimal digits and its dimensions")
+    def form: String = Text.form
+    private def suffix: String = space.take(Text.suffixDigits)
+    /** The vector table: a row for each distinct text of an owner, found by the owner and the text's key. */
+    val vectors = s"ch_text_vectors_$suffix"
+    /** The space's one vector index, over the vector table. */
+    val index = s"${vectors}_hnsw"
+    /** The reference table: a row for each piece that has a vector, with the owner and the key of its text. */
+    val pieces = s"ch_text_pieces_$suffix"
+    /** The index of the references by the owner and the key. */
+    val piecesIndex = s"${pieces}_text"
+    /** The row trigger of the reference table that queues the key of each reference that goes (migration 042's
+      * `ch_queue_text_erasure`, SV.R18). */
+    val trigger = s"${pieces}_removed"
+    /** The type to which a statement casts a vector that it is given as a parameter. */
+    val parameter = s"halfvec($dimensions)"
+    /** The key of the owner's lock (SV.R29): a transaction takes it as a job's staging lock is taken, by
+      * `hashtextextended(key, 0)`. */
+    def lock(owner: String): String = s"text-vectors:$space:$owner"
+    /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
+      * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
+      * `invalid`, as `SearchPolicy.vector` refuses it); then the vector scaled to unit length, computed in 8-byte
+      * floats; then each component rounded as the stored type rounds ([[half]]). No component of the result is
+      * beyond the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A
+      * cosine distance is of the two vectors' directions, so the scaling changes no answer. */
+    def query(values: List[Double]): Vector[Float] = {
+      Check(values.size==dimensions && values.forall(v => v.isFinite && v.toFloat.isFinite) && values.exists(_.toFloat!=0.0f),"invalid","invalid search vector dimension/value")
+      val norm=math.sqrt(values.map(value => value*value).sum)
+      values.map(value => half(value/norm)).toVector
+    }
+  }
+  object Text {
+    val form = "text"
+    private val id = "[0-9a-f]{64}".r
+    /** The digits of a space's id that name its relations: with the longest name's prefix and suffix they stay
+      * within PostgreSQL's 63 bytes of an identifier. */
+    private val suffixDigits = 32
+  }
+  /** The form of the space `space` as its row has it, read in the caller's transaction; None for a space without a
+    * row. */
+  def of(c: Connection,space: String): Option[StoredVector] =
+    Sql.one(c,"SELECT vector_form,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=?",space) { r =>
+      r.getString(1) match {
+        case Piece.form => Piece
+        case Text.form => Text(space,r.getInt(2))
+        case other => throw DomainError("internal",s"an embedding space of an unknown form $other")
+      }
+    }
+  /** A text's key (SV.R3): the SHA-256 of the text's bytes as UTF-8, as 64 hexadecimal digits, which a statement
+    * gives to PostgreSQL as `decode(?,'hex')`, 32 bytes. It is of `Chunk.text` alone: not of the space's document
+    * prefix, nor of the piece's summary or tags. For every stored piece it equals
+    * `sha256(convert_to(ch_chunks.value->>'text','UTF8'))`. A key is a key only inside the tables of its space, with
+    * its owner. */
+  def key(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(b => f"${b & 255}%02x").mkString
+  /** `value` as pgvector's type `halfvec` stores a component that it is given as text: rounded to the nearest 4-byte
+    * float, and that to the nearest 2-byte float, ties to the even one at each step; an infinity where the type
+    * refuses the value (65,520 and above in magnitude). The result is the 2-byte float's value, which every wider
+    * type holds exactly. */
+  def half(value: Double): Float = java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(value.toFloat))
 }

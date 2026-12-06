@@ -86,7 +86,7 @@ object Database {
   val startupEmbeddingPartIndexBytes: Long = 1024L*1024*1024
   /** The largest ch_search_chunks, as `pg_table_size` measures it (the heap and the out-of-line values, where the
     * stored vectors are, without the indexes), on which a start builds the vector index of the configured dimensions
-    * ([[StoredVector.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
+    * ([[StoredVector.Piece.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
     * evaluates the index's predicate for every search row, which reads the row's vector, and holds the table against
     * every writer of search rows until the start's transaction ends. A threshold of cost. */
   val startupSearchIndexBytes: Long = 1024L*1024*1024

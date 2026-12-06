@@ -62,6 +62,11 @@ object OwnerTargets {
 object IndexProfiles {
   /** Registry rows of retired policies stay in the database as inert labels of tombstones and old jobs; nothing reads them. */
   private val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
+  /** The form in which [[register]] records an embedding space that has no row
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): its statement names none, so the row has
+    * the default of the column, `piece` (migration 042). A space that has a row keeps the form of its row, whatever
+    * this answers. */
+  def registers(space: EmbeddingSpaceDescriptor): StoredVector = StoredVector.Piece
   def register(c: Connection,profile: IndexProfile): Unit = {
     Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",profile.embedding.id,profile.embedding.json.noSpaces)
     Check(Sql.one(c,"SELECT descriptor=?::jsonb FROM ch_embedding_spaces WHERE id=?",profile.embedding.json.noSpaces,profile.embedding.id)(_.getBoolean(1)).contains(true),"config","immutable embedding space descriptor mismatch")

@@ -619,7 +619,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
         Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",f.config.profile)
         PostgresAdapter.unregistered(c,f.config)
-        Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.index(width)}"); ()
+        Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.Piece.index(width)}"); ()
       }
       db.close()
     }

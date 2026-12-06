@@ -654,15 +654,15 @@ final class EmbeddingSpaceJobTest extends EmbeddingSpaceJobContract(PostgresAdap
     /** The index of the search rows of `width` dimensions as the catalog has it: the relation, its definition and
       * whether it is valid. */
     def index(width: Int): Option[(Long,String,Boolean)] =
-      s.db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",StoredVector.index(width))(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
-    def dropped(): Unit = s.db.transaction { c => Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.index(dimensions)}"); () }
+      s.db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",StoredVector.Piece.index(width))(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
+    def dropped(): Unit = s.db.transaction { c => Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.Piece.index(dimensions)}"); () }
     val earlier=s.config.embedding.dimensions
     dropped()
     val before=index(earlier)
     assert(before.exists(_._3) && index(dimensions).isEmpty,s"the index of the fixture's $earlier dimensions, and none of $dimensions: $before")
     try run(s,_ => {
-      // As PostgreSQL states the index that StoredVector.indexDefinition builds.
-      val built=s"CREATE INDEX ${StoredVector.index(dimensions)} ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec($dimensions)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = $dimensions)"
+      // As PostgreSQL states the index that StoredVector.Piece.indexDefinition builds.
+      val built=s"CREATE INDEX ${StoredVector.Piece.index(dimensions)} ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec($dimensions)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = $dimensions)"
       assertEquals(index(dimensions).map(found => (found._2,found._3)),Some((built,true)),"the start built the index of the configured dimensions")
       assertEquals(index(earlier),before,"the index of the earlier dimensions stays the relation that it was")
     }) finally dropped()

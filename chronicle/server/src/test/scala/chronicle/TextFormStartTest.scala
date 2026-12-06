@@ -1,0 +1,188 @@
+package chronicle
+
+import java.sql.{Connection,SQLException}
+import scala.util.Using
+
+/** Migration 042 and the start by the form of the configured space
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it, and the
+  * negative cases N9 and N11). Each case on a database of its own, which nothing but the case starts: the catalog
+  * that a case takes back to the release before the migration is no other suite's. */
+final class TextFormStartTest extends munit.FunSuite {
+  private val migration: String = Using.resource(getClass.getResourceAsStream("/042_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  private val lockTimeout = "55P03"
+  private def execute(c: Connection,sql: String): Unit = Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
+  /** A database of the case's own, started once with the fixtures' configuration. */
+  private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("text_form")(config => OwnedDatabase.service(config) { db => db.initialize(); run(config,db) })
+  /** The catalog as the release before migration 042 leaves it, on a database that a start has migrated: what the
+    * migration makes is taken back, with its row of the ledger. A space that is registered there has no form. */
+  private def before042(c: Connection): Unit = List(
+    "DROP TRIGGER IF EXISTS ch_immutable_source_owner ON ch_sources","DROP FUNCTION IF EXISTS ch_immutable_source_owner()",
+    "DROP FUNCTION IF EXISTS ch_queue_text_erasure()","DROP TABLE IF EXISTS ch_text_erasures",
+    "ALTER TABLE ch_search_chunks ALTER COLUMN embedding SET NOT NULL","ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form",
+    "DELETE FROM ch_schema_migrations WHERE version=42").foreach(execute(c,_))
+  /** What migration 042 makes, as the catalog has it: the definitions, each line absent where its object is; and the
+    * identities of the objects (the column's number, the queue's relation, the functions, the trigger), by which a
+    * second application is seen to have made none of them again. */
+  private def made(c: Connection): (List[String],List[String]) = {
+    def lines(sql: String): List[String] = Sql.rows(c,sql)(_.getString(1))
+    val definitions=
+      lines("SELECT 'form '||format_type(a.atttypid,a.atttypmod)||' notnull='||a.attnotnull||' default='||pg_get_expr(d.adbin,d.adrelid) FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid='ch_embedding_spaces'::regclass AND a.attname='vector_form' AND NOT a.attisdropped")++
+      lines("SELECT 'form '||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='ch_embedding_spaces'::regclass AND contype='c' ORDER BY 1")++
+      lines("SELECT 'search row vector notnull='||attnotnull FROM pg_attribute WHERE attrelid='ch_search_chunks'::regclass AND attname='embedding'")++
+      lines("SELECT 'queue '||a.attname||' '||format_type(a.atttypid,a.atttypmod)||' notnull='||a.attnotnull||' identity='||a.attidentity::text FROM pg_attribute a WHERE a.attrelid=to_regclass('ch_text_erasures') AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")++
+      lines("SELECT 'queue '||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('ch_text_erasures') AND contype<>'n' ORDER BY 1")++
+      lines("SELECT 'function '||proname FROM pg_proc WHERE proname IN('ch_queue_text_erasure','ch_immutable_source_owner') ORDER BY 1")++
+      lines("SELECT 'trigger '||pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='ch_sources'::regclass AND tgname='ch_immutable_source_owner'")++
+      lines("SELECT 'ledger '||version FROM ch_schema_migrations WHERE version=42")
+    val identities=
+      lines("SELECT 'form column '||attnum FROM pg_attribute WHERE attrelid='ch_embedding_spaces'::regclass AND attname='vector_form' AND NOT attisdropped")++
+      lines("SELECT 'queue '||to_regclass('ch_text_erasures')::oid WHERE to_regclass('ch_text_erasures') IS NOT NULL")++
+      lines("SELECT 'function '||proname||' '||oid FROM pg_proc WHERE proname IN('ch_queue_text_erasure','ch_immutable_source_owner') ORDER BY 1")++
+      lines("SELECT 'trigger '||oid FROM pg_trigger WHERE tgrelid='ch_sources'::regclass AND tgname='ch_immutable_source_owner'")
+    (definitions,identities)
+  }
+  /** [[made]] of a database that a start with the migration has migrated. */
+  private val migrated=List(
+    "form text notnull=true default='piece'::text",
+    "form CHECK ((vector_form = ANY (ARRAY['piece'::text, 'text'::text])))",
+    "search row vector notnull=false",
+    "queue id bigint notnull=true identity=a","queue space text notnull=true identity=","queue owner text notnull=true identity=","queue text_key bytea notnull=true identity=",
+    "queue PRIMARY KEY (space, owner, id)",
+    "function ch_immutable_source_owner","function ch_queue_text_erasure",
+    "trigger CREATE TRIGGER ch_immutable_source_owner BEFORE UPDATE OF owner ON public.ch_sources FOR EACH ROW EXECUTE FUNCTION ch_immutable_source_owner()",
+    "ledger 42")
+  /** [[made]] of a database of the release before the migration. */
+  private val before=(List("search row vector notnull=true"),List.empty[String])
+  /** The registered spaces with their forms. */
+  private def forms(db: Database): List[(String,String)] = db.transaction(c => Sql.rows(c,"SELECT id,vector_form FROM ch_embedding_spaces ORDER BY id")(r => (r.getString(1),r.getString(2))))
+  private def space(config: Config): EmbeddingSpaceDescriptor = EmbeddingSpaceDescriptor.from(config.embedding)
+  /** The start of a process of `config` on a pool of its own on the case's database; it builds the vector index of
+    * the search rows itself over at most `bound` bytes, and every other bound is the production one. */
+  private def start(config: Config,bound: Long): Unit = Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+    new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,Database.startupEmbeddingPartIndexBytes,bound)
+      .start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+  }
+  /** One published session of owner a on the case's database: a chunk and its search row. */
+  private def published(config: Config,db: Database): Unit = {
+    val store=new PostgresStore(config,IndexProfileCatalog.current(config),db)
+    try {
+      store.archive.ingest("a",Fixtures.snapshot())
+      assert(ArchiveStateFixtures.switched(store,ArchiveStateFixtures.claim(store,"a")))
+      assert(store.searchRows.entries>0)
+    } finally store.close()
+  }
+
+  test("SV.R21: a start makes what migration 042 makes, on a new database and on one that the release before it left; a second start makes none of it again; the space that the release before registered is of the form piece") { started { (config,db) =>
+    assertEquals(db.transaction(made)._1,migrated,"a new database")
+    db.transaction(before042)
+    assertEquals(db.transaction(made),before)
+    db.initialize()
+    val first=db.transaction(made)
+    assertEquals(first._1,migrated,"a database of the release before")
+    assertEquals(first._2.size,5,first._2.toString)
+    db.initialize()
+    assertEquals(db.transaction(made),first,"a second start")
+    assertEquals(forms(db),List((space(config).id,"piece")))
+  }}
+
+  test("N9: the migration writes no row of ch_chunks or of ch_search_chunks, gives neither table an index and rewrites neither: its text alone, applied for the first time and again where the catalog has nothing of it, on the tables that it names as the release before has the columns that it reads") {
+    // A database that no start has migrated: an index that any statement of the migration gives, behind a guard of
+    // the catalog or not, is one that the catalog did not have.
+    OwnedDatabase.created("text_form") { config => OwnedDatabase.connected(config) { c =>
+      execute(c,"""CREATE TABLE ch_schema_migrations(version integer PRIMARY KEY);
+        CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY,descriptor jsonb NOT NULL);
+        CREATE TABLE ch_sources(id uuid PRIMARY KEY,owner text NOT NULL);
+        CREATE TABLE ch_chunks(id uuid PRIMARY KEY,generation uuid NOT NULL,value jsonb NOT NULL,embedding vector,ordinal integer NOT NULL);
+        CREATE INDEX ch_chunks_generation ON ch_chunks(generation,ordinal);
+        CREATE TABLE ch_search_chunks(id uuid PRIMARY KEY REFERENCES ch_chunks(id) ON DELETE CASCADE,generation uuid NOT NULL,embedding vector NOT NULL);
+        INSERT INTO ch_chunks SELECT gen_random_uuid(),gen_random_uuid(),'{}','[1,0,0]',n FROM generate_series(1,40) n;
+        INSERT INTO ch_search_chunks SELECT id,generation,embedding FROM ch_chunks""")
+      def rows(table: String): List[String] = Sql.rows(c,s"SELECT id::text||' '||xmin::text||' '||ctid::text FROM $table ORDER BY id")(_.getString(1))
+      def relations(): List[String] = Sql.rows(c,"""SELECT r.relname||' '||pg_relation_filenode(r.oid)||' '||(SELECT string_agg(i.indexrelid::text||' '||pg_get_indexdef(i.indexrelid),'; ' ORDER BY i.indexrelid) FROM pg_index i WHERE i.indrelid=r.oid)
+        FROM pg_class r WHERE r.oid IN('ch_chunks'::regclass,'ch_search_chunks'::regclass) ORDER BY 1""")(_.getString(1))
+      val left=(rows("ch_chunks"),rows("ch_search_chunks"),relations())
+      assert(left._1.size==40 && left._2.size==40 && left._3.size==2,left.toString)
+      List("a first application","a second").foreach { application =>
+        execute(c,migration)
+        assertEquals(Sql.one(c,"SELECT a.attnotnull FROM pg_attribute a WHERE a.attrelid='ch_search_chunks'::regclass AND a.attname='embedding'")(_.getBoolean(1)),Some(false),application)
+        assertEquals((rows("ch_chunks"),rows("ch_search_chunks"),relations()),left,application)
+      }
+    }}
+  }
+
+  test("N11: a repeated application of the migration's text asks for no lock of ch_search_chunks, ch_embedding_spaces or ch_sources: beside open reads of the three, and beside a transaction that holds the three exclusively, it ends under a lock timeout of 250 ms; a statement that asks for one of them does not") { started { (config,db) =>
+    val asking=List("ALTER TABLE ch_search_chunks ALTER COLUMN embedding DROP NOT NULL","ALTER TABLE ch_embedding_spaces ALTER COLUMN vector_form SET DEFAULT 'piece'",
+      "CREATE OR REPLACE TRIGGER ch_immutable_source_owner BEFORE UPDATE OF owner ON ch_sources FOR EACH ROW EXECUTE FUNCTION ch_immutable_source_owner()")
+    def beside(held: Connection => Unit,stopped: List[String]): Unit = OwnedDatabase.connected(config) { other =>
+      other.setAutoCommit(false)
+      held(other)
+      OwnedDatabase.connected(config) { start =>
+        execute(start,"SET lock_timeout='250ms'")
+        execute(start,migration)
+        // The arrangement does stop a statement that asks for a lock that the other transaction's excludes.
+        stopped.foreach(statement => assertEquals(intercept[SQLException](execute(start,statement)).getSQLState,lockTimeout,statement))
+      }
+      other.rollback()
+    }
+    val state=db.transaction(made)
+    // An open read excludes the two ALTERs; the trigger's lock admits readers.
+    beside(reader => List("ch_search_chunks","ch_embedding_spaces","ch_sources").foreach(table => assertEquals(Sql.one(reader,s"SELECT count(*)>=0 FROM $table")(_.getBoolean(1)),Some(true))),asking.take(2))
+    // With them ch_chunks, of which the migration asks nothing either.
+    beside(holder => execute(holder,"LOCK TABLE ch_search_chunks,ch_embedding_spaces,ch_sources,ch_chunks IN ACCESS EXCLUSIVE MODE"),asking)
+    assertEquals(db.transaction(made),state)
+  }}
+
+  test("SV.R21: a first application of the migration beside an open read of ch_search_chunks waits for it, and at its lock timeout leaves the catalog as it was; once the read has ended it goes through") { started { (config,db) =>
+    db.transaction(before042)
+    assertEquals(db.transaction(made),before)
+    OwnedDatabase.connected(config) { reader =>
+      reader.setAutoCommit(false)
+      assertEquals(Sql.one(reader,"SELECT count(*) FROM ch_search_chunks")(_.getInt(1)),Some(0))
+      OwnedDatabase.connected(config) { start =>
+        start.setAutoCommit(false)
+        execute(start,"SET LOCAL lock_timeout='250ms'")
+        val asked=System.nanoTime()
+        assertEquals(intercept[SQLException](execute(start,migration)).getSQLState,lockTimeout)
+        val waited=(System.nanoTime()-asked)/1000000
+        assert(waited>=250,s"the application ended after $waited ms, before its lock timeout")
+        start.rollback()
+      }
+      assertEquals(db.transaction(made),before,"nothing of the migration is left")
+      reader.rollback()
+    }
+    OwnedDatabase.connected(config)(execute(_,migration))
+    assertEquals(db.transaction(made)._1,migrated)
+  }}
+
+  test("SV.R21: a start under a space of the form text asks for no vector index over the search rows: over search rows above the bound it is not refused, and it builds none; a start under a space that it will register as piece is refused there, as U7.R7 says") { started { (config,db) =>
+    published(config,db)
+    val width=7; val index=StoredVector.Piece.index(width)
+    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start",dimensions=width))
+    def indexed(): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(?)",index)(_.getBoolean(1)))
+    assertEquals(IndexProfiles.registers(space(next)),StoredVector.Piece,"until every new space is registered as text, a space without a row is registered as piece")
+    val registered=forms(db)
+    val refused=intercept[DomainError](start(next,0L))
+    assertEquals(refused.code,"migration-required")
+    assert(refused.detail.contains(s"a start builds index $index on") && refused.detail.endsWith(s"${StoredVector.Piece.indexBuild(width)};"),refused.detail)
+    assertEquals((forms(db),indexed()),(registered,None))
+    // The space's row as a start registers a space of the form text.
+    db.transaction(c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",space(next).id,space(next).json.noSpaces))
+    start(next,0L)
+    assertEquals((forms(db).toMap.get(space(next).id),indexed()),(Some("text"),None))
+  }}
+
+  test("SV.R21 as amended (A1): a start whose registration leaves the configured space in another form than the start read before its migrations fails, internal, and leaves nothing") { started { (config,db) =>
+    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
+    val other=IndexProfiles.registers(space(next)) match { case StoredVector.Piece => StoredVector.Text.form; case _: StoredVector.Text => StoredVector.Piece.form }
+    // A trigger of the fixture stands for a writer of the registry that the start lock does not order: the row that
+    // the start inserts gets the other form.
+    db.transaction { c =>
+      Sql.exec(c,s"CREATE FUNCTION text_form_test_other_form() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN NEW.vector_form:='$other'; RETURN NEW; END $$$$")
+      Sql.exec(c,"CREATE TRIGGER other_form BEFORE INSERT ON ch_embedding_spaces FOR EACH ROW EXECUTE FUNCTION text_form_test_other_form()")
+    }
+    val registered=forms(db)
+    val failure=intercept[DomainError](start(next,Database.startupSearchIndexBytes))
+    assertEquals((failure.code,failure.detail),("internal","the configured embedding space is not registered in the form that the start read before its migrations"))
+    assertEquals(forms(db),registered)
+  }}
+}
