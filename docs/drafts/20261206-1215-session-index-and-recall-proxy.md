@@ -303,8 +303,8 @@ show they differ in how well a search by meaning finds things in them.
 - **A document** is one part of one entry. Its key is the file, the byte offset of the entry's line and the
   part's place in it, so the text of a hit is read back from the session file; the index keeps no second copy
   of the text. Its digest is the hash of the redacted text.
-- The worker also sends the conversation's chunks to the embedding service where search by meaning is on, in
-  the engine's steps.
+- In the second stage the worker also sends the conversation's chunks to the embedding service, in the
+  engine's steps, and keeps the graph's file (4.5).
 - When no session with the extension on is running, nothing is indexed; the next one catches up.
 - **Questions are also asked outside the session's event loop**, in a worker of the asking process, under a
   bound of time: the engine's call does not return before it ends, and a query of frequent words takes seconds
@@ -315,7 +315,7 @@ show they differ in how well a search by meaning finds things in them.
 
 `session_recall`, with three actions, as `historian_recall` has:
 
-- **`find`**: `query`; `mode` `words` (default), `literal`, and `hybrid` where an embedding service is set;
+- **`find`**: `query`; `mode` `words` (default) or `literal`, and `hybrid` with the second stage (4.5);
   `scope` `project` (default) or `all`; `session` to search one session; `after` and `before` on a session's
   start, as Chronicle; `limit` and `offset`. **One hit a session**, with its best passage, how many more
   passages of that session matched, the session's name, start, project and whether it is a subagent's. Beside
