@@ -429,9 +429,13 @@ real sessions of Pi with the switch off and on, with a worker that cannot work, 
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
 
-Three tests of `tests/asking.test.ts` keep real time, and are the first place to look when the check fails under
-load: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that answers after 3 s:
-the outcome must come before 3,000 ms, the asking thread's timer of 10 ms must have no gap of 150 ms, and the same
-thread must answer within 8,000 ms); "the question's process ends itself…" (its end must come within 2,500 ms of
-its start, and within 2,000 ms of being left, after a wait of 300 ms); and every test that asks a real question
-under the production bound of 4,000 ms, there and through the tool in `tests/session.test.mjs`.
+These tests keep real time, and are the first place to look when the check fails under load. In
+`tests/asking.test.ts`: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that
+answers after 3 s: the outcome must come before 3,000 ms, the asking thread's timer of 10 ms must have no gap of
+150 ms, and the same thread must answer within 8,000 ms); "a question whose call is cancelled…" (ended within
+2,000 ms); "the question's process ends itself…" (its end must come within 2,500 ms of its start, and within
+2,000 ms of being left, after a wait of 300 ms; what it started must be gone 1,000 ms after it); and the limits
+after a bound was brought, 500 ms and 2,000 ms for a question's process and its Git to be gone. And every test
+that asks a real question under the production bound, there and through the tool in `tests/session.test.mjs`:
+such a question is ended at 4,000 ms, which shows as "Not answered", and stops what it can leave at 3,000 ms,
+which shows as an answer that is cut or "at least" where the test expects a whole one.
