@@ -136,6 +136,10 @@ object SearchPolicy {
   /** The number of a session's matching pieces by which a search ranks the session when its text matches more than
     * [[rankedPieces]]: the session's first ones in the order of [[tieBreak]] (owner decision Q83). */
   val rankedSessionPieces = 8
+  /** The ordinal below which the statement for many matches looks for a session's first [[rankedSessionPieces]]
+    * matching pieces before it reads the session's later ones (owner decision Q89): [[LexicalRanking]]. It changes
+    * no answer, only what a search reads; 64 is the fastest of the values measured on production (2026-12-06). */
+  val rankedWindow = 64
   /** Exactly equal scores are ordered by these columns of the candidates (ascending; a chunk of an earlier release has no
     * ordinal and comes after the ordered ones): a chunk's place in its session, not its id, which a publication assigns
     * anew (ingest-limits spec §5.6.2 "Ranking"). */
@@ -271,12 +275,18 @@ private[chronicle] object ProducerSessionRows {
   * matching piece, which is the only one a search ran before this rule and is unchanged by it. More: the statement
   * for many matches, which counts the reader's matching pieces itself and ranks every one of them while they are at
   * most `rankedPieces`. The product runs with `manyAbove` equal to `rankedPieces`; a test sets it apart, and -1 sends
-  * every search with a text to the statement for many matches. */
-final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int) {
-  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1,"config","invalid lexical ranking")
+  * every search with a text to the statement for many matches.
+  *
+  * `window` is no part of the rule: no answer depends on it. It is how the statement for many matches finds a
+  * session's first `sessionPieces` matching pieces without numbering every matching piece (owner decision Q89). A
+  * session with that many matching pieces at an ordinal below `window` is ranked by the first of those, and nothing
+  * of it from `window` on is tested, sorted or numbered; of the other sessions alone the statement goes on to the
+  * matching pieces from `window` on. At least 1; a value above every ordinal makes the first step the whole. */
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int) {
+  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1,"config","invalid lexical ranking")
 }
 object LexicalRanking {
-  val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces)
+  val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces,SearchPolicy.rankedWindow)
 }
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
@@ -380,14 +390,45 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * `many`: the statement for many matches ([[LexicalRanking]]), which [[bound]] chooses for a text in lexical and
     * in hybrid mode; nothing else differs by it. Where the text selects, the other statement decides the reader's
     * access, reads the list and computes the score for every matching piece. This one decides the access once a
-    * session: `corpus` is the reader's sessions, as [[facets]] has them, and `matched` the matching pieces of their
-    * published generations ([[GenerationRows.piece]]), found through the lists' index and taken without their
-    * lists. `picked` is all of them while they are at most `rankedPieces`, else each session's first `sessionPieces`
-    * in the order of the tie-break; only their lists are read and ranked, by the same score, and from there the
-    * statement is the other one: lexical mode keeps each session's best piece, hybrid's leg its best
-    * `candidatesPerLeg` pieces. Both statements admit the same pieces: the access check of a piece reads the metadata
-    * of the piece's own revision where the piece is the published generation's own row, and this one that of the
-    * generation's revision, which is the same revision in every row a publication writes. */
+    * session: `corpus` is the reader's sessions, as [[facets]] has them. `picked` is the matching pieces of their
+    * published generations ([[GenerationRows.piece]]; in hybrid of a compatible profile): all of them while they
+    * are at most `rankedPieces`, else each session's first `sessionPieces` in the order of the tie-break. Only their
+    * lists are read and ranked, by the same score, and from there the statement is the other one: lexical mode keeps
+    * each session's best piece, hybrid's leg its best `candidatesPerLeg` pieces. Both statements admit the same
+    * pieces: the access check of a piece reads the metadata of the piece's own revision where the piece is the
+    * published generation's own row, and this one that of the generation's revision, which is the same revision in
+    * every row a publication writes.
+    *
+    * How `picked` is made (owner decision Q89; before it every matching piece was tested, sorted and numbered):
+    *
+    *  - `matched` is the list rows of the reader's sessions that match the text (in hybrid of a compatible profile:
+    *    the compatible profiles are selected once, not once a row), found through the lists' index and taken without
+    *    their lists, each with `own`: whether it is a row of its session's published generation, which is a piece
+    *    without a further test. It is the one read of the word index, and nothing of it is tested here.
+    *  - `many` decides whether the pieces number more than `rankedPieces`, exactly, by the cheapest of three ways,
+    *    which a CASE takes in their order. More own rows than that: they do (`above`), and no row was tested. No
+    *    more rows of both kinds than that: they do not. Between the two the pieces are counted: `whole` is every
+    *    piece of `matched`, each row of another generation tested once ([[GenerationRows.piece]]: a probe of the
+    *    lineage's segments), which is what the statement before the two steps did for every search. `tested`: the
+    *    second or the third way, so that `whole` is, or may be, made.
+    *  - Not `above`: `picked` is `whole`, every piece.
+    *  - `above`, two steps with W = `window` and K = `sessionPieces`. `win` is the pieces at an ordinal below W of
+    *    every session of the corpus, `head` each session's first K of them. `unfinished` is the sessions of the
+    *    corpus with fewer than K in `head`, with that number (also 0). `rest` is the pieces from W on of the
+    *    unfinished sessions alone, and `picked` is `head` and, of each unfinished session, the first of `rest` up to
+    *    K together. A session's first K matching pieces by (ordinal, id) are its first K below W when it has that
+    *    many there, and otherwise all it has below W followed by its first from W on: the two steps pick what
+    *    numbering every piece picked. Both steps take the pieces from `whole` where it was made for the count
+    *    (`tested`), so that no row is tested twice, and test the rows of `matched` themselves where it was not: the
+    *    rows of another generation below W, and from W on those of the unfinished sessions; a row from W on of a
+    *    session that the first step finished is never tested, sorted or numbered.
+    *
+    * Which branch runs is decided as the statement runs, not as it is planned: each is gated by a scalar subquery
+    * of `many` (a one-time filter of the plan; a branch that is not taken is not executed). What a step tests does
+    * not rest on the planner's estimates either: the test stands where only the step's rows reach it (after the
+    * scan's test of the ordinal; in the join with `unfinished`, which carries the lineage for it). W is a literal
+    * of the text, K and `rankedPieces` are bound as they were; no branch and no test depends on a value being
+    * known to the planner, so a cached generic plan does the same work. */
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,pass,scope,false)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
@@ -399,18 +440,34 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val text=WordRule.websearch(q.query)
     val listed="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal"
     val sessions=s"scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})"
-    // The pieces the statement for many matches ranks, as the relation `picked` after `corpus` and `matched`.
-    // `compatible`: the profile test of hybrid's leg, with its argument.
-    def picked(compatible: String,space: List[Sql.Param]): SearchStatement = {
+    // The pieces the statement for many matches ranks, as the relation `picked` after `corpus`. `hybrid`: with the
+    // profile test of hybrid's leg.
+    def picked(hybrid: Boolean): SearchStatement = {
       val readable=corpus(reader,q.filter,scope)
-      SearchStatement(s"${readable.sql},matched AS MATERIALIZED(SELECT $listed FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?) AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")}),"+
-        s"picked AS MATERIALIZED(SELECT x.id,x.generation,x.session_id,x.revision,x.ordinal FROM (SELECT m.*,row_number() OVER(PARTITION BY m.session_id ORDER BY ${SearchPolicy.tieBreakSql("m.")}) AS place FROM matched m) x WHERE (SELECT count(*) FROM matched)<=? OR x.place<=?)",
-        readable.args++space++List[Sql.Param](text,ranking.rankedPieces,ranking.sessionPieces))
+      val row="id,generation,session_id,revision,ordinal"
+      def of(alias: String): String = row.split(',').map(alias+"."+_).mkString(",")
+      // The compatible profiles, selected once a statement: a list row is of one of them exactly when the test of
+      // one row (IndexProfiles.compatibleSql of its profile) passes.
+      val (compatible,space)=if(hybrid) (s"ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${IndexProfiles.compatibleSql("known.profile")})) AND ",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)) else ("",Nil)
+      def piece(session: String,of: String): String = GenerationRows.piece(s"$session.published",s"$session.lineage",s"$session.lineage_version",of)
+      def gate(condition: String): String = s"(SELECT $condition FROM many)"
+      def numbered(relation: String): String = s"(SELECT r.*,row_number() OVER(PARTITION BY r.session_id ORDER BY ${SearchPolicy.tieBreakSql("r.")}) AS place FROM $relation r) x"
+      val (window,sessionPieces,rankedPieces)=(ranking.window,ranking.sessionPieces,ranking.rankedPieces)
+      SearchStatement(s"${readable.sql},"+
+        s"matched AS MATERIALIZED(SELECT ${of("ch")},c.published=ch.generation AS own FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
+        s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m JOIN corpus c ON c.id=m.session_id WHERE ${piece("c","m")}),"+
+        s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
+        s"win AS(SELECT ${of("m")} FROM matched m JOIN corpus c ON c.id=m.session_id WHERE ${gate("above AND NOT tested")} AND m.ordinal<$window AND ${piece("c","m")} UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
+        s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
+        s"unfinished AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version,coalesce(h.n,0) AS have FROM corpus c LEFT JOIN (SELECT session_id,count(*) AS n FROM head GROUP BY session_id) h ON h.session_id=c.id WHERE ${gate("above")} AND coalesce(h.n,0)<?),"+
+        s"rest AS(SELECT ${of("m")},u.have FROM matched m JOIN unfinished u ON u.id=m.session_id WHERE ${gate("above AND NOT tested")} AND m.ordinal>=$window AND ${piece("u","m")} UNION ALL SELECT ${of("w")},u.have FROM whole w JOIN unfinished u ON u.id=w.session_id WHERE ${gate("above AND tested")} AND w.ordinal>=$window),"+
+        s"picked AS MATERIALIZED(SELECT $row FROM head UNION ALL SELECT ${of("x")} FROM ${numbered("rest")} WHERE x.have+x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
+        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
     }
     if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)
     } else if(q.mode==SearchMode.Lexical && many) {
-      val chosen=picked("",Nil)
+      val chosen=picked(false)
       SearchStatement(s"WITH ${chosen.sql},candidates AS(SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,ts_rank_cd(list.words,websearch_to_tsquery('english',?)) AS lex FROM picked p JOIN ch_search_words list ON list.id=p.id),$sessions",chosen.args++List[Sql.Param](text))
     } else if(q.mode==SearchMode.Lexical) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in),$sessions",List[Sql.Param](text,text)++acl++ids)
@@ -432,7 +489,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val ann=if(hybrid) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearest)"
       val (legs,legArgs)=if(hybrid && q.query.nonEmpty && many) {
         // The leg's best pieces among the picked ones, each joined to its list and, as the other leg's are, to its vector.
-        val chosen=picked(IndexProfiles.compatibleSql("ch.profile")+" AND ",List(EmbeddingSpaceDescriptor.from(config.embedding).id))
+        val chosen=picked(true)
         (s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",chosen.args++List[Sql.Param](text))
       } else if(hybrid && q.query.nonEmpty) {
         // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which

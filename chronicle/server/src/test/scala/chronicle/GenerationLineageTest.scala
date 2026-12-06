@@ -493,6 +493,24 @@ final class GenerationLineageTest extends munit.FunSuite {
     } finally searches.close()
   }}
 
+  test("specified: the window of the statement for many matches changes no answer over a lineage: held pieces of an earlier origin, superseded, staged and retired pieces, another owner's pieces, and hundreds of own pieces far beyond the lineage's") { database { f =>
+    val h=hidden(f)
+    revise(f,"a",h.s2,8)
+    val searches=new RankedSearches(f.config)
+    try {
+      // The fixture's ordinals: the pieces of the lineages from 0, and 200 and 400 pieces of two published generations from 1001 on.
+      val windows=RankedSearches.windows(1100)
+      // A session by its first piece, by its first 8 and by its first two, and with every piece ranked.
+      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(2,2),(1000,2))
+      val totals=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); text <- List("goal","alpha","final",hiddenWord)) yield
+        (reader,mode,text) -> searches.unchanged(reader,SearchQuery(text,mode,emptyFilter,10,0),Nil,Option.when(mode==SearchMode.Hybrid)(hiddenVector))(numbers,windows).view.mapValues(_._1).toMap
+      val found=totals.toMap
+      assertEquals(found(("a",SearchMode.Lexical,"goal")),numbers.map(_ -> 2).toMap)
+      assertEquals(found(("a",SearchMode.Lexical,"final")),numbers.map(_ -> 1).toMap)
+      assertEquals((found(("a",SearchMode.Lexical,hiddenWord)),found(("c",SearchMode.Lexical,hiddenWord))),(numbers.map(_ -> 0).toMap,numbers.map(_ -> 1).toMap))
+    } finally searches.close()
+  }}
+
   test("the per-row authorization reads the published generation's row and probes the segments only for rows of another origin: in the production statements' plans both are bounded by those rows, not by the candidates") { database { f =>
     val h=hidden(f)
     val limit=10
