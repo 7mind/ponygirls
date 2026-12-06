@@ -1219,6 +1219,21 @@ test("a search's result is knowledge of its membership: under another room or ac
   withheld("another account");
 });
 
+test("results that carry `guarded` and `forwarded` in their details, as an earlier version wrote them: a search's own is treated by its membership as before, another tool's is sent as it is", async () => {
+  const { f, alice } = await enabled();
+  await alice.say([], "harbour notes");
+  const found = await f.tool().execute("call_s", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  const marks = { guarded: true, forwarded: [{ tool: "blabber", details: found.details }] };
+  const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: { ...found.details, ...marks }, isError: false, timestamp: 1 };
+  const other = { role: "toolResult", toolCallId: "call_o", toolName: "recall", content: [{ type: "text", text: "an answer with harbour notes" }], details: { notice: "values", ...marks }, isError: false, timestamp: 2 };
+  const messages = [{ role: "user", content: "find it" }, result, other];
+  assert.equal(f.emit("context", { messages }), undefined, "under the search's membership both are sent as they are");
+  await f.command("disable");
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], { ...result, content: [{ type: "text", text: toolModule.SEARCH_WITHHELD }] }, other] });
+  await f.command(`enable ${ROOM}`);
+  assert.equal(f.emit("context", { messages }), undefined, "the same membership again");
+});
+
 test("a search whose membership changed while it ran fails and returns nothing of what it found", async () => {
   const { f, alice } = await enabled();
   await alice.say([], "harbour notes");
