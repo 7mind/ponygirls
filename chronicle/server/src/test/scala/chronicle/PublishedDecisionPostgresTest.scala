@@ -201,4 +201,41 @@ final class PublishedDecisionPostgresTest extends PublishedDecisionContract(Post
     assertEquals(read.collect { case (true,rows) => rows }.sum,1,s"the rows that the unit read with a payload: $read")
     assert(read.contains((false,candidates)),s"one statement returned the $candidates candidates, without a payload: $read")
   }}
+
+  test("CC.N13, beyond its letter (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R17): the statements that the read of a window which is not of published content sends for a job of another space, each with its bound parameters, are the pinned list in its order, written once from the tree before the count's unit changed the read: the published chain, which holds nothing at the window, the run that the job continues, and the lookup by content hash with a candidate that is not verified before the one that is taken") { database { s =>
+    val session=new Session; val x=input("source","carry")
+    // The state of the case before this one: two superseded jobs decided the input, the published run holds a
+    // decision for another input under the input's content hash and one for the input, and the head's job, unfinished
+    // when the embedding space changes, decided the input at another window.
+    val superseded=(1 to 2).map { _ => val of=session.next(s); s.archive.checkpoint(of,annotation(of,1,x),value(s"revision ${of.revision}")); of }
+    val q=session.next(s)
+    s.archive.checkpoint(q,annotation(q,7,input("another source","carry")).copy(contentHash=Some(IndexCheckpoints.content(q.profile,x))),value("published, another input"))
+    s.archive.checkpoint(q,annotation(q,8,x),value("published"))
+    s.storePublication(q,Nil)
+    val unfinished=session.next(s)
+    s.archive.checkpoint(unfinished,annotation(unfinished,2,x),value("unfinished"))
+    val generation=published(s,session.id)
+    val changed=s.under(space(s.config,"space-2")); val taken=claim(changed,"a",lease)
+    val recorder=new SentStatements; val pool=Database.withFactory(changed.config,changed.catalog,recorder)
+    val sent=try {
+      val archive=new PostgresArchive(pool,changed.config)
+      recorder.taken()
+      assertEquals(archive.windowDecision(taken,annotation(taken,1,x),false),WindowDecision.Reused(value("published")))
+      recorder.taken()
+    } finally pool.close()
+    assertEquals(references(changed.db,taken),Map(1->(q.jobId,q.runId,8,0)))
+    val roles=Map(
+      session.id.toString->"session",generation.toString->"published generation",
+      s.config.profile->"earlier profile",changed.config.profile->"destination's profile",
+      superseded(0).jobId.toString->"job of the first revision",superseded(0).runId.toString->"run of the first revision's job",
+      superseded(1).jobId.toString->"job of the second revision",superseded(1).runId.toString->"run of the second revision's job",
+      q.jobId.toString->"job that published",q.runId.toString->"run that published",
+      unfinished.jobId.toString->"job that was unfinished at the change",unfinished.runId.toString->"run that the job of another space continues",
+      taken.jobId.toString->"job of another space",taken.runId.toString->"run of the job of another space",
+      annotation(taken,1,x).inputHash->"input hash of the window for the job of another space",
+      IndexCheckpoints.content(s.config.profile,x)->"content hash of the input under the earlier profile",
+      IndexCheckpoints.content(changed.config.profile,x)->"content hash of the input under the destination's profile",
+      IndexCheckpoints.hash(value("published"))->"output hash of the decision that is taken")
+    SentStatements.same(SentStatements.byRole(sent,roles),SentStatements.pinned(java.nio.file.Path.of("server/src/test/pinned/embedding-change/window-decision-unpublished.json")))
+  }}
 }
