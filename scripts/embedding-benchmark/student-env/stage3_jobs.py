@@ -74,7 +74,7 @@ QUERY_TABLES = "queries/R:query,queries/T:query,queries/H:query,queries/S:query"
 jobs = []
 
 
-def job(name, gpus, venv, argv, after=()):
+def job(name, gpus, venv, argv, after):
     entry = {"name": "%s-%s" % (PREFIX, name), "gpu": gpus > 0, "venv": venv, "argv": argv, "after": list(after)}
     if gpus > 1:
         entry["gpus"] = gpus
@@ -92,13 +92,13 @@ def bound(step, arguments_of_the_final_test, arguments_of_a_rehearsal):
 # 1. The scan.
 if REHEARSAL is None:
     scan_directory = "%s/scans/final" % S
-    campaign = open("%s/tmp/campaign_root.txt" % S).read().split()[0]
-    made = job("scan-directory", 0, "plain", ["-c", "import os; os.makedirs(%r, mode=0o700, exist_ok=True); os.chmod(%r, 0o700)" % (scan_directory, scan_directory)])
+    campaign = open("%s/env/campaign_root.txt" % S).read().split()[0]
+    made = job("scan-directory", 0, "plain", ["-c", "import os; os.makedirs(%r, mode=0o700, exist_ok=True); os.chmod(%r, 0o700)" % (scan_directory, scan_directory)], [])
     # The bounds of the benchmark's own scan (benchmark-dataset.md).
     scanned = job("scan", 0, "plain", [W + "/scan_transcripts.py", "--data-dir", scan_directory, "--main-root", "~/.pi/agent/sessions", "--subagents-root", "~/.pi/agent/subagents",
                                        "--until", final_prepare.WINDOW_END, "--workers", "8", "--max-files", "50000", "--max-line-bytes", "268435456", "--deadline-seconds", "3600"], [made])
 else:
-    fabricated = job("fabricate", 0, "plain", [W + "/student_rehearsal.py", "fabricate", "--to", REHEARSAL])
+    fabricated = job("fabricate", 0, "plain", [W + "/student_rehearsal.py", "fabricate", "--to", REHEARSAL], [])
     scanned = job("scan", 0, "plain", [W + "/student_rehearsal.py", "scan", "--to", REHEARSAL, "--workers", "8"], [fabricated])
 # 2. The queries, the written slices, the reserved run, the audit.
 queries = job("queries", 0, "plain", bound("queries", [W + "/final_prepare.py", "queries", "--data-dir", B, "--student-dir", S, "--scan-dir", "%s/scans/final" % S, "--campaign-session",
@@ -145,7 +145,7 @@ pools = {run: job("pool-%s" % run, 0, "plain", [W + "/pool.py", "--data-dir", ST
 read = []
 for number, (role, name, _, options_file) in enumerate(final_prepare.JUDGES, start=1):
     directory = JUDGE_DIRS[role]
-    options = "%s/judge-options/%s" % (W, options_file)
+    options = "%s/%s" % (W, options_file)
     gpus = local_llm.read_options(options)["gpus"]
     parts = INSTANCES if role == final_prepare.OTHER_FAMILY_JUDGE else 1
     view = "%s/judges/%s" % (STUDENT, student_judge.judge_key(local_llm.identity(directory)))
