@@ -86,7 +86,27 @@ object PassageStorage {
     taken AS MATERIALIZED(SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id FOR UPDATE OF s SKIP LOCKED),
     free AS MATERIALIZED(SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id) OR NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=h.id)),
     deleted AS(DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
-    cleared AS(UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)"""
+    """
+  /** The form of the space of the generation that a unit retires, read in the unit's transaction
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16): the form of the generation's own space,
+    * whatever the configured one is, so that after a change of the embedding space a generation of the earlier space
+    * is retired as that space stores its vectors. A generation whose profile has no row of the registry is retired
+    * as one of the form `piece`: it has no table of references and so no reference. */
+  private def form(c: Connection,generation: UUID): StoredVector = StoredVector.ofGeneration(c,generation).getOrElse(StoredVector.Piece)
+  /** The test by which `todo` selects a chunk `ch` beside "it has a search row": it still has what a unit takes
+    * from a chunk that it frees. Of the form `piece` a vector in its row; of the form `text` a reference. */
+  private def holds(stored: StoredVector): String = stored match {
+    case StoredVector.Piece => "ch.embedding IS NOT NULL"
+    case text: StoredVector.Text => s"EXISTS(SELECT 1 FROM ${text.pieces} r WHERE r.chunk=ch.id)"
+  }
+  /** [[unserve]] with its last clause, what the unit takes from the chunks that it frees. Of the form `piece` their
+    * vectors are set to NULL, by the text of the release before the form `text`. Of the form `text` their
+    * references are deleted, each of which leaves its key in the queue through the reference table's trigger
+    * (SV.R18): at no commit has a chunk a search row and no reference. Nothing else of the unit differs. */
+  private def unserve(stored: StoredVector): String = unserve+(stored match {
+    case StoredVector.Piece => "cleared AS(UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)"
+    case text: StoredVector.Text => s"cleared AS(DELETE FROM ${text.pieces} r USING free f WHERE r.chunk=f.id)"
+  })
   /** Segment rows of the latest version of a lineage (parameters: lineage, kind, major, ordinal) whose ranges end after
     * (major, ordinal): open (`until` NULL) and switched (`since` set). Read through ch_lineage_segments_open, so the switch
     * examines the rows its own ranges (which extend to the end) overlap, never the lineage's history (closed rows, the
@@ -564,9 +584,10 @@ object PassageStorage {
     Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).fold(Step(Option.empty[Int],None)) { hi =>
       val until=math.min(hi.toLong,lo.toLong+vectorRowsPerStatement).toInt
       // The chunks of the unit that it passed over, and those of them that it kept for a staged or a published generation.
+      val stored=form(c,origin)
       val (passedOver,kept)=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
-          AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
-        $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
+          AND (${holds(stored)} OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
+        ${unserve(stored)} SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
       if(passedOver>0) Step(None,Option.when(kept>0)(Kept(origin,Some((lo,hi)),kept)))
       else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Step(Some(until),None) }
       else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); Step(None,None) }
@@ -600,10 +621,13 @@ object PassageStorage {
         val (last,passedOver,kept)=if(!retired) (None,0L,0L)
           else if(payload) (Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $rowsPerStatement),
             deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID])),0L,0L)
-          else Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
-            todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
-            $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",generation,after,generation,generation,generation)(r =>
+          else {
+            val stored=form(c,generation)
+            Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
+            todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ${holds(stored)} OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+            ${unserve(stored)} SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",generation,after,generation,generation,generation)(r =>
             (Option(r.getObject(1,classOf[UUID])),r.getLong(2),r.getLong(3))).get
+          }
         def rest: Boolean = retired && payload && List("ch_problem_spans","ch_problem_passages","ch_context_spans","ch_generation_tags").exists(table =>
           Sql.exec(c,s"DELETE FROM $table WHERE ctid=ANY(ARRAY(SELECT ctid FROM $table WHERE generation=? LIMIT $rowsPerStatement))",generation)>0)
         if(passedOver>0) Step(None,Option.when(kept>0)(Kept(generation,None,kept)))

@@ -82,10 +82,14 @@ private[chronicle] object VectorRetentionFixtures {
   }.toSet
   def stagedGenerations(c: Connection): Set[UUID] = Sql.rows(c,"SELECT generation FROM ch_staged_generations")(uuid(_,1)).toSet
   /** Invariant I1 (vector-retention spec E2.R3): a chunk has a vector when it has a search row, or its generation is
-    * staged, or a source's published generation holds it. The chunks that break it. */
+    * staged, or a source's published generation holds it. The chunks that break it. It is of the chunks whose space
+    * stores a vector in a chunk's row: a chunk of a space of the form `text` has none, and its invariant is I1T
+    * (TextVectorInvariant.broken). */
   def broken(c: Connection): List[UUID] = {
     val pieces=publishedPieces(c); val staged=stagedGenerations(c)
-    Sql.rows(c,"SELECT ch.id,ch.generation,EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id) FROM ch_chunks ch WHERE ch.embedding IS NULL ORDER BY ch.id")(r => (uuid(r,1),Option(uuid(r,2)),r.getBoolean(3)))
+    Sql.rows(c,"""SELECT ch.id,ch.generation,EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id) FROM ch_chunks ch WHERE ch.embedding IS NULL
+      AND NOT EXISTS(SELECT 1 FROM ch_generations g JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_embedding_spaces e ON e.id=p.embedding_space WHERE g.id=ch.generation AND e.vector_form='text')
+      ORDER BY ch.id""")(r => (uuid(r,1),Option(uuid(r,2)),r.getBoolean(3)))
       .collect { case (id,generation,served) if served || generation.exists(staged) || pieces(id) => id }
   }
   /** The clearable chunks (vector-retention spec E2.R10): those of a generation that have a vector and no search row,

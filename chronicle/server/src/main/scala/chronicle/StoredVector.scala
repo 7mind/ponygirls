@@ -3,6 +3,7 @@ package chronicle
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.sql.Connection
+import java.util.UUID
 
 /** The stored form of an embedding space's vectors, decided in this one place
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R25, which takes the place of U7.R29 of
@@ -165,6 +166,10 @@ object StoredVector {
     * for a profile without a row. */
   def ofProfile(c: Connection,profile: String): Option[StoredVector] =
     Sql.one(c,"SELECT e.vector_form,e.id,(e.descriptor->>3)::int FROM ch_index_profiles p JOIN ch_embedding_spaces e ON e.id=p.embedding_space WHERE p.profile=?",profile)(read)
+  /** The form of the embedding space of the profile of the generation `generation`, read in the caller's
+    * transaction; None for a generation whose profile has no row of the registry, or that is gone. */
+  def ofGeneration(c: Connection,generation: UUID): Option[StoredVector] =
+    Sql.one(c,"SELECT e.vector_form,e.id,(e.descriptor->>3)::int FROM ch_generations g JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_embedding_spaces e ON e.id=p.embedding_space WHERE g.id=?",generation)(read)
   private def read(r: java.sql.ResultSet): StoredVector = r.getString(1) match {
     case Piece.form => Piece
     case Text.form => Text(r.getString(2),r.getInt(3))
