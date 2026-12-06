@@ -1,4 +1,4 @@
-import { MAX_CHUNK_BYTES, MAX_PAGE_LIMIT, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, fold, openSearchIndex, parts, runs, spaced, words, type SearchIndex } from '@ponygirls/pi-search';
+import { MAX_CHUNK_BYTES, MAX_QUERY_UNITS, MAX_WORD_BYTES, SearchRefusal, fold, openSearchIndex, parts, runs, spaced, words, type Scope, type SearchIndex, type Synchronous } from '@ponygirls/pi-search';
 import type { Revision } from './model.ts';
 
 /** The index of a project's journal lives in the directory of this name beside the journal. */
@@ -9,6 +9,7 @@ export const MAX_EPISODES_INDEXED_A_CALL = 64;
 export const INDEXING_BUDGET_MILLISECONDS = 100;
 /** What an episode's documents are made of. Another number makes every indexed episode one the index does not hold. */
 const DOCUMENT_SCHEME = 1;
+const EVERY_DOCUMENT: Scope = { kind: 'all' };
 const UTF8 = 'utf8';
 
 export type FindMode = 'words' | 'literal';
@@ -79,10 +80,17 @@ export function askedForms(query: string): RunForms[] {
   if (asked.length === 0) throw new SearchRefusal({ kind: 'no-word' });
   return asked;
 }
-/** Whether a text holds every run of a query, by the words the engine indexes of a chunk that is the whole text. */
+/**
+ * Whether a text holds every run of a query, by the words the engine indexes of a chunk that is the whole text: its
+ * words and its parts, without those above the limit. No form that `askedForms` returns is above the limit, so a
+ * word above it is never looked for and is not sorted out here. A query that the words alone satisfy is satisfied
+ * by the words and the parts, so the parts are cut only where the words do not suffice.
+ */
 function holds(text: string, asked: readonly RunForms[]): boolean {
-  const held = new Set([...words(text), ...parts(text)].filter(withinLimit));
-  return asked.every(run => run.words.every(word => held.has(word)) || (run.parts !== null && run.parts.every(part => held.has(part))));
+  const whole = words(text);
+  const satisfiedBy = (held: readonly string[]): boolean =>
+    asked.every(run => run.words.every(word => held.includes(word)) || (run.parts !== null && run.parts.every(part => held.includes(part))));
+  return satisfiedBy(whole) || satisfiedBy([...whole, ...parts(text)]);
 }
 /** A text derived from a source text, with the unit of the source that each of its UTF-16 units begins at. */
 interface Derived { readonly text: string; readonly starts: readonly number[] }
@@ -128,15 +136,20 @@ function firstAsked(text: string, asked: readonly RunForms[]): number {
   return Math.min(...askedStarts(foldedForm(written), wanted), ...askedStarts(foldedForm(spacedForm(written)), wanted));
 }
 
+/** What one read of the index came to: the answer over the revisions it holds, or, where it is behind the journal, those revisions alone. */
+type IndexRead<T> =
+  | { readonly kind: 'answered'; readonly held: ReadonlySet<Revision>; readonly answer: T }
+  | { readonly kind: 'behind'; readonly held: ReadonlySet<Revision> };
+
 type IndexState = { readonly kind: 'unopened' } | { readonly kind: 'open'; readonly index: SearchIndex } | { readonly kind: 'failed'; readonly reason: string };
 
 /**
  * The search over the latest revisions of one project's journal, through the text index beside the journal.
  *
  * The index is derived from the journal and shared by the sessions of the project. Which revision of an episode it
- * holds is the digest of the episode's documents, so every `find` asks the index itself what it holds and trusts no
- * memory of its own. An episode whose latest revision the index does not hold when the question is asked is read
- * from the journal instead, so an answer never depends on how much the index holds.
+ * holds is the digest of the episode's documents, so every `find` asks the index itself what it holds, all digests in
+ * one statement, and trusts no memory of its own. An episode whose latest revision the index does not hold when the
+ * question is asked is read from the journal instead, so an answer never depends on how much the index holds.
  *
  * A failure of the index is kept here and never thrown: from then on every `find` of the session reads the journal.
  */
@@ -177,11 +190,12 @@ export class JournalSearch {
   private words(latest: readonly Revision[], query: string, offset: number, limit: number): FoundPage {
     const asked = askedForms(query);
     const texts = latest.flatMap(searchedTexts);
-    const narrowed = this.ask(latest, (index, held) => {
-      const scope = new Set(texts.filter(text => held.has(text.revision) && oneChunk(text.text)).map(text => text.key));
-      return { scope, named: namedByWords(index, query, scope) };
-    });
-    const excluded = (text: SearchedText): boolean => narrowed !== null && narrowed.answer.scope.has(text.key) && !narrowed.answer.named.has(text.key);
+    // Every document of the index that holds the words is named, in one statement. The index answers for a text of
+    // one chunk of a revision it holds, and only such a text is left out for not being named, so naming the others too
+    // changes no answer, and the index is spared a scope of every key of the journal.
+    const narrowed = this.ask(latest, index => index.wordKeys(query, EVERY_DOCUMENT));
+    const excluded = (text: SearchedText): boolean =>
+      narrowed !== null && narrowed.held.has(text.revision) && !narrowed.answer.has(text.key) && oneChunk(text.text);
     const matches = texts.filter(text => !excluded(text) && holds(text.text, asked));
     const found = pageOf(matches, offset, limit).map(text => ({ text, at: firstAsked(text.text, asked) }));
     return { found, total: matches.length, unindexed: latest.length - (narrowed === null ? 0 : narrowed.held.size) };
@@ -202,7 +216,9 @@ export class JournalSearch {
    * Brings the index up to date within the bounds of a call, then asks it one question about the revisions it holds.
    * What it holds is read in the read transaction of the question, since another session may replace an episode's
    * documents at any other time; a read takes no write lock, so two sessions that ask at one moment do not wait for
-   * each other. Null where the session has no index; a refusal of the question itself is thrown.
+   * each other. An index that holds every latest revision is read once. One that is behind is read for what it
+   * holds, given the revisions that the call's bounds allow, and read again for the question. Null where the session
+   * has no index; a refusal of the question itself is thrown.
    */
   ask<T>(latest: readonly Revision[], question: (index: SearchIndex, held: ReadonlySet<Revision>) => T): { readonly held: ReadonlySet<Revision>; readonly answer: T } | null {
     // A journal without an episode has nothing to index, and may have no directory to keep an index in.
@@ -213,40 +229,62 @@ export class JournalSearch {
     }
     if (this.state.kind !== 'open') return null;
     const { index } = this.state;
-    try { this.bringUpToDate(index, latest); }
+    const first = this.reading(index, (): IndexRead<T> => {
+      const held = heldRevisions(index, latest);
+      return held.size < latest.length ? { kind: 'behind', held } : { kind: 'answered', held, answer: question(index, held) };
+    });
+    if (first === null) return null;
+    if (first.kind === 'answered') return { held: first.held, answer: first.answer };
+    try { this.bringUpToDate(index, latest, first.held); }
     catch (error) { this.fail(error); return null; }
-    try {
-      return index.read(() => {
-        const held = heldRevisions(index, latest);
-        return { held, answer: question(index, held) };
-      });
-    } catch (error) {
+    return this.reading(index, () => {
+      const held = heldRevisions(index, latest);
+      return { held, answer: question(index, held) };
+    });
+  }
+
+  /** One read transaction of the index. A refusal of the question is thrown; any other failure is the index's, and the answer is null. */
+  private reading<R>(index: SearchIndex, body: () => Synchronous<R>): R | null {
+    try { return index.read(body); }
+    catch (error) {
       if (error instanceof SearchRefusal) throw error;
       this.fail(error);
       return null;
     }
   }
 
-  /** Puts the latest revisions that the index does not hold, the newest first, an episode a transaction. */
-  private bringUpToDate(index: SearchIndex, latest: readonly Revision[]): void {
+  /**
+   * Puts the latest revisions that are not among `held`, the newest first, an episode a transaction. The time and the
+   * number of episodes of a call are spent on these alone: a held revision costs no question and no look at the clock.
+   * `held` is of a read that has ended, so the index is asked again about each revision that is to be put, before its
+   * transaction (so that no write lock is taken for one that another session put meanwhile) and inside it. Only an
+   * episode that this call put counts among the episodes of the call: not one that the index was found to hold, and
+   * not one that it holds under a later revision.
+   */
+  private bringUpToDate(index: SearchIndex, latest: readonly Revision[], held: ReadonlySet<Revision>): void {
     const started = this.ports.now();
     let put = 0;
     for (const revision of latest) {
+      if (held.has(revision)) continue;
       if (put === MAX_EPISODES_INDEXED_A_CALL || this.ports.now() - started >= INDEXING_BUDGET_MILLISECONDS) return;
-      if (holdsRevision(index, revision)) continue;
+      if (holdsRevision(key => index.digestOf(key), revision)) continue;
       const digest = revisionDigest(revision);
-      index.transaction(() => {
+      const wasPut = index.transaction((): boolean => {
         const texts = searchedTexts(revision);
+        const heldNow = texts.map(({ key }) => index.digestOf(key));
         // Another session may have read a later revision of the episode than this call did. Its documents are left as
         // they are: a document of the index never goes back to an earlier revision, so a digest that is the same at
         // two moments was the same in between.
-        if (texts.some(({ key }) => ofLaterRevision(index.digestOf(key), revision))) return;
+        if (heldNow.some(heldDigest => ofLaterRevision(heldDigest, revision))) return false;
+        // Or it put this revision after the question before the transaction.
+        if (heldNow.every(heldDigest => heldDigest === digest)) return false;
         for (const { key, text } of texts) index.put({ key, digest, text });
         // The revision that was held may have had more claims.
         let position = revision.claims.length;
         while (index.remove(claimKey(revision.episodeId, position))) position++;
+        return true;
       });
-      put++;
+      if (wasPut) put++;
     }
   }
 
@@ -256,27 +294,16 @@ export class JournalSearch {
   }
 }
 
-/** Whether the index holds a revision: every one of its documents is there under the revision's digest. */
-function holdsRevision(index: SearchIndex, revision: Revision): boolean {
+/** Whether an index that holds these digests holds a revision: every one of its documents is there under the revision's digest. `digestOf` gives the digest held under a key, if any. */
+function holdsRevision(digestOf: (key: string) => string | null | undefined, revision: Revision): boolean {
   const digest = revisionDigest(revision);
-  return searchedTexts(revision).every(({ key }) => index.digestOf(key) === digest);
+  return digestOf(titleKey(revision.episodeId)) === digest && revision.claims.every((_, position) => digestOf(claimKey(revision.episodeId, position)) === digest);
 }
 
-/** The revisions of `latest` that the index holds. Inside a read of the caller's it is of that read's state. */
+/** The revisions of `latest` that the index holds, by one reading of all its digests. Inside a read of the caller's it is of that read's state. */
 export function heldRevisions(index: SearchIndex, latest: readonly Revision[]): ReadonlySet<Revision> {
-  return index.read(() => new Set(latest.filter(revision => holdsRevision(index, revision))));
-}
-
-/** The documents among `keys` that the index finds for a word query: all of them, read in the engine's largest pages. */
-function namedByWords(index: SearchIndex, query: string, keys: ReadonlySet<string>): ReadonlySet<string> {
-  const named = new Set<string>();
-  let read = 0;
-  for (;;) {
-    const page = index.words(query, { kind: 'keys', keys }, { limit: MAX_PAGE_LIMIT, offset: read });
-    for (const hit of page.hits) named.add(hit.key);
-    read += page.hits.length;
-    if (page.hits.length === 0 || read >= page.total) return named;
-  }
+  const digests = index.digests();
+  return new Set(latest.filter(revision => holdsRevision(key => digests.get(key), revision)));
 }
 
 /** A page of what was found, in the journal's order. An empty page has one meaning, as in the engine: nothing holds what was asked. */
