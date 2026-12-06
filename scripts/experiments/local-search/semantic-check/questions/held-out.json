@@ -1,0 +1,612 @@
+{
+ "author": "claude-fable-5-2 (Anthropic), the agent of unit S5a, as the harness names its model",
+ "questions": [
+  {
+   "target": "t013",
+   "paraphrase": "Which usability flaws were found in the artifact browser where a movable region sits within a document that also moves, and which rules are to blame?",
+   "lookup": "IntersectionObserver results-panel",
+   "failed": []
+  },
+  {
+   "target": "t014",
+   "paraphrase": "How much retrieval quality does the default encoder lose when its vectors are truncated to fewer coordinates, and how does the distilled variant compare with the big teacher?",
+   "lookup": "eg2-128>768",
+   "failed": []
+  },
+  {
+   "target": "t015",
+   "paraphrase": "What must the TypeScript port of the vectorisation endpoint wrapper guarantee about secrets, caps and failure categories?",
+   "lookup": "Float32Array",
+   "failed": []
+  },
+  {
+   "target": "t016",
+   "paraphrase": "What deadlock showed up when swapping a signed-in user for a different one in the notes store's backend, and how was it cured?",
+   "lookup": "loginReplacing",
+   "failed": []
+  },
+  {
+   "target": "t017",
+   "paraphrase": "What mechanisms currently force the blob-hosting app to do things strictly in sequence within a single JVM, and what does its hold on the data folder actually guard against?",
+   "lookup": "RootLease.run",
+   "failed": []
+  },
+  {
+   "target": "t018",
+   "paraphrase": "Why are the terminal and assistant-facing commands excluded from the initial phase of merging both ways of finding things, and what is proposed for the upload host's web front end?",
+   "lookup": "manure-clickhouse-skeleton",
+   "failed": []
+  },
+  {
+   "target": "t019",
+   "paraphrase": "At the close of a job, how should an agent note down a repeatable technique it discovered so it can later be considered for adoption, and how does it avoid duplicating something present?",
+   "lookup": "attention_reason",
+   "failed": []
+  },
+  {
+   "target": "t020",
+   "paraphrase": "How does the evaluation set treat duplicated dialogues that were re-imported, and entries that appeared only after a lookup had been issued?",
+   "lookup": "producer ids",
+   "failed": []
+  },
+  {
+   "target": "t021",
+   "paraphrase": "In the worked example about making a change spanning several documents indivisible, which assumptions and hazards are listed and how is each dealt with?",
+   "lookup": "W-onefs",
+   "failed": []
+  },
+  {
+   "target": "t022",
+   "paraphrase": "In the extra held-back trials of the delegation study, did the seeded instructions arrive at the spawned worker, and how many rounds and characters did each trial take?",
+   "lookup": "cap-writer-14",
+   "failed": []
+  },
+  {
+   "target": "t023",
+   "paraphrase": "What is the ordered sequence of milestones for constructing the knowledge-graph app, from nailing down what done means to storage, wire protocol, frontend and shipping?",
+   "lookup": "RDF outbox",
+   "failed": []
+  },
+  {
+   "target": "t024",
+   "paraphrase": "How does the automation service make sure nothing an LLM-driven job did to VCS state gets released, and how is the bundled harness isolated and terminated on overrun?",
+   "lookup": "brokered bubblewrap",
+   "failed": []
+  },
+  {
+   "target": "t025",
+   "paraphrase": "Why did a certain vendor's assistants receive function specs with nothing in their input section for the literature and archive-retrieval functions, and how was it repaired?",
+   "lookup": "Unmatched selector",
+   "failed": []
+  },
+  {
+   "target": "t026",
+   "paraphrase": "When a UI adds a facet restriction to what the user already typed in the lookup box, how must it combine them without changing meaning, and what should autocomplete propose?",
+   "lookup": "AST-aware toggle",
+   "failed": []
+  },
+  {
+   "target": "t027",
+   "paraphrase": "What was asked for in the redesign of the two apps' interfaces — tone of wording, hues, sideways panning — and how was the outcome confirmed?",
+   "lookup": "green-tinted surfaces",
+   "failed": []
+  },
+  {
+   "target": "t028",
+   "paraphrase": "How long do the archive service's quick subset and its complete server-side verification take from scratch versus when primed, and which spec classes dominate the duration?",
+   "lookup": "discovery compilation",
+   "failed": []
+  },
+  {
+   "target": "t029",
+   "paraphrase": "What proof exists that the bundled memory-service frontend passed its end-to-end user flows, and were the captured images successfully uploaded anywhere?",
+   "lookup": "search-ux-20261106",
+   "failed": []
+  },
+  {
+   "target": "t030",
+   "paraphrase": "After the encoder-naming switch, how does a query-only DB role get access, and can older stored data turn queryable without letting fresh tasks proceed under the former label?",
+   "lookup": "migrateModelIdentities",
+   "failed": []
+  },
+  {
+   "target": "t031",
+   "paraphrase": "What was settled for the notes app about labels on items — count and length caps, literal lookup, database support — and which generation of the agent-tool standard is locked in?",
+   "lookup": "0003-tags",
+   "failed": []
+  },
+  {
+   "target": "t032",
+   "paraphrase": "Which spec classes belong to the transcript-store backend's quick subset that executes without a real database?",
+   "lookup": "ProviderCoolDownStateTest",
+   "failed": []
+  },
+  {
+   "target": "t033",
+   "paraphrase": "What is still broken with the backlog when the coding assistant's pane gets narrower in the multiplexer, and which attempts are kept on file as mistakes?",
+   "lookup": "history-resize07",
+   "failed": [
+    "What still goes wrong with the backlog when the coding assistant's pane gets narrower in the multiplexer, and which attempts are kept on file as mistakes?"
+   ]
+  },
+  {
+   "target": "t034",
+   "paraphrase": "What can an operator observe about vectorisation in the messaging backend today — any liveness, queue-depth or timing URLs, and what gets written to standard output?",
+   "lookup": "EmbeddingTelemetry.noop",
+   "failed": []
+  },
+  {
+   "target": "t035",
+   "paraphrase": "How and when was the chat feature branch integrated into the mainline, what did the joining commit's ancestors look like, and was anything published or rolled out afterwards?",
+   "lookup": "remote-tracking ref",
+   "failed": []
+  },
+  {
+   "target": "t036",
+   "paraphrase": "How does the terminal tool's continuous feed behave in machine-readable form — record layout, preset limits, redialling, and what if whatever drains its text hangs?",
+   "lookup": "NDJSON",
+   "failed": [
+    "How does the terminal tool's real-time subscription behave in machine-readable form — record layout, built-in limits, redialling, and what if whatever drains its text hangs?"
+   ]
+  },
+  {
+   "target": "t049",
+   "paraphrase": "Where are the specs for the in-transcript substring lookup's exclusive lock and for its length checks on odd Unicode input?",
+   "lookup": "nonprogress cursor cycles",
+   "failed": []
+  },
+  {
+   "target": "t050",
+   "paraphrase": "Is there a spec for how the tally of back-to-back breakdowns is reset once a retried indexing task gets beyond the batch where it previously broke?",
+   "lookup": "ForwardingArchive",
+   "failed": []
+  },
+  {
+   "target": "t051",
+   "paraphrase": "In the shared sign-in UI script, which helpers build markup pieces, skip needless swaps so keyboard position stays put, and draw vector glyphs?",
+   "lookup": "setChildren lostText",
+   "failed": []
+  },
+  {
+   "target": "t052",
+   "paraphrase": "In the benchmark export script, how is every fragment of a chosen conversation fetched consistently from the archive, and what happens when a conversation is too large or never processed?",
+   "lookup": "indexedRevision generationId",
+   "failed": []
+  },
+  {
+   "target": "t053",
+   "paraphrase": "How does the notes frontend turn the address-bar anchor into a screen — one document, lookup results, or a named collection — and how does it remember where a detail screen was opened from?",
+   "lookup": "carriesEarlierSearchText",
+   "failed": []
+  },
+  {
+   "target": "t054",
+   "paraphrase": "How does the transcript viewer's substring lookup stop concurrent fetches after a component is recreated, and what cap does it put on the typed phrase?",
+   "lookup": "scalarBytes locatorText",
+   "failed": []
+  },
+  {
+   "target": "t055",
+   "paraphrase": "Which unit checks confirm that the scorer of delegation prompts detects reworded versions of the standing house conventions but ignores merely similar phrasing?",
+   "lookup": "quotedSentences",
+   "failed": []
+  },
+  {
+   "target": "t056",
+   "paraphrase": "Which build-time test hands every produced setup of the memory daemon to the compiled binary, so that the declarative layer and the binary's internal sanity pass cannot diverge?",
+   "lookup": "haystackModule clickhouseWithDatabase",
+   "failed": []
+  },
+  {
+   "target": "t057",
+   "paraphrase": "Where does the per-user module for the memory tool hand its instructions and how-to documents to every coding assistant at the same time?",
+   "lookup": "haystackRun assetBundles",
+   "failed": []
+  },
+  {
+   "target": "t058",
+   "paraphrase": "How does the objective-tracking plugin tally spend so that a repeated turn is not billed twice and absent figures are not treated as nought?",
+   "lookup": "chargeTokens unknownUsage",
+   "failed": []
+  },
+  {
+   "target": "t059",
+   "paraphrase": "Which frontend helper renders a moment as both a calendar stamp and a how-long-since phrase, and what does it display when the moment is absent or unparseable?",
+   "lookup": "hourCycle h23",
+   "failed": []
+  },
+  {
+   "target": "t060",
+   "paraphrase": "Which backend spec proves that the tryout console's messages only speak the newest contract release and turn away older or later ones?",
+   "lookup": "McpRunSnapshot sanitized",
+   "failed": []
+  },
+  {
+   "target": "t061",
+   "paraphrase": "How does the shared background embedder loop pick up tasks, when does it nap between rounds, and how often does it retry after losing a concurrency race?",
+   "lookup": "pollInterval foreverM",
+   "failed": []
+  },
+  {
+   "target": "t062",
+   "paraphrase": "Which module-level proof shows that, in the sandbox's separated mode, dotfiles of the three assistants are relocated beneath a dedicated directory while everything else stays where it was?",
+   "lookup": "managedRoot isolatedFiles",
+   "failed": []
+  },
+  {
+   "target": "t063",
+   "paraphrase": "How is it verified that the artifact previewer retrieves an overly big document only partially, by asking just for its beginning, and complains when the other side disregards that?",
+   "lookup": "wholeLines leadingBytes",
+   "failed": []
+  },
+  {
+   "target": "t064",
+   "paraphrase": "How does the container-engine isolation script prove that a mapped-in system directory cannot be modified from inside a container even as the superuser?",
+   "lookup": "INNER_EXIT sentinel",
+   "failed": []
+  },
+  {
+   "target": "t065",
+   "paraphrase": "Where is the logic of the entry-history contrast view checked — matching up altered rows, highlighting the differing span, and collapsing lengthy identical stretches?",
+   "lookup": "DIFF_CELL_LIMIT",
+   "failed": []
+  },
+  {
+   "target": "t066",
+   "paraphrase": "What safeguards does the artifact viewer's loader for shell-session screencasts apply — which fields are stripped before playback and how are broken uploads reported?",
+   "lookup": "parseAsciicast audioUrl",
+   "failed": []
+  },
+  {
+   "target": "t067",
+   "paraphrase": "Which spec pins down who may find a chat post through retrieval — everyone in the channel versus just the addressees of a private note — and that only the post's wording is indexed?",
+   "lookup": "MessageProjection.maxChunks",
+   "failed": []
+  },
+  {
+   "target": "t068",
+   "paraphrase": "Do the backend specs cover that a persistence hiccup or an out-of-range number during a user-triggered rebuild is surfaced as an infrastructure problem rather than being mistaken for a business-rule clash?",
+   "lookup": "ConnectionFault.RollbackSavepoint",
+   "failed": []
+  },
+  {
+   "target": "t069",
+   "paraphrase": "Is there coverage showing that when the link slots reserved for async vectorising jobs are exhausted, interactive lookups still succeed, and that exhausting the interactive slots yields a too-busy reply?",
+   "lookup": "JdbcPoolSizing.partitioned",
+   "failed": []
+  },
+  {
+   "target": "t070",
+   "paraphrase": "How do I launch a single condition of the paid-inference experiment on dropping outdated reasoning from history, and where do its transcripts and console captures end up?",
+   "lookup": "gen.py highWatermark",
+   "failed": []
+  },
+  {
+   "target": "t071",
+   "paraphrase": "In the transcript browser, how do separate panes coordinate when any of them learns that a recording has become inaccessible, without the components knowing each other?",
+   "lookup": "reportSourceUnavailable",
+   "failed": []
+  },
+  {
+   "target": "t072",
+   "paraphrase": "Where are the canned group-talk states defined that the side panel's rendering specs draw on, including the sample dialogue about a database alteration having landed?",
+   "lookup": "rebasing freeze",
+   "failed": []
+  },
+  {
+   "target": "t081",
+   "paraphrase": "Where do the automation service's specs and its Python end-to-end harness reference the intermediate status of a job that is waiting to be replaced by a newer attempt?",
+   "lookup": "TRANSITIONAL_RUN_STATES",
+   "failed": []
+  },
+  {
+   "target": "t082",
+   "paraphrase": "In the critic plugin's persistence layer, which modules pull in or construct the structure that names who performed a verification?",
+   "lookup": "checkerField",
+   "failed": []
+  },
+  {
+   "target": "t083",
+   "paraphrase": "Where is the rejection raised and handled for a request that carries the login token twice, across the common sign-in library and the apps built on it?",
+   "lookup": "CredentialSelectionSuite",
+   "failed": []
+  },
+  {
+   "target": "t084",
+   "paraphrase": "Which specs of the local retrieval package exercise the client call that sends as many chunks as fit into a single HTTP exchange?",
+   "lookup": "NEVER_ABORTED perRequest",
+   "failed": []
+  },
+  {
+   "target": "t085",
+   "paraphrase": "Which spec headers explain that behaviours identical on the relational database and the columnar engine live in a common abstract harness, while relational-only scenarios stay elsewhere?",
+   "lookup": "McpSearchGuidanceTest SearchIndexContract",
+   "failed": []
+  },
+  {
+   "target": "t086",
+   "paraphrase": "Where is the grouping of incoming chat posts into size-capped deliveries exercised, including multi-octet glyphs and a single oversized post?",
+   "lookup": "fourKiB",
+   "failed": []
+  },
+  {
+   "target": "t087",
+   "paraphrase": "Which checks verify that the transcript shipper's background unit is launched with the generated settings document, including where its key lives and which sandboxes it skips?",
+   "lookup": "excludedYoloProfiles",
+   "failed": []
+  },
+  {
+   "target": "t088",
+   "paraphrase": "Where is the outbound invocation that asks the labelling LLM about a slice of a transcript built and its reply interpreted, and which specs drive it?",
+   "lookup": "encodedSourceContentBytes",
+   "failed": []
+  },
+  {
+   "target": "t089",
+   "paraphrase": "Which specs of the web-lookup plugin call or stub out the routine that finds the providers' built-in server-side lookup capabilities?",
+   "lookup": "importOriginal",
+   "failed": []
+  },
+  {
+   "target": "t090",
+   "paraphrase": "Which checks cover the limits on the self-description of a vectorising endpoint — overlength identifiers, lone surrogate halves, and excessive size?",
+   "lookup": "withDetails unpaired",
+   "failed": []
+  },
+  {
+   "target": "t091",
+   "paraphrase": "Which plugins add their own slash verbs to the harness, and which spec doubles fake that hook?",
+   "lookup": "owned-network-stats",
+   "failed": []
+  },
+  {
+   "target": "t092",
+   "paraphrase": "Where is the privacy-focused web engine's adapter covered by specs — subprocess failures, cancellation and recency filters?",
+   "lookup": "duckduckgo timelimit",
+   "failed": []
+  },
+  {
+   "target": "t093",
+   "paraphrase": "How do I make chat alerts from the assistants mention which terminal-multiplexer tab they came from, and where is that switch declared and consumed?",
+   "lookup": "minTurnSeconds includeWorkdir",
+   "failed": []
+  },
+  {
+   "target": "t094",
+   "paraphrase": "What sanity failures does the legacy persistence helper behind the pending-questions plugin's specs raise — wrong node kind, unknown layout generation, corruption?",
+   "lookup": "Unversioned nonempty",
+   "failed": []
+  },
+  {
+   "target": "t095",
+   "paraphrase": "Which vendored modifications to the upstream harness alter the surface that plugins draw on-screen elements through, and which spec helpers borrow a single member of it?",
+   "lookup": "noOpUIContext",
+   "failed": []
+  },
+  {
+   "target": "t096",
+   "paraphrase": "Which source and spec files of the group-talk backend mention the column-oriented database?",
+   "lookup": "MessageWeight ExpiryMemory",
+   "failed": []
+  },
+  {
+   "target": "t105",
+   "paraphrase": "What sequence of patches delivered the feature that lets queued transcript-processing tasks be picked by how long they have sat, including its table changes, UI extras and the knob for reboot trials?",
+   "lookup": "ch_jobs_running",
+   "failed": []
+  },
+  {
+   "target": "t106",
+   "paraphrase": "Which revision amended the lexical-lookup design write-up after an outside examiner objected to a claim about how a dash-plus-angle-bracket pair gets transformed?",
+   "lookup": "rewritten-arrow",
+   "failed": []
+  },
+  {
+   "target": "t107",
+   "paraphrase": "When was the moment a document was published added to the display page of the hosting service, and which sources did that touch?",
+   "lookup": "upload timestamp previewer",
+   "failed": []
+  },
+  {
+   "target": "t108",
+   "paraphrase": "What was done in late November about treating a truncated LLM reply as unfinished for throttle pausing, and about the ops wording describing those pauses?",
+   "lookup": "logstage renders",
+   "failed": []
+  },
+  {
+   "target": "t109",
+   "paraphrase": "Between these two revisions, which planning papers and probe scripts for moving the artifact host onto the columnar database were added?",
+   "lookup": "check_citations.py",
+   "failed": []
+  },
+  {
+   "target": "t110",
+   "paraphrase": "In this range, which common-library sources for the embedding job runner and for in-process sign-in bookkeeping were changed or newly introduced?",
+   "lookup": "MemoryImperativeUsers",
+   "failed": []
+  },
+  {
+   "target": "t111",
+   "paraphrase": "Which early-November patch added specs for concurrent writers, undoing schema upgrades and process bounce against a live relational database for the notes backend?",
+   "lookup": "PostgresSemanticsTest",
+   "failed": []
+  },
+  {
+   "target": "t112",
+   "paraphrase": "Across this large span of history, which sources of the plugin that queues questions for the human, and which sandbox launcher scripts for both operating systems, were modified?",
+   "lookup": "darwin profile-test",
+   "failed": []
+  },
+  {
+   "target": "t113",
+   "paraphrase": "What was the root cause of the sporadically hanging end-to-end scenario in the notes frontend that kicks a user off and then swaps in another login, and how was it fixed without loosening any check?",
+   "lookup": "hashchange redirects",
+   "failed": []
+  },
+  {
+   "target": "t114",
+   "paraphrase": "What hardening went into the scripts that decommission the old DBs — a single outcome line, a protected undo route and a break-glass way to lift the write barrier?",
+   "lookup": "ok-unmonitored",
+   "failed": []
+  },
+  {
+   "target": "t115",
+   "paraphrase": "Which late-November change made the sign-in library evaluate its allowed-source rules on demand and mask credentials when what a caller sent is printed?",
+   "lookup": "PresentedHeaders.toString",
+   "failed": []
+  },
+  {
+   "target": "t116",
+   "paraphrase": "Around when were the day and night colour themes of the transcript archive reworked, and the agent-protocol explorer with its side-by-side layout introduced?",
+   "lookup": "goal50",
+   "failed": []
+  },
+  {
+   "target": "t117",
+   "paraphrase": "Which patches set up the experiment harness for the goal-keeping helper — fake dataset, answer key, crash-safe progress saving and the LLM connector?",
+   "lookup": "steward pilot corpus",
+   "failed": []
+  },
+  {
+   "target": "t118",
+   "paraphrase": "What did the follow-up trial conclude about the briefer phrasing of the critic's logging instruction, and what was declared in advance for the next round?",
+   "lookup": "batch4 candidates.mjs",
+   "failed": []
+  },
+  {
+   "target": "t119",
+   "paraphrase": "Which patches reworked the notes app's detail screen with version contrast and the file host's publishing form for small screens?",
+   "lookup": "UX-M2",
+   "failed": []
+  },
+  {
+   "target": "t120",
+   "paraphrase": "When did the sharing service gain built-in display of papers and charts, and what repairs followed for pictures and for portable-format pagination?",
+   "lookup": "GFM task states",
+   "failed": []
+  },
+  {
+   "target": "t127",
+   "paraphrase": "Does resuming a half-labelled span require DB slots of its own in the archive service, and how many slots does an admin's tallying query consume?",
+   "lookup": "annotation-counts.sql",
+   "failed": []
+  },
+  {
+   "target": "t128",
+   "paraphrase": "What was altered in the throwaway SQL-engine harness so its storage can sit on a different volume and its overall session cap is derived from the per-account caps?",
+   "lookup": "adminReserve",
+   "failed": []
+  },
+  {
+   "target": "t129",
+   "paraphrase": "Which patch added a spec that the chat backend constructs its embedding job with hard-coded batch ceilings regardless of what the settings file specifies?",
+   "lookup": "PartBounds messageIndexer",
+   "failed": []
+  },
+  {
+   "target": "t130",
+   "paraphrase": "In the end-to-end driver for the transcript archive's terminal client, what was added to verify that withdrawing a declaratively provisioned or nonexistent access key yields a firm refusal?",
+   "lookup": "cliSourceSha256",
+   "failed": []
+  },
+  {
+   "target": "t131",
+   "paraphrase": "When did the archive backend stop computing checksums and unguessable credentials itself and start calling the common sign-in helper instead?",
+   "lookup": "noSpacesSortKeys",
+   "failed": []
+  },
+  {
+   "target": "t132",
+   "paraphrase": "Which spec doubles of the file host had to gain the freshly introduced query-only accessor of the bookkeeping-store interface?",
+   "lookup": "MetadataReads",
+   "failed": []
+  },
+  {
+   "target": "t133",
+   "paraphrase": "How do coding assistants fetch fresh chat posts from the group-talk backend — a push channel or repeated held-open calls — and what quotas and expiry apply?",
+   "lookup": "idle-nowake",
+   "failed": []
+  },
+  {
+   "target": "t134",
+   "paraphrase": "Which change allowed the home-level memory daemon to be declared without a relational DB block, and pulled in the validation rules for the columnar alternative?",
+   "lookup": "migrationReceiptDirectory rootBindingMode",
+   "failed": []
+  },
+  {
+   "target": "t135",
+   "paraphrase": "What principle was written down about when an out-of-range begin timestamp saved for a conversation may make a period-restricted query error out, and where does the relational engine diverge?",
+   "lookup": "MemorySearchRulesTest Q282",
+   "failed": [
+    "What principle was written down about when an out-of-range begin timestamp saved for a conversation may make a date-restricted query error out, and where does the relational engine diverge?"
+   ]
+  },
+  {
+   "target": "t136",
+   "paraphrase": "What boot-time sanity rules were introduced for the option that picks queued transcripts by age — the minimum of parallel labelling workers and how many of them favour backlog?",
+   "lookup": "bulkLanesInvalid",
+   "failed": []
+  },
+  {
+   "target": "t137",
+   "paraphrase": "Which spec was added to the file host for evicting older download permits when two of them were minted at the very same instant?",
+   "lookup": "trimContent",
+   "failed": []
+  },
+  {
+   "target": "t138",
+   "paraphrase": "Which fix made the meaning-based lookup in the transcript store verify all branches of a compound query once more after a retry, so that a branch that was sufficient earlier but shrank cannot yield a truncated answer?",
+   "lookup": "candidatesPerLeg visibleCap",
+   "failed": []
+  },
+  {
+   "target": "t143",
+   "paraphrase": "Which modules of the transcript archive's backend deal with fetching, lookups, throttling toward the vendor and persistence upkeep?",
+   "lookup": "RevisionSortAnchor",
+   "failed": []
+  },
+  {
+   "target": "t144",
+   "paraphrase": "What source files implement the knowledge-graph backend's automated review pipeline and its triple-database export?",
+   "lookup": "FrozenCurationReader",
+   "failed": []
+  },
+  {
+   "target": "t145",
+   "paraphrase": "How is the production code of the group-talk backend organised into packages — business logic, sign-in, network layer, embedding and persistence?",
+   "lookup": "reachability-metadata.json",
+   "failed": []
+  },
+  {
+   "target": "t146",
+   "paraphrase": "Which helper classes and persistence-layer specs exist for the group-talk backend, for both the relational and the columnar engine?",
+   "lookup": "RetentionPartSuite",
+   "failed": []
+  },
+  {
+   "target": "t147",
+   "paraphrase": "What TypeScript modules make up the cross-implementation conformance tests of the chat backend, including its in-process fake?",
+   "lookup": "suite outlooks refusals",
+   "failed": []
+  },
+  {
+   "target": "t148",
+   "paraphrase": "Which machine-written frontend data classes does the sharing service ship for its wire protocol?",
+   "lookup": "CatalogueSort ExpiryChange",
+   "failed": []
+  },
+  {
+   "target": "t149",
+   "paraphrase": "What call and reply shapes does the emitted frontend binding of the group-talk backend define?",
+   "lookup": "RecipientOutlook.ts",
+   "failed": []
+  },
+  {
+   "target": "t150",
+   "paraphrase": "How long are the file host's server-side sources and specs, for instance the lowercase-mapping table and the web-API conformance spec?",
+   "lookup": "UnicodeCaseFold",
+   "failed": []
+  }
+ ],
+ "dropped": []
+}
