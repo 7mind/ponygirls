@@ -48,6 +48,13 @@ export interface SourceQuery {
   readonly limit: number;
 }
 
+/** A tool as the session has it registered when a call begins. */
+export interface RegisteredTool {
+  readonly name: string;
+  /** The schema of its parameters as its extension registered it last: an extension may register a tool again while the session runs. */
+  readonly parameters: unknown;
+}
+
 export type SourcePlan =
   /** `searched` says what the call searches, for the heading: "this project's journal". */
   | { readonly kind: 'call'; readonly call: ToolCall; readonly searched: string }
@@ -60,15 +67,24 @@ export interface ToolOutcome {
   readonly isError: boolean;
   /** Its structured content, or null where it gave none. Of an MCP tool this is the server's whole answer, never cut. */
   readonly structured: unknown;
+  /** The result's own `details`, as its tool gave them; undefined where it gave none. */
+  readonly details: unknown;
 }
+
+/**
+ * Whose result a reading's text came from, where that tool's extension guards what the result holds: it may withhold
+ * the text from a later request to a provider. `details` are the result's own, unchanged: what that extension reads
+ * to decide. The answer then keeps the source's text in a content block of its own and names it in its `details`.
+ */
+export interface ForwardedFrom { readonly tool: string; readonly details: unknown }
 
 export interface RecallHit {
   /** What the hit is, in one line: a title, a key, a session and a time. */
   readonly what: string;
   /** The passage the source showed, as it gave it; null where it gave none. */
   readonly excerpt: string | null;
-  /** The call that reads the record from the hit on. */
-  readonly read: ToolCall;
+  /** The call that reads the record from the hit on; null where no call can be named that reads this record and no other, which `what` then says. */
+  readonly read: ToolCall | null;
 }
 
 export type SourceReading =
@@ -76,8 +92,10 @@ export type SourceReading =
    * `total`: how many the source says match; null where it says only that there are more than it returned.
    * `partial`: the source's own statement that it did not search everything, or null.
    * `mode`: the mode the source says it answered in, where that is more than the mode it was asked for (its own default).
+   * `forwarded`: set where the text of this reading stays under the guard of the tool it came from.
    */
-  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string }
+  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string;
+    readonly forwarded?: ForwardedFrom }
   | { readonly kind: 'failed'; readonly reason: string }
   /** The outcome is no answer the adapter knows: the core reports it with the beginning of the text, and guesses nothing. */
   | { readonly kind: 'unreadable' };
@@ -100,8 +118,12 @@ export interface RecallSource {
   readonly abilities: SourceAbilities;
   /** The source's own name of the mode it searches in when the caller chose none. */
   readonly ownMode: string;
-  /** How a query becomes a call of its tool, or the reason this query cannot be put to it. */
-  plan(query: SourceQuery): SourcePlan;
+  /**
+   * How a query becomes a call of its tool, or the reason this query cannot be put to it. `registered` are the
+   * source's own `tools` as the session has them now, in their order: for a tool whose parameters change while the
+   * session runs.
+   */
+  plan(query: SourceQuery, registered: readonly RegisteredTool[]): SourcePlan;
   /** How the outcome of that call becomes hits, or a failure. */
   read(outcome: ToolOutcome, query: SourceQuery): SourceReading;
 }

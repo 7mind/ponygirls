@@ -1,6 +1,6 @@
 // One call of `recall`: which sources are asked, each under its bound of time, and what each came to.
 import { mcpAbsence } from './mcp.ts';
-import { RECALL_MODES, type RecallHit, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
+import { RECALL_MODES, type ForwardedFrom, type RecallHit, type RegisteredTool, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
 
 /** How long one source has, by where it is, and how long the whole call has. */
 export interface RecallBounds { readonly localSourceMs: number; readonly remoteSourceMs: number; readonly callMs: number }
@@ -34,8 +34,8 @@ export const SYSTEM_TIMERS: RecallTimers = {
 export type ToolExposure = 'direct' | 'model-only' | 'codemode' | 'deferred' | 'hidden';
 /** The session's tools as one call sees them. */
 export interface ToolHost {
-  /** Every registered tool with its exposure. */
-  registered(): readonly { readonly name: string; readonly exposure: ToolExposure }[];
+  /** Every registered tool with its exposure and its parameters as registered. */
+  registered(): readonly { readonly name: string; readonly exposure: ToolExposure; readonly parameters: unknown }[];
   /** The names of the active tools. */
   active(): readonly string[];
   /** Runs a tool through the session's pipeline. `signal` ends it. */
@@ -58,8 +58,9 @@ export interface RecallQuery {
 /** What was asked of a source that was called. `modeChosen` is false where the mode is the source's own. */
 interface Asked { readonly mode: string; readonly modeChosen: boolean; readonly searched: string; readonly durationMs: number }
 type AskedOutcome =
-  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null }
-  | { readonly status: 'empty'; readonly partial: string | null }
+  // `forwarded` is there only where the source's reading had it: the text of this result stays under its tool's guard.
+  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly forwarded?: ForwardedFrom }
+  | { readonly status: 'empty'; readonly partial: string | null; readonly forwarded?: ForwardedFrom }
   | { readonly status: 'failed' | 'timed-out'; readonly reason: string };
 type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-applicable'; readonly reason: string };
 export type SourceResult = { readonly id: string; readonly title: string } & ((Asked & AskedOutcome) | UnaskedOutcome);
@@ -111,7 +112,12 @@ function planFor(source: RecallSource, query: RecallQuery, tools: ToolsNow): Una
     return unasked(`its tool takes a query of at most ${abilities.longestQuery} UTF-16 units; this one has ${query.query.length}`);
   }
   const asked: SourceQuery = { query: query.query, mode, scope: query.scope, project: query.project, after: query.after, before: query.before, limit: query.limit };
-  const plan = source.plan(asked);
+  const registered = source.tools.map((name): RegisteredTool => {
+    const found = tools.registered.find(tool => tool.name === name);
+    if (found === undefined) throw new Error(`Recall invariant violated: the tool ${name} of the source ${source.id} is callable and not registered`);
+    return { name, parameters: found.parameters };
+  });
+  const plan = source.plan(asked, registered);
   if (plan.kind === 'not-applicable') return unasked(plan.reason);
   if (!source.tools.includes(plan.call.tool)) throw new Error(`Recall invariant violated: the source ${source.id} plans a call of ${plan.call.tool}, which it does not name`);
   return { kind: 'planned', query: asked, modeChosen: query.mode !== null, tool: plan.call.tool, args: plan.call.args, searched: plan.searched };
@@ -160,9 +166,13 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
-      else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
-      // A source that returns more than was asked for is cut to what was asked.
-      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
+      else {
+        const guarded = reading.forwarded === undefined ? {} : { forwarded: reading.forwarded };
+        const mode = reading.mode === undefined ? asked : reading.mode;
+        if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial, ...guarded }, mode);
+        // A source that returns more than was asked for is cut to what was asked.
+        else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial, ...guarded }, mode);
+      }
     }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
   });
 }
