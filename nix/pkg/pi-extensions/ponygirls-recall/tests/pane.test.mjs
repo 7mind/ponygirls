@@ -64,16 +64,15 @@ function harness(sources, tools) {
   registerRecallWith(pi, { sources, timers, bounds: DEFAULT_BOUNDS, statistics });
   const ui = {
     notify: (message, level) => notices.push({ message, level }),
-    // As pi shows a custom component: the factory is called at once, and a closed pane is disposed.
+    // As pi shows a custom component: the factory is called at once, one that throws shows nothing, and a closed pane is disposed.
     custom: factory => new Promise((resolve, reject) => {
       const record = { closed: false, component: null };
-      panes.push(record);
       const done = () => {
         if (record.closed) return;
         record.closed = true; resolve();
         if (record.component !== null && record.component.dispose !== undefined) record.component.dispose();
       };
-      try { record.component = factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, done); } catch (error) { reject(error); }
+      try { record.component = factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, done); panes.push(record); } catch (error) { reject(error); }
     }),
   };
   const ctx = { mode: 'tui', hasUI: true, ui };
@@ -106,7 +105,7 @@ function table(pane, width = 160) {
   assert.notEqual(header, -1, drawn.join('\n'));
   const cells = line => line.trim().split(/ {2,}/);
   const rows = [];
-  for (const line of drawn.slice(header + 1)) { if (!/^ {2}\S/.test(line) || line.includes(': ') || line.startsWith('  The model') || line.startsWith('  No source') || line.startsWith('  hidden at')) break; rows.push(cells(line)); }
+  for (const line of drawn.slice(header + 1)) { if (!/^ {2}\S/.test(line) || line.includes(': ') || line.startsWith('  No ') || line.startsWith('  hidden at')) break; rows.push(cells(line)); }
   return { columns: cells(drawn[header]), rows };
 }
 const direct = answer => ({ exposure: 'direct', active: true, answer });
@@ -166,7 +165,8 @@ test('a tool of an MCP server that is not registered is said in the call\'s own 
   assert.deepEqual(results.map(result => result.status), ['not-installed', 'unavailable']);
   assert.deepEqual(table(pane).rows, [['Title of docs', 'mcp__docs__search', '·', 'not installed'], ['Title of pair', 'pair_find, pair_read', 'direct, hidden', 'hidden']]);
   const drawn = lines(pane);
-  for (const result of results) assert.ok(drawn.includes(`  ${result.title}: ${result.reason}`), result.reason);
+  // Whatever the length of the call's words, they are there whole: a long reason wraps.
+  for (const result of results) assert.ok(drawn.join(' ').replace(/\s+/g, ' ').includes(` ${result.title}: ${result.reason}`), result.reason);
   assert.equal(results[1].reason, 'its tool pair_read is withdrawn: pair offers it while it is switched on');
   // The words are the call's: a call that words the absence otherwise is followed, not restated.
   assert.equal(presence(remote, { registered: [], active: new Set() }).reason, results[0].reason);
@@ -283,7 +283,7 @@ test('the Stats tab shows what the tool recorded: every column of every row afte
 test('before a call the Stats tab says so, and with no source installed that', () => {
   const none = harness([scriptedSource('one'), scriptedSource('two')], {});
   const fresh = harness([scriptedSource('one'), scriptedSource('two')], { one_tool: direct(emptyAnswer) });
-  for (const [h, note] of [[none, '  No source is installed: recall has nothing to search.'], [fresh, '  The model has not called recall in this session yet.']]) {
+  for (const [h, note] of [[none, '  No source is installed: recall has nothing to search.'], [fresh, '  No call of recall has run in this session yet.']]) {
     const { pane } = h.open();
     pane.handleInput(TAB);
     assert.deepEqual(table(pane).rows, [['Title of one', '·', '·', '·', '·', '·', '·', 'never', '·', '·'], ['Title of two', '·', '·', '·', '·', '·', '·', 'never', '·', '·']]);
@@ -308,6 +308,17 @@ test('nothing of a query, a hit or a reason is in what the pane holds, draws or 
   for (const marker of [QUERY, SECRET_REASON, 'excerpt', 'hit 1', 'steady hit', 'gateway']) assert.equal(everything.includes(marker), false, marker);
   assert.ok(everything.includes('Title of steady') && everything.includes('timeout'), 'the text that was searched is the pane\'s');
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
+  // The same where the failure is the last thing a source did, so that what is kept of a last call is searched too.
+  const broken = harness([scriptedSource('broken')], { broken_tool: direct(async () => ({ error: `${SECRET_REASON} about ${QUERY}` })) });
+  assert.ok((await broken.call({ query: QUERY })).content[0].text.includes(SECRET_REASON), 'the answer of the call has the reason');
+  const after = broken.open();
+  after.pane.handleInput(TAB);
+  await broken.command({ ...broken.ctx, mode: 'rpc', hasUI: false });
+  const kept = [...after.pane.render(100), broken.notices.at(-1).message, JSON.stringify(collectPonyEntries(broken.bus)[0].summary(broken.ctx)), inspect(after.pane, { depth: 8, showHidden: true }),
+    inspect(recallPaneModel(broken.sources, toolsNow(broken.pi), broken.statistics.snapshot(), broken.timers.now()), { depth: 8 })].join('\n');
+  for (const marker of [QUERY, SECRET_REASON]) assert.equal(kept.includes(marker), false, marker);
+  assert.ok(kept.includes('failed'), 'the last call is the failed one');
+  after.pane.handleInput(ESCAPE); await ended(after.showing, 'the command ends');
 });
 
 test('at 60 columns the Sources tab is a record a source and the Stats tab drops whole columns and names them', async () => {
@@ -413,7 +424,12 @@ test('a fault while the pane opens or draws stays in the notification or in the 
   assert.throws(() => collectPonyEntries(h.bus)[0].summary(h.ctx), /the registry broke later/);
   h.failure.getAllTools = null;
   assert.deepEqual(table(pane).rows, [['Title of one', 'one_tool', 'direct', 'available']], 'mended, the pane is what it is without a fault');
-  pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
+  // The command given again closes the pane whatever a reading would do, and says nothing.
+  h.failure.getAllTools = new Error('the registry broke again');
+  await ended(h.command(), 'the command given again ends');
+  assert.deepEqual([record.closed, h.notices.length, h.subscriptions()], [true, 2, []]);
+  await ended(showing, 'the command ends');
+  h.failure.getAllTools = null;
   // Statistics that hold no row of a source are a broken invariant, said and not drawn as zeros.
   assert.throws(() => recallPaneModel(sources, { registered: [], active: new Set() }, [], 0), /no statistics are kept for the source one/);
   const answer = await h.call({ query: QUERY });
@@ -495,25 +511,30 @@ test('the overview gets one entry, whose action is the command and whose summary
   const none = harness([scriptedSource('one')], {});
   assert.deepEqual(collectPonyEntries(none.bus)[0].summary(none.ctx), { state: { text: 'no source installed', state: 'attention' }, facts: [[
     { label: 'Sources', value: [{ text: 'Title of one not installed', state: 'settled' }] }, { label: 'Calls', value: [{ text: 'none in this session yet' }] }]] });
+  // A call in which no source was asked is a call: the overview does not say that there was none.
+  await none.call({ query: QUERY });
+  assert.deepEqual(collectPonyEntries(none.bus)[0].summary(none.ctx).facts[0][1], { label: 'Calls', value: [{ text: 'no source asked in this session yet' }] });
 });
 
-test('real Pi: the pane\'s rows for the two real sources are what a real call of the same session answers, and the command leaves no handler', { timeout: 60000 }, async t => {
+test('real Pi: the pane\'s rows for the two local sources are what a real call of the same session answers, and the command leaves no handler', { timeout: 60000 }, async t => {
   // The Historian is off and this project's journal has no episode: its tool is registered and hidden.
   let api = null;
   const f = await realSession(t, { history: archivableHistory, beside: [(pi) => { api = pi; }] });
   await archive(f);
   const rowsNow = () => recallPaneModel(SOURCES, toolsNow(api), SOURCES.map(source => ({ id: source.id, calls: NO_CALLS, hits: 0, last: null })), 0).sources;
   const [withdrawn] = await f.turn([{ id: 'withdrawn', name: 'recall', arguments: { query: 'kestrel gateway', limit: 1 } }]);
-  assert.deepEqual(rowsNow().map(row => [row.id, row.tools, row.now, row.reason]), [
-    ['historian', [{ name: HISTORIAN_TOOL, exposure: 'hidden' }], 'hidden', withdrawn.details.silent[0].reason],
+  const LOCAL = ['historian', 'archive'];
+  const local = list => list.filter(each => LOCAL.includes(each.id));
+  assert.deepEqual(local(rowsNow()).map(row => [row.id, row.tools, row.now, row.reason]), [
+    ['historian', [{ name: HISTORIAN_TOOL, exposure: 'hidden' }], 'hidden', withdrawn.details.silent.find(source => source.id === 'historian').reason],
     ['archive', [{ name: ARCHIVE_TOOL, exposure: 'direct' }], 'available', null],
   ]);
   assert.deepEqual(withdrawn.details.groups.map(group => group.id), ['archive']);
   // A direct tool left out of the active tools: inactive, in the call's words.
   f.session.setActiveToolsByName(f.session.getActiveToolNames().filter(name => name !== ARCHIVE_TOOL));
   const [inactive] = await f.turn([{ id: 'inactive', name: 'recall', arguments: { query: 'kestrel gateway', limit: 1 } }]);
-  assert.deepEqual(rowsNow().map(row => [row.id, row.now, row.reason]), inactive.details.silent.map(source => [source.id, source.id === 'historian' ? 'hidden' : 'inactive', source.reason]));
-  assert.deepEqual(inactive.details.silent.map(source => source.status), ['unavailable', 'unavailable']);
+  assert.deepEqual(local(rowsNow()).map(row => [row.id, row.now, row.reason]), local(inactive.details.silent).map(source => [source.id, source.id === 'historian' ? 'hidden' : 'inactive', source.reason]));
+  assert.deepEqual(local(inactive.details.silent).map(source => source.status), ['unavailable', 'unavailable']);
   // The command in a session without a terminal interface: it answers as text, and nothing stays registered for it.
   await f.session.prompt('/recall');
   const extension = f.loader.getExtensions().extensions.find(each => each.path.endsWith('ponygirls-recall'));

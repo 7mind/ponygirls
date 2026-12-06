@@ -28,7 +28,8 @@ const NEXT_TAB_HINT: KeyHint = { key: KEY.tab, action: 'next tab' };
 const TABLE_HINTS: readonly KeyHint[] = [NEXT_TAB_HINT, HINT.scroll, HINT.page, { key: LEGEND_KEY, action: 'legend' }, HINT.close];
 const LEGEND_HINTS: readonly KeyHint[] = [HINT.scroll, HINT.page, HINT.back];
 const NOTHING_INSTALLED = 'No source is installed: recall has nothing to search.';
-const NOTHING_CALLED = 'The model has not called recall in this session yet.';
+/** A call refused for its arguments has not run, and nothing is recorded of it. */
+const NOTHING_CALLED = 'No call of recall has run in this session yet.';
 
 interface TableColumn { readonly id: string; readonly header: string; readonly align: Column['align'] }
 /** Styled cells by column id, a row a source. `record` is the row below the narrowest table. */
