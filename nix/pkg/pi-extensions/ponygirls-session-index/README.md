@@ -200,12 +200,12 @@ and the last 8 KB it wrote; nothing is thrown in the process that started it, an
 channel and the pipe to a worker keep the process that started it from ending by itself: it calls `stop()`. A worker
 that does not get the lease stays and tries every 5 s: whoever starts workers decides how many wait.
 
-**Why a process and not a thread.** Measured on the host of the trial (128 processors, load 30 to 40) with
+**Why a process and not a thread.** Measured on the host of the trial (128 processors, load 40 to 55) with
 `worker-trial.mjs --decide 60`: 60 s each without a worker, with the worker as this process, and with the same
 loop in a thread of the hosting process, building at full speed over the host's session files. The delay of the
-hosting process's event loop did not differ: 1.1, 1.1 and 1.3 ms at the 99th percentile (the longest single
-delay 4.5, 42 and 46 ms). What differed is what the host carries. With a thread its peak resident memory was
-442 MB against 103 MB, and 71 s of processor time ran inside it at its own priority against 2.5 s (the measuring
+hosting process's event loop did not differ: 1.1, 1.2 and 1.1 ms at the 99th percentile (the longest single
+delay 4.6, 75 and 40 ms). What differed is what the host carries. With a thread its peak resident memory was
+404 MB against 102 MB, and 74 s of processor time ran inside it at its own priority against 2.9 s (the measuring
 itself). Node gives a thread no priority of its own, and a heap that is exhausted or a fault in native code in a
 thread ends the session with it. So memory, priority and failure decided, not the delay.
 
