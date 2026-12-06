@@ -1,6 +1,9 @@
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { ScopedSettingsOrigin } from '@ponygirls/pi-settings';
 import { QUESTION_THREAD, ask } from './src/asking.ts';
+import { readInProcess, registerSessionIndexPanes } from './src/pane-command.ts';
 import { indexedSetting, sessionIndexSwitch } from './src/settings.ts';
 import { DEFAULT_SETTING, type Setting } from './src/setting.ts';
 import { recallTool } from './src/tool.ts';
@@ -24,11 +27,15 @@ export default function (pi: ExtensionAPI): void {
   const root = join(agentDirectory, ROOT_NAME);
   const configuration = sessionIndexSwitch(pi, agentDirectory);
   let on = false;
+  /** The scope that decided the switch when the settings were last read: what the /pony overview shows. */
+  let source: ScopedSettingsOrigin = 'default';
   let setting: Setting = DEFAULT_SETTING;
   let worker: WorkerHandle | null = null;
   /** How many workers of this session ended by themselves, and what the last one said that was not shown yet. */
   let ended = 0;
   let unsaid: string | null = null;
+  /** What the last of them said, kept for the status pane after the warning was shown. */
+  let lastEnd: string | null = null;
   let live = false;
   const tool = recallTool({ root: () => on ? root : null, setting: () => setting, ask, thread: QUESTION_THREAD });
   // Hidden until a session has the switch on, as `historian_recall` is while a session has no journal to offer.
@@ -45,14 +52,18 @@ export default function (pi: ExtensionAPI): void {
   const reconcile = (ctx: ExtensionContext): void => {
     if (!live) return;
     let wanted: boolean;
+    let decided: ScopedSettingsOrigin;
     let indexed: Setting;
     try {
-      wanted = configuration.read(ctx).values.enabled;
+      const snapshot = configuration.read(ctx);
+      wanted = snapshot.values.enabled;
+      decided = snapshot.sources.enabled;
       indexed = wanted ? indexedSetting(agentDirectory) : setting;
     } catch {
       return;
     }
     on = wanted;
+    source = decided;
     if (offered !== wanted) {
       pi.registerTool({ ...tool, exposure: wanted ? 'direct' : 'hidden' });
       offered = wanted;
@@ -74,12 +85,13 @@ export default function (pi: ExtensionAPI): void {
         // Of what it wrote, the line that names the failure, where there is one.
         const said = exit.diagnostics.split('\n').find((line) => FAILURE_LINE.test(line));
         unsaid = said === undefined ? `it ended with ${exit.signal ?? `code ${exit.code}`}` : said.slice(0, DIAGNOSTIC_CHARACTERS);
+        lastEnd = unsaid;
       });
     } else if (worker !== null && indexed !== setting) worker.setSetting(indexed);
     setting = indexed;
   };
 
-  pi.on('session_start', (_event, ctx) => { live = true; ended = 0; unsaid = null; reconcile(ctx); });
+  pi.on('session_start', (_event, ctx) => { live = true; ended = 0; unsaid = null; lastEnd = null; reconcile(ctx); });
   pi.on('turn_end', (_event, ctx) => reconcile(ctx));
   pi.on('agent_settled', (_event, ctx) => reconcile(ctx));
   pi.on('session_tree', (_event, ctx) => reconcile(ctx));
@@ -89,5 +101,14 @@ export default function (pi: ExtensionAPI): void {
     // Withdrawn with the session: a next session of this process is offered the tool by its own settings.
     if (offered) { pi.registerTool({ ...tool, exposure: 'hidden' }); offered = false; }
     await stopWorker();
+  });
+
+  // The two panes and the /pony entry: they read this session's half here, and a saved change is carried out by `reconcile`.
+  registerSessionIndexPanes(pi, {
+    configuration, agentDirectory, root, home: homedir(), reconcile, readIndex: readInProcess,
+    half: () => ({ offered, setting, worker: worker === null || worker.pid === undefined ? null : worker.pid,
+      ended: lastEnd === null ? null : { said: lastEnd, again: ended <= WORKER_RESTARTS } }),
+    found: () => ({ on, source }),
+    write: (text) => { process.stdout.write(text); },
   });
 }
