@@ -233,7 +233,9 @@ object ClickHouseAdapter extends StoreAdapter {
     * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
     * them (slice A3); Find within a session and the context of a message (slice A4a); the search index with
     * what it keeps of a published generation (slice A4b-1). Not yet: the archive index (A4b-2), the account plane
-    * (A5) and uploads (A6). */
+    * (A5), uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
+    * store does where a second embedding space of an annotation identity is registered (StorePart.SecondSpace,
+    * slice A3-4: this storage refuses the read of a window's decision there). */
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
