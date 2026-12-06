@@ -4,6 +4,10 @@ let
     root = ../../../shared/account-web;
     fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
   };
+  modelsWeb = lib.fileset.toSource {
+    root = ../../../shared/models-web;
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
+  };
   uiWeb = callPackage ../ui-web.nix { };
 in buildNpmPackage {
   pname = "haystack-web";
@@ -19,7 +23,7 @@ in buildNpmPackage {
   buildPhase = ''
     runHook preBuild
     npm run typecheck -w web
-    ACCOUNT_WEB_ROOT=${accountWeb} UI_WEB_ROOT=${uiWeb} npm run build:web
+    ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm run build:web
     runHook postBuild
   '';
   doCheck = true;
