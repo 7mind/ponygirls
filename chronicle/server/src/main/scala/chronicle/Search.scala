@@ -275,6 +275,8 @@ object SearchPolicy {
   def configure(c: Connection): Unit = {
     CandidateSql.configureStatements.foreach(Sql.exec(c,_))
   }
+  /** The least `work_mem` of a lexical search with a text. Named here for the cases that state it; no search sets it yet. */
+  val minimumListWorkMemory = "64MB"
 }
 /** The sessions that carry a producer's session id, on PostgreSQL: one statement for [[SessionScope]]'s resolution
   * ([[PostgresSearch]]) and for the lookup of a read by that id ([[PostgresArchiveIndex.producerSessions]]). */
@@ -326,9 +328,14 @@ private[chronicle] object ProducerSessionRows {
   * session with that many matching pieces at an ordinal below `window` is ranked by the first of those, and nothing
   * of it from `window` on is tested, sorted or numbered; of the other sessions alone the statement goes on to the
   * matching pieces from `window` on. At least 1; a value above every ordinal makes the first step the whole. */
-final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int) {
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent) {
   Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1,"config","invalid lexical ranking")
 }
+/** Whether a search is sent the forms of the statement for many matches that read through the index of a list's
+  * place, and the statement a search with a text takes. Named here for the cases that state the forms: no statement
+  * has them yet, and `Placed` is `Many`. */
+private[chronicle] enum PlaceForms { case Sent, Withheld }
+private[chronicle] enum Ranked { case Every, Many, Placed }
 object LexicalRanking {
   val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces,SearchPolicy.rankedWindow)
 }
@@ -488,6 +495,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * W is a literal of the text, K and `rankedPieces` are bound as they were; no branch and no test depends on a
     * value being known to the planner, so a cached generic plan does the same work. */
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,pass,scope,false)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],ranked: Ranked): SearchStatement = statement(reader,q,vector,pass,scope,ranked!=Ranked.Every)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
