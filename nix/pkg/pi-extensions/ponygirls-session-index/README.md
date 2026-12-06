@@ -168,7 +168,8 @@ of the engine's `removeGroup`, which removes the documents of a bounded number o
 indices and of the catalogue wait for none of it (WAL).
 
 **A process of its own.** `startWorker` forks `src/worker-process.ts` with a heap of 512 MB
-(`WORKER_HEAP_MEGABYTES`); the process sets itself to the lowest priority (`WORKER_PRIORITY`, nice 19). It is
+(`WORKER_HEAP_MEGABYTES`); the process sets itself, with every thread it has by then, to the lowest priority
+(`WORKER_PRIORITY`, nice 19; on Linux a priority is a thread's, and the runtime's own threads start before). It is
 told its root, agent directory and setting over the channel to its parent, never by arguments, and of its
 parent's environment it gets `PATH`, `HOME` and `XDG_CONFIG_HOME` only (`WORKER_ENVIRONMENT`). It ends, giving
 the lease back, when it is told to stop, when a termination signal reaches it, and when the channel closes

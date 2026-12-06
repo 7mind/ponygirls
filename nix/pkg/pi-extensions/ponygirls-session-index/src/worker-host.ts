@@ -1,7 +1,7 @@
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { Setting } from './setting.ts';
-import type { WorkerMessage } from './worker-process.ts';
+import type { WorkerMessage } from './worker-protocol.ts';
 
 /** The worker's heap: a session file's line is parsed whole, and nothing else of size is held. The worker ends
  *  itself above it; the process that started it is not touched. */
