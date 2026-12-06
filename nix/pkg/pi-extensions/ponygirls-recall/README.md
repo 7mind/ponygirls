@@ -198,6 +198,10 @@ Outside the terminal interface (print and RPC mode) the command gives the same f
 plain text, as `/context-archive` and `/historian` give their status. The `/pony` overview lists the pane as
 `Recall`, with how many sources are available and how many times a source was asked in this session.
 
+Its tests are `tests/pane.test.mjs`, the pane on a scripted pi: each state of a row; generated sets of tools
+judged by the pane and by a call; every column after calls with each outcome; every key; faults; what is
+released; and real Pi for the two local sources.
+
 ## Tests
 
 `node --test tests/*.test.mjs` with the fixtures under `$XDG_RUNTIME_DIR`; the flake check is `ponygirls-recall`.
@@ -209,7 +213,4 @@ plain text, as `/context-archive` and `/historian` give their status. The `/pony
 - `statistics.test.mjs`, `tool.test.mjs`: the counts; the arguments and what the model reads of the tool.
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
-- `pane.test.mjs`: the pane on a scripted pi: each state of a row; generated sets of tools judged by the pane and
-  by a call; every column after calls with each outcome; every key; faults; what is released; and real Pi for the
-  two local sources.
 - `session.test.mjs`: real Pi with the three real extensions and a scripted model.
