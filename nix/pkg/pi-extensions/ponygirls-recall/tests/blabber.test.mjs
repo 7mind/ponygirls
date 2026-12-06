@@ -2,6 +2,7 @@
 // query and of the tool's recorded answers, and a session with both extensions, in which Blabber's extension withholds
 // through `recall` what it withholds of its own search result.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -147,58 +148,85 @@ function toolWith(sources, registered, answers) {
 const BEFORE = scriptedSource('before'), AFTER = scriptedSource('after');
 const plain = name => ({ name, parameters: {} });
 const texts = result => result.content.map(part => { assert.equal(part.type, 'text'); return part.text; });
+const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
+/** The answer as a provider is sent it: pi joins the text blocks of a result with a line break. */
+const sent = result => texts(result).join('\n');
+/** The same adapter without its mark: what the answer is as one block. */
+const UNGUARDED = { ...BLABBER, read: (outcome, query) => { const { forwarded: _forwarded, ...reading } = BLABBER.read(outcome, query); return reading; } };
+/** The mark of the block `block` of a result, as the guard's extension reads it. */
+const markOf = (result, details, block) => ({ tool: 'blabber', details, block, sha256: sha256(texts(result)[block]) });
+const ROOM_TEXTS = ['The dashboards take the palette of the kestrel gateway.', 'The kestrel gateway restart is done node by node, never the whole pool.', 'Remember: the queue is not drained by a kestrel gateway restart.'];
 
-test('the marking: the text of a guarded source is a content block of its own, named in details.forwarded with its tool, the result\'s own details and the block; the blocks joined are the answer', async () => {
+test('the marking: the text of a guarded source is a content block of its own, named in details.forwarded with its tool, the result\'s own details, the block and the digest of its text; the blocks as a provider is sent them are the answer', async () => {
   const lexical = recorded('lexical'), none = recorded('lexical, no hit');
   const registered = [plain('before_tool'), ...WARM, plain('after_tool')];
   const answers = { before_tool: hitsOf('before', 1), blabber: lexical, after_tool: hitsOf('after', 1) };
+  /** One call with the adapter, and the same call with the adapter that does not mark its reading. */
+  const both = async (sources, tools, scripted, params) => [await toolWith(sources, tools, scripted)(params), await toolWith(sources.map(source => source === BLABBER ? UNGUARDED : source), tools, scripted)(params)];
   // Between two groups: three blocks, the second the group of Blabber and nothing else.
-  const between = await toolWith([BEFORE, BLABBER, AFTER], registered, answers)({ query: 'kestrel gateway', mode: 'lexical' });
+  const [between, whole] = await both([BEFORE, BLABBER, AFTER], registered, answers, { query: 'kestrel gateway', mode: 'lexical' });
   const [head, group, tail] = texts(between);
   assert.equal(between.content.length, 3);
-  assert.ok(head.startsWith(`${RECALL_FIRST_LINE}\n\n## Title of before (before): `) && head.endsWith('\n'), head);
+  assert.ok(head.startsWith(`${RECALL_FIRST_LINE}\n\n## Title of before (before): `), head);
   assert.ok(group.startsWith('\n## Blabber (blabber): 3 of 3 hits, mode lexical, searched the messages of every room of which the account of this session is a member, archived rooms left out\n1. message #'), group);
   assert.ok(tail.startsWith('\n## Title of after (after): '), tail);
-  for (const excerpt of ['The dashboards take the palette of the kestrel gateway.', 'The kestrel gateway restart is done node by node, never the whole pool.', 'Remember: the queue is not drained by a kestrel gateway restart.']) {
+  for (const excerpt of ROOM_TEXTS) {
     assert.ok(group.includes(excerpt), excerpt);
     assert.equal(head.includes(excerpt) || tail.includes(excerpt), false, 'the text of a room is in its block alone');
   }
   assert.equal(`${head}${tail}`.includes('recall-fixture'), false, 'nothing of the rooms outside the block');
-  // The shape that Blabber's extension reads: {tool, details, block}, the details the search's own, unchanged.
-  assert.deepEqual(between.details.forwarded, [{ tool: 'blabber', details: lexical.details, block: 1 }]);
+  // The layout is the one of the answer in one block: a line break parts the blocks, as it parts them for a provider.
+  assert.equal(whole.content.length, 1);
+  assert.equal(sent(between), whole.content[0].text);
+  // The shape that Blabber's extension reads: {tool, details, block, sha256}, the details the search's own, unchanged.
+  assert.deepEqual(between.details.forwarded, [markOf(between, lexical.details, 1)]);
+  assert.match(between.details.forwarded[0].sha256, /^[0-9a-f]{64}$/);
   assert.deepEqual(Object.keys(between.details), ['notice', 'groups', 'silent', 'forwarded']);
-  // The values of the answer are what they are without a guard, and the blocks joined are their text.
-  const { forwarded: _forwarded, ...values } = between.details;
-  assert.equal(texts(between).join(''), answerText(values));
+  // The values of the answer hold nothing of what the guarded source found: its hits are counted and have no text.
+  // The other sources' values are what they are without a guard.
+  assert.deepEqual(between.details.groups.map(each => each.id), ['before', 'blabber', 'after']);
+  assert.deepEqual(between.details.groups[1], { ...whole.details.groups[1], hits: [1, 2, 3].map(() => ({ what: 'in the content of this result, under the guard of its tool', excerpt: null, read: null })) });
+  assert.deepEqual([between.details.groups[0], between.details.groups[2], between.details.silent, between.details.notice], [whole.details.groups[0], whole.details.groups[2], whole.details.silent, whole.details.notice]);
+  const { forwarded: marks, ...values } = between.details;
+  for (const text of [...ROOM_TEXTS, 'recall-fixture', 'recall-elsewhere', 'alice/']) assert.equal(JSON.stringify(values).includes(text), false, `the values do not hold "${text}"`);
+  assert.deepEqual(marks.map(mark => mark.details), [lexical.details], 'the mark holds the search\'s own details, which hold no text of a message');
+  for (const text of ROOM_TEXTS) assert.equal(JSON.stringify(lexical.details).includes(text), false);
 
   // Last of the groups, before the list of the sources without hits, and with a source that could not be searched named first.
   const failing = { ...answers, before_tool: new Error('the first source is down'), after_tool: '{"total":0,"hits":[]}' };
-  const listed = await toolWith([BEFORE, BLABBER, AFTER], registered, failing)({ query: 'kestrel gateway' });
+  const [listed, listedWhole] = await both([BEFORE, BLABBER, AFTER], registered, failing, { query: 'kestrel gateway' });
   assert.equal(listed.content.length, 3);
-  assert.ok(texts(listed)[0].startsWith(`${RECALL_FIRST_LINE}\n\nCould not be searched, so nothing is known of what they hold:\n- Title of before (before): failed; the first source is down\n`), texts(listed)[0]);
+  assert.equal(texts(listed)[0], `${RECALL_FIRST_LINE}\n\nCould not be searched, so nothing is known of what they hold:\n- Title of before (before): failed; the first source is down`);
   assert.ok(texts(listed)[1].startsWith('\n## Blabber (blabber): 3 of 3 hits, mode lexical (its own: none was chosen), '));
   assert.ok(texts(listed)[2].startsWith('\nSources without hits:\n- Title of after (after): empty; '), texts(listed)[2]);
-  assert.deepEqual(listed.details.forwarded, [{ tool: 'blabber', details: lexical.details, block: 1 }]);
+  assert.deepEqual(listed.details.forwarded, [markOf(listed, lexical.details, 1)]);
+  assert.equal(sent(listed), listedWhole.content[0].text);
   // Alone: the first line is a block, the group the other.
-  const alone = await toolWith([BLABBER], WARM, answers)({ query: 'kestrel gateway' });
-  assert.deepEqual([texts(alone)[0], alone.content.length, alone.details.forwarded], [`${RECALL_FIRST_LINE}\n`, 2, [{ tool: 'blabber', details: lexical.details, block: 1 }]]);
+  const [alone, aloneWhole] = await both([BLABBER], WARM, answers, { query: 'kestrel gateway' });
+  assert.deepEqual([texts(alone)[0], alone.content.length, alone.details.forwarded], [RECALL_FIRST_LINE, 2, [markOf(alone, lexical.details, 1)]]);
+  assert.equal(sent(alone), aloneWhole.content[0].text);
 
   // A search that found nothing is a search's result too: its line of the list is a block of its own, wherever it stands in the list.
-  for (const [sources, order, at] of [[[BEFORE, BLABBER, AFTER], ['before_tool', 'blabber', 'after_tool'], 1], [[BLABBER, BEFORE], ['blabber', 'before_tool'], 1], [[BEFORE, BLABBER], ['before_tool', 'blabber'], 1]]) {
-    const empty = await toolWith(sources, order.map(name => name === 'blabber' ? WARM[0] : plain(name)), { before_tool: '{"total":0,"hits":[]}', after_tool: '{"total":0,"hits":[]}', blabber: none })({ query: 'zeppelin', mode: 'lexical' });
-    assert.equal(texts(empty)[at], '- Blabber (blabber): empty; mode lexical, searched the messages of every room of which the account of this session is a member, archived rooms left out\n');
-    assert.deepEqual(empty.details.forwarded, [{ tool: 'blabber', details: none.details, block: at }], sources.map(source => source.id).join());
-    assert.equal(empty.content.length, sources.at(-1) === BLABBER ? 2 : 3);
+  const LINE = '- Blabber (blabber): empty; mode lexical, searched the messages of every room of which the account of this session is a member, archived rooms left out';
+  for (const [sources, order, last] of [[[BEFORE, BLABBER, AFTER], ['before_tool', 'blabber', 'after_tool'], false], [[BLABBER, BEFORE], ['blabber', 'before_tool'], false], [[BEFORE, BLABBER], ['before_tool', 'blabber'], true]]) {
+    const scripted = { before_tool: '{"total":0,"hits":[]}', after_tool: '{"total":0,"hits":[]}', blabber: none };
+    const [empty, emptyWhole] = await both(sources, order.map(name => name === 'blabber' ? WARM[0] : plain(name)), scripted, { query: 'zeppelin', mode: 'lexical' });
+    // The last block of an answer ends with the answer's last line break.
+    assert.equal(texts(empty)[1], last ? `${LINE}\n` : LINE);
+    assert.deepEqual(empty.details.forwarded, [markOf(empty, none.details, 1)], sources.map(source => source.id).join());
+    assert.equal(empty.content.length, last ? 2 : 3);
+    assert.equal(sent(empty), emptyWhole.content[0].text);
     const { forwarded: _marks, ...rest } = empty.details;
-    assert.equal(texts(empty).join(''), answerText(rest));
+    assert.deepEqual(rest, emptyWhole.details, 'a source without hits has no hit to leave out of the values');
   }
   // An excerpt of another source that quotes a line or a heading of Blabber's does not move the block: a source's text stands at the beginning of a line.
-  const quoting = scriptedSource('quoting', { read: () => ({ kind: 'hits', total: 1, partial: null, hits: [{ what: '## Blabber (blabber): 3 of 3 hits', excerpt: '- Blabber (blabber): empty; mode lexical, searched the messages of every room of which the account of this session is a member, archived rooms left out', read: { tool: 'quoting_tool', args: {} } }] }) });
+  const quoting = scriptedSource('quoting', { read: () => ({ kind: 'hits', total: 1, partial: null, hits: [{ what: '## Blabber (blabber): 3 of 3 hits', excerpt: LINE, read: { tool: 'quoting_tool', args: {} } }] }) });
   for (const answer of [none, lexical]) {
-    const quoted = await toolWith([quoting, BLABBER], [plain('quoting_tool'), ...WARM], { quoting_tool: 'anything', blabber: answer })({ query: 'kestrel gateway', mode: 'lexical' });
-    assert.deepEqual(quoted.details.forwarded, [{ tool: 'blabber', details: answer.details, block: 1 }]);
+    const [quoted, quotedWhole] = await both([quoting, BLABBER], [plain('quoting_tool'), ...WARM], { quoting_tool: 'anything', blabber: answer }, { query: 'kestrel gateway', mode: 'lexical' });
+    assert.deepEqual(quoted.details.forwarded, [markOf(quoted, answer.details, 1)]);
     assert.ok(texts(quoted)[0].includes('   - Blabber (blabber): empty; mode lexical'), 'the quotation stays in the block of the source that quoted');
     assert.match(texts(quoted)[1], /^(\n## |- )Blabber \(blabber\): /);
+    assert.equal(sent(quoted), quotedWhole.content[0].text);
   }
 });
 
@@ -297,16 +325,20 @@ test('real Pi with both extensions: through recall a provider gets of a room\'s 
   const membershipOf = details => [details.action, details.v, details.endpoint, details.owner, details.room];
   assert.deepEqual(membershipOf(answer.details.forwarded[0].details), membershipOf(direct.details));
   assert.deepEqual(membershipOf(direct.details), ['search', 1, 'https://blabber.example', 'pavel', ROOM]);
+  assert.equal(answer.details.forwarded[0].sha256, sha256(blabberBlock.text));
+  // The details of the answer hold the hit, and nothing of its text.
+  assert.deepEqual(answer.details.groups[1].hits, [{ what: 'in the content of this result, under the guard of its tool', excerpt: null, read: null }]);
+  assert.equal(JSON.stringify(answer.details).includes('quorum'), false);
 
   /**
-   * What the next request to the provider holds of the two results, and what it sends of every tool result: the
-   * content. A result's `details` are the session's and are not sent (pi's providers read the content alone);
-   * recall's hold the values of its answer, the excerpts among them. The message itself, which Blabber delivered to
-   * this session when it was posted, is no search result and follows Blabber's rule for deliveries.
+   * What the next request to the provider holds of the two results, and everything it holds of every tool result,
+   * the `details` included: pi hands them to a provider's adapter with the message. The message itself, which
+   * Blabber delivered to this session when it was posted, is no search result and follows Blabber's rule for
+   * deliveries.
    */
   const next = async () => {
     const request = await f.request();
-    return { own: resultIn(request, 'direct'), through: resultIn(request, 'through'), all: JSON.stringify(request.filter(message => message.role === 'toolResult').map(message => message.content)) };
+    return { own: resultIn(request, 'direct'), through: resultIn(request, 'through'), all: JSON.stringify(request.filter(message => message.role === 'toolResult')) };
   };
   const shown = async label => {
     const { own, through, all } = await next();
@@ -319,7 +351,7 @@ test('real Pi with both extensions: through recall a provider gets of a room\'s 
     assert.deepEqual(own, WITHHELD, `${label}: the search's own result`);
     // The block of Blabber is replaced by the same text; the group of the other source is there as it was.
     assert.deepEqual(through, [archiveBlock, WITHHELD[0]], `${label}: the forwarded block, and the other source's group as it was`);
-    assert.equal(all.includes('quorum'), false, `${label}: nothing of the room's text is in what the request sends of a tool result`);
+    assert.equal(all.includes('quorum'), false, `${label}: nothing of the room's text is in a tool result of the request, its details included`);
   };
   await shown('under the membership of the searches');
   await f.command('disable');
@@ -369,9 +401,11 @@ test('real Pi with both extensions, a change of room: the hits of the first room
   await f.post(ROOM, DISTINCTIVE);
   await f.post(OTHER_ROOM, 'The kestrel gateway of the performance hunt is another one.');
   const [first] = await f.turn([{ id: 'first', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
-  const group = first.details.groups[0];
-  assert.deepEqual(group.hits.map(hit => [hit.what.replace(/, \d{4}-.*$/, ''), hit.read]), [[`message #1 of room ${ROOM} (no read line: blabber's read takes no room): alice/worker → room`, null]]);
-  assert.equal(first.content.map(part => part.text).join('').includes('read:'), false);
+  /** The lines of the hits in the block of Blabber: each a number, then what the hit is. */
+  const hitLines = result => result.content[1].text.split('\n').filter(line => /^\d+\. /.test(line)).map(line => line.replace(/^\d+\. /, '').replace(/: alice.*$/, ''));
+  assert.deepEqual(hitLines(first), [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`]);
+  assert.equal(first.content.map(part => part.text).join('\n').includes('read:'), false);
+  assert.deepEqual(first.details.groups[0].hits.map(hit => hit.read), [null]);
   await f.command(`enable ${OTHER_ROOM}`);
   // In the other room the tool's read shows that room: a read line of the first hit would have led here.
   const [read] = await f.turn([{ id: 'read', name: BLABBER_TOOL, arguments: { action: 'read', before: 2, limit: 1 } }]);
@@ -379,10 +413,45 @@ test('real Pi with both extensions, a change of room: the hits of the first room
   const [second] = await f.turn([{ id: 'second', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
   // The account is still a member of the first room, and a search covers every room of the account: the search of the
   // new membership finds both messages, each named with its own room, and neither with a read call.
-  assert.deepEqual(second.details.groups[0].hits.map(hit => [hit.what.replace(/: alice.*$/, ''), hit.read]).sort(), [
-    [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`, null], [`message #1 of room ${OTHER_ROOM} (no read line: blabber's read takes no room)`, null]]);
+  assert.deepEqual(hitLines(second).sort(), [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`, `message #1 of room ${OTHER_ROOM} (no read line: blabber's read takes no room)`]);
+  assert.equal(second.content.map(part => part.text).join('\n').includes('read:'), false);
   const request = await f.request();
   assert.deepEqual(resultIn(request, 'first'), [first.content[0], WITHHELD[0]], 'the first room\'s hits are withheld under the new membership');
   assert.deepEqual(resultIn(request, 'second'), second.content);
+  assert.deepEqual(f.errors, []);
+});
+
+test('real Pi with both extensions, an edited history: a context edit that moves the guarded block or rewrites it does not let the room\'s text through', { timeout: 60000 }, async t => {
+  const f = await sessionWithBlabber(t, [SearchMode.Lexical]);
+  await f.command(`enable ${ROOM}`);
+  await f.post(ROOM, DISTINCTIVE);
+  const [direct] = await f.turn([{ id: 'direct', name: BLABBER_TOOL, arguments: { action: 'search', query: 'kestrel harbour' } }]);
+  // The archive answers, Blabber answers, and Haystack is not installed: the first line and a group, Blabber's group, the list.
+  const [answer] = await f.turn([{ id: 'through', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['haystack', 'archive', 'blabber'] } }]);
+  const [head, guarded, statuses] = answer.content;
+  assert.equal(answer.content.length, 3);
+  assert.ok(guarded.text.includes(DISTINCTIVE) && statuses.text.startsWith('\nSources without hits:\n- Haystack (haystack): not installed; '), statuses.text);
+  assert.deepEqual(answer.details.forwarded.map(part => part.block), [1]);
+  const entry = f.manager.getBranch().find(each => each.type === 'message' && each.message.role === 'toolResult' && each.message.toolCallId === 'through');
+  const next = async () => { const request = await f.request(); return { own: resultIn(request, 'direct'), through: resultIn(request, 'through') }; };
+  // An edit of the context drops the first block. The mark, which the edit does not touch, still names block 1,
+  // where the list of the sources now stands.
+  f.manager.appendContextEdit(entry.id, { content: [guarded, statuses] });
+  assert.deepEqual((await next()).through, [guarded, statuses], 'under the membership of the search the edited content is sent as it is');
+  await f.command('disable');
+  const dropped = await next();
+  assert.deepEqual(dropped.own, WITHHELD);
+  assert.deepEqual(dropped.through, [WITHHELD[0], statuses], 'the guarded text is found where it now stands, and the list stays');
+  // An edit that rewrites the block: its text is no longer the text that was marked, so the whole content is withheld.
+  f.manager.appendContextEdit(entry.id, { content: [head, { type: 'text', text: `${guarded.text}\n(edited)` }, statuses] });
+  assert.deepEqual((await next()).through, WITHHELD);
+  // An edit that joins the blocks into one text.
+  f.manager.appendContextEdit(entry.id, { content: answer.content.map(part => part.text).join('\n') });
+  assert.deepEqual((await next()).through, WITHHELD);
+  // The content as it was: the block alone again.
+  f.manager.appendContextEdit(entry.id, { content: answer.content });
+  assert.deepEqual((await next()).through, [head, WITHHELD[0], statuses]);
+  await f.command(`enable ${ROOM}`);
+  assert.deepEqual(await next(), { own: direct.content, through: answer.content });
   assert.deepEqual(f.errors, []);
 });
