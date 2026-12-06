@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { defineTool, getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -5,7 +6,7 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { INBOX_LIMITS, SqliteInboxStore, parseItemId, type InboxItem, type InboxStore, type Resolution } from "./src/store.ts";
+import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, awaitsMarker, parseItemId, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
 import { completeInboxArguments } from "./src/complete.ts";
@@ -63,6 +64,28 @@ export interface InboxDependencies {
   openStore(path: string): InboxStore;
   projectFor(cwd: string): string;
   watch(refresh: () => void): () => void;
+  /** Whether a marker is there as a file, as this process sees the path. */
+  fileExists(path: string): boolean;
+  /** Where a sandboxed session leaves scripts for the user to run; null when the session has no such directory. */
+  exchangeDirectory: string | null;
+}
+
+/**
+ * The script of the exchange directory that a request names, when it names one as the environment skill writes it.
+ * The rule is this expression and nothing more: `<directory>/<name>.sh` with a name of letters, digits and `._@+-`,
+ * where the directory is not preceded by a letter, a digit or one of `_./~-` (the tail of a longer path) and `.sh`
+ * is not followed by a letter, a digit or one of `_@+-`, nor by a dot and one of those (`<name>.sh.bak`). What it
+ * does not match (a name with a space, a subdirectory) is taken as every request was before markers; what it
+ * matches by accident (the same path at the end of a URL) costs the caller a refusal that says what to pass.
+ */
+function exchangeScript(exchangeDirectory: string, texts: readonly string[]): string | null {
+  const directory = exchangeDirectory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const script = new RegExp(`(?<![\\w./~-])${directory}/[A-Za-z0-9._@+-]+?\\.sh(?![A-Za-z0-9_@+-]|\\.[A-Za-z0-9_@+-])`);
+  for (const text of texts) {
+    const found = script.exec(text);
+    if (found !== null) return found[0];
+  }
+  return null;
 }
 
 interface BadgeRegistration {
@@ -84,6 +107,8 @@ interface Snapshot {
   other: number;
   /** This session's items that left their first revision: the only ones a notice can be owed for. */
   resolved: readonly InboxItem[];
+  /** This session's operator actions that wait for their marker. */
+  watched: readonly MarkedAction[];
 }
 
 interface Binding {
@@ -107,7 +132,7 @@ interface Binding {
 /** The tool's actions, and for each the arguments it takes. Every other argument of a call is refused. */
 const TOOL_ARGUMENTS = {
   ask: ["question", "context", "options", "recommended", "recommendation"],
-  request: ["request", "instructions", "context"],
+  request: ["request", "instructions", "context", "marker"],
   list: ["status", "offset", "limit"],
   get: ["id"],
   answer: ["id", "revision", "answer"],
@@ -251,12 +276,30 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         items: Object.freeze(items),
         ordered: Object.freeze(items.toSorted(currentSessionFirst(b.sessionId))),
         resolved: Object.freeze(items.filter((item) => item.sessionId === b.sessionId && item.revision !== 1)),
+        watched: Object.freeze(items.filter((item): item is MarkedAction => item.sessionId === b.sessionId && awaitsMarker(item))),
       };
     }
     return b.snapshot;
   };
 
   const listForSession = (b: Binding): readonly InboxItem[] => snapshot(b).ordered;
+
+  /**
+   * Closes this session's operator actions whose marker has appeared; the session then gets the notice of each as of
+   * any resolution. An idle poll costs one file status call per action that waits for its marker. Every action is
+   * tried; the first fault of a closing is returned, for the caller to report once the rest of its poll is done.
+   */
+  const closeOnMarkers = (b: Binding): { error: unknown } | null => {
+    let fault: { error: unknown } | null = null;
+    for (const item of snapshot(b).watched) {
+      if (!deps.fileExists(item.marker)) continue;
+      try { storeFor(b).closeOnMarker(b.project, item.id); } catch (error) {
+        // A conflict: the user resolved it between the list and the write, and their word stands.
+        if (!(error instanceof InboxStoreError && error.code === "conflict") && fault === null) fault = { error };
+      }
+    }
+    return fault;
+  };
 
   const dispose = (b: Binding): void => {
     revokeBadge(b);
@@ -283,6 +326,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     if (binding !== b) return;
     try {
       if (!refreshSettings(b.ctx, false)) { b.tick?.(); return; }
+      // A closing that fails must not keep what the store still gives from being shown and delivered.
+      const closingFault = closeOnMarkers(b);
       const hasUI = b.ctx.hasUI;
       const { here, other, resolved } = snapshot(b);
       if (hasUI) {
@@ -341,6 +386,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         admitted++;
       }
       b.tick?.();
+      if (closingFault !== null) throw closingFault.error;
       if (b.failure !== null) b.ctx.ui.notify("Inbox storage is available again.", "info");
       b.failure = null;
     } catch (error) {
@@ -489,6 +535,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       question: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.question, description: "ask: the question text only, with no question IDs, status, or session-origin labels (the inbox adds them)" })),
       request: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.request, description: "request: what the user is asked to do, in one sentence, with no IDs or status" })),
       instructions: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.instructions, description: "request: exact steps or commands for the user; Markdown" })),
+      marker: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.marker, description: "request: absolute path of a file that the action creates when it ends (the .done file of an exchange script); when it appears, the inbox closes the item and resumes this session, so no other watcher is needed" })),
       context: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.context, description: "ask: background, constraints and tradeoffs; request: why it is needed and what waits on it; Markdown" })),
       options: Type.Optional(Type.Array(Type.String({ maxLength: INBOX_LIMITS.option }), { maxItems: INBOX_LIMITS.options, description: "ask: possible answers, the most advisable first" })),
       recommended: Type.Optional(Type.Array(Type.Integer(), { description: "ask: numbers of the options you recommend, counted from 1" })),
@@ -522,9 +569,19 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       if (params.action === "request") {
         if (params.request === undefined) throw new Error("request is required for request; a question is asked with ask");
-        const operatorAction = storeFor(b).request(b.project, {
-          request: params.request, instructions: params.instructions ?? "", context: params.context ?? "", sessionId: b.sessionId, toolCallId,
-        });
+        const instructions = params.instructions ?? "", context = params.context ?? "", marker = params.marker ?? null;
+        // A call that is replayed gets the item it created; what follows is said of a new request only.
+        const replayed = snapshot(b).items.some((item) => item.kind === "action" && item.sessionId === b.sessionId && item.toolCallId === toolCallId);
+        if (!replayed && marker !== null && deps.fileExists(marker)) {
+          throw new Error(`${marker} exists already. A marker is a file that the action creates when it ends: use a fresh name for the script and its files`);
+        }
+        if (!replayed && marker === null && deps.exchangeDirectory !== null) {
+          const script = exchangeScript(deps.exchangeDirectory, [params.request, instructions, context]);
+          if (script !== null) {
+            throw new Error(`This request names the exchange script ${script} and gives no marker. Pass marker with the file the script creates when it ends (${script.slice(0, -".sh".length)}.done by the environment skill): the inbox then closes the item and resumes this session when the script has ended, and no other watcher is needed`);
+          }
+        }
+        const operatorAction = storeFor(b).request(b.project, { request: params.request, instructions, context, marker, sessionId: b.sessionId, toolCallId });
         refreshState(b, false);
         return { content: [{ type: "text", text: created(operatorAction) }], details: operatorAction };
       }
@@ -698,6 +755,9 @@ export default function inboxExtension(pi: ExtensionAPI): void {
     databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
     openStore: (path) => new SqliteInboxStore(path), projectFor: resolveProject,
+    // Any failure to look (no entry, no permission on the way) is a marker that is not there; a directory is not one.
+    fileExists: (path) => { try { return statSync(path).isFile(); } catch { return false; } },
+    exchangeDirectory: process.env.SMIND_EXCHANGE_DIR === undefined || process.env.SMIND_EXCHANGE_DIR === "" ? null : process.env.SMIND_EXCHANGE_DIR,
     watch: (refresh) => {
       const timer = setInterval(refresh, POLL_MS);
       timer.unref();

@@ -712,12 +712,17 @@ below).
   GB); a deployment that warms relations at its start has to be told about them.
 - **Very frequent words in the MCP search.** A search whose text matches more than 200,000 passages is answered by a
   statement of its own that finds and counts every matching session and ranks each by its first 8 matching passages
-  (`CONTRACT.md`). On production on 2026-12-05, with 6.1 million passages, it took 4 s for a word in 8 % of the
-  passages, 9 to 11 s for one in 26 %, and 16 to 19 s for words in 40 to 78 %; the statement deadline is 30 s. Its
-  time grows with the passages that match, so with the archive: when such searches come near the deadline, nothing in
-  the configuration widens the margin (a `work_mem` of 1 GB gained nothing in the measurement). The statement sorts
-  the matching passages' rows in temporary files, 0.3 GB for the most frequent word then; a `temp_file_limit` has to
-  allow that.
+  (`CONTRACT.md`). On production on 2026-12-06, with 6.2 million passages in 13,100 sessions, it took 2.4 to 2.6 s for
+  a word in 8 % of the passages, 5 to 6 s for one in 25 %, 5 to 9 s for one in 39 % and 7 to 10 s for the most
+  frequent word tried (74 %); the release before took 3 to 4 s, 6 to 9 s, 8 to 13 s and 12 to 16 s in the same rounds.
+  The statement deadline is 30 s. Its time still grows with the passages that match (about a second a million) and
+  with the sessions that hold the word, so with the archive: when such searches come near the deadline, nothing in
+  the configuration widens the margin. How long they take is in the server's log: a line `client operation
+  transport=mcp operation=search_sessions … millis=…` for every search of a second or more. What the statement needs:
+  it keeps the matching passages' rows in a temporary file, 0.3 GB for the most frequent word then (a
+  `temp_file_limit` has to allow that), and it sorts each session's matches among its first 64 passages in memory,
+  58 MB for that word: a `work_mem` of 64 MB for the service's role holds that today, and under a smaller one, or in a
+  larger archive, the sort goes to disk, which is slower and not wrong.
 - **A page of the search view refused by its byte budget.** One page of an archive search reads at most 256 KiB of
   stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored
   passage. On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word
