@@ -224,7 +224,112 @@ To be filled from the trial (`session-census-results.md`).
 
 ## 4. The session index
 
-To be written from the numbers of section 3.
+### 4.1 What it is
+
+An extension, off by default, that keeps an index of the Pi session files of the host under
+`<agent directory>/session-index/` and offers the tool `session_recall` to the sessions in which it is switched
+on. What must hold:
+
+- **Nothing is searched that is not there.** An answer says how much of the host's sessions the index does not
+  hold yet, as the other recall tools say `unindexed`; an index that is behind is never an empty answer.
+- **A filter is exact.** A search of one project, of one session or of a span of time returns nothing from
+  outside it and misses nothing inside it that the same search without the filter would find.
+- **The session files are only read**, by this extension's own reader, never through the session manager.
+- **A session that has the extension off pays nothing** and is offered no tool. Its file is still indexed by
+  whichever session has it on: the scope "all projects" is the owner's request, and one account is one owner.
+- **Nothing leaves the host** but the text sent to the embedding service that the host's settings name, and
+  only if search by meaning is on.
+
+### 4.2 Two indices, because the text is of two kinds
+
+Section 3.1 shows two bodies of text that differ by a factor of twenty in size, and this session's measurements
+show they differ in how well a search by meaning finds things in them.
+
+| | Conversation | Activity |
+|---|---|---|
+| Holds | user text, assistant text, summaries of compactions and branches | thinking, tool call arguments, tool results |
+| Size on this host | 0.5 GB, 339,000 chunks | 9.3 GB, 8.0 million chunks |
+| Search | words, exact text, meaning | words, exact text |
+| By default | searched | searched; its hits are listed apart |
+
+- Each is one index of the engine for the whole host, not one a project: five projects hold 96 % of the text,
+  so an index a project would bound nothing where it matters, and a search of all projects would have to merge
+  rankings of separate indices, which have no common scale. A project is a filter (4.4).
+- The two are never merged into one ranking, for the same reason. An answer lists conversation hits, then
+  activity hits.
+- **Not indexed**: tool declarations and system prompt sections (they repeat almost wholly), the entries and
+  messages of extensions, images, signatures.
+- **Redaction** as the Chronicle collector does it, before anything is indexed or shown: credential fields,
+  literals of secret files, base64 runs of 256 characters or more.
+- **What goes into the activity index** is the owner's decision 2: it is where the size is.
+
+### 4.3 Who keeps it
+
+- **One worker for the host.** Among the Pi processes that have the extension on, one holds a lease (a row in
+  the index's catalogue, renewed while it lives, taken over when its holder is gone). That process runs the
+  indexing in a worker outside the session's event loop, so that a session's turns are not slowed: the engine
+  puts 2.4 MB of text a second, and the first build of this host takes minutes to an hour (3.4).
+- The worker looks at the session files every few seconds (13,000 files are a few milliseconds to list), reads
+  what was appended since the offset it holds for a file, and puts the new parts. A live session is indexed the
+  same way as a finished one, a few seconds behind; no handler of a session indexes anything itself.
+- **Change other than an append** (section 2.3: a rewrite of an older format, a truncation) is seen by the
+  digest of the prefix, and the file is indexed again from its start. A file that is gone has its documents
+  removed.
+- **A document** is one part of one entry. Its key is the file, the byte offset of the entry's line and the
+  part's place in it, so the text of a hit is read back from the session file; the index keeps no second copy
+  of the text. Its digest is the hash of the redacted text.
+- The worker also sends the conversation's chunks to the embedding service where search by meaning is on, in
+  the engine's steps.
+- When no session with the extension on is running, nothing is indexed; the next one catches up.
+
+### 4.4 The tool
+
+`session_recall`, with three actions, as `historian_recall` has:
+
+- **`find`**: `query`; `mode` `words` (default), `literal`, and `hybrid` where an embedding service is set;
+  `scope` `project` (default) or `all`; `session` to search one session; `after` and `before` on a session's
+  start, as Chronicle; `limit` and `offset`. **One hit a session**, with its best passage, how many more
+  passages of that session matched, the session's name, start, project and whether it is a subagent's. Beside
+  the hits: how many files and bytes are not indexed yet, and, for `hybrid`, how many passages have no vector.
+- **`read`**: a session and an entry: the messages around it within a bound of bytes, tool results cut, with
+  the offsets to read on.
+- **`list`**: the sessions of the scope, newest first: name or the beginning of the first prompt, start, last
+  entry, size, project.
+- **A project** is what the Historian and the inbox call one: the repository, so that sessions run in any of its
+  worktrees are one project. A session whose directory is gone is placed by the nearest directory that still
+  exists; a subagent's session by its governing session, which the census could do for every one of 12,550.
+- **`literal`** confirms the index's candidates against the text read from the session files, within a bound of
+  time, and says how many candidates it could not check.
+
+### 4.5 Search by meaning
+
+- **Only the conversation is embedded**: 339,000 chunks, 39 minutes once on this host's server, against 18
+  hours and 14 GB of vectors for all text (3.3). It is also where this session measured the search by meaning
+  to work best.
+- **`hybrid` is what the engine's hybrid is**: for a question in a sentence, the ranking by meaning; for a few
+  exact words, close to `words`. The tool's text says so and promises no more.
+- **The vectors are ranked exactly, without the graph** (decision 3). The engine's graph is built in memory by
+  each process at each start; at this size that is three to six minutes and several hundred megabytes for every
+  Pi process. An exact scan needs no start and is about a third of a second for all of today's conversation
+  at 768 dimensions, less with the 128-dimension model that is coming.
+- A change of the embedding model embeds everything again, as the engine already does.
+
+### 4.6 What the engine gains
+
+1. **A document can name a group** (here: its session), a query can be narrowed to a set of groups, and a
+   group can be removed. That makes the filters of 4.1 exact, where narrowing after the ranking could return
+   nothing although matches exist.
+2. **An exact ranking of a query's vector** against the stored vectors of a set of groups, as the vector leg
+   of `semantic` and `hybrid`, chosen by the consumer.
+3. Nothing else: no second kind of index, no stored text.
+
+### 4.7 Settings
+
+- The switch has the scopes session, project and global, and its default is off (`ponygirls-pi-settings`, as the
+  Historian). Off: no tool, no worker, no read of the index.
+- Search by meaning follows the host's search settings (`programs.pi.search.embedding`), as the Historian's
+  mode does: with a service set, the conversation is embedded and `hybrid` is offered.
+- A pane `/session-index` shows the switch and the state of the index (section 6).
 
 ## 5. The recall tool
 
