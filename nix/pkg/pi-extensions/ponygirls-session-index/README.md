@@ -63,7 +63,7 @@ the pane has its facts after about 0.4 s (0.7 s at the longest). A reading that 
 ended, and the pane says `not read in time` in place of the facts; one that fails says what the reader said.
 The reader opens the catalogue for reading only (`readCatalogue`) and makes nothing: where the directory, the
 file or its tables are not there, the pane says `no catalogue yet`. Beside a catalogue that no process has open,
-the engine puts the two files of the write-ahead log back. The figures are of one moment (one read transaction)
+the engine puts the two files of the write-ahead log back (`catalogue.sqlite-wal`, `-shm`) and leaves them. The figures are of one moment (one read transaction)
 and are read when a pane opens and after a save; an open pane does not follow the worker.
 
 **Off reads nothing.** While the switch is off for the session, the status pane shows `State` and `Switch`, the
