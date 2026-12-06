@@ -51,11 +51,38 @@ final class PostgresAdapterInterlockTest extends munit.FunSuite {
     }
   }
 
-  test("a URL names its database with and without what a driver reports beside it: the parameters of a connection, and the prefix of a fixture's wrapping driver; a URL that is no PostgreSQL URL names none") {
+  test("a URL names a database of the runner's only as the fixtures of this test tree write one: before `jdbc:postgresql://` nothing, or the prefix of a wrapping driver of this tree, and after `?` parameters of the names that the fixtures append and of no other, whatever a value is; a parameter is judged by its name as the driver takes it, with a value, without one and repeated, and one with nothing in it is refused; a URL that is no PostgreSQL URL names none") {
     marked(s"${PostgresAdapter.Marker} $url") { directory =>
       val owned=PostgresAdapter.owned(environment(root -> directory.toString))
       List(url,s"$url?options=-c%20statement_timeout%3D10000",s"$url?currentSchema=own_1,public&ApplicationName=backfill",s"jdbc:measure-source:$url",s"jdbc:measure-source:$url?currentSchema=own_1").foreach(reported => assert(owned(reported),reported))
       List("jdbc:postgresql://127.0.0.1:1/another?currentSchema=owned",s"jdbc:measure-source:jdbc:postgresql://127.0.0.1:1/another?url=$url","jdbc:h2:mem:owned","").foreach(reported => assert(!owned(reported),reported))
+      /** What the interlock decides of each URL, to be compared at once. */
+      def decided(urls: List[String]): List[(String,Boolean)] = urls.map(reported => reported -> owned(reported))
+      // A UUID as java.util.UUID prints one.
+      val unique="0f8fad5b-d9cb-469f-a165-70867728950e"
+      val written=List(
+        // The four names that the fixtures append, each alone and together; one without a value, and one repeated.
+        s"$url?options=-c+enable_indexscan%3Doff",s"$url?currentSchema=%22own_1%22,public",s"$url?ApplicationName=backfill",s"$url?assumeMinServerVersion=9.0",
+        s"$url?options=-c%20statement_timeout%3D10000&ApplicationName=backfill&assumeMinServerVersion=9.0",s"$url?currentSchema",s"$url?currentSchema=own_1&currentSchema=own_2",
+        // A value is no name: what stands after the first `=` of a parameter, a second `?` too, is its value.
+        s"$url?options=PGPORT=2",s"$url?options=-c%20statement_timeout%3D10000?PGPORT=2",
+        // The prefix of each wrapping driver of the tree: the five of one name, and the six that a case registers under a name with a UUID of its own.
+        s"jdbc:chronicle-source:$url",s"jdbc:measure-source:$url?options=-c%20statement_timeout%3D10000",s"jdbc:chronicle-snapshot:$url",s"jdbc:chronicle-account-characterisation:$url",s"jdbc:chronicle-login-attempts:$url",
+        s"jdbc:chronicle-counted:$unique:$url",s"jdbc:chronicle-delayed:$unique:$url",s"jdbc:chronicle-postwrite:$unique:$url",s"jdbc:chronicle-rollback-failure:$unique:$url",s"jdbc:owner-actions-$unique:$url",s"jdbc:heartbeat-$unique:$url?currentSchema=own_1")
+      assertEquals(decided(written),written.map(_ -> true))
+      val another=List(
+        // The names by which PostgreSQL's driver takes a port, a database, a host, a service file and a socket factory; the keys of a service file, which it takes as the first three in any letter case.
+        s"$url?PGPORT=2",s"$url?PGDBNAME=another",s"$url?PGHOST=10.0.0.9",s"$url?service=another",s"$url?socketFactory=another.Factory",s"$url?port=2",s"$url?Host=10.0.0.9",s"$url?dbname=another",
+        // A name outside the list beside names of it, in every place; without a value; and one that names no destination.
+        s"$url?currentSchema=own_1&PGPORT=2",s"$url?PGPORT=2&currentSchema=own_1",s"$url?options=-c%20statement_timeout%3D10000&PGDBNAME=another&ApplicationName=backfill",s"$url?PGPORT",s"$url?socketTimeout=0",
+        // A name of the list in another letter case, and with its letters encoded, is another name.
+        s"$url?currentschema=own_1",s"$url?OPTIONS=-c%20statement_timeout%3D10000",s"$url?%6Fptions=-c%20statement_timeout%3D10000",
+        // A parameter with nothing in it: after the `?`, at the beginning, between two and at the end.
+        s"$url?",s"$url?&currentSchema=own_1",s"$url?currentSchema=own_1&&ApplicationName=backfill",s"$url?currentSchema=own_1&",
+        // Before the URL: another scheme, a URL of another driver that holds this one, a prefix of the tree twice, more or less than one, and a name of a case's own without its UUID or with another text.
+        s"jdbc:another-driver:$url",s"jdbc:h2:mem:fixture;INIT=$url",s"jdbc:measure-source:jdbc:measure-source:$url",s"jdbc:measure-source:jdbc:chronicle-source:$url",s"jdbc:measure-source-2:$url",s"jdbc:measure-source$url",s" $url",
+        s"jdbc:heartbeat-:$url",s"jdbc:heartbeat-$url",s"jdbc:heartbeat-1-2-3-4-5:$url",s"jdbc:chronicle-counted:$url",s"jdbc:heartbeat-${unique.toUpperCase}:$url",s"jdbc:heartbeat-$unique:x:$url")
+      assertEquals(decided(another),another.map(_ -> false))
     }
   }
 
@@ -69,6 +96,13 @@ final class PostgresAdapterInterlockTest extends munit.FunSuite {
         assertEquals(refusal.getMessage,PostgresAdapter.unowned)
       }
     }
+    // The variable and the configuration hold the marker's URL with a parameter by which the driver takes another port:
+    // the marker names the database at the URL's own port, and that one is another.
+    marked(s"${PostgresAdapter.Marker} $url") { directory =>
+      val elsewhere=s"$url?PGPORT=2"
+      val refusal=intercept[IllegalStateException](PostgresAdapter.database(named.copy(jdbcUrl=elsewhere),Some(elsewhere),PostgresAdapter.owned(environment(root -> directory.toString)))(_ => reached=true))
+      assertEquals(refusal.getMessage,PostgresAdapter.unowned)
+    }
     assert(!reached,"the case ran on a database the runner does not own")
   }
 
@@ -77,5 +111,11 @@ final class PostgresAdapterInterlockTest extends munit.FunSuite {
     val refusal=intercept[IllegalStateException](PostgresAdapter.unregistered(connection("jdbc:postgresql://127.0.0.1:1/another?options=-c%20statement_timeout%3D10000"),Fixtures.config()))
     assertEquals(refusal.getMessage,PostgresAdapter.unowned)
     assert(PostgresAdapter.unowned.contains("chronicle/scripts/test-postgres.sh"),"the refusal names the runner")
+    // In a JVM of the runner, whose marker names its database: a connection that reports that database's URL with a
+    // parameter by which the driver takes another port is a connection of another database.
+    PostgresAdapter.named().foreach { mine =>
+      val elsewhere=intercept[IllegalStateException](PostgresAdapter.unregistered(connection(s"$mine?PGPORT=1"),Fixtures.config()))
+      assertEquals(elsewhere.getMessage,PostgresAdapter.unowned)
+    }
   }
 }
