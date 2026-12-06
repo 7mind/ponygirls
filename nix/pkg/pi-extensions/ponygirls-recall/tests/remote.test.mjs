@@ -264,8 +264,8 @@ test('a remote source that fails is named before the groups of the others, with 
   assert.ok(text.endsWith('\n\nSources without hits:\n- Manure (manure): empty; mode lexical, searched the metadata of the artifacts uploaded with the project path /fixture/checkouts/recall-fixture\n'), text);
 });
 
-test('the list of sources is in the order of the groups: Haystack first, Chronicle after the Historian, the archive, then Manure and Blabber', () => {
-  assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'chronicle', 'archive', 'manure', 'blabber']);
+test('the list of sources is in the order of the groups: Haystack first, the session index and Chronicle after the Historian, the archive, then Manure and Blabber', () => {
+  assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'sessions', 'chronicle', 'archive', 'manure', 'blabber']);
   for (const source of [...REMOTE, BLABBER]) assert.deepEqual([source.abilities.modes.literal, source.abilities.modes.lexical, source.abilities.modes.semantic, source.abilities.modes.hybrid], [null, 'lexical', 'semantic', 'hybrid'], source.id);
 });
 
