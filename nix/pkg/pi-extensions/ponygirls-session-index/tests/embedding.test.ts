@@ -193,18 +193,21 @@ test('a worker that loses the lease makes no further step, and the one that took
     const { service, root, corpus, files } = scene;
     scene.bench.indexer.release();
     const clock = new ManualClock(START);
-    const second = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'second', embedding: sources(scene) });
+    // The lease expires within the time between two looks: what ends the stepping is the renewal before a step.
+    const times = { ...TIMES, leaseExpiry: 1_000, leaseRenewal: 500 };
+    assert.ok(times.leaseExpiry < times.passInterval && LEASE_EXPIRY_MILLISECONDS > times.leaseExpiry);
+    const second = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'second', times, embedding: sources(scene) });
     let taken = -1;
-    const first = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'first', embedding: sources(scene) });
+    const first = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'first', times, embedding: sources(scene) });
     try {
       service.coming = (asked) => {
         if (asked.kind !== 'documents' || taken >= 0 || service.documents().length < 32) return;
-        clock.advance(LEASE_EXPIRY_MILLISECONDS);
+        clock.advance(times.leaseExpiry);
         assert.equal(second.indexer.acquire(), true);
         taken = first.steps.length;
       };
-      let sleeps = 0;
-      await runOf(first, clock, () => (sleeps += 1) > 3).run;
+      // It is told to stop at its first wait, which comes when it has found the lease gone and cannot take it back.
+      await runOf(first, clock, () => true).run;
       assert.deepEqual(first.steps.slice(taken), ['embedded'], 'only the step whose request was out when the lease went');
       assert.equal(service.documents().length, 32);
       assert.deepEqual([first.indexer.holding, second.index.catalogue.lease()!.holder, graphFiles(scene).length], [false, 'second', 0], 'it keeps no lease and saved no graph');
