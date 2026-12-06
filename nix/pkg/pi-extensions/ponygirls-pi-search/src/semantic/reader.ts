@@ -11,7 +11,7 @@ import { openVectors, type VectorSpace, type Vectors } from '../vectors/vectors.
 import { wordExpression } from '../word-tokens.ts';
 import { lastAdoptionOf } from './adoptions.ts';
 import type { HoldReason } from './errors.ts';
-import { rankedPage, refuse, refuseUnanswerable, wordLeg, type RankedPage } from './page.ts';
+import { rankedPage, refuse, refuseUnanswerable, unembeddedChunks, wordLeg, type PageSources, type RankedPage } from './page.ts';
 import type { Adoption } from './semantic.ts';
 
 export interface SemanticReaderParts {
@@ -31,10 +31,8 @@ export interface SemanticReaderStatus {
   readonly adopted: Adoption | null;
   /** Why the service cannot be bound to the manifest that the index adopted; null where it is, or none is adopted. */
   readonly failure: EmbeddingFailure | null;
-  /** The chunks of the index. */
+  /** The chunks of the index. How many of them have no vector is not said here: it is dear (`unembedded`). */
   readonly chunks: number;
-  /** Of them, those that have a vector in the adopted space; 0 while this object is bound to none. */
-  readonly withVector: number;
   /** What the saved graph holds and what an answer lacks; null while this object is bound to no space. */
   readonly graph: GraphReaderState | null;
   /** null while this object does not hold. */
@@ -43,14 +41,19 @@ export interface SemanticReaderStatus {
 
 export interface SemanticReader {
   /** What this object knows, without any request to the service. It looks at the store and maps the graph that
-   *  the store names. */
+   *  the store names. It reads no chunk and no vector that the graph holds. */
   status(): SemanticReaderStatus;
+  /** A page whose `pending` is what the ranking lacked of the stored vectors in scope (`Nearest.lacking`), and no
+   *  more: the chunks in scope without a vector are not counted for it. */
   semantic(query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage>;
   hybrid(query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage>;
+  /** The chunks in scope that have no vector in the adopted space: the part of `pending` that a page of this
+   *  object leaves out, so that this number added to a page's `pending` is the `pending` of the other objects. It
+   *  makes no request, and reads every chunk of the scope. Refused as a search is while this object is closed,
+   *  has no service, holds, or is bound to no manifest. */
+  unembedded(scope: Scope): number;
   close(): void;
 }
-
-const EVERYWHERE: Scope = { kind: 'all' };
 
 interface Bound {
   readonly adoption: Adoption;
@@ -98,8 +101,7 @@ class IndexSemanticReader implements SemanticReader {
     return this.#store.reading(() => {
       const state = { service: this.#service !== null, failure: this.#failure, hold: this.#hold };
       const { chunks } = this.#index.counts();
-      if (bound === null) return { ...state, adopted: null, chunks, withVector: 0, graph: null };
-      return { ...state, adopted: bound.adoption, chunks, withVector: bound.vectors.counts(EVERYWHERE).withVector, graph };
+      return bound === null ? { ...state, adopted: null, chunks, graph: null } : { ...state, adopted: bound.adoption, chunks, graph };
     });
   }
 
@@ -109,6 +111,14 @@ class IndexSemanticReader implements SemanticReader {
 
   hybrid(query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage> {
     return this.searched('hybrid', query, scope, page, signal);
+  }
+
+  unembedded(scope: Scope): number {
+    const bound = this.answering();
+    return this.#store.reading(() => {
+      this.refuseHeld(bound);
+      return unembeddedChunks(bound.vectors, scope);
+    });
   }
 
   close(): void {
@@ -165,14 +175,22 @@ class IndexSemanticReader implements SemanticReader {
     if (this.supersededNow(bound) && this.#hold !== null) refuse({ kind: 'held', hold: this.#hold });
   }
 
-  private async searched(mode: 'semantic' | 'hybrid', query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage> {
+  /** What this object is bound to, or the refusal of an object that cannot answer: closed, without a service,
+   *  holding, or bound to no manifest. */
+  private answering(): Bound {
     this.requireOpen();
-    if (signal.aborted) refuse({ kind: 'cancelled' });
     if (this.#service === null) refuse({ kind: 'not-configured' });
     const bound = this.bound();
     if (bound !== null) this.refuseHeld(bound);
     if (this.#hold !== null) refuse({ kind: 'held', hold: this.#hold });
     if (bound === null) return refuse({ kind: 'not-adopted', failure: this.#failure });
+    return bound;
+  }
+
+  private async searched(mode: 'semantic' | 'hybrid', query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage> {
+    this.requireOpen();
+    if (signal.aborted) refuse({ kind: 'cancelled' });
+    const bound = this.answering();
     refuseUnanswerable(query, page);
     // The word leg says what it refuses of a query before the query is sent anywhere.
     if (mode === 'hybrid') wordLeg(() => wordExpression(query));
@@ -182,7 +200,9 @@ class IndexSemanticReader implements SemanticReader {
     return this.#store.reading(() => {
       // The index may have adopted another manifest while the query was out.
       this.refuseHeld(bound);
-      return rankedPage(mode, { index: this.#index, vectors: bound.vectors, nearest: (vector, k, within) => bound.graph.nearest(vector, k, within) }, query, direction, scope, page);
+      // The chunks without a vector are not counted for a page: that count reads every chunk of the scope.
+      const sources: PageSources = { index: this.#index, vectors: bound.vectors, nearest: (vector, k, within) => bound.graph.nearest(vector, k, within), unembedded: () => 0 };
+      return rankedPage(mode, sources, query, direction, scope, page);
     });
   }
 

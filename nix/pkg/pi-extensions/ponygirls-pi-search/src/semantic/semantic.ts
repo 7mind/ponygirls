@@ -16,7 +16,7 @@ import { wordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
 import { DocumentTexts, type TextSource } from './documents.ts';
 import type { HoldReason } from './errors.ts';
-import { rankedPage, refuse, refuseUnanswerable, wordLeg, type RankedPage } from './page.ts';
+import { rankedPage, refuse, refuseUnanswerable, unembeddedChunks, wordLeg, type PageSources, type RankedPage } from './page.ts';
 import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, MISSING_PAGE_CHUNKS } from './settings.ts';
 
 /** A clock in milliseconds since the epoch: the time of an adoption and the time of the next attempt are its readings. */
@@ -112,8 +112,9 @@ export interface SemanticWriterStatus extends SemanticStatus {
  *  whose steps also save the graph when that is due. */
 export interface SemanticWriter extends SemanticSearch {
   status(): SemanticWriterStatus;
-  /** Saves the graph now, whatever the policy says. null: no manifest is adopted yet, or the store holds no vector
-   *  of the adopted space; nothing was written. */
+  /** Saves the graph now, whatever the policy says. null: nothing was written, because no manifest is adopted yet,
+   *  or for a reason of `VectorGraphWriter.save` (the graph is being built again, or was discarded just now for its
+   *  keys that are not live, or the store holds no vector of the adopted space). */
   save(): SavedGraph | null;
 }
 
@@ -276,12 +277,13 @@ class IndexSemanticSearch implements SemanticSearch {
   }
 
   /** Saves the graph where the policy says that it is due. A graph that is being built again holds less than the
-   *  saved one, and is not saved in its place. */
-  private savedWhenDue(writer: VectorGraphWriter, policy: GraphSavePolicy): void {
+   *  saved one, and is not saved in its place. Returns whether a save was due and wrote nothing: the graph was
+   *  discarded for its keys that are not live, and is to be built again. */
+  private dueSaveDiscarded(writer: VectorGraphWriter, policy: GraphSavePolicy): boolean {
     const state = writer.state();
-    if (state.behind || state.unsaved < policy.afterVectors) return;
-    if (this.#savedAt !== null && this.#dependencies.graph.clock.now() - this.#savedAt < policy.intervalMilliseconds) return;
-    this.saved(writer);
+    if (state.behind || state.unsaved < policy.afterVectors) return false;
+    if (this.#savedAt !== null && this.#dependencies.graph.clock.now() - this.#savedAt < policy.intervalMilliseconds) return false;
+    return this.saved(writer) === null;
   }
 
   async step(budget: WorkBudget, signal: AbortSignal): Promise<StepReport> {
@@ -379,12 +381,12 @@ class IndexSemanticSearch implements SemanticSearch {
     if (bound === null) throw new Error('a step went on without an adopted manifest');
     const left = work.left();
     const lacking = left > 0 ? bound.graph.advance({ vectors: budget.vectors, milliseconds: left }) : this.graphLacks(bound);
-    if (bound.writer !== null && this.#saving !== null) this.savedWhenDue(bound.writer, this.#saving.policy);
+    const toBuild = bound.writer !== null && this.#saving !== null && this.dueSaveDiscarded(bound.writer, this.#saving.policy);
     // What the step saw: whether its pass found a chunk to embed, or stopped before the last one.
     let toEmbed = !passEnded;
     // The proof that the adopted space lacks nothing is not begun once the budget is spent.
     if (passEnded && !this.#othersRemoved && work.left() > 0) toEmbed = !this.otherSpacesRemoved(bound);
-    return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0));
+    return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0 || toBuild));
   }
 
   /** Learns the service's manifest and adopts it for the life of this object. */
@@ -587,7 +589,12 @@ class IndexSemanticSearch implements SemanticSearch {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
       // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
-      return rankedPage(mode, { index: this.#index, vectors: bound.vectors, nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within) }, query, direction, scope, page);
+      const sources: PageSources = {
+        index: this.#index, vectors: bound.vectors,
+        nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within),
+        unembedded: (within) => unembeddedChunks(bound.vectors, within),
+      };
+      return rankedPage(mode, sources, query, direction, scope, page);
     });
   }
 

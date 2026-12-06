@@ -55,7 +55,8 @@ export interface GraphWriterState {
   readonly notResumed: UnusableGraphFile | null;
   /** How many vectors the graph took in since it was saved or resumed. */
   readonly unsaved: number;
-  /** Whether the graph holds less than the saved one that it resumed from or saved: it is being built again. */
+  /** Whether the graph holds less than the saved one that it resumed from or saved: it is being built again, and
+   *  is not saved in that one's place. */
   readonly behind: boolean;
 }
 
@@ -63,8 +64,11 @@ export interface GraphWriterState {
  *  from what was saved there. The caller guarantees that an index has one writer at a time. */
 export interface VectorGraphWriter extends VectorGraph {
   /** Writes the graph as it is to a new file of the directory and, when the file is whole and on the disk, names
-   *  it in the store as the next generation; then removes the files that the store does not name. null: the store
-   *  holds no vector of the space, and nothing was written. It blocks while it writes. */
+   *  it in the store as the next generation; then removes the files that the store does not name. It first counts
+   *  the keys of vectors that are not live, which `advance` of a writer does not: where they are more than
+   *  `STALE_KEYS_SHARE` of the keys, the graph is discarded, to be built again by `advance`, and nothing is written.
+   *  null: nothing was written, for that reason, or because the graph holds less than the saved one (`behind`),
+   *  or because the store holds no vector of the space. It blocks while it counts and writes. */
   save(): SavedGraph | null;
   state(): GraphWriterState;
 }
@@ -136,7 +140,7 @@ class UsearchVectorGraph implements VectorGraph {
       throw new VectorGraphRefusal({ kind: 'budget-out-of-range', vectors: budget.vectors, milliseconds: budget.milliseconds });
     }
     const started = this.clock.now();
-    this.counts.reading(() => this.discardWhenStale(graph));
+    if (this.countsDeadKeysAtAdvance()) this.counts.reading(() => this.discardWhenStale(graph));
     for (let added = 0; added < budget.vectors;) {
       const page = this.vectors.read(this.frontier, Math.min(ADVANCE_PAGE_VECTORS, budget.vectors - added));
       if (page.length === 0) break;
@@ -215,7 +219,7 @@ class UsearchVectorGraph implements VectorGraph {
 
   /** Discards a graph of which too many keys belong to vectors that are not live; `advance` builds it again from
    *  the first id. The keys of live vectors are the live vectors up to the last id taken in. */
-  private discardWhenStale(graph: AddonIndex): void {
+  protected discardWhenStale(graph: AddonIndex): void {
     const held = graph.size();
     if (held === 0) return;
     const space = this.counts.space();
@@ -229,6 +233,11 @@ class UsearchVectorGraph implements VectorGraph {
 
   /** The graph was discarded for its keys that are not live. */
   protected discarded(): void {}
+
+  /** Whether every `advance` counts the keys that are not live. */
+  protected countsDeadKeysAtAdvance(): boolean {
+    return true;
+  }
 }
 
 class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
@@ -274,7 +283,9 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
       this.requireSoleWriter();
       return this.counts.space();
     });
-    if (space === null) return null;
+    if (space === null || this.behind()) return null;
+    this.counts.reading(() => this.discardWhenStale(graph));
+    if (this.graph !== graph) return null;
     const generation = (this.named === null ? NO_GENERATION : this.named.saved.generation) + 1;
     const token = this.files.token();
     const path = join(this.directory, fileNameOf(generation, token));
@@ -304,12 +315,22 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
 
   state(): GraphWriterState {
     this.open();
-    const behind = this.usable && this.named !== null && this.frontier < this.named.saved.frontier;
-    return { saved: this.named === null ? null : this.named.saved, notResumed: this.notResumed, unsaved: this.insertions - this.insertionsSaved, behind };
+    return { saved: this.named === null ? null : this.named.saved, notResumed: this.notResumed, unsaved: this.insertions - this.insertionsSaved, behind: this.behind() };
+  }
+
+  /** Whether the graph holds less than the saved one that this writer resumed from or saved. */
+  private behind(): boolean {
+    return this.usable && this.named !== null && this.frontier < this.named.saved.frontier;
   }
 
   protected override discarded(): void {
     this.insertionsSaved = 0;
+  }
+
+  /** The count reads every vector row up to the last one taken in, which at the size a graph is saved for takes
+   *  longer than a step of work should. A writer counts where the count matters: before it saves. */
+  protected override countsDeadKeysAtAdvance(): boolean {
+    return false;
   }
 
   /** What the store names for the space now; null where it names nothing, or holds no vector of the space. */
