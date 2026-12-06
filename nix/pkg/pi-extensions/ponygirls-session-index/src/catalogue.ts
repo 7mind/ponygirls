@@ -70,6 +70,15 @@ const SCHEMA = `
   INSERT INTO state(only) VALUES (1);
 `;
 
+/** What the embedding of the conversation failed at last. The table is no part of the catalogue's form: a worker
+ *  that embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it. */
+const EMBEDDING_TABLE = 'embedding';
+const EMBEDDING_SCHEMA = `CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
+  only INTEGER PRIMARY KEY CHECK(only = 1),
+  failure TEXT NOT NULL,
+  failure_at INTEGER NOT NULL
+) STRICT`;
+
 /** The root of an index is not the user's own, or its group or others can read, write or enter it. */
 export class RootNotPrivate extends Error {
   constructor(root: string) {
@@ -380,6 +389,15 @@ export class Catalogue {
     this.#run('UPDATE state SET failure = ?, failure_at = ?', failure === null ? null : failure.text, failure === null ? null : failure.at);
   }
 
+  /** What the embedding of the conversation failed at last; null: its last request succeeded. */
+  setEmbeddingFailure(failure: Failure | null): void {
+    this.#write(() => {
+      this.#database.exec(EMBEDDING_SCHEMA);
+      this.#run(`DELETE FROM ${EMBEDDING_TABLE}`);
+      if (failure !== null) this.#run(`INSERT INTO ${EMBEDDING_TABLE}(only, failure, failure_at) VALUES (1, ?, ?)`, failure.text, failure.at);
+    });
+  }
+
   // ------------------------------------------------------------------------------------------- what anyone reads
 
   /** A live file by its id; null for a file that is gone, changed, or was never there. */
@@ -412,6 +430,14 @@ export class Catalogue {
   failure(): Failure | null {
     const row = this.#one('SELECT failure, failure_at FROM state');
     return row === undefined || row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
+  }
+
+  /** What the embedding of the conversation failed at last, as the worker recorded it; null where its last
+   *  request succeeded, and for a catalogue in which no worker has embedded. */
+  embeddingFailure(): Failure | null {
+    if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return null;
+    const row = this.#one(`SELECT failure, failure_at FROM ${EMBEDDING_TABLE}`);
+    return row === undefined ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
   }
 
   /** The text seen in the live files of one origin, by kind: of every kind, whatever the setting indexes. */
