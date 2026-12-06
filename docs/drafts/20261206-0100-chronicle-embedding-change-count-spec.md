@@ -748,6 +748,13 @@ same: an unfinished one is ended, and a failed one at its head is closed (U7.R3)
 **E14. The script's diagnostics (CC.R18; R5).** A refusal of the script names the option that it refuses and
 never an option's value: an address given to it is in no line that it writes.
 
-*Open until the corrections are in:* CC.N10's third state, "a decision that cannot be applied" (R8): either a
-case with a planted decision that decodes and that the apply refuses, or CC.N10 names two states and says why no
-stored row reaches the third.
+**E15. CC.N10's `internal` states (CC.R11, CC.N10; R8).** CC.R11 and CC.N10 name three: a taken decision whose
+value does not hash to its output hash, one that does not decode, and one that cannot be applied. A stored row
+reaches the first two, and each has a case. The third has none, and CC.N10 reads without it: a decision that
+decodes has passed, with the same three values, the check that the apply runs first (`ProblemPassages.decode`,
+`ProblemPassages.scala:390-392`; `accept`, `:195-196`), and of what the apply refuses beyond that check a stored
+row reaches one thing, the exhaustion of a head's passage ordinals (`:217`: 2,147,483,647 parts in the windows
+before it, in a walk that starts at the head's first window), which no fixture plants. The build's author read
+every check of `accept` and of what it calls for this (the unit's build log has the list). The mapping stays, as
+the worker has it (`Models.scala:647`; the count's is in `EmbeddingChangeCount.applied`): a session whose apply
+fails is `faulty` under `internal`. It is held by reading, not by a case.
