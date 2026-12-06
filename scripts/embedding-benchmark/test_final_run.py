@@ -14,17 +14,13 @@ from unittest import mock
 
 import benchmark_eval
 import final_prepare
+import final_writers
 import local_llm
 import store
 import student_deliver
 import student_judge
 import student_rule
 import test_final_prepare
-
-try:
-    import final_writers
-except ImportError:  # The code before a store's answers were bound to their writers: the cases of Bound fail on it, each for its reason.
-    final_writers = None
 
 PROMPT = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
 COMMIT = "c0ffee0000000000000000000000000000000000"
@@ -201,8 +197,6 @@ class Laid(test_final_prepare.Fabricated):
     def bind(self, role):
         """Writes the final run's record of what its jobs appended to a judge's store, for the store as it is: the
         whole run's grading, the reserved run's, and behind them the answers of asking again."""
-        if final_writers is None:
-            return
         path = final_writers.record_path(self.student, self.keys[role])
         if os.path.exists(path):
             os.remove(path)
@@ -750,7 +744,6 @@ class StubJudge:
         return ["no grade here" if StubJudge.asked == 1 and place == 0 else "GRADE: %d" % (len(json.dumps(message)) % 4) for place, message in enumerate(messages)]
 
 
-@unittest.skipIf(final_writers is None, "the writers of the final run's stores are not there")
 class Writers(Laid):
     """The final run's writers (final_writers.py) around unit J2's tools as they are, with a stub in the model's
     place: a grading in two parts, their merge, a re-asking; the final run's record of each; the admission."""
