@@ -23,16 +23,49 @@ object PostgresAdapter extends StoreAdapter {
   /** The refusal of a database that the runner's marker does not name: the message of the failure that it raises,
     * which is no [[DomainError]], so that no case takes it for a refusal of the product that it expects. */
   val unowned = s"refused: no database of this run's own: chronicle/scripts/test-postgres.sh names the databases that it made in the file $markerFile of its root directory ($runnerRoot), and Chronicle's PostgreSQL fixtures, which migrate and empty a database, open no other"
+  /** What a suite of this test tree writes before `jdbc:postgresql://` in a URL that it opens: the prefix of a JDBC
+    * driver that the suite registers in front of PostgreSQL's, and that takes its prefix off before it gives the rest
+    * to PostgreSQL's driver. A closed list, each as its suite states it: SourceProbe's (ReadSourceFixture), and those
+    * of CheckpointSnapshotBudgetTest, IndexedSearchSnapshotTest, AccountHttpCharacterisationTest and
+    * LoginAttemptsHttpTest. */
+  private val wrappers = Set("jdbc:chronicle-source:","jdbc:measure-source:","jdbc:chronicle-snapshot:","jdbc:chronicle-account-characterisation:","jdbc:chronicle-login-attempts:")
+  /** The same of the drivers that a case registers under a name of its own: the text listed here, then
+    * `ownName`. RetryFailedActionsTest's four, OwnerReindexActionsTest's and BrowserWebSocketTest's. */
+  private val ownWrappers = Set("jdbc:chronicle-counted:","jdbc:chronicle-delayed:","jdbc:chronicle-postwrite:","jdbc:chronicle-rollback-failure:","jdbc:owner-actions-","jdbc:heartbeat-")
+  /** A UUID as java.util.UUID prints one, and the colon that ends a prefix. */
+  private val ownName = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:".r
+  /** The names of the parameters that the fixtures of this test tree append to a URL that they open. A closed list:
+    * the schemas of a connection's path (Fixtures.ownSchema, this adapter's fixtures of the activity and of the
+    * hints, RetryFailedJobsTest, EmbeddingIdentityStartTest, IndexProfilesTest), settings of its session
+    * (ArchiveIndexTest, ArchiveSearchTest, ArchiveHeadCandidateTest, EmbeddingIdentityStartTest, EpochSchemaTest),
+    * and the session's name with what the driver is to assume of the server's version (ArchiveHeadCandidateTest).
+    * None is a name by which PostgreSQL's driver takes a host, a port, a database, a service file or a socket
+    * factory. */
+  private val parameters = Set("currentSchema","options","ApplicationName","assumeMinServerVersion")
   /** The safety interlock, decided in this one place for every fixture: whether a JDBC URL names a database that the
     * runner of `environment` made. A start migrates a database, and a reset empties it and removes its registry and
     * its users, so the fixtures open only what the marker file of the runner's root names: without a root, without
     * the file, and for a URL that no line of the file names, nothing. A URL is taken as a configuration states it or
-    * as a driver reports it of a connection: what a fixture's wrapping driver puts before `jdbc:postgresql://`, and
-    * the parameters from `?` on, are no part of a database's name. Pure, but for reading the file. */
+    * as a driver reports it of a connection, and it names a database of the runner's only where all three hold.
+    * Before `jdbc:postgresql://` stands nothing, or exactly the prefix of a wrapping driver of this test tree
+    * (`wrappers`, `ownWrappers`). The text from there up to the first `?` is a line of the file. And every parameter
+    * after that `?` has a name of `parameters`: PostgreSQL's driver takes its destination from parameters as well
+    * as from the text before them, under more names than a list of them would hold, so any name outside the list
+    * makes the URL name no database of the runner's, whatever its value. The parameters are read as that driver
+    * reads them: they are divided at `&`, a parameter's name ends at its first `=` or is the whole of it, and names
+    * are compared exactly, letter case included. A parameter with nothing in it, which the driver passes over, has
+    * no name of the list and is refused. Pure, but for reading the file. */
   private[chronicle] def owned(environment: String => Option[String]): String => Boolean = {
     val named=environment(runnerRoot).map(java.nio.file.Path.of(_,markerFile)).filter(java.nio.file.Files.isRegularFile(_))
       .fold(Set.empty[String])(file => java.nio.file.Files.readAllLines(file).asScala.collect { case line if line.startsWith(s"$Marker ") => line.stripPrefix(s"$Marker ") }.toSet)
-    url => { val from=url.indexOf("jdbc:postgresql://"); from>=0 && named(url.substring(from).takeWhile(_!='?')) }
+    def wrapper(prefix: String): Boolean = wrappers(prefix) || ownWrappers.exists(stated => prefix.startsWith(stated) && ownName.matches(prefix.stripPrefix(stated)))
+    url => {
+      val from=url.indexOf("jdbc:postgresql://")
+      from>=0 && (from==0 || wrapper(url.take(from))) && {
+        val (database,query)=url.substring(from).span(_!='?')
+        named(database) && (query.isEmpty || query.tail.split("&",-1).forall(parameter => parameters(parameter.takeWhile(_!='='))))
+      }
+    }
   }
   /** The decision for this JVM: its environment and its runner's marker, read once. */
   private lazy val own: String => Boolean = owned(sys.env.get)
