@@ -320,6 +320,8 @@ def under_every_grade(view, runs, lines, missing, models, clusters, held_by_a_pa
 
 
 def opened(arguments):
+    store.run_name(arguments.run)
+    store.run_name(arguments.reserved)
     data, student, view = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir), store.require_data_dir(arguments.view)
     runs = (arguments.run, arguments.reserved)
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
@@ -406,6 +408,7 @@ def marks(conditions):
 
 
 def tables(arguments):
+    store.run_name(arguments.run)
     labels, views = zip(*(entry.split("=", 1) for entry in arguments.views.split(",")))
     figures = [store.read_json(os.path.join(store.require_data_dir(view), "runs", arguments.run, "results", "judges-student.json")) for view in views]
     models = arguments.models.split(",")
