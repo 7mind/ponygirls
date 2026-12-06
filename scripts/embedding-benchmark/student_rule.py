@@ -748,7 +748,8 @@ def accounted(view, judge, runs):
     requests = sum(record["requests"] for record in again)
     if further != requests:
         refuse("%d further answers of pooled pairs in the store and %d requests in the log's records of asking again: %d answers are of no record" % (further, requests, abs(further - requests)))
-    most = max(answers[pair] for pair in union)
+    # No pooled pair (every query of R, T and H has too few candidates): nothing to account for, and no exception.
+    most = max((answers[pair] for pair in union), default=0)
     if most > 1 + student_regrade.FURTHER_REQUESTS:
         refuse("a pooled pair has %d answers, more than its first and %d further ones" % (most, student_regrade.FURTHER_REQUESTS))
     return {"pooled_pairs": len(union), "gradings": gradings, "pairs_sent": pairs_sent, "records_of_asking_again": len(again), "further_answers": further}
