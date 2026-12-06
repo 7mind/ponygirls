@@ -115,12 +115,15 @@ export function identityOfFile(path: string | null): FileIdentity | null {
  *  in more than one way. */
 export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly own: FileIdentity | null }
 
+/** Whether a session file is that of the session that asks. */
+const isOwn = (asking: Asking, file: SessionFile): boolean => asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode;
+
 function shown(asking: Asking, file: SessionFile): SessionShown {
   // A name is what a user typed: it is redacted as every text is, and a name that the rules cannot read is none.
   const name = file.name === null ? null : asking.redaction.text(file.name);
   return {
     session: file.session, name, prompt: name === null ? firstPrompt(asking.index, file, asking.redaction) : null, started: file.started, lastEntry: file.lastEntry,
-    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode,
+    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: isOwn(asking, file),
   };
 }
 
@@ -389,7 +392,8 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
       const { stale, view } = paged(before, cut);
       if (stale !== null) return stale;
       const hits = page.map(({ passage, body }) => hitOf(passage, body, search.more(passage, body, budget)));
-      return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
+      const ownAmong = bodies.some(([, matching]) => [...matching.values()].some((file) => isOwn(asking, file)));
+      return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, ownAmong, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
     }
     /** The sessions that match, in their order. */
     const matched = new Set<string>();
@@ -421,6 +425,7 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
     const undecided = search.undecided();
     return {
       kind: 'found', hits: page.map(({ passage, body }, at) => hitOf(passage, body, said[at] ?? null)), sessions: matched.size,
+      ownAmong: [...matched].some((group) => { const file = files.get(group); return file !== undefined && isOwn(asking, file); }),
       // A candidate that was not compared, or could not be read back, in a session that is no hit may be one more session.
       exact: conversationDone && activityDone && undecided === 0, view, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), undecided, state,
     };
@@ -447,7 +452,7 @@ export function list(asking: Asking, question: Extract<Question, { kind: 'list' 
   const page = files.slice(question.offset, question.offset + question.limit);
   const before = files.slice(0, question.offset).map((file) => file.id);
   return staleView(question, before) ?? {
-    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, view: viewOf([...before, ...page.map((file) => file.id)]), state,
+    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, ownAmong: files.some((file) => isOwn(asking, file)), view: viewOf([...before, ...page.map((file) => file.id)]), state,
   };
 }
 

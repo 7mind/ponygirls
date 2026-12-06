@@ -1,5 +1,26 @@
 # Unit X3b: the session index leaves guarded tool results alone
 
+## Amendment of 6 December 2026, 21:32 UTC: the guard is withdrawn, the count's clause stays
+
+The owner decided to drop the guards (inbox Q498: "I guess we should drop all these fucking guards.
+Bullshit."). Of this brief only the third point of "What is fixed" remains, with the fifth as its bound:
+
+- **Stays**: a count that includes the asking session says so (`Found.ownAmong`, `Listed.ownAmong`, the clause
+  of `src/answer-text.ts`), in `find` and in `list`, on every page and where a count is "at least"; its tests,
+  in a test file named for what they test; its lines of the README. Every answer without the asking session
+  among its matches is the same bytes as on the base.
+- **Goes**, with its tests and its paragraphs of the README: `src/guarded.ts`; the change of `src/parts.ts`
+  and the member `withheld` (of `EntryRead` and of `EntryShown`) with its line in `read` and its two
+  constants; `./guarded.ts` in `OWN_RULE_SOURCES` (the identity of an index's texts is the base's again); the
+  line of `find` that leaves an index that is not built unsearched; the reproduction.
+- **The check of it**: `git diff <base> HEAD -- nix/pkg/pi-extensions/ponygirls-session-index/src` shows the
+  clause's lines and no other; the identity of the texts equals the base's (a test that exists, or one line
+  of your report with both digests).
+- The report: the head commit, the lines of source that remain, the texts a model reads, the checks with exit
+  codes and the case count, what you did not verify. At most 150 words.
+
+What follows is the brief as it was written, kept as the record of what was built and withdrawn.
+
 Brief of 6 December 2026 for one agent. Read `review-rules.md` in this directory and
 `docs/drafts/20261205-1815-local-search-engine/campaign.md` first: their rules bind the unit.
 

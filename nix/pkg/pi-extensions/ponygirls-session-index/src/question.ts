@@ -94,6 +94,8 @@ export interface Found {
   readonly hits: readonly Hit[];
   /** Sessions that match: all of them where `exact`, else those found. */
   readonly sessions: number;
+  /** The session that asks is one of the `sessions` counted, on this page or another. */
+  readonly ownAmong: boolean;
   readonly exact: boolean;
   /** What the next page of this question names: the sessions given up to this page's end. */
   readonly view: string;
@@ -108,7 +110,15 @@ export interface Found {
   readonly state: IndexState;
 }
 
-export interface Listed { readonly kind: 'listed'; readonly sessions: readonly SessionShown[]; readonly total: number; readonly view: string; readonly state: IndexState }
+export interface Listed {
+  readonly kind: 'listed';
+  readonly sessions: readonly SessionShown[];
+  readonly total: number;
+  /** The session that asks is one of the `total`, on this page or another. */
+  readonly ownAmong: boolean;
+  readonly view: string;
+  readonly state: IndexState;
+}
 
 /** A part as far as it is shown: `skippedBytes` before the text and `cutBytes` after it are left out. `asked`: the
  *  part that the place names; its text is shown around the passage. */
