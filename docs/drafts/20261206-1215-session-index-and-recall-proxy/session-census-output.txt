@@ -1,0 +1,229 @@
+session files found: main 505 in 186 project directories; subagent 12550 in 302 roots
+
+read: 13055 files of 13055, 0 could not be read; 24923.1 MB in 45.5 s with 7 workers: 547 MB/s together, 84 MB/s a worker (read, split, parse, measure, hash)
+
+== main sessions ==
+1. files 505; bytes 8750.3 MB; entries 1086584; lines that are no JSON object 0 (0.0 MB); parts of an unknown shape 0; files without a header 0
+   format versions (files): 3: 505
+   entries by type (for messages by role; for custom entries by the extension's type name), with the bytes of their lines:
+     message: assistant                                             322900 entries     5974.5 MB
+     message: toolResult                                            386784 entries     1782.3 MB
+     compaction                                                        951 entries      508.3 MB
+     context_edit                                                    65961 entries      187.0 MB
+     message: system                                                  3475 entries       69.3 MB
+     custom: cuckoo.report                                            1085 entries       54.8 MB
+     custom: cuckoo.state                                           148676 entries       38.7 MB
+     custom_message: codegraph-projects                              16143 entries       37.2 MB
+     custom_message: pi-subagents-notice                             39842 entries       26.9 MB
+     custom: ponygirls.context-archive                               65754 entries       19.2 MB
+     custom_message: decisions-context                                9606 entries       18.2 MB
+     custom_message: bg-task-completion                               6859 entries        9.2 MB
+     custom_message: cuckoo.inquiry                                   1085 entries        7.2 MB
+     custom_message: codex-goal-context                               2483 entries        7.1 MB
+     custom: cuckoo.edit                                              2320 entries        3.4 MB
+     message: user                                                    3953 entries        2.1 MB
+     custom_message: decisions-answer                                 1452 entries        1.3 MB
+     custom: codex-goal-commit                                        2758 entries        0.7 MB
+     custom_message: inbox-index                                       508 entries        0.6 MB
+     custom_message: cuckoo.resume                                     989 entries        0.4 MB
+     usage                                                             894 entries        0.4 MB
+     custom_message: inbox-notice                                      141 entries        0.1 MB
+     model_change                                                      903 entries        0.1 MB
+     thinking_level_change                                             864 entries        0.1 MB
+     custom: ponygirls.compaction.attempt                               33 entries        0.0 MB
+     custom_message: ponygirls:codex-risk-retry                         42 entries        0.0 MB
+     custom: codex-goal-notice                                          45 entries        0.0 MB
+     custom_message: ponygirls:codex-risk-retry-exhausted               27 entries        0.0 MB
+     session_info                                                       47 entries        0.0 MB
+     message: bashExecution                                              2 entries        0.0 MB
+     custom: historian.consent                                           1 entries        0.0 MB
+     custom: historian.enabled                                           1 entries        0.0 MB
+
+== subagent sessions ==
+1. files 12550; bytes 16172.9 MB; entries 2391329; lines that are no JSON object 0 (0.0 MB); parts of an unknown shape 0; files without a header 0
+   format versions (files): 3: 12550
+   entries by type (for messages by role; for custom entries by the extension's type name), with the bytes of their lines:
+     message: assistant                                             993233 entries     8711.2 MB
+     message: toolResult                                           1291266 entries     6609.2 MB
+     message: system                                                 12702 entries      549.2 MB
+     compaction                                                       1305 entries      167.4 MB
+     message: user                                                   31829 entries       91.6 MB
+     custom_message: pi-subagents-note                               27002 entries       26.7 MB
+     custom_message: pi-subagents-steer                               6934 entries        9.2 MB
+     model_change                                                    12909 entries        1.9 MB
+     thinking_level_change                                           13041 entries        1.7 MB
+     context_edit                                                     1108 entries        0.2 MB
+
+== both together ==
+1. files 13055; bytes 24923.1 MB; entries 3477913; lines that are no JSON object 0 (0.0 MB); parts of an unknown shape 0; files without a header 0
+   format versions (files): 3: 13055
+   entries by type (for messages by role; for custom entries by the extension's type name), with the bytes of their lines:
+     message: assistant                                            1316133 entries    14685.7 MB
+     message: toolResult                                           1678050 entries     8391.5 MB
+     compaction                                                       2256 entries      675.7 MB
+     message: system                                                 16177 entries      618.6 MB
+     context_edit                                                    67069 entries      187.1 MB
+     message: user                                                   35782 entries       93.7 MB
+     custom: cuckoo.report                                            1085 entries       54.8 MB
+     custom: cuckoo.state                                           148676 entries       38.7 MB
+     custom_message: codegraph-projects                              16143 entries       37.2 MB
+     custom_message: pi-subagents-notice                             39842 entries       26.9 MB
+     custom_message: pi-subagents-note                               27002 entries       26.7 MB
+     custom: ponygirls.context-archive                               65754 entries       19.2 MB
+     custom_message: decisions-context                                9606 entries       18.2 MB
+     custom_message: bg-task-completion                               6859 entries        9.2 MB
+     custom_message: pi-subagents-steer                               6934 entries        9.2 MB
+     custom_message: cuckoo.inquiry                                   1085 entries        7.2 MB
+     custom_message: codex-goal-context                               2483 entries        7.1 MB
+     custom: cuckoo.edit                                              2320 entries        3.4 MB
+     model_change                                                    13812 entries        2.1 MB
+     thinking_level_change                                           13905 entries        1.8 MB
+     custom_message: decisions-answer                                 1452 entries        1.3 MB
+     custom: codex-goal-commit                                        2758 entries        0.7 MB
+     custom_message: inbox-index                                       508 entries        0.6 MB
+     custom_message: cuckoo.resume                                     989 entries        0.4 MB
+     usage                                                             894 entries        0.4 MB
+     custom_message: inbox-notice                                      141 entries        0.1 MB
+     custom: ponygirls.compaction.attempt                               33 entries        0.0 MB
+     custom_message: ponygirls:codex-risk-retry                         42 entries        0.0 MB
+     custom: codex-goal-notice                                          45 entries        0.0 MB
+     custom_message: ponygirls:codex-risk-retry-exhausted               27 entries        0.0 MB
+     session_info                                                       47 entries        0.0 MB
+     message: bashExecution                                              2 entries        0.0 MB
+     custom: historian.consent                                           1 entries        0.0 MB
+     custom: historian.enabled                                           1 entries        0.0 MB
+
+== main sessions: text by kind of part ==
+2-5. kind                                                      parts        MB   share |  median      p90       p99    largest |  >64 KB   >1 MB | repeated removable |     chunks
+     tool result text                                         386786    1009.3  47.9 % |     635     7512     21247      51342 |   0.0 %   0.0 % |   27.7 %    25.1 % |     778977
+     tool call arguments                                      386846     435.5  20.7 % |     412     2896     10173     100278 |   0.1 %   0.0 % |    1.0 %     0.7 % |     497007
+     summary (compaction, branch)                                951     195.0   9.3 % |  125514   524288   1134346    1134346 |  96.0 %  14.5 % |    0.0 %     0.0 % |     100183
+     assistant thinking                                       342534     154.6   7.3 % |      61      939      6888      53373 |   0.0 %   0.0 % |    9.6 %     4.9 % |     332957
+     custom entry (JSON): cuckoo.report                         1085      54.6   2.6 % |   38967   110217    202140     312720 |  55.2 %   0.0 % |    0.0 %     0.0 % |      28561
+     system prompt section                                      6914      37.9   1.8 % |    1386    17866     50535      70638 |   0.6 %   0.0 % |   90.5 %    84.7 % |      25310
+     context edit replacement                                  84503      37.1   1.8 % |     317      449      4466      50847 |   0.0 %   0.0 % |   43.7 %    21.9 % |      88467
+     assistant text                                            37260      35.3   1.7 % |     362     2048     11585      83711 |   0.6 %   0.0 % |    1.3 %     0.8 % |      44853
+     custom message: codegraph-projects                        16143      32.0   1.5 % |    1579     3444     12551      12551 |   0.0 %   0.0 % |   97.0 %    90.3 % |      26267
+     tool declaration (JSON)                                   20131      30.1   1.4 % |    1024     3444      6888       9704 |   0.0 %   0.0 % |   99.9 %    98.8 % |      26003
+     custom entry (JSON): cuckoo.state                        148676      19.4   0.9 % |     128      139       139        597 |   0.0 %   0.0 % |    0.0 %     0.0 % |     148676
+     custom message: pi-subagents-notice                       39842      17.4   0.8 % |     122     1116      2138       2191 |   0.0 %   0.0 % |    0.0 %     0.0 % |      40746
+     custom message: decisions-context                          9606      15.3   0.7 % |    1961     2332      2896       3464 |   0.0 %   0.0 % |   87.9 %    77.3 % |      13062
+     custom entry (JSON): ponygirls.context-archive            65754       9.7   0.5 % |     145      181       181        241 |   0.0 %   0.0 % |    0.0 %     0.0 % |      65754
+     custom message: cuckoo.inquiry                             1085       6.8   0.3 % |    3756    12098     57548      70400 |   4.0 %   0.0 % |    5.0 %     2.5 % |       3925
+     custom message: codex-goal-context                         2483       6.1   0.3 % |    2138     4096      4605       4605 |   0.0 %   0.0 % |    0.0 %     0.0 % |       5236
+     custom message: bg-task-completion                         6859       4.3   0.2 % |     449      824      4277       5079 |   0.0 %   0.0 % |    2.9 %     1.5 % |       7246
+     custom entry (JSON): cuckoo.edit                           2320       3.1   0.1 % |    1271     2543      3922       5167 |   0.0 %   0.0 % |    0.0 %     0.0 % |       2783
+     user text                                                  3953       1.3   0.1 % |      79      490      6888      29060 |   0.0 %   0.0 % |    8.6 %     5.8 % |       4273
+     custom message: decisions-answer                           1452       0.8   0.0 % |     512      824      1579       2512 |   0.0 %   0.0 % |    0.0 %     0.0 % |       1476
+     custom entry (JSON): codex-goal-commit                     2758       0.3   0.0 % |     116      116       116        116 |   0.0 %   0.0 % |    0.0 %     0.0 % |       2758
+     custom message: inbox-index                                 508       0.3   0.0 % |     608      635       693        715 |   0.0 %   0.0 % |    8.6 %     4.3 % |        508
+     custom message: cuckoo.resume                               989       0.2   0.0 % |     222      222       222        222 |   0.0 %   0.0 % |        -         - |        989
+     custom message: inbox-notice                                141       0.1   0.0 % |     635      861      1166       1244 |   0.0 %   0.0 % |    0.0 %     0.0 % |        141
+     custom entry (JSON): ponygirls.compaction.attempt            33       0.0   0.0 % |     663      663       663        663 |   0.0 %   0.0 % |    0.0 %     0.0 % |         33
+     custom message: ponygirls:codex-risk-retry                   42       0.0   0.0 % |     376      376       376        376 |   0.0 %   0.0 % |        -         - |         42
+     custom entry (JSON): codex-goal-notice                       45       0.0   0.0 % |     173      173       414        414 |   0.0 %   0.0 % |    0.0 %     0.0 % |         45
+     custom message: ponygirls:codex-risk-retry-exhausted         27       0.0   0.0 % |     182      182       182        182 |   0.0 %   0.0 % |        -         - |         27
+     user bash command and output                                  4       0.0   0.0 % |     189      879       879        879 |   0.0 %   0.0 % |        -         - |          4
+     label or session name                                        47       0.0   0.0 % |      14       22        34         34 |   0.0 %   0.0 % |        -         - |         47
+     custom entry (JSON): historian.consent                        1       0.0   0.0 % |     139      139       139        139 |   0.0 %   0.0 % |        -         - |          1
+     custom entry (JSON): historian.enabled                        1       0.0   0.0 % |      79       79        79         79 |   0.0 %   0.0 % |        -         - |          1
+     system message text                                        3475       0.0   0.0 % |       0        0         0          0 |       -       - |        -         - |          0
+     PROSE (user text, assistant text, summaries)              42164     231.6  11.0 % |                               1134346 |  80.9 %  12.2 % |    0.2 %     0.1 % |     149309
+     ALL TEXT                                                1573254    2106.6 100.0 % |                               1134346 |  10.4 %   1.3 % |   20.0 %    17.6 % |    2246358
+   repetition and the chunk correction come from the parts whose SHA-1 begins with a byte below 16: 6.8 % of these bytes (6.25 % of the hash space)
+   apart, what is no text:
+     not text: signature                                      380151    2815.4 MB, largest 272173 bytes
+     not text: image                                            1164     330.7 MB, largest 4684032 bytes
+     not text: tool result details (JSON)                     142803     283.0 MB
+     the rest of the files (JSON structure, escapes, ids, usage and other metadata): 3214.5 MB of 8750.3 MB
+
+== subagent sessions: text by kind of part ==
+2-5. kind                                                      parts        MB   share |  median      p90       p99    largest |  >64 KB   >1 MB | repeated removable |     chunks
+     tool result text                                        1291904    5992.7  70.0 % |    1961    14387     24196      68210 |   0.0 %   0.0 % |   40.3 %    30.7 % |    3817333
+     tool call arguments                                     1292372    1179.9  13.8 % |     224     1798     13193     127427 |   0.7 %   0.0 % |   25.7 %    16.4 % |    1620438
+     assistant thinking                                       933037     547.0   6.4 % |      72     1069      8933     182056 |   1.6 %   0.0 % |   17.0 %    10.8 % |     982851
+     tool declaration (JSON)                                  362550     473.1   5.5 % |     558     2773      9328       9704 |   0.0 %   0.0 % |  100.0 %   100.0 % |     467821
+     assistant text                                            51726     101.3   1.2 % |     449     4870     23170     108766 |   4.0 %   0.0 % |   33.6 %    22.4 % |      88392
+     user text                                                 31829      85.1   1.0 % |    1798     5086     21247      43690 |   0.0 %   0.0 % |   29.5 %    20.5 % |      61158
+     summary (compaction, branch)                               1305      78.8   0.9 % |   44376   131072    211090     308459 |  63.5 %   0.0 % |   55.3 %    40.0 % |      40459
+     system prompt section                                     66232      71.7   0.8 % |     128     1386     30048      54389 |   0.0 %   0.0 % |   99.7 %    98.6 % |      88422
+     custom message: pi-subagents-note                         27002      19.9   0.2 % |     635     1217      2773      16001 |   0.0 %   0.0 % |   33.4 %    20.9 % |      27832
+     custom message: pi-subagents-steer                         6934       7.4   0.1 % |     861     2048      3922       9519 |   0.0 %   0.0 % |   28.3 %    17.5 % |       7746
+     system message text                                       12702       0.0   0.0 % |       0        0         0          0 |       -       - |        -         - |          0
+     PROSE (user text, assistant text, summaries)              84860     265.2   3.1 % |                                308459 |  20.4 %   0.0 % |   38.6 %    27.0 % |     190009
+     ALL TEXT                                                4077593    8556.9 100.0 % |                                308459 |   0.8 %   0.0 % |   47.0 %    39.1 % |    7202452
+   repetition and the chunk correction come from the parts whose SHA-1 begins with a byte below 16: 7.3 % of these bytes (6.25 % of the hash space)
+   apart, what is no text:
+     not text: signature                                      957466    5916.2 MB, largest 446052 bytes
+     not text: tool result details (JSON)                    1291266       3.9 MB
+     the rest of the files (JSON structure, escapes, ids, usage and other metadata): 1695.9 MB of 16172.9 MB
+
+== both together: text by kind of part ==
+2-5. kind                                                      parts        MB   share |  median      p90       p99    largest |  >64 KB   >1 MB | repeated removable |     chunks
+     tool result text                                        1678690    7002.0  65.7 % |    1579    12633     24196      68210 |   0.0 %   0.0 % |   38.3 %    29.8 % |    4595898
+     tool call arguments                                     1679218    1615.5  15.1 % |     245     2138     12098     127427 |   0.5 %   0.0 % |   19.1 %    12.2 % |    2117445
+     assistant thinking                                      1275571     701.6   6.6 % |      69     1069      8554     182056 |   1.3 %   0.0 % |   15.4 %     9.5 % |    1315796
+     tool declaration (JSON)                                  382681     503.2   4.7 % |     608     2773      9328       9704 |   0.0 %   0.0 % |  100.0 %   100.0 % |     493824
+     summary (compaction, branch)                               2256     273.8   2.6 % |   71467   230195   1095000    1134346 |  86.6 %  10.3 % |   14.4 %    10.5 % |     140691
+     assistant text                                            88986     136.6   1.3 % |     394     3444     17109     108766 |   3.1 %   0.0 % |   25.3 %    16.8 % |     133234
+     system prompt section                                     73146     109.6   1.0 % |     128     1448     44376      70638 |   0.2 %   0.0 % |   98.2 %    96.3 % |     113337
+     user text                                                 35782      86.4   0.8 % |    1579     4664     20346      43690 |   0.0 %   0.0 % |   29.2 %    20.3 % |      65439
+     custom entry (JSON): cuckoo.report                         1085      54.6   0.5 % |   38967   110217    202140     312720 |  55.2 %   0.0 % |    0.0 %     0.0 % |      28561
+     context edit replacement                                  84503      37.1   0.3 % |     317      449      4466      50847 |   0.0 %   0.0 % |   43.7 %    21.9 % |      88467
+     custom message: codegraph-projects                        16143      32.0   0.3 % |    1579     3444     12551      12551 |   0.0 %   0.0 % |   97.0 %    90.3 % |      26267
+     custom message: pi-subagents-note                         27002      19.9   0.2 % |     635     1217      2773      16001 |   0.0 %   0.0 % |   33.4 %    20.9 % |      27832
+     custom entry (JSON): cuckoo.state                        148676      19.4   0.2 % |     128      139       139        597 |   0.0 %   0.0 % |    0.0 %     0.0 % |     148676
+     custom message: pi-subagents-notice                       39842      17.4   0.2 % |     122     1116      2138       2191 |   0.0 %   0.0 % |    0.0 %     0.0 % |      40746
+     custom message: decisions-context                          9606      15.3   0.1 % |    1961     2332      2896       3464 |   0.0 %   0.0 % |   87.9 %    77.3 % |      13062
+     custom entry (JSON): ponygirls.context-archive            65754       9.7   0.1 % |     145      181       181        241 |   0.0 %   0.0 % |    0.0 %     0.0 % |      65754
+     custom message: pi-subagents-steer                         6934       7.4   0.1 % |     861     2048      3922       9519 |   0.0 %   0.0 % |   28.3 %    17.5 % |       7746
+     custom message: cuckoo.inquiry                             1085       6.8   0.1 % |    3756    12098     57548      70400 |   4.0 %   0.0 % |    5.0 %     2.5 % |       3925
+     custom message: codex-goal-context                         2483       6.1   0.1 % |    2138     4096      4605       4605 |   0.0 %   0.0 % |    0.0 %     0.0 % |       5236
+     custom message: bg-task-completion                         6859       4.3   0.0 % |     449      824      4277       5079 |   0.0 %   0.0 % |    2.9 %     1.5 % |       7246
+     custom entry (JSON): cuckoo.edit                           2320       3.1   0.0 % |    1271     2543      3922       5167 |   0.0 %   0.0 % |    0.0 %     0.0 % |       2783
+     custom message: decisions-answer                           1452       0.8   0.0 % |     512      824      1579       2512 |   0.0 %   0.0 % |    0.0 %     0.0 % |       1476
+     custom entry (JSON): codex-goal-commit                     2758       0.3   0.0 % |     116      116       116        116 |   0.0 %   0.0 % |    0.0 %     0.0 % |       2758
+     custom message: inbox-index                                 508       0.3   0.0 % |     608      635       693        715 |   0.0 %   0.0 % |    8.6 %     4.3 % |        508
+     custom message: cuckoo.resume                               989       0.2   0.0 % |     222      222       222        222 |   0.0 %   0.0 % |        -         - |        989
+     custom message: inbox-notice                                141       0.1   0.0 % |     635      861      1166       1244 |   0.0 %   0.0 % |    0.0 %     0.0 % |        141
+     custom entry (JSON): ponygirls.compaction.attempt            33       0.0   0.0 % |     663      663       663        663 |   0.0 %   0.0 % |    0.0 %     0.0 % |         33
+     custom message: ponygirls:codex-risk-retry                   42       0.0   0.0 % |     376      376       376        376 |   0.0 %   0.0 % |        -         - |         42
+     custom entry (JSON): codex-goal-notice                       45       0.0   0.0 % |     173      173       414        414 |   0.0 %   0.0 % |    0.0 %     0.0 % |         45
+     custom message: ponygirls:codex-risk-retry-exhausted         27       0.0   0.0 % |     182      182       182        182 |   0.0 %   0.0 % |        -         - |         27
+     user bash command and output                                  4       0.0   0.0 % |     189      879       879        879 |   0.0 %   0.0 % |        -         - |          4
+     label or session name                                        47       0.0   0.0 % |      14       22        34         34 |   0.0 %   0.0 % |        -         - |         47
+     custom entry (JSON): historian.consent                        1       0.0   0.0 % |     139      139       139        139 |   0.0 %   0.0 % |        -         - |          1
+     custom entry (JSON): historian.enabled                        1       0.0   0.0 % |      79       79        79         79 |   0.0 %   0.0 % |        -         - |          1
+     system message text                                       16177       0.0   0.0 % |       0        0         0          0 |       -       - |        -         - |          0
+     PROSE (user text, assistant text, summaries)             127024     496.8   4.7 % |                               1134346 |  48.6 %   5.7 % |   19.7 %    13.8 % |     339364
+     ALL TEXT                                                5650847   10663.5 100.0 % |                               1134346 |   2.7 %   0.3 % |   41.9 %    35.1 % |    9448037
+   repetition and the chunk correction come from the parts whose SHA-1 begins with a byte below 16: 7.2 % of these bytes (6.25 % of the hash space)
+   apart, what is no text:
+     not text: signature                                     1337617    8731.5 MB, largest 446052 bytes
+     not text: image                                            1164     330.7 MB, largest 4684032 bytes
+     not text: tool result details (JSON)                    1434069     286.9 MB
+     the rest of the files (JSON structure, escapes, ids, usage and other metadata): 4910.4 MB of 24923.1 MB
+
+== main sessions: 6. text by the month of the entries' timestamps (all text MB, prose MB) ==
+   2026-10: 196.4 / 34.7; 2026-11: 1430.1 / 166.3; 2026-12: 480.1 / 30.5
+
+== subagent sessions: 6. text by the month of the entries' timestamps (all text MB, prose MB) ==
+   2026-10: 743.4 / 60.0; 2026-11: 5638.2 / 155.4; 2026-12: 2175.3 / 49.8
+
+== both together: 6. text by the month of the entries' timestamps (all text MB, prose MB) ==
+   2026-10: 939.7 / 94.7; 2026-11: 7068.3 / 321.7; 2026-12: 2655.4 / 80.3
+
+== main sessions: 7. by project directory (ranks, never names) ==
+   project directories with a session file 135; sessions a project: median 1, largest 134
+   text a project: median 0.0 MB, 90th percentile 0.8 MB, largest 1021.9 MB; prose a project: median 0.0 MB, largest 104.5 MB
+   share of all main text in the largest project 48.5 %, in the largest five 95.8 %, in the largest ten 99.7 %
+   the ten largest, text MB (sessions): 1021.9 (58), 424.0 (2), 374.2 (134), 152.9 (69), 44.8 (36), 43.1 (3), 26.9 (20), 5.1 (3), 3.6 (8), 2.7 (4)
+
+== subagent sessions: 8. what attaches one to a governing session and to a project ==
+   subagent sessions 12550 in 302 roots; a root's directory name is the id of a main session of this host for 12545 sessions (297 roots)
+   the header's working directory is that of a main session for 9043; lies inside one for 2811 more; lies in the subagents' own tree (a worktree) for 1144
+   attachable by the root's name or by the working directory: 12550; by neither: 0 (of them without a header: 0)
+   the header names a parent session for 0; the directory above the file is the session's own id for 0
+   main sessions whose header names a parent session: 21 of 505
+
+9. the whole census took 46.2 s; peak resident memory 1314.5 MB
