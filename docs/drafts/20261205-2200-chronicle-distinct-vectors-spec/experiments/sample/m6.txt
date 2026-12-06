@@ -1,0 +1,111 @@
+# 2026-12-06T01:08:30Z m6 on sample; load 41.34 38.71 35.03
+{
+ "owner_id_characters": 36,
+ "at": "2026-12-06T01:12:40Z",
+ "load": [
+  32.23,
+  36.71,
+  35.21
+ ],
+ "relations": {
+  "chunks": {
+   "kind": "r",
+   "rows": 1858117,
+   "bytes": 82280448,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 41754624
+  },
+  "chunks_pkey": {
+   "kind": "i",
+   "rows": 1858117,
+   "bytes": 41754624,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "pieces": {
+   "kind": "r",
+   "rows": 1858117,
+   "bytes": 112197632,
+   "out_of_line_bytes": 7610851328,
+   "its_indexes_bytes": 3352281088
+  },
+  "pieces_hnsw": {
+   "kind": "i",
+   "rows": 1858117,
+   "bytes": 3310526464,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "pieces_id": {
+   "kind": "i",
+   "rows": 1858117,
+   "bytes": 41754624,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tp": {
+   "kind": "r",
+   "rows": 1858117,
+   "bytes": 202956800,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 198656000
+  },
+  "tp_pkey": {
+   "kind": "i",
+   "rows": 1858117,
+   "bytes": 41754624,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tp_text": {
+   "kind": "i",
+   "rows": 1858117,
+   "bytes": 156901376,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tv": {
+   "kind": "r",
+   "rows": 1602580,
+   "bytes": 3282083840,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 3437043712
+  },
+  "tv256": {
+   "kind": "r",
+   "rows": 1602588,
+   "bytes": 1009876992,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 1488609280
+  },
+  "tv256_hnsw": {
+   "kind": "i",
+   "rows": 1602588,
+   "bytes": 1333657600,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tv256_pkey": {
+   "kind": "i",
+   "rows": 1602588,
+   "bytes": 154951680,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tv_hnsw": {
+   "kind": "i",
+   "rows": 1602580,
+   "bytes": 3282092032,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  },
+  "tv_pkey": {
+   "kind": "i",
+   "rows": 1602580,
+   "bytes": 154951680,
+   "out_of_line_bytes": 0,
+   "its_indexes_bytes": 0
+  }
+ }
+}
+# 2026-12-06T01:12:40Z done; load 32.23 36.71 35.21

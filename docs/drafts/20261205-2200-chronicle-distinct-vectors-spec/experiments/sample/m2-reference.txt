@@ -1,0 +1,74 @@
+# 2026-12-06T01:14:03Z m2r on sample; load 65.03 43.79 37.7
+{
+ "queries": 1435,
+ "started": "2026-12-06T01:14:03Z",
+ "load_before": [
+  65.03,
+  43.79,
+  37.7
+ ],
+ "of_the_ten_nearest_within_the_exact_tenth_distance": {
+  "today": {
+   "mean": 9.514,
+   "queries_by_their_number_of_the_ten": {
+    "0": 8,
+    "1": 3,
+    "2": 1,
+    "3": 1,
+    "4": 4,
+    "5": 4,
+    "6": 19,
+    "7": 35,
+    "8": 73,
+    "9": 204,
+    "10": 1083
+   }
+  },
+  "text": {
+   "mean": 9.584,
+   "queries_by_their_number_of_the_ten": {
+    "0": 2,
+    "1": 3,
+    "2": 1,
+    "3": 2,
+    "4": 2,
+    "5": 8,
+    "6": 18,
+    "7": 25,
+    "8": 70,
+    "9": 189,
+    "10": 1115
+   }
+  }
+ },
+ "queries_whose_window_holds_fewer_than_ten_pieces_within_the_exact_tenth_distance": {
+  "today": {
+   "queries": 352,
+   "of_them_with_none": 8,
+   "of_them_with_a_window_short_of_1000": 0
+  },
+  "text": {
+   "queries": 320,
+   "of_them_with_none": 2,
+   "of_them_with_a_window_short_of_1000": 0
+  }
+ },
+ "queries_whose_window_holds_ten_and_whose_ten_nearest_do_not": {
+  "today": 0,
+  "text": 0
+ },
+ "queries_where_the_form_text_has_more_of_the_ten": 175,
+ "queries_where_todays_form_has_more_of_the_ten": 145,
+ "queries_with_at_most_five_of_the_ten": {
+  "today": 21,
+  "text": 18,
+  "both": 6
+ },
+ "ended": "2026-12-06T01:17:32Z",
+ "load_after": [
+  44.9,
+  43.08,
+  38.44
+ ]
+}
+# 2026-12-06T01:17:32Z done; load 44.9 43.08 38.44

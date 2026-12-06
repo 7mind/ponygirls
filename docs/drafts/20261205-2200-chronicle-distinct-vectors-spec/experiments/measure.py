@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Unit SV0, measurements M2 to M7 of the specification's section 9, over the tables that forms.sql makes.
 
-    measure.py DATABASE OUT m2 [--queries N] [--thin N] [--force-index] [--new-form text4b]
+    measure.py DATABASE OUT m2 [--queries N] [--thin N] [--force-index] [--new-form text4b|text5] [--shares all,half]
                                                                 plans, times and windows of both forms' leg
+    measure.py DATABASE OUT m2r                                 each form's ten nearest against the exact ten nearest
     measure.py DATABASE OUT m3                                  the text with the most pieces: none, one, all visible
     measure.py DATABASE OUT m4                                  texts of equal unit vectors; texts near one another
     measure.py DATABASE OUT m6                                  sizes of the relations (and of a 256 prefix)
@@ -37,7 +38,7 @@ SETTINGS = ("SET hnsw.iterative_scan = strict_order", "SET hnsw.ef_search = 1000
             "SET hnsw.scan_mem_multiplier = 4")
 WINDOW = 1000
 FORMS = ("today", "text")
-ALL_FORMS = ("today", "text", "text4b")
+ALL_FORMS = ("today", "text", "text4b", "text5")
 SHARES = ("all", "half", "fiftieth")
 LOAD_LIMIT = 50.0
 LOAD_LOOKS = 30
@@ -106,6 +107,13 @@ def statement(form, operand, share):
                "WHERE r.owner = v.owner AND r.text_key = v.text_key AND %s ORDER BY ch.session, ch.ordinal, ch.id OFFSET 0) ch "
                "ORDER BY v.embedding <=> (%s)::halfvec(768) LIMIT %d" % (predicate(share), operand, WINDOW))
         distance = "embedding <=> (%s)::halfvec(768)" % operand
+    elif form == "text5":
+        # An option, not specified: the reference carries its piece's session (table tp5, forms-option.sql), so the
+        # predicate is decided from the references' index and the search row is read for the pieces that pass.
+        ann = ("SELECT ch.id, ch.session, v.embedding FROM tv v CROSS JOIN LATERAL (SELECT ch.* FROM tp5 r JOIN chunks ch ON ch.id = r.chunk "
+               "WHERE r.owner = v.owner AND r.text_key = v.text_key AND %s ORDER BY ch.session, ch.ordinal, ch.id OFFSET 0) ch "
+               "ORDER BY v.embedding <=> (%s)::halfvec(768) LIMIT %d" % (predicate(share).replace("s.session = ch.session", "s.session = r.session"), operand, WINDOW))
+        distance = "embedding <=> (%s)::halfvec(768)" % operand
     else:
         # The outline's 4b, the fallback of ruling 5: the texts that have a visible piece under a limit of texts, then
         # their visible pieces under the limit of pieces.
@@ -143,7 +151,7 @@ def ordered(plan, form):
         return False
     if form == "today":
         return scan(outer(plan), "pieces_hnsw")
-    if form == "text":
+    if form in ("text", "text5"):
         return outer(plan)["Node Type"] == "Nested Loop" and scan(outer(outer(plan)), "tv_hnsw")
     inner = find(outer(plan), lambda node: node["Node Type"] == "Limit")
     return inner is not None and find(inner, lambda node: scan(node, "tv_hnsw")) is not None and find(inner, lambda node: node["Node Type"] in ("Sort", "Incremental Sort")) is None
@@ -233,17 +241,17 @@ def generic_plans(database, forms, extra):
     return {form: {"plan": shape(plans[form]), "ordered": ordered(plans[form], form)} for form in forms}
 
 
-def m2(database, out, limit, force, forms, thin):
+def m2(database, out, limit, force, forms, thin, shares=SHARES):
     extra = ("SET enable_seqscan = off",) if force else ()
     qids = [int(line) for line in psql(database, "SELECT qid FROM queries ORDER BY qid%s;\n" % (" LIMIT %d" % limit if limit else "")).split()]
     every = [(str(qid), "(SELECT embedding FROM queries WHERE qid = %d)" % qid) for qid in qids]
     # Every query with every session visible; every `thin`-th query under the two smaller shares.
-    asked = {share: every if share == "all" else every[::thin] for share in SHARES}
-    visible = {share: int(psql(database, "SELECT count(*) FROM pieces p JOIN seen s ON s.session = p.session AND s.share = '%s';\n" % share)) for share in SHARES}
+    asked = {share: every if share == "all" else every[::thin] for share in shares}
+    visible = {share: int(psql(database, "SELECT count(*) FROM pieces p JOIN seen s ON s.session = p.session AND s.share = '%s';\n" % share)) for share in shares}
     new = forms[1]
-    record = {"queries": {share: len(asked[share]) for share in SHARES}, "visible_pieces": visible, "force_index": force, "window": WINDOW, "forms": list(forms), "settings": list(SETTINGS + extra),
+    record = {"queries": {share: len(asked[share]) for share in shares}, "visible_pieces": visible, "force_index": force, "window": WINDOW, "forms": list(forms), "settings": list(SETTINGS + extra),
               "generic_plans": generic_plans(database, forms, extra), "answers": {}, "sets": [], "ratios": []}
-    for share in SHARES:
+    for share in shares:
         operands = asked[share]
         both = {form: answers(database, form, share, operands, extra) for form in forms}
         needed = min(WINDOW, visible[share])
@@ -255,7 +263,7 @@ def m2(database, out, limit, force, forms, thin):
             "same_ten_nearest_in_the_same_order": sum(1 for tag in both["today"] if both["today"][tag][1] == both[new][tag][1]),
             "same_ten_nearest_as_a_set": sum(1 for tag in both["today"] if set(both["today"][tag][1].strip("{}").split(",")) == set(both[new][tag][1].strip("{}").split(",")))}
     for number, order in ((1, forms), (2, forms[::-1])):
-        for share in SHARES:
+        for share in shares:
             totals = {}
             for form in order:
                 one = summary(timed_set(database, form, share, asked[share], extra))
@@ -271,6 +279,43 @@ def m2(database, out, limit, force, forms, thin):
     print(json.dumps({"queries": record["queries"], "visible_pieces": visible, "every_plan_of_the_new_form_is_the_ordered_scan": record["every_plan_of_the_new_form_is_the_ordered_scan"],
                       "generic_plans": record["generic_plans"], "answers": record["answers"], "ratios": record["ratios"],
                       "sets": [{key: one.get(key) for key in ("form", "share", "round", "total_ms", "median_ms", "p95_ms", "rows_least", "load_before", "load_after", "not_measured", "plans")} for one in record["sets"]]}, indent=1))
+
+
+def m2r(database, out):
+    """Each form's ten nearest pieces of a query against the exact ten nearest: of the ten, how many are within the
+    exact tenth distance (ties counted), and how many pieces of the form's whole window are; by the benchmark's
+    reference (each query's 50 nearest pieces by exact cosine in 4-byte floats). Every session visible; production's
+    settings. Counts only; nothing is timed."""
+    qids = [int(line) for line in psql(database, "SELECT qid FROM queries ORDER BY qid;\n").split()]
+    record = {"queries": len(qids), "started": clock(), "load_before": load(), "of_the_ten_nearest_within_the_exact_tenth_distance": {},
+              "queries_whose_window_holds_fewer_than_ten_pieces_within_the_exact_tenth_distance": {}}
+    found = {}
+    for form in FORMS:
+        script = [session()]
+        for qid in qids:
+            operand = "(SELECT embedding FROM queries WHERE qid = %d)" % qid
+            whole = statement(form, operand, "all")
+            head = whole[:whole.index("SELECT (SELECT count(*) FROM ranked)")]
+            script.append("\\echo @@ %d\n%s, ten AS (SELECT id FROM ranked ORDER BY distance, session, id LIMIT 10), "
+                          "bound AS (SELECT max(d) AS d10 FROM (SELECT p.embedding <=> %s AS d FROM reference f JOIN pieces p ON p.id = f.id WHERE f.qid = %d ORDER BY 1 LIMIT 10) exact) "
+                          "SELECT (SELECT count(*) FROM ten t JOIN pieces p ON p.id = t.id, bound WHERE (p.embedding <=> %s) <= bound.d10), "
+                          "(SELECT count(*) FROM ranked r JOIN pieces p ON p.id = r.id, bound WHERE (p.embedding <=> %s) <= bound.d10), (SELECT count(*) FROM ranked);\n" % (qid, head.rstrip(), operand, qid, operand, operand))
+        blocks = marked(psql(database, "".join(script)))
+        found[form] = {qid: tuple(int(value) for value in blocks[str(qid)].strip().split("|")) for qid in qids}
+        counts = sorted(ten for ten, _, _ in found[form].values())
+        record["of_the_ten_nearest_within_the_exact_tenth_distance"][form] = {
+            "mean": round(sum(counts) / len(counts), 3), "queries_by_their_number_of_the_ten": {str(n): counts.count(n) for n in range(11)}}
+        missed = [(window, rows) for ten, window, rows in found[form].values() if window < 10]
+        record["queries_whose_window_holds_fewer_than_ten_pieces_within_the_exact_tenth_distance"][form] = {
+            "queries": len(missed), "of_them_with_none": sum(1 for window, _ in missed if window == 0), "of_them_with_a_window_short_of_1000": sum(1 for _, rows in missed if rows < 1000)}
+        record.setdefault("queries_whose_window_holds_ten_and_whose_ten_nearest_do_not", {})[form] = sum(1 for ten, window, _ in found[form].values() if window >= 10 and ten < 10)
+    record["queries_where_the_form_text_has_more_of_the_ten"] = sum(1 for qid in qids if found["text"][qid][0] > found["today"][qid][0])
+    record["queries_where_todays_form_has_more_of_the_ten"] = sum(1 for qid in qids if found["today"][qid][0] > found["text"][qid][0])
+    record["queries_with_at_most_five_of_the_ten"] = {"today": sum(1 for qid in qids if found["today"][qid][0] <= 5), "text": sum(1 for qid in qids if found["text"][qid][0] <= 5),
+                                                     "both": sum(1 for qid in qids if found["today"][qid][0] <= 5 and found["text"][qid][0] <= 5)}
+    record.update({"ended": clock(), "load_after": load()})
+    write(out, "m2-reference.json", record)
+    print(json.dumps(record, indent=1))
 
 
 def m3(database, out):
@@ -342,7 +387,9 @@ SELECT %s FROM (SELECT l.text_key, count(*) FILTER (WHERE d <= 1e-4) AS n4, coun
 
 
 def m6(database, out):
+    # The one index build of this step runs with three workers beside its leader (four processes).
     psql(database, """
+SET max_parallel_maintenance_workers = 3;
 DROP TABLE IF EXISTS tv256;
 CREATE TABLE tv256(owner text NOT NULL, text_key bytea NOT NULL, embedding halfvec(256) NOT NULL, PRIMARY KEY(owner, text_key));
 INSERT INTO tv256 SELECT owner, text_key, subvector(embedding, 1, 256) FROM tv;
@@ -509,17 +556,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("database")
     parser.add_argument("out")
-    parser.add_argument("measurement", choices=("m2", "m3", "m4", "m5", "m6", "m7"))
+    parser.add_argument("measurement", choices=("m2", "m2r", "m3", "m4", "m5", "m6", "m7"))
     parser.add_argument("--queries", type=int, default=0, help="m2: the first N queries only (0: all)")
     parser.add_argument("--force-index", action="store_true", help="m2: SET enable_seqscan = off, for a dry run on small tables")
     parser.add_argument("--new-form", choices=ALL_FORMS[1:], default="text", help="m2: the form compared with today's (text4b: the fallback of ruling 5)")
     parser.add_argument("--thin", type=int, default=1, help="m2: under the shares 'half' and 'fiftieth' every N-th query only")
+    parser.add_argument("--shares", default=",".join(SHARES), help="m2: the shares of visible sessions to measure, of all,half,fiftieth")
     arguments = parser.parse_args()
     print("# %s %s on %s; load %s" % (clock(), arguments.measurement, arguments.database, " ".join(str(value) for value in load())))
     if arguments.measurement == "m2":
-        m2(arguments.database, arguments.out, arguments.queries, arguments.force_index, ("today", arguments.new_form), arguments.thin)
+        m2(arguments.database, arguments.out, arguments.queries, arguments.force_index, ("today", arguments.new_form), arguments.thin, tuple(arguments.shares.split(",")))
     else:
-        {"m3": m3, "m4": m4, "m5": m5, "m6": m6, "m7": m7}[arguments.measurement](arguments.database, arguments.out)
+        {"m2r": m2r, "m3": m3, "m4": m4, "m5": m5, "m6": m6, "m7": m7}[arguments.measurement](arguments.database, arguments.out)
     print("# %s done; load %s" % (clock(), " ".join(str(value) for value in load())))
 
 
