@@ -557,7 +557,8 @@ tables R, T, H and S) and for no other query; 3.4's comparison with the ids of b
 never run). Final side, after the choice is recorded: a test query whose folded text, whatever its service,
 equals a tuning query, a query of slice S or a written training query is dropped and counted by reason. **Read of
 held-out queries so far**, for counts only (section 11; 12.2): their times, asking sessions and families, their
-calls' filters, and their ids as keys (once also against the hashes of the later calls: none equal).
+calls' filters, and their ids as keys (once also against the hashes of the later calls: none equal). (Added
+2026-12-06: and the parse in memory of 12.9's point 8, by the lookup of the tuning queries' clusters.)
 
 **A4. The final test's window and its one run** (`final_prepare.py`). Its queries: the benchmark's held-out
 queries, and the queries of calls made from 2026-12-05T01:00:00Z until 2026-12-08T01:00:00Z, read by a scan made
@@ -747,7 +748,7 @@ batches of the whole table. At twice the pair's distance both controls would hav
 3. A real control below its threshold stops the unit with what it showed. No threshold is moved after a real
    control has been read. The real figures and the wrong computations' figures are given with stage 1's counts.
 
-### 12.7 A7, an answer without a grade, amended 2026-12-05 at 21:53 UTC, before any figure of an arm was read
+### 12.7 A7, an answer without a grade, amended 2026-12-05 at 21:53 UTC: before an arm's value was read, not blind
 
 **What fired [R].** In stage 2 the judge graded 18,856 new pairs (6,459 of the whole-corpus run, 12,397 of the
 reserved run); its store then held 39,264 answers. One answer, of the whole-corpus run's grading, holds no grade
@@ -756,9 +757,11 @@ before `measure.py`. A7 as written above withholds the verdict for it; the class
 again on what is ungraded. The harness asks a pair once and never again, so the two differed, and the coordinator
 ruled.
 
-**What was known when the amendment was made [R].** No figure of an arm had been read: `measure.py` had not run
-on the judge's view of either run. Each run was measured in scratch copies of the view with that pair's grade set
-to 0, 1, 2 and 3, and a comparison printed which values differ under the four grades and how far, never a value
+**What was known when the amendment was made [R].** The amendment was not made blind. No value of an arm had
+been read: `measure.py` had not run on the judge's view of either run. But the sensitivity had been observed:
+which arms the pair touches and by how much a value could move. Each run was measured in scratch copies of the
+view with that pair's grade set to 0, 1, 2 and 3, and a comparison printed which values differ under the four
+grades and how far, never a value
 (`plan/b/impute.sh`, `impute_compare.py` in the private directory):
 
 - Whole-corpus run: the pair is of one scored query of T and stands in six top lists, all of LK or LK128 at 768
@@ -811,8 +814,9 @@ found that half of this ruling had no code. It has now, and three things are fix
 The review of stage 2 (another model family, at `91df06973`) recomputed the tuning figures and the choice and
 left them as they are. It found that sentences of this plan about the final test were held by the operator and
 not by code. They are held by code now; the corrections were made before the window of the later queries closed
-and without reading a held-out query **[R]**. Then the owner decided whose grades decide the final test. Both
-are fixed here, before the run. Where this section and an earlier one differ, this one holds.
+and without embedding, ranking, grading or printing a held-out query **[R]** (the lookup of the tuning queries'
+clusters parsed the held-out rows in memory: 12.9, point 8). Then the owner decided whose grades decide the final
+test. Both are fixed here, before the run. Where this section and an earlier one differ, this one holds.
 
 **Which command holds which sentence [D].**
 
@@ -897,7 +901,9 @@ setting of its own (another window, the runs `rehearsal` and `rehearsal-reserved
 and scratch copies of the unit's directory and of the benchmark's data directory, each marked by a file
 `REHEARSAL`. The final test's functions refuse a marked directory and a rehearsal's an unmarked one; the scan's
 gate refuses a scan made for another window's end; a manifest says which of the two it is of, and the scoring
-refuses the other's. A rehearsal's calls and its dataset of queries are made up; none reads a held-out query.
+refuses the other's. A rehearsal's calls and its dataset of queries are made up. (Corrected: rehearsal d's lookup
+of the tuning queries' clusters parsed the benchmark's dataset of queries in memory, held-out rows among them;
+12.9, point 8, says what it did and what it does now.)
 
 **The final run's GPU time, estimated again [I].** Section 8 had 1.5 GPU-hours for the final test with one judge.
 With three, and the judge of another family one sequence at a time on two GPUs: unit J2 graded 18,941 pairs by
@@ -910,3 +916,87 @@ own rates **[R]** ([student-rehearsals.md](student-rehearsals.md), section 4): 7
 GPU-hours for everything; without the loading 11 ms a pair for the first judge, 64 ms for the judge beside and a
 quarter of a second an instance (two GPUs) for the judge of another family. For 40,000 pairs a judge that is 7 to
 10 GPU-hours **[I]**: the estimate stands.
+
+### 12.9 After the reviewer's check of the final test's code (2026-12-06)
+
+The reviewer's check of 12.8's code, at `2a5407037`, said "revise, 8 blocking". Nothing in it is against a tuning
+figure or the choice. Each finding was first made a case on fabricated data that fails on the code before its
+correction for the reason the review names, and then corrected; the final test is not run while one is open.
+What follows is declared before the final run **[D]**. Where this section and 12.8 differ, this one holds.
+
+1. **The manifest binds the corpus's payload.** Beside 12.8's members the fixed list holds, by SHA-256, what the
+   runs read of the corpus after the manifest: the texts of both services, which the pool gives the judges; the
+   table of Haystack's records, by which a ranking counts a record's pieces (Chronicle's table of sessions was a
+   member already); and for each of the four models that rank (the stock model, the chosen one, the October
+   student, the teacher) the table of vectors of each corpus with its record: the corpora were embedded for the
+   tuning run and are not embedded again. The scoring computes all of it again. It also refuses unless each
+   model's query tables say that they were embedded from the directory its corpus tables were embedded from, and
+   unless the reserved run's corpora and their vectors are the whole run's. About 28 GB are hashed at the
+   manifest and again at the scoring **[I]**: minutes each.
+2. **The training table is the choice's.** The written training queries that a test query may not equal are
+   those of the table that the chosen run trained on, by that run's own records: the corpus that its arguments
+   name, and the table that the builder's record beside that corpus names, with the SHA-256 of each part as the
+   builder read it and the number of queries it read. `--train` must name that table: another one, however valid
+   and counted, is a refusal that names both, and so is a changed part, another set of parts or another count.
+   The manifest holds what binds. What no record bound before **[R]**: the table's JSON-lines twin, from which the
+   final test reads the written queries, had no digest recorded when the run trained. It is tied to the parts by
+   its place beside them and by the builder's count (418,025 in both), and from the manifest on by its SHA-256.
+   On the real data **[R]**: nine parts, each with its recorded SHA-256; stage 1's trial table is refused.
+3. **No pooled pair.** If every query of R, T and H has fewer than 20 candidates, the three slices' pools and
+   rankings are there and empty. The result then: the admission counts no pair for a judge; no query of R+T or of
+   H has a value; each judge's outcome at each width is "not shown either way" and the verdict "not proposed". A
+   single slice without a pooled pair has no value either, and no condition that reads it holds.
+4. **A store's answers are bound to the writer that appended them.** (Told to the owner: until this, one judge's
+   grades standing in another judge's store were admitted.) Every grading, merge and re-asking of the final run
+   goes through the unit's own writers (`final_writers.py`), which call unit J2's tools as they are and record,
+   in the final run's own record (`final/appended/<judge>.jsonl`), the bytes each appended to the judge's store:
+   their place, their SHA-256, the judge with its model and options, and for a re-asking each pair with the
+   number of its request. A place in a file that is only appended to survives a later append. The scoring admits
+   a store only if, beside 12.8's counts, every record is of this judge, the bytes at each place have the
+   recorded SHA-256, every answer of a pooled pair lies in recorded bytes (its first in a grading's, a further
+   one in a re-asking's that names the pair and the request), and no answer before a pair's last holds a grade.
+   A part that is not the file its grading wrote is not merged.
+5. **The scan refuses before its limit.** The final test's scan is a command of its own (`final_prepare.py
+   scan`). Its limit is the window's end and its tree the host's two roots: constants, and neither an argument.
+   While the host's clock is before the window's end it refuses before it lists or opens anything, and
+   `scan_transcripts.py` itself refuses any scan whose limit is still to come. A rehearsal's scan takes no tree
+   either: it scans the directory `tree` of the rehearsal's own directory, which must be that directory's own and
+   hold no link, and every file of which the rehearsal's driver wrote. The two are told apart by their command,
+   and neither can be given the other's tree.
+6. **Exclusive claims.** A claim is a directory that the claimant creates; the creation fails if the directory
+   exists, in one operation of the file system. On the data's file system (virtiofs) **[R]**: of 8 processes
+   released together exactly one made the claim, in each of 150 rounds. A claim says who made it. One that exists
+   is never taken over: the refusal names it, and an operator checks that its process is gone and that what it
+   protects is whole before removing it by hand. Claimed are: the scoring (`final/final.claim`, before anything
+   the scoring reads is read); a judge's store while a merge or a re-asking reads and appends to it
+   (`judge/writing.claim`, held until what the store gained is recorded); and a run's list of jobs while a queue
+   runs it (`<list>.claim`, made before a job's status is read and held until the queue's last job has ended).
+   A run's list is written once, to one place.
+7. **A recorded call whose filter the parser refuses is no query of the final test.** This is the coordinator's
+   rule of 2026-12-06, made before any scan of the window and told to the owner, who can strike it. The parser is
+   the benchmark's own, which refuses what the service refuses: a bound `after` or `before` of a Chronicle call
+   that is no instant with an offset (no other argument of a call is parsed when its candidates are told). Such
+   a call is removed with the campaign's calls, before equal texts are made one: a query that another call also
+   asked remains, as that call's. The preparation's record counts the removed calls by kind (the bound and the
+   parser's word) and, by cohort, the queries that only such calls asked.
+8. **The lookup of the tuning queries' clusters reads the tuning rows alone.** What it did **[R]**: until this
+   correction the lookup parsed every row of the benchmark's dataset of queries in memory, the held-out rows and
+   their text among them, and used the tuning rows. It ran in the tuning stage's reading (stage 2), in unit J2's
+   reading of the other judges' grades, and in each of rehearsal d's three runs. Of a held-out row nothing was
+   embedded, ranked, graded, printed or written. (Told to the owner as it is.) What it does now: it reads
+   `scans/scan-1/tuning-clusters.jsonl`, 224 queries in 49 clusters, a query's id and its cluster on each line
+   and no text; the benchmark's dataset of queries is not opened. That table was not made by another parse: it
+   is two columns of the table of tuning rows that rehearsal d wrote when it ran (its three runs wrote equal
+   tables), and its ids are exactly those of the benchmark's tuning run **[R]**.
+9. **"Before any figure of an arm was read"** stood in 12.7's heading and text and in the tuning report's section
+   9. Both say now what the report's headline says since C5: the amendment of A7 was made before the value of any
+   arm was read, and not blind. It was known which arms' top lists the pair stands in and by how much a value
+   could move.
+
+**What of the rehearsals is stale [D].** The record of 2026-12-06 is of the code before these corrections. Since
+then changed: on the path of (a) and (b), the scan's gate and tree, the binding of the training table and the
+count of calls removed for their filter; on the path of (c), also the launcher's list (the scan's command, the
+writers, the list's place and the claims), the manifest's new members and the binding of a store's answers, which
+only (c) exercises on real gradings; on the path of (d), the manifest's new members, the lookup of clusters and
+the scoring's claim. All four are stale and are run again once, by the coordinator's word, after the reviewer's
+check of these corrections; (c) needs GPUs. The serving check is not stale: nothing on its path changed.

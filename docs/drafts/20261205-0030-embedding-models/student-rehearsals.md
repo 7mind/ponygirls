@@ -10,12 +10,16 @@ ran last, at `4e0857cfd` (section 8 says what lies between the two).
 Marks: **[R]** read or run here; **[D]** a definition; **[I]** inferred. Counts and aggregates only: no text of a
 query, a passage or an answer is in this file.
 
-**None of the rehearsals reads a held-out query [D].** The held-out queries of the benchmark's dataset, and every
-call from 2026-12-05T01:00:00Z on, were not embedded, ranked, graded or printed. A rehearsal's calls are made up
-(sixty made-up queries of the unit's own words, written into made-up transcripts), its dataset of queries is made
-up, and what it scores is those, or the tuning split's stored results. One step opens the benchmark's dataset of
-queries (`dress`, of rehearsal d): it takes of it what the tuning reading takes, the session each tuning query was
-asked in, and nothing of a held-out line.
+**What the rehearsals read of the held-out queries [D]** (corrected after the reviewer's check of the final
+test's code, its finding 8). The held-out queries of the benchmark's dataset, and every call from
+2026-12-05T01:00:00Z on, were not embedded, ranked, graded or printed. A rehearsal's calls are made up (sixty
+made-up queries of the unit's own words, written into made-up transcripts), its dataset of queries is made up, and
+what it scores is those, or the tuning split's stored results. **One step did parse the file that holds them**:
+`dress`, in each of rehearsal d's three runs, called the lookup of the tuning queries' clusters as it was then, and
+that lookup parsed every row of the benchmark's dataset of queries in memory, the held-out rows and their text
+among them, to use the tuning rows (the session each was asked in). Of a held-out row nothing was embedded,
+ranked, graded, printed or written. The lookup reads a table of the tuning rows alone now (the plan's 12.9, point
+8), and no step of a rehearsal opens the benchmark's dataset of queries.
 
 | Rehearsal | What ran | Needs | Holds |
 |---|---|---|---|

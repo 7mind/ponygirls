@@ -4,8 +4,9 @@ Unit B3 of the campaign "embedding models", part B, stages 1 and 2 (2026-12-05, 
 `student-training-plan.md` beside this file; its section 12 holds the rulings and the amendments A1 to A12, 12.5
 the four points settled after the reviewer's check, 12.6 the threshold of the controls, 12.7 A7 as amended for an
 answer of the judge without a grade. **The final test is not in this report**: no held-out query and no query
-asked after the benchmark's limit was read, embedded, ranked or graded. The tuning split's figures of a trained
-student are for choosing a recipe and for nothing else.
+asked after the benchmark's limit was embedded, ranked, graded or printed. (The held-out rows were parsed in
+memory by the lookup of the tuning queries' clusters: section 4 says how.) The tuning split's figures of a
+trained student are for choosing a recipe and for nothing else.
 
 Aggregates only: no query, no piece, no id of a session. Marks as in the plan: **[R]** read or run, **[D]** a
 definition, **[I]** inferred. "N" is the neighbouring embedding repository (its local branch `b3-domain-stage`,
@@ -206,6 +207,12 @@ resamples), which the selection reads (plan 5; A11), and beside it the interval 
 queries. The rule: P, R+T nDCG@10 at least −1.0 with the interval's lower end at least −2.0; C, S recall@10 of
 the target, the same bounds; G, H nDCG@10 with an interval not entirely below zero. Each model was scored from its
 delivered directory, made and hashed before any of its vectors existed (ruling 6).
+
+**What the clustered interval read [R]** (added after the reviewer's check of the final test's code, its finding
+8). The cluster of a tuning query is the family of the session that asked it. The lookup that this reading used
+parsed every row of the benchmark's dataset of queries in memory, the held-out rows and their text among them, and
+used the tuning rows. Of a held-out row nothing was embedded, ranked, graded, printed or written, and no figure
+here depends on one. The lookup reads a table of the tuning rows alone now (the plan's 12.9, point 8).
 
 Rows: the six models (recipe and seed), then two arms of the benchmark measured again on the grown pool:
 `student`, the start (the October stage-1 student), and `eg2`, the stock model at the table's width. P, C and G
@@ -505,9 +512,9 @@ Without them: 202 queries with a value in 47 clusters; those alone: 14 in 9.
   run (24,727 pooled: R 3,565, T 13,616, H 7,546).
 - **One answer without a grade (A7; plan 12.7) [R].** Of the 18,856 new answers one held no grade (258
   characters, no "GRADE"). `student_rule.py graded` stopped both runs before any measure. The coordinator then
-  amended A7, **before any figure of an arm was read** (plan 12.7, 21:53 UTC): such a pair is asked again, at most
-  twice, with the same prompt, options and sampling; if it still has no grade, every figure is given under each of
-  the four grades and a condition holds only under all four. The amendment was not made blind: **it was known
+  amended A7, **before the value of any arm was read, and not blind** (plan 12.7, 21:53 UTC): such a pair is
+  asked again, at most twice, with the same prompt, options and sampling; if it still has no grade, every figure
+  is given under each of the four grades and a condition holds only under all four. Not blind: **it was known
   which arms the pair touches and by how much a value could move**, from a comparison that printed counts and
   spreads and no figure of an arm (measures in scratch copies under each grade, of which only "differs or not,
   and how far" was printed; scratch figures existed at 21:42 and 21:46, the regular measures from 22:04). In the
@@ -696,7 +703,8 @@ between the manifest and the scoring (`student-env/README.md`). The steps:
    under an identity made for the check, unit U2's 303 public texts with six long texts and six texts with a
    placeholder, at 768, 256 and 128, against the harness's vectors; a reported figure without a threshold.
 
-**Rehearsed on 2026-12-06, without reading a held-out query** ([student-rehearsals.md](student-rehearsals.md)):
+**Rehearsed on 2026-12-06** ([student-rehearsals.md](student-rehearsals.md); no held-out query was embedded,
+ranked, graded or printed, and rehearsal d's lookup of clusters parsed the held-out rows in memory, as it says):
 the queries from a scan of made-up transcripts against the real export and exclusion tables; the written slices
 with a stub in the writer's place and a stop between a slice's table and its record; the launcher's whole list of
 jobs on made-up queries, with the writer, the four models and the three judges on GPUs, to a result and its

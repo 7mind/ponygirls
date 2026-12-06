@@ -14,6 +14,8 @@ amendments A5, A7, A11 and A12 of its section 12).
             beside it, the figure that counts a query without a value as zero, and the number of such queries;
             the three conditions; and from the whole-corpus run the share of a query's relevant sessions that an
             arm's top ten holds, for sessions of the reserved corpus and for the others apart (A5).
+            A tuning query's cluster is read from the table of the tuning rows alone (clusters_of; the command
+            `clusters` wrote it), not from the benchmark's dataset of queries, which holds the held-out rows too.
     choose  the choice, from what `read` wrote: a recipe is eligible when both of its seeds are measured in both
             runs, the 256 arm of each seed holds the benchmark's three conditions, and the mean over its seeds of
             the primary difference at 256 on the reserved run is at least -1.0 point; among eligible recipes the
@@ -419,16 +421,49 @@ def read_state(view, runs):
     return state
 
 
+TUNING_CLUSTERS = "tuning-clusters"
+
+
 def clusters_of(data, student, scan):
-    """{query id: cluster}: for a real query of the benchmark's dataset the family (a component of the scan, A5) of
-    the session that asked it. Only the tuning queries' lines are used."""
-    import student_sessions
-    family_of = student_data.family_components(student_data.scanned_sessions(student_sessions.read_scan(student, scan)[0]))
-    out = {}
-    for query in store.read_lines(os.path.join(data, "transcripts", "queries.jsonl")):
-        if query["split"] == "tuning":
-            out[query["id"]] = family_of.get(query["asked_in"], query["asked_in_family"])
-    return out
+    """{query id: cluster} of the benchmark's tuning queries: for each the family (a component of the scan, A5) of
+    the session that asked it. Read from the table of the tuning rows alone, <student>/scans/<scan>/
+    tuning-clusters.jsonl (a query's id and its cluster on each line, and no text), which must hold the number of
+    lines its record says.
+
+    The benchmark's dataset of queries (<data>/transcripts/queries.jsonl) is not opened, and `data` is not read:
+    that file holds the held-out rows, with their text, beside the tuning rows. Until 2026-12-06 this lookup
+    parsed that file and used its tuning rows (the reviewer's check of the final test's code, finding 8); the
+    table was made from what it computed then (the command `clusters`)."""
+    directory = os.path.join(student, "scans", scan)
+    record_path = os.path.join(directory, TUNING_CLUSTERS + ".json")
+    lines = store.counted_lines(os.path.join(directory, TUNING_CLUSTERS + ".jsonl"), store.required_json(record_path)["queries"], record_path)
+    return {line["id"]: line["cluster"] for line in lines}
+
+
+def tuning_clusters(arguments):
+    """The command `clusters`: writes the table that clusters_of reads, once, from a table of the tuning rows alone
+    that holds each tuning query's id and cluster (--from): those two columns are copied and no other. The ids
+    must be exactly those of the benchmark's tuning run (its tables R, T and H). The benchmark's dataset of
+    queries is not opened."""
+    data, student = store.require_data_dir(arguments.data_dir), store.require_data_dir(arguments.student_dir)
+    directory = os.path.join(student, "scans", arguments.scan)
+    target, record_path = os.path.join(directory, TUNING_CLUSTERS + ".jsonl"), os.path.join(directory, TUNING_CLUSTERS + ".json")
+    if os.path.exists(target) or os.path.exists(record_path):
+        raise SystemExit("refused: %s is written once" % target)
+    if not os.path.isfile(os.path.join(directory, "record.json")):
+        raise SystemExit("refused: %s is not a scan of the unit" % directory)
+    source = os.path.realpath(arguments.source)
+    rows = store.required_lines(source)
+    clusters = {row["id"]: row["cluster"] for row in rows}
+    tuned = {query["id"] for name in GRADED for query in store.required_lines(os.path.join(data, "runs", "tuning", "queries", name + ".jsonl"))}
+    if len(clusters) != len(rows) or set(clusters) != tuned or not all(isinstance(cluster, str) and cluster for cluster in clusters.values()):
+        raise SystemExit("refused: %s does not hold one cluster for each query of the benchmark's tuning run and for no other" % source)
+    store.write_lines(target, [{"id": key, "cluster": clusters[key]} for key in sorted(clusters)])
+    record = {"queries": len(clusters), "clusters": len(set(clusters.values())), "of": "the queries of the benchmark's tuning run (its tables R, T and H)", "scan": arguments.scan,
+              "columns_copied": ["id", "cluster"], "copied_from": source, "sha256_of_the_source": student_deliver.sha256_of(source), "sha256": student_deliver.sha256_of(target),
+              "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    store.write_json(record_path, record)
+    print(json.dumps(record, indent=1))
 
 
 def queries_held_by_a_passage(student, run):
@@ -978,7 +1013,7 @@ def main():
     one.add_argument("--run", required=True)
     one.add_argument("--slices", required=True, help="comma-separated, of R,T,H")
     two = commands.add_parser("read")
-    two.add_argument("--data-dir", required=True, help="the benchmark's data directory (the tuning queries' asking sessions)")
+    two.add_argument("--data-dir", required=True, help="the benchmark's data directory (its dataset of queries is not opened: clusters_of)")
     two.add_argument("--student-dir", required=True)
     two.add_argument("--judge", required=True)
     two.add_argument("--run", required=True)
@@ -992,10 +1027,15 @@ def main():
     three.add_argument("--train", required=True, help="the directory of the trained runs below the student directory")
     three.add_argument("--recipes", required=True, help="comma-separated, in the order that decides between equal ones")
     three.add_argument("--seeds", required=True)
+    five = commands.add_parser("clusters")
+    five.add_argument("--data-dir", required=True, help="the benchmark's data directory (its tuning run's tables give the ids)")
+    five.add_argument("--student-dir", required=True)
+    five.add_argument("--scan", required=True, help="the scan whose components are the families")
+    five.add_argument("--from", dest="source", required=True, help="a table of the tuning rows alone: a query's id and its cluster on each line")
     four = commands.add_parser("final")
     four.add_argument("--student-dir", required=True)
     arguments = parser.parse_args()
-    {"graded": graded, "read": read, "choose": choose, "final": final}[arguments.command](arguments)
+    {"graded": graded, "read": read, "choose": choose, "final": final, "clusters": tuning_clusters}[arguments.command](arguments)
 
 
 if __name__ == "__main__":
