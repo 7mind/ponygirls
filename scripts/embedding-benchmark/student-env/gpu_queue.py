@@ -5,12 +5,13 @@ A GPU job takes one GPU, or as many as its "gpus" says (a model that is loaded o
 env/gpu.sh or env/cpu.sh, which write logs/<name>.log and logs/<name>.status. A failed job stops the queue:
 running jobs finish, nothing new starts. The queue's own lines go to <status file>.
 
-The queue claims its list before it reads a job's status: <jobs.json>.claim is a directory that the queue creates,
-and a queue that finds it refuses (the creation fails if the directory exists, so of two queues started together one
-runs the list). The claim ends when the queue ends, which is after the last job it started has ended; a queue that
-was killed leaves its claim, and the claim is removed by hand after checking that no queue and no job of the list is
-running. A run has one list at one place (stage3_jobs.py writes it there once), so the claim of the list is the
-claim of the run.
+The queue claims its list before it reads the list or a job's status. The claim is of the list, not of the name
+the list was given by: the argument is resolved first (os.path.realpath; a symbolic link to a list is the same
+list), and the claim is the directory <the resolved file>.claim, which the queue creates. A queue that finds it
+refuses (the creation fails if the directory exists, so of two queues started together one runs the list). The
+claim ends when the queue ends, which is after the last job it started has ended; a queue that was killed leaves its
+claim, and the claim is removed by hand after checking that no queue and no job of the list is running. A run has
+one list at one place (stage3_jobs.py writes it there once), so the claim of the list is the claim of the run.
 
 Usage: gpu_queue.py <jobs.json> <gpus: 1,2,...> <status file> <most CPU jobs at once>
 jobs.json: [{"name": ..., "gpu": true|false, "gpus": optional number, "venv": "quality"|"vllm"|"plain", "cwd": optional, "after": [names], "argv": [script, arguments...]}]
@@ -27,11 +28,13 @@ import threading
 import time
 
 S = "/mnt/jade-locust/pshirshov/ponygirls-embedding-benchmark/student"
-jobs = json.load(open(sys.argv[1]))
+# The list itself, by whatever name it was given: its claim lies beside the resolved file, and is made before the
+# list is read.
+jobs_path = os.path.realpath(sys.argv[1])
 gpus = sys.argv[2].split(",")
 status_path = sys.argv[3]
 most_cpu = int(sys.argv[4])
-claim = sys.argv[1] + ".claim"
+claim = jobs_path + ".claim"
 try:
     os.mkdir(claim)
 except FileExistsError:
@@ -51,6 +54,7 @@ def release():
 
 
 atexit.register(release)
+jobs = json.load(open(jobs_path))
 lock = threading.Lock()
 done, failed, running = set(), set(), {}
 free_gpus = list(gpus)
