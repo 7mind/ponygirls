@@ -53,9 +53,15 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 
 // What differs by dashboard (<html data-app>): the word for what the index counts, the sentence about whose figures
 // these are (only where the confirmed mockups have one) and what a model change means for search (only where known).
+// Chronicle's index counts the pieces of its published sessions, and the page's word for one is "piece", not the
+// mockups' "passage", which is that dashboard's word for another thing. Its sentence of a change says what its server
+// does (chronicle/server, IndexProfiles.semantic): a reader's search by meaning is refused while a session that the
+// reader may read is of the class the view shows as "waiting", and for no session of the class it shows as "failed",
+// which no window of such a search holds and the word search finds.
 export const APP_TEXT = Object.freeze({
-  chronicle: Object.freeze({ unit: 'passages', one: 'passage', scope: 'The figures cover the whole service, not only your conversations.',
-    change: 'Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected.' }),
+  chronicle: Object.freeze({ unit: 'pieces', one: 'piece', scope: 'The figures cover the whole service, not only your conversations.',
+    change: 'Semantic and hybrid search are refused while a session that you can read is waiting to be embedded again; word search is not affected. '
+      + 'A session counted as failed holds no search back: it is in no semantic or hybrid answer, and word search finds it, until it is embedded again.' }),
   haystack: Object.freeze({ unit: 'records', one: 'record', scope: null, change: null }),
   manure: Object.freeze({ unit: 'artifacts', one: 'artifact', scope: null, change: null }),
   blabber: Object.freeze({ unit: 'messages', one: 'message', scope: null, change: null })

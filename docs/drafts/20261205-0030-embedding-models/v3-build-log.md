@@ -378,3 +378,62 @@ cluster, which was stopped by its pid file and removed (11:35 UTC).
 `0180e0218` slice 1; `4565d8bf4` slice 2; `6ab2408a7` slice 3; `0203a8e86` slice 4 (work in progress),
 `b57d6e799` its build log, `161e7710c` the read deadline of the ledger's history and of `rebuilding`; then this log's
 last sections. Nothing was pushed; `main` was not merged again.
+
+# Unit V3, group 2: the page, the native check and the texts: build log
+
+Of 2026-12-06, on `agent/em-v3-g2` from `da99d6cab` (group 1's head). The brief is `campaign/unit-V3-group2.md`
+(the owner's decisions, the rulings and the seven rules of a mounting); the plan is `v3-chronicle-mounting-plan.md`
+(slices 5 to 7 of its section 10). `W/` is `chronicle/web/`, `MW/` `shared/models-web/`, `S/` and `T/` as above. Logs
+of runs are under `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group2/` (`E2/`
+below).
+
+## Before slice 5: the shared module's word and sentence for Chronicle (Q487, ruling Q4 (b))
+
+Made first, and not with slice 7's texts as the brief's table has it, because the cases of slice 5 assert the
+index's line and the notice of a change as the page shows them.
+
+**Built.**
+- `MW/models-client.js`, `APP_TEXT.chronicle`: `unit: 'pieces', one: 'piece'` (the owner's Q487), and `change`, the
+  sentence under the notice of a model change, written from the code: "Semantic and hybrid search are refused while
+  a session that you can read is waiting to be embedded again; word search is not affected. A session counted as
+  failed holds no search back: it is in no semantic or hybrid answer, and word search finds it, until it is embedded
+  again." Read from: `S/IndexProfiles.scala:156-171` (`semantic`: the reader's own target, the registered space,
+  then `Check(shown.progress.pending==0,"embedding-change",…)` of `visible` for that reader, lines 86-103: *pending*
+  is published under another space, the owner on the deployment's profile, the head's job Queued or Running; the
+  view's "waiting"); `S/Search.scala:607-608` and `S/ArchiveIndex.scala:514-518` (the two callers: a `Search` of
+  another mode than Lexical, an archive search with a text operand in such a mode); `S/Search.scala:84-86` (no reader
+  is refused for a *waiting* session, the view's "failed": it has no piece in the configured space, so it is in no
+  window, and the lexical mode finds it) with `:488` and `:522` (the test of the profile's space, on hybrid's leg of
+  words and on the vector's leg alike); `S/Application.scala:154-155` (the refusal's own text ends "word search is not
+  affected"). The comment above `APP_TEXT` says the same in three lines.
+- `MW/dev/mock/export.mjs`: two differences on purpose, `pieces` (the texts and labels of Chronicle's pages) and
+  `change-sentence`, after the nine there were, so that the scale's rule still finds a chart by the mockups' own
+  text; the page's dashboard is among what a difference is worked out from. The three expected files of Chronicle's
+  pages were written again by the generator (`export.mjs` with the mockups' `build.py`, in the pinned Chromium).
+  Before the change a run of the generator wrote the committed bytes of all fourteen files (`git status` clean);
+  after it, the three files differ in 22 items and their lists of differences, and in nothing else (their distances
+  and every other item are byte for byte as they were; checked item by item).
+- `MW/README.md`: what Chronicle's word counts and that two sentences are Chronicle's alone; the list of the
+  differences on purpose has the two (51 items in all, where it had 29).
+
+**Failed first** (`E2/word-failfirst.log`: the assertions changed, the module as it was): 5 of 59 failed, each on
+the word (`' passages embedded with this model'` for `' pieces embedded with this model'`, the notice's title, the
+rate of one, the column's name `'Passages'`, the chart's unit and legend). `E2/sentence-failfirst.log` (the word
+changed, the sentence as it was): 1 of 59 failed, on the sentence alone.
+
+**Runs.** `node --test MW/tests/models-client.test.mjs MW/tests/census.test.mjs`: 59 tests, 0 failed
+(`E2/word-pass.log`). The module's browser test (`MW/tests/browser.mjs`) was not run here: it is the coordinator's
+to allow, and runs with the suites at the end of slice 5.
+
+**Changed assertions**, every one for Q487 (the word) but the two marked Q4 (b) (the sentence):
+- `MW/tests/models-client.test.mjs`, twelve: lines 189 and 190 (the index's line and the bar's label), 221 (the
+  notice's title), 224, 225 and 226 (the progress, the rate, the bar's label), 227 (the sentence, Q4 (b)), 243 and
+  245 (a rate of one, a rate over twenty minutes), 247 (a finished change), 276 (the column's name), 605 (the chart's
+  unit and legend). The comment at 241 follows the word.
+- `MW/tests/browser.mjs`, five: lines 267 (the notice's title), 269 and 270 (the progress and the rate), 272 (the
+  sentence, Q4 (b)), 852 (the bar's label).
+- `MW/dev/mock/chronicle-models.expected.json` 6 items, `chronicle-models-annotation.expected.json` 6,
+  `chronicle-models-change.expected.json` 9 and, for the sentence, 1 (Q4 (b)).
+
+**Not changed, on purpose.** `MW/dev/mock/answers.mjs:169` quotes the mockups' page in a comment, and
+`export.mjs:106` names the mockups' charts by their own text: both are the mockups' words.
