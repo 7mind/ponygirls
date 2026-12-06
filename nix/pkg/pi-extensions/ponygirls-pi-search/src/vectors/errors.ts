@@ -7,8 +7,6 @@ export type VectorRefusalReason =
   | { readonly kind: 'zero-vector'; readonly at: number }
   | { readonly kind: 'not-a-chunk'; readonly at: number; readonly chunk: ChunkRef }
   | { readonly kind: 'too-many-vectors'; readonly vectors: number; readonly limit: number }
-  /** The vectors are not narrowed to groups: a scope of groups is refused, not ignored. */
-  | { readonly kind: 'scope-of-groups' }
   | { readonly kind: 'k-out-of-range'; readonly k: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
   | { readonly kind: 'id-out-of-range'; readonly id: number }
@@ -31,7 +29,6 @@ function describe(reason: VectorRefusalReason): string {
     case 'zero-vector': return `vector ${reason.at} has no direction: every component is zero`;
     case 'not-a-chunk': return `vector ${reason.at} is for a chunk of a text the index does not hold now`;
     case 'too-many-vectors': return `${reason.vectors} vectors in one call, above the limit of ${reason.limit}`;
-    case 'scope-of-groups': return 'the vectors are not narrowed to groups';
     case 'k-out-of-range': return `k ${reason.k} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'limit-out-of-range': return `the limit ${reason.limit} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
     case 'id-out-of-range': return `the id ${reason.id} is not a whole number`;
