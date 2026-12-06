@@ -1,5 +1,4 @@
 // The answer of `recall`: text for a model, and the same as values.
-import { createHash } from 'node:crypto';
 import { REASON_MAX_CHARS, beginning, type SourceResult } from './call.ts';
 import type { ForwardedFrom, RecallHit, ToolCall } from './source.ts';
 
@@ -70,16 +69,12 @@ function silentOf(result: Exclude<SourceResult, { status: 'answered' }>): Silent
 function groupText(group: AnsweredGroup): string {
   return `\n${headingText(group)}${group.hits.map((hit, index) => hitText(hit, index + 1)).join('')}${leftOutText(group)}`;
 }
-/** The line of a source without hits, in either list. */
-function silentLine(source: SilentSource): string {
-  return `- ${source.title} (${source.id}): ${STATUS_WORDS[source.status]}; ${source.reason}\n`;
-}
 /** Whether a source without hits could not be searched: it failed or timed out. Any other was not asked, or found nothing. */
 const unsearched = (source: SilentSource): boolean => source.status === 'failed' || source.status === 'timed-out';
 /** A list of sources without hits under its heading, after a blank line; nothing where the list is empty. */
 function listText(heading: string, listed: readonly SilentSource[]): string {
   if (listed.length === 0) return '';
-  return `\n${heading}\n${listed.map(silentLine).join('')}`;
+  return `\n${heading}\n${listed.map(source => `- ${source.title} (${source.id}): ${STATUS_WORDS[source.status]}; ${source.reason}\n`).join('')}`;
 }
 /** The sources that could not be searched, which an answer names before its groups. */
 const unsearchedText = (silent: readonly SilentSource[]): string => listText(UNSEARCHED_HEADING, silent.filter(unsearched));
@@ -114,67 +109,12 @@ export function answerText(answer: RecallAnswer): string {
   return `${answer.notice}\n${unsearchedText(answer.silent)}${answer.groups.map(groupText).join('')}${silentText(answer.silent)}`;
 }
 
-/**
- * A part of an answer that is text of another tool's result, forwarded under that tool's guard. This is the shape
- * that the tool's extension reads in the `details.forwarded` of any tool's result: see the README, "Text under
- * another tool's guard".
- */
-export interface ForwardedPart {
-  /** The tool whose result the text came from. */
-  readonly tool: string;
-  /** That result's own `details`, unchanged. */
-  readonly details: unknown;
-  /** The index of the content block that holds the text, and nothing else. */
-  readonly block: number;
-  /** The SHA-256 of that block's text, in hexadecimal: by it the block is known again where a later edit of the context has moved it. */
-  readonly sha256: string;
-}
-export interface AnswerContent { readonly blocks: readonly string[]; readonly forwarded: readonly ForwardedPart[] }
-
-/** What parts the text blocks of a result where a provider is sent them: pi joins them with a line break. */
-const BLOCK_SEPARATOR = '\n';
-
-/**
- * The text of an answer as content blocks: what the answer has of each source in `guards` (its group, or its line
- * among the sources without hits) is a block of its own, named in `forwarded`. The blocks joined with a line break,
- * as pi joins the text blocks of a result for a provider, are `answerText(answer)`, wherever the text of a source
- * stands in it; without a guarded source that is one block.
- */
-export function answerContent(answer: RecallAnswer, guards: ReadonlyMap<string, ForwardedFrom>): AnswerContent {
-  const whole = answerText(answer);
-  const spans = [...guards].map(([id, from]) => {
-    const group = answer.groups.find(each => each.id === id), silent = answer.silent.find(each => each.id === id);
-    // A group begins with the newline of the blank line above it; a line of the list stands after the newline of the line above.
-    const [text, lead] = group !== undefined ? [groupText(group), 0] : silent !== undefined ? [`\n${silentLine(silent)}`, 1] : [null, 0];
-    // At the beginning of a line a source's text stands once: what a source handed over is one line each, after a number or an indent.
-    const found = text === null ? -1 : whole.indexOf(text);
-    if (text === null || found === -1 || whole.indexOf(text, found + 1) !== -1) throw new Error(`Recall invariant violated: the text of the source ${id} is not in the answer exactly once`);
-    return { start: found + lead, end: found + text.length, from };
-  }).sort((one, other) => one.start - other.start);
-  const pieces: { readonly text: string; readonly from: ForwardedFrom | null }[] = [];
-  let at = 0;
-  for (const span of spans) {
-    if (span.start > at) pieces.push({ text: whole.slice(at, span.start), from: null });
-    pieces.push({ text: whole.slice(span.start, span.end), from: span.from });
-    at = span.end;
-  }
-  if (at < whole.length || pieces.length === 0) pieces.push({ text: whole.slice(at), from: null });
-  // Every cut is after the end of a line: that line break is the one that joins the blocks again.
-  const blocks = pieces.map(({ text }, index) => {
-    if (index === pieces.length - 1) return text;
-    if (!text.endsWith(BLOCK_SEPARATOR)) throw new Error('Recall invariant violated: a block of the answer does not end with a line');
-    return text.slice(0, -BLOCK_SEPARATOR.length);
-  });
-  const forwarded = pieces.flatMap(({ from }, block): ForwardedPart[] => from === null ? []
-    : [{ tool: from.tool, details: from.details, block, sha256: createHash('sha256').update(blocks[block], 'utf8').digest('hex') }]);
-  return { blocks, forwarded };
-}
-
-/** What a hit of a guarded source says in the values of an answer: its text is in its content block alone. */
+/** What a hit of a guarded source says in the values of an answer: its text is in the content alone. */
 const UNDER_GUARD = 'in the content of this result, under the guard of its tool';
 /**
  * The values of an answer as a result's `details` keep them: for a source in `guards`, no line and no excerpt of a
- * hit. What such a source found is in the block that its tool's extension guards, and nowhere else in the result.
+ * hit. What such a source found is in the content, which its tool's extension withholds as a whole, and nowhere else
+ * in the result: pi hands a result's `details` to a provider's adapter with the message.
  */
 export function guardedValues(answer: RecallAnswer, guards: ReadonlyMap<string, ForwardedFrom>): RecallAnswer {
   return { ...answer, groups: answer.groups.map(group => guards.has(group.id) ? { ...group, hits: group.hits.map((): ShownHit => ({ what: UNDER_GUARD, excerpt: null, read: null })) } : group) };
