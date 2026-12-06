@@ -1994,6 +1994,14 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   statement above returns what it returned when the backup was taken (no row, where the installation was not itself
   past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
   search answers.
+- **From this release on, a start is refused on a database in which an embedding space is registered whose vectors
+  are stored in a form that the release does not know**: `serve`, `serve-standby` and `migrate` end before the start
+  has changed anything, with the one line `chronicle failure stage=migrate code=migration-required error=DomainError
+  message="this database holds an embedding space whose vectors are stored in a form that this release does not know
+  (text); start the release that registered it, or a later one"`, which names in its brackets the forms that it found
+  (here `text`) and says what to start instead. A release older than this one has no such check, and no release
+  registers such a space yet: the unit that gives a new space's vectors their stored form (precondition 5) is not
+  built.
 
 Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
 another embedding space as it is.
