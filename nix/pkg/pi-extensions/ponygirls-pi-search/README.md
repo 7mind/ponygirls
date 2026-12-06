@@ -642,12 +642,12 @@ runs a copy of the sources from which the addon cannot be resolved.
 
 `tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
 documents left out, on every page; the vectors and the graph under groups to a plain loop over the vectors of the
-groups' documents; and `semantic` and `hybrid` under groups to the same search under the keys of those documents. `tests/landed.test.ts` runs the package as it was before a document could name a
-group beside the present sources, on one index, through that package's entry point. The flake builds it from
-`tests/landed-3ff457ff8/`, which holds what the package was built from at that commit, copied byte for byte
-(`package.json`, `package.nix`, `tsconfig.build.json`, `src/`), and gives the check its path (`PI_SEARCH_LANDED`);
-without it the test fails. Nothing of the copy is edited. This compares it with the commit, from
-`tests/landed-3ff457ff8/`:
+groups' documents; and `semantic` and `hybrid` under groups to the same search under the keys of those documents.
+`tests/landed.test.ts` runs the package as it was before a document could name a group beside the present sources, on
+one index, through that package's entry point. The flake builds it from `tests/landed-3ff457ff8/`, which holds what
+the package was built from at that commit, copied byte for byte (`package.json`, `package.nix`, `tsconfig.build.json`,
+`src/`), and gives the check its path (`PI_SEARCH_LANDED`); without it the test fails. Nothing of the copy is edited.
+This compares it with the commit, from `tests/landed-3ff457ff8/`:
 
 ```bash
 for f in package.json package.nix tsconfig.build.json $(find src -name '*.ts'); do
