@@ -54,7 +54,7 @@ for (const place of places()) {
     const seen = { contained: 0, narrowed: 0, unnarrowed: 0, ordinary: 0, leftOut: 0 };
     for (const literal of generatedLiterals(random, documents)) {
       for (const scope of scopes) {
-        const inScope = keys.filter((key) => scope.kind === 'all' || scope.keys.has(key));
+        const inScope = keys.filter((key) => scope.kind === 'all' || (scope.kind === 'keys' && scope.keys.has(key)));
         const containing = inScope.filter((key) => (documents.get(key) as string).includes(literal));
         seen.contained += containing.length;
         const answer = index.literalCandidates(literal, scope);
