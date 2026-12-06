@@ -14,7 +14,7 @@ import java.util.concurrent.{CompletableFuture,ConcurrentLinkedQueue,CountDownLa
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Http as _,HttpApp}
 import org.http4s.client.Client
-import ponygirls.retrieval.{ModelReadingsWriter,ModelRecorder,ModelsPlane}
+import ponygirls.retrieval.{ManifestEvent,ModelReadingsWriter,ModelRecorder,ModelsPlane}
 import ponygirls.runtime.StartFailure
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -274,6 +274,42 @@ final class ModelsMountTest extends munit.FunSuite {
       assertEquals(read.hcursor.downField("embedding").downField("earlier").downArray.get[Long]("embedded").toOption,Some(2L),"the earlier model's count is kept")
     }
     assertEquals(writers(store.db),2,"each process under a writer of its own")
+  }}
+
+  test("S5 with a reported identity that is held: while the embedding service reports another manifest than the bound one, without a restart, the summary has the hold and no notice of a rebuild, though the sessions are still pending under the process's profile; before the hold and once the service reports the bound manifest again the notice is there") { scenario { (config,store,stub) =>
+    published(store,"a",2)
+    val cookie=session(store,config)
+    // The process starts under another embedding space than the session is published under, which its service
+    // reports: it adopts that manifest, and the session is to be embedded again. No worker embeds it.
+    val bound=IdentityCases.manifest(IdentityCases.revised(config,"space-2")); val other=IdentityCases.manifest(IdentityCases.revised(config,"space-3"))
+    stub.serve(bound)
+    val minutes=new Minutes(start)
+    timed(IdentityCases.reportedFile(config,stub),false,minutes.timing) { running =>
+      /** Of a summary: the identity's state, the manifest it says the service reports, and the notice of a rebuild. */
+      def shown: (Option[String],Option[String],Option[Json]) = {
+        val answer=get(running.port,summaryPath,cookie); assertEquals(answer.status,200,answer.body)
+        val embedding=answer.json.hcursor.downField("embedding")
+        assertEquals((embedding.downField("manifest").get[String]("id").toOption,embedding.get[String]("source").toOption),(Some(bound.id),Some("reported")),answer.body)
+        (embedding.downField("identity").get[String]("state").toOption,embedding.downField("identity").downField("reported").get[String]("id").toOption,embedding.downField("rebuilding").focus)
+      }
+      /** The pieces that the minute before the clock's has as pending and as embedded in the stored history. */
+      def pending: (Option[Long],Option[Long]) = {
+        val past=get(running.port,history("1h"),cookie); assertEquals(past.status,200,past.body)
+        def last(member: String): Option[Long] = past.json.hcursor.downField("index").get[List[Option[Long]]](member).toOption.flatMap(_.takeRight(2).head)
+        (last("pending"),last("embedded"))
+      }
+      minutes.pass()
+      assertEquals((shown,pending),((Some("verified"),None,Some(Json.True)),(Some(2L),Some(0L))),"before the hold")
+      stub.serve(other)
+      awaited("the binding learns that its service reports another manifest")(running.lines.contains(ManifestEvent.Changed(bound.id,other).line))
+      assertEquals(shown,(Some("changed"),Some(other.id),None),"the hold, and no notice of a rebuild")
+      // The sessions are as pending as they were: the minute that follows reads them so.
+      minutes.pass()
+      assertEquals((shown,pending),((Some("changed"),Some(other.id),None),(Some(2L),Some(0L))),"a minute into the hold")
+      stub.serve(bound)
+      awaited("the binding verifies the bound manifest again")(running.lines.contains(ManifestEvent.Restored(bound.id).line))
+      assertEquals(shown,(Some("verified"),None,Some(Json.True)),"the hold over")
+    }
   }}
 
   /** The production graph on the suite's database, its own lifecycle's start made, with `overrides` and a log that
