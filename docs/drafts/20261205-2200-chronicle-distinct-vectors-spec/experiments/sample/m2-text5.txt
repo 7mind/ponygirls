@@ -1,0 +1,286 @@
+# 2026-12-06T01:55:29Z m2 on sample; load 44.16 52.3 58.88
+{
+ "queries": {
+  "half": 287,
+  "fiftieth": 287
+ },
+ "visible_pieces": {
+  "half": 964865,
+  "fiftieth": 32645
+ },
+ "every_plan_of_the_new_form_is_the_ordered_scan": true,
+ "generic_plans": {
+  "today": {
+   "plan": "Limit(Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))",
+   "ordered": true
+  },
+  "text5": {
+   "plan": "Limit(Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))",
+   "ordered": true
+  }
+ },
+ "answers": {
+  "half": {
+   "short_windows": {
+    "today": [],
+    "text5": []
+   },
+   "queries_short_today_and_whole_in_the_new_form": 0,
+   "queries_short_in_the_new_form_and_whole_today": 0,
+   "queries_short_in_both": 0,
+   "same_ten_nearest_in_the_same_order": 197,
+   "same_ten_nearest_as_a_set": 197
+  },
+  "fiftieth": {
+   "short_windows": {
+    "today": [
+     941,
+     948,
+     952,
+     955,
+     984,
+     998
+    ],
+    "text5": [
+     930,
+     963,
+     965,
+     968,
+     970,
+     970,
+     978
+    ]
+   },
+   "queries_short_today_and_whole_in_the_new_form": 2,
+   "queries_short_in_the_new_form_and_whole_today": 3,
+   "queries_short_in_both": 4,
+   "same_ten_nearest_in_the_same_order": 110,
+   "same_ten_nearest_as_a_set": 110
+  }
+ },
+ "ratios": [
+  {
+   "round": 1,
+   "share": "half",
+   "order": [
+    "today",
+    "text5"
+   ],
+   "new_over_today": 1.199
+  },
+  {
+   "round": 1,
+   "share": "fiftieth",
+   "order": [
+    "today",
+    "text5"
+   ],
+   "new_over_today": 2.055
+  },
+  {
+   "round": 2,
+   "share": "half",
+   "order": [
+    "text5",
+    "today"
+   ],
+   "new_over_today": 1.278
+  },
+  {
+   "round": 2,
+   "share": "fiftieth",
+   "order": [
+    "text5",
+    "today"
+   ],
+   "new_over_today": 2.401
+  }
+ ],
+ "sets": [
+  {
+   "form": "today",
+   "share": "half",
+   "round": 1,
+   "total_ms": 27342.8,
+   "median_ms": 90.63,
+   "p95_ms": 131.47,
+   "rows_least": 1000,
+   "load_before": [
+    39.89,
+    46.79,
+    54.28
+   ],
+   "load_after": [
+    63.0,
+    51.3,
+    55.55
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text5",
+   "share": "half",
+   "round": 1,
+   "total_ms": 32788.0,
+   "median_ms": 110.09,
+   "p95_ms": 162.95,
+   "rows_least": 1000,
+   "load_before": [
+    47.54,
+    52.8,
+    55.85
+   ],
+   "load_after": [
+    41.42,
+    50.88,
+    55.1
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "fiftieth",
+   "round": 1,
+   "total_ms": 100476.0,
+   "median_ms": 346.56,
+   "p95_ms": 423.19,
+   "rows_least": 941,
+   "load_before": [
+    41.42,
+    50.88,
+    55.1
+   ],
+   "load_after": [
+    31.55,
+    43.72,
+    52.05
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text5",
+   "share": "fiftieth",
+   "round": 1,
+   "total_ms": 206507.3,
+   "median_ms": 713.98,
+   "p95_ms": 939.45,
+   "rows_least": 930,
+   "load_before": [
+    31.55,
+    43.72,
+    52.05
+   ],
+   "load_after": [
+    26.71,
+    34.68,
+    46.76
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   }
+  },
+  {
+   "form": "text5",
+   "share": "half",
+   "round": 2,
+   "total_ms": 32473.3,
+   "median_ms": 108.83,
+   "p95_ms": 164.7,
+   "rows_least": 1000,
+   "load_before": [
+    26.71,
+    34.68,
+    46.76
+   ],
+   "load_after": [
+    21.6,
+    32.52,
+    45.58
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "half",
+   "round": 2,
+   "total_ms": 25412.0,
+   "median_ms": 85.47,
+   "p95_ms": 123.61,
+   "rows_least": 1000,
+   "load_before": [
+    21.6,
+    32.52,
+    45.58
+   ],
+   "load_after": [
+    20.46,
+    31.33,
+    44.84
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  },
+  {
+   "form": "text5",
+   "share": "fiftieth",
+   "round": 2,
+   "total_ms": 258101.7,
+   "median_ms": 888.13,
+   "p95_ms": 1181.56,
+   "rows_least": 930,
+   "load_before": [
+    20.46,
+    31.33,
+    44.84
+   ],
+   "load_after": [
+    35.24,
+    34.43,
+    42.7
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   }
+  },
+  {
+   "form": "today",
+   "share": "fiftieth",
+   "round": 2,
+   "total_ms": 107497.6,
+   "median_ms": 370.78,
+   "p95_ms": 462.13,
+   "rows_least": 941,
+   "load_before": [
+    35.24,
+    34.43,
+    42.7
+   ],
+   "load_after": [
+    44.69,
+    36.67,
+    42.53
+   ],
+   "not_measured": null,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   }
+  }
+ ]
+}
+# 2026-12-06T02:17:38Z done; load 44.69 36.67 42.53

@@ -38,6 +38,8 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   def checkpoint(c: Claim,key: CheckpointKey): Option[Json]=delegate.checkpoint(c,key)
   def checkpoint(c: Claim,key: CheckpointKey,value: Json): Unit=delegate.checkpoint(c,key,value)
   def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork]=delegate.windowWork(c,key)
+  def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision=delegate.windowDecision(c,key,published)
+  def publishedContent(c: Claim): Option[PublishedContent]=delegate.publishedContent(c)
   def discardCheckpoints(c: Claim,stage: IndexingStage,window: Int): Int=delegate.discardCheckpoints(c,stage,window)
   def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation=delegate.reserveAnnotation(c,key)
   def rejectAnnotation(c: Claim,key: CheckpointKey,attempt: Int,reason: String): Int=delegate.rejectAnnotation(c,key,attempt,reason)

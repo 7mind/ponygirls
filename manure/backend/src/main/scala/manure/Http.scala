@@ -28,7 +28,7 @@ final class Throttle(capacity: Int, clock: DomainClock):
 /** Domain HTTP adapter. Raw bytes are NEVER put in generated JSON or read as an
   * entire file. Security context is resolved before route/body/domain effects.
   */
-final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, auth: Auth, clock: DomainClock, search: Search, accounts: Accounts, plane: AccountPlane):
+final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, auth: Auth, clock: DomainClock, search: Search, accounts: Accounts, plane: AccountPlane, models: ServingModels):
   @volatile private var boundPort = config.port
   def setBoundPort(value: Int): Unit = boundPort = value
   private val throttle = new Throttle(config.rateMapMaxEntries,clock)
@@ -309,6 +309,48 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       }
     }
   }
+  /** The answer to a refusal of the models' plane, in Manure's own codes, as the failure every management path
+    * answers ([[failure]], under the nil request id: such a request has none): a path or a method the plane does not
+    * have is `not-found`, a query string `bad-envelope`, and a store that failed and an answer that failed otherwise
+    * are both `unavailable`, as every failure that is no refusal is answered here. The plane has told the log of the
+    * last. */
+  private def modelsRefused(code: String): Response[IO] = failure(new UUID(0L,0L),DomainError(code match
+    case "not-found" => "not-found"
+    case "invalid" => "bad-envelope"
+    case "unavailable" | "internal" => "unavailable"))
+  /** The paths of the models' plane, decided on the raw path like the account's: every request under them is the
+    * plane's (`ponygirls.retrieval.ModelsPlane`). */
+  private def modelsPath(req: Request[IO]): Boolean = req.uri.path.renderString.startsWith("/api/models/")
+  /** The shared plane of the dashboard's Models view (`/api/models/`). It is made at the first request under its
+    * paths, and no other request looks for it: the routes are wired before the start, which binds what the plane
+    * shows ([[ServingModels.plane]]), and serve after it.
+    *
+    * Who reads: every signed-in user of the dashboard, and nobody else. The plane's own `authorized` admits whatever
+    * it is given, because it is given only what [[modelsRequest]] admitted. Its log is the standard error, where the
+    * indexing events go. */
+  private lazy val modelsPlane = models.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized = _ => IO.unit,
+    respond = (status,body) => json(body,status.code),refused = modelsRefused,report = line => IO(System.err.println("manure " + line))))
+  /** A request under `/api/models/` on a management host, admitted as the account read is (`GET /api/account/v1`),
+    * the one other answer that only a browser session may read: an `Origin` that is offered is the management
+    * origin; the one credential presented is resolved, and only a session's cookie passes (a bearer token is refused
+    * after its own lookup, nobody without any, each having read nothing of the readings). Then the plane's answer, a
+    * wait, and after it the session is looked up again: a session that ended while the readings were read is
+    * `unauthorized`, whatever was read and also where the read failed. What the view asked for is delivered with the
+    * session's cookie renewed; a refusal of the plane (it answers one, it does not fail) is delivered as it is. */
+  private def modelsRequest(req: Request[IO],ctx: Context): IO[Response[IO]] =
+    IO(Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")) *> credentials(req,ctx,false).flatMap { c =>
+      IO {
+        Require(c.kind == "cookie", "unauthorized")
+        (required(c),c.raw.getOrElse(throw DomainError("unauthorized")))
+      }.flatMap { (identity,secret) =>
+        modelsPlane.routes(req).flatMap { answer =>
+          accounts.browser(secret).map { current =>
+            Require(current.contains(identity), "unauthorized")
+            if answer.status.isSuccess then answer.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret,false))) else answer
+          }
+        }
+      }
+    }
   private def decoded(rawPath: String): (String,Boolean) =
     Require(rawPath.startsWith("/"), "invalid-path")
     if rawPath == "/" then ("",false)
@@ -402,7 +444,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   private val dashboardUiAssets = Set("ui/tokens.css","ui/components.css","ui/theme-init.js","ui/icons.js","ui/fonts/InterVariable.woff2")
   private def dashboardAsset(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
-    req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))
+    req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))
   private def api(req: Request[IO],ctx: Context): IO[Response[IO]] = credentials(req,ctx,dashboardAsset(req)).flatMap { c =>
     apiRequest(req,ctx,c).map { response =>
       if c.kind == "cookie" && response.status != Status.Unauthorized && !response.headers.headers.exists(_.name == CIString("Set-Cookie")) then
@@ -450,7 +492,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   private def asset(directory: Option[Path],name: String,ctx: Context,dashboard: Boolean): IO[Response[IO]] = IO.blocking {
     val root = directory.getOrElse(throw DomainError(if dashboard then "dashboard-disabled" else "not-found"))
     val generated = name.matches("current/(?:manure/api/)?[A-Za-z][A-Za-z0-9_]*\\.js")
-    Require(Set("index.html","favicon.svg","app.js","styles.css","unlock.js","current-protocol.js","current-schema.js","quick-upload.js","sha256.js","common.js","detail.js","upload.js","upload.css","overlays.js","account.js","account-client.js","account.css","chrome.js","content.css")(name) || dashboard && generated || dashboardUiAssets(name), "not-found")
+    Require(Set("index.html","favicon.svg","app.js","styles.css","unlock.js","current-protocol.js","current-schema.js","quick-upload.js","sha256.js","common.js","detail.js","upload.js","upload.css","overlays.js","account.js","account-client.js","account.css","models.js","models-client.js","models.css","chrome.js","content.css")(name) || dashboard && generated || dashboardUiAssets(name), "not-found")
     val file = root.resolve(name)
     Require(Files.isRegularFile(file) && Files.size(file) <= 2097152, "not-found")
     var bytes = Files.readAllBytes(file)
@@ -1026,7 +1068,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         val plane = accountPath(req) && !ctx.content
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
-          case None => if accountPath(req) then account(req,ctx) else api(req,ctx))
+          case None => if accountPath(req) then account(req,ctx) else if modelsPath(req) then modelsRequest(req,ctx) else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
           .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e))
           .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))

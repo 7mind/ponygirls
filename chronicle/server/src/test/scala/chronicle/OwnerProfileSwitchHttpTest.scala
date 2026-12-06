@@ -48,6 +48,7 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
       old.transaction { c =>
         Sql.exec(c,"TRUNCATE ch_sources,ponygirls_account_sessions,ch_groups,ponygirls_account_tokens,ch_mutations,ch_reindex_requests CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",mimo.profile)
+        PostgresAdapter.unregistered(c,mimo)
       }
       val production: Module=_root_.chronicle.plugins.ChroniclePlugin
       val module=production.overriddenBy(new ModuleDef {
@@ -169,6 +170,49 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
     assertEquals(target(db,"a"),OwnerTarget(first.string("currentProfile"),3L))
     assertEquals(browser.apply(browser.a,fresh.string("actor"),request).body,accepted.body)
     assertEquals(snapshot(db,List("ch_owner_targets","ch_jobs","ch_mutations")),committed)
+  }}
+
+  test("a switch's selection from before a start that retargets the owner cannot be applied afterwards (U7.R6): while the owner targets the other embedding space it is refused unavailable, and after a return to the earlier space, where the owner targets the earlier profile again at a later epoch, it is refused conflict") { fixture() { (browser,g,old) =>
+    val db=g.db
+    val mimo=browser.config.copy(annotation=browser.config.annotation.copy(model="synthetic-mimo")); val moved=EmbeddingSpaceCases.space(mimo,"another-space")
+    assertEquals(mimo.profile,old.db.profiles.preferred.profile)
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    val pending=browser.preview(browser.a)
+    assertEquals((pending.status,pending.string("currentProfile"),pending.string("targetProfile")),(Status.Ok,mimo.profile,browser.config.profile))
+    val before=target(db,"a")
+    // A start of the owner's annotation identity under another embedding space moves the owner's target.
+    started(moved)
+    assertEquals(target(db,"a"),OwnerTarget(moved.profile,before.epoch+1))
+    assertEquals(browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID())).code,"unavailable")
+    // The return: the owner targets the earlier profile again, two epochs on.
+    started(mimo)
+    assertEquals(target(db,"a"),OwnerTarget(mimo.profile,before.epoch+2))
+    val refused=browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID()))
+    assertEquals((refused.status,refused.code),(Status.Conflict,"conflict"))
+    assertEquals((target(db,"a"),rows(db,"ch_mutations")),(OwnerTarget(mimo.profile,before.epoch+2),Nil))
+    // A selection made now is applied.
+    val fresh=browser.preview(browser.a)
+    assertEquals(browser.apply(browser.a,fresh.string("actor"),payload(fresh,UUID.randomUUID())).status,Status.Ok)
+    assertEquals(target(db,"a"),OwnerTarget(browser.config.profile,before.epoch+3))
+  }}
+
+  test("a process that was not started again applies a switch's selection for an owner whom another process's start under another embedding space did not retarget, an owner of another annotation identity: the owner then targets the profile of the process that applied it, and the next start under the other space retargets that owner") { fixture() { (browser,g,old) =>
+    val db=g.db
+    // The browser's process stays the process of its configuration; the other process is of its annotation identity
+    // under another embedding space. The owners target a profile of another annotation identity.
+    val moved=EmbeddingSpaceCases.space(browser.config,"another-space")
+    assertNotEquals(old.db.profiles.preferred.descriptor,db.profiles.preferred.descriptor)
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    val pending=browser.preview(browser.a)
+    assertEquals((pending.status,pending.string("currentProfile"),pending.string("targetProfile")),(Status.Ok,old.db.profiles.preferred.profile,browser.config.profile))
+    val before=target(db,"a")
+    started(moved)
+    assertEquals(target(db,"a"),before,"the start retargets no owner of another annotation identity")
+    assertEquals(browser.apply(browser.a,pending.string("actor"),payload(pending,UUID.randomUUID())).status,Status.Ok)
+    assertEquals(target(db,"a"),OwnerTarget(browser.config.profile,before.epoch+1))
+    // The owner's target is now a profile of the other process's annotation identity on the earlier embedding space.
+    started(moved)
+    assertEquals((target(db,"a"),target(db,"b")),(OwnerTarget(moved.profile,before.epoch+2),OwnerTarget(old.db.profiles.preferred.profile,0L)))
   }}
 
   test("the HTTP account boundary, locked actor, live browser, bounded JSON and explicit confirmation are mandatory") { fixture() { (browser,g,_) =>

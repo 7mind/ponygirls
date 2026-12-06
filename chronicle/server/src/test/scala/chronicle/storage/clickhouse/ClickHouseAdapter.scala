@@ -510,6 +510,14 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))
   def targetEpoch(owner: String, epoch: Long): Unit = storage.writing(view => view.put(TargetRow.row(owner -> target(view, owner).copy(epoch = epoch))))
   def retarget(owner: String, profile: String): Unit = storage.writing(view => view.put(TargetRow.row(owner -> OwnerTarget(profile, target(view, owner).epoch + 1))))
+  // A change of the embedding space (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R27): it
+  // is not built on this store, so its start retargets nobody, and the contracts of a change have no leg here.
+  def under(declared: Config): ContractStore = later("a process of another embedding space", "A3")
+  def register(declared: Config): Unit = later("a second registered embedding space", "A3")
+  def run(job: UUID): UUID = later("the runs that a run continues", "A3")
+  def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3")
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3")
+  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("the runs that a run continues", "A3")
   // Publications (slice A3): what a case arranges and reads of the generations, through the storage's own rows.
   private def generationOf(view: ReadView, id: UUID): StoredGeneration =
     Users.rest(view, GenRow.kind, view.range(GenRow.kind.page()(None, Users.PageRows))).map(GenRow.value).find(_.id == id).getOrElse(throw new NoSuchElementException(s"no generation $id"))
@@ -581,6 +589,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     val published = Users.rest(view, PubRow.kind, view.range(PubRow.kind.page()(None, Users.PageRows))).map(PubRow.value)
     SearchRows(Math.toIntExact(published.iterator.flatMap(_.runs).map(run => run.hi - run.lo).sum), Users.rest(view, ChronicleKinds.LTag, view.range(ChronicleKinds.LTag.page()(None, Users.PageRows))).size)
   }
+  def vectorWidths(session: UUID): Set[Int] = later("the widths of a session's vectors", "A4b")
   val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {

@@ -10,8 +10,8 @@ import ponygirls.auth.Captured
 enum Served { case Bearer, BrowserSession, Either }
 
 /** How a route takes its caller: the kind it serves; whether a browser session's request names its account with
-  * exactly one `X-Account-Actor` (every route but `whoami` and the live socket, design 4.5); whether a browser
-  * session's request needs the same-origin proof of a write (every `POST`). */
+  * exactly one `X-Account-Actor` (every route but `whoami`, the live socket and the Models view, design 4.5); whether
+  * a browser session's request needs the same-origin proof of a write (every `POST`). */
 final case class Admission(served: Served, actor: Boolean, write: Boolean)
 object Admission {
   /** `attach`, `post`, `pull`: an agent session acts. */
@@ -26,6 +26,10 @@ object Admission {
   val Identity: Admission = Admission(Served.Either, actor = false, write = false)
   /** The live socket's upgrade: a browser session, without the actor (a browser cannot set it on a WebSocket). */
   val Live: Admission = Admission(Served.BrowserSession, actor = false, write = false)
+  /** The dashboard's Models view (`/api/models/`): a browser session, a `GET`, without the actor. The actor names the
+    * account a tab acts as; this answer is the whole service's, the same for every signed-in account, and names
+    * none, and the shared module that asks for it sends the session's cookie and nothing else. */
+  val Models: Admission = Admission(Served.BrowserSession, actor = false, write = false)
 }
 
 /** A request's caller and the credential the account system admitted it by. */

@@ -14,8 +14,8 @@ object FailureRecord {
   /** The count a hold records: 1 after an attempt that committed progress, one more than before otherwise. */
   def streak(previous: Int,progressed: Boolean): Int = if(progressed) 1 else previous+1
   /** A code after which a job is not queued again, whatever its attempts: an annotation ledger that allows no further
-    * call, the indexing budget. */
-  def terminal(code: String): Boolean = AnnotationAttempts.terminal(code) || code==IndexingBudget.exceededCode
+    * call, the indexing budget, an expected window without a decision ([[UnmatchedDecision.code]]). */
+  def terminal(code: String): Boolean = AnnotationAttempts.terminal(code) || code==IndexingBudget.exceededCode || code==UnmatchedDecision.code
 
   enum Failure {
     /** Failed with the failure's code. */

@@ -1,0 +1,15 @@
+W 2, ruled order: units 13067 seconds 194.2 sessions a minute 4036 windows 106709 reads 50782
+  kind E: units 9908 seconds 129.1 windows 77708 median unit 0.0094
+  kind L: units 3115 seconds 65.1 windows 29001 median unit 0.0115
+  kind B: units 5 seconds 0.0 windows 0 median unit 0.0032
+  kind N: units 39 seconds 0.0 windows 0 median unit 0.0009
+  longest units (i kind windows chain messages reads seconds):
+    9909 L 911 1 24105 377 1.879
+    1 E 1419 1041 37547 587 1.7439
+    9910 L 500 1 13230 207 1.0193
+    9916 L 412 1 10902 171 0.9888
+    2 E 1050 150 27783 435 0.9773
+    9911 L 485 1 12833 201 0.9092
+    9912 L 471 1 12463 195 0.8172
+    9914 L 441 1 11669 183 0.7935
+  units above 1 s: 3 above 10 s: 0 above 60 s: 0

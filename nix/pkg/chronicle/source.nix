@@ -125,7 +125,7 @@ in {
     "manure/tests" "manure/manure" "manure/web" "manure/models" "manure/generated/typescript"
     # The runner, and the launcher and tool pins that test_current_target_harness.py reads.
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
-    "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
+    "manure/pyproject.toml" "shared/account-web" "shared/models-web" "shared/ui-web" ]);
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only. The server's
   # test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures (sbt
   # test->test): they compile here and run in blabber-clickhouse-jvm.

@@ -3,7 +3,10 @@
  * page headers (`WebRoot` of blabber/server), `/api/` passed to the contract suite's in-memory service behind its HTTP
  * bridge (the live socket included), and `/api/account/v1/` answered by a small account plane over the same service's
  * browser sessions (sign-in, sign-out, the account read; everything else of the protocol is absent, which the shared
- * module answers with its degraded mode: sign-in and Access tokens). Pinned Chromium (`PLAYWRIGHT_BROWSERS_PATH`).
+ * module answers with its degraded mode: sign-in and Access tokens). The in-memory service has no Models view
+ * (`/api/models/v1` is no operation of it, as of a server whose store keeps no readings); where a case says so
+ * (`World.models`) the page's origin answers that path with example answers of the shared plane. Pinned Chromium
+ * (`PLAYWRIGHT_BROWSERS_PATH`).
  *
  * Time: the service runs on its manual clock (`world.scheduler`), every page on Playwright's clock (`page.clock`), paused
  * at install; a case moves them, never waits on real time. The service's heartbeat is the production one: a case moves
@@ -15,6 +18,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Duplex } from "node:stream";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
@@ -46,6 +50,10 @@ const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain",
 };
 const COOKIE = "blabber-dev";
+/** The resource of the dashboard's Models view (`blabber/web/src/models-view.ts`), and the example answers of the
+ * shared plane by name: the exact JSON the plane answers, held against the plane by its own contract suite. */
+export const MODELS_PATH = "/api/models/v1";
+const MODELS_EXAMPLES = fileURLToPath(new URL("../../../shared/model-http/src/test/resources/models-answer-examples.json", import.meta.url));
 const MINUTE_MS = 60_000;
 /** The step in which `advance` moves time: no longer than the pong time-out of a page nor the service's heartbeat, so
  * that no deadline passes before the harness has waited for the answer it is about. */
@@ -66,6 +74,13 @@ export interface Agent {
   report(activity: Activity): Promise<void>;
   detach(): Promise<void>;
 }
+
+/**
+ * What a server with the Models view answers a signed-in page under `/api/models/v1`, by resource (`summary`,
+ * `history/1h`, `history/24h`, ...): an example answer of the plane by its name, a status with a refusal's body, or
+ * `null`, no answer at all (the connection ends). A resource the case does not name is answered 501.
+ */
+export type ModelsAnswers = Readonly<Record<string, { example: string } | { status: number } | null>>;
 
 export interface World {
   scheduler: ManualScheduler;
@@ -91,6 +106,9 @@ export interface World {
   /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
   liveHeld: boolean;
   releaseLive(): void;
+  /** `null`: the page's origin answers nothing of the Models view itself, and the in-memory service answers its path
+   * 404, as a server without the view. Otherwise the page's origin is a server with the view and answers these. */
+  models: ModelsAnswers | null;
   /** Every request the page sent to `/api/`, by path, in order. */
   requests: string[];
   /** Every text frame the server sent to a page, in order (dropped pongs included). */
@@ -253,6 +271,21 @@ async function file(root: string, response: ServerResponse, path: string): Promi
   const found = target.startsWith(`${root}${sep}`) ? await stat(target).catch(() => null) : null;
   if (found === null || !found.isFile()) { json(response, 404, { code: "not-found", message: "no such file", reason: null }, PAGE_HEADERS); return; }
   response.writeHead(200, { ...PAGE_HEADERS, "Content-Type": TYPES[extname(target)] ?? "application/octet-stream" }).end(await readFile(target));
+}
+
+/** The Models view of a server that has one, as far as the page reads it: a browser session that still authenticates
+ * is answered what the case names for the resource, nobody else anything. */
+async function modelsView(service: MemoryBlabber, answers: ModelsAnswers, request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+  const session = cookieOf(request);
+  if (session === undefined || !isLive(service, session)) { json(response, 401, { code: "unauthorized", message: "invalid credentials", reason: null }); return; }
+  const resource = path === MODELS_PATH ? "summary" : path.slice(MODELS_PATH.length + 1);
+  if (!Object.hasOwn(answers, resource)) { json(response, 501, { code: "unavailable", message: `the case names no answer for ${resource}`, reason: null }); return; }
+  const answer = answers[resource]!;
+  if (answer === null) { response.destroy(); return; }
+  if ("status" in answer) { json(response, answer.status, { code: "unavailable", message: "refused by the case", reason: null }); return; }
+  const examples = JSON.parse(await readFile(MODELS_EXAMPLES, "utf8")) as Record<string, unknown>;
+  if (!Object.hasOwn(examples, answer.example)) throw new Error(`the plane has no example answer ${answer.example}`);
+  json(response, 200, examples[answer.example]);
 }
 
 /** An API request, passed to the bridge under its own host name (the page's origin may use another name for it). */
@@ -424,7 +457,7 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   const service = make(scheduler);
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
-  const state = { liveDown: false, liveHeld: false };
+  const state: { liveDown: boolean; liveHeld: boolean; models: ModelsAnswers | null } = { liveDown: false, liveHeld: false, models: null };
   const held: Array<() => void> = [];
   /** The account plane's held paths, the requests waiting at each, and who waits for an arrival. */
   const accountHolds = { holding: new Set<string>(), waiting: new Map<string, Array<() => void>>(), arrived: new Set<() => void>(), full: false, answerFirst: false };
@@ -447,6 +480,11 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
     if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full, accountHolds.answerFirst).catch(() => response.destroy()); return; }
+    if (state.models !== null && (path === MODELS_PATH || path.startsWith(`${MODELS_PATH}/`))) {
+      requests.push(path);
+      modelsView(service, state.models, request, response, path).catch(() => response.destroy());
+      return;
+    }
     if (path.startsWith("/api/")) { requests.push(path); forward(bridge!, request, response); return; }
     if (request.method !== "GET") { json(response, 404, { code: "not-found", message: "unknown operation", reason: null }); return; }
     file(root, response, path).catch(() => response.destroy());
@@ -563,6 +601,8 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
     },
     get liveDown() { return state.liveDown; },
     set liveDown(value: boolean) { state.liveDown = value; },
+    get models() { return state.models; },
+    set models(value: ModelsAnswers | null) { state.models = value; },
     get liveHeld() { return state.liveHeld; },
     set liveHeld(value: boolean) { state.liveHeld = value; },
     releaseLive() { state.liveHeld = false; for (const next of held.splice(0)) next(); },

@@ -147,4 +147,10 @@ object Application {
     * (`model-identity` that is no hold): it says what was observed of that answer and nothing of what the service
     * reports. */
   val embeddingStampRefused = "semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"
+  /** What a semantic or hybrid Search and an archive search with a text operand in such a mode answer, `unavailable`,
+    * while a session that the reader may read is still to be embedded again after a change of the embedding model
+    * ([[SearchIndex.embeddingProgress]]: `pending` above 0). The two numbers are the progress: of the sessions that
+    * the change embeds for this reader, or has embedded, `embedded` are done. */
+  def embeddingChange(embedded: Long,pending: Long): String =
+    s"semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: $embedded of ${embedded+pending} sessions that you can read are embedded; word search is not affected"
 }
