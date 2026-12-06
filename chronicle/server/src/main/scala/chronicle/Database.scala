@@ -829,8 +829,15 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   }
   private def writePieces(claim: Claim,staged: StagedGeneration,counts: ProblemRows.Counts,rows: ProblemRows): Unit = {
     // The form of the space of the claim's profile, read from its row in each transaction that acts by it: the form
-    // of a registered space never changes (StoredVector).
-    def form(c: Connection): StoredVector = StoredVector.ofProfile(c,claim.profile).getOrElse(throw DomainError("internal","a publication under a profile that is not registered"))
+    // of a registered space never changes (StoredVector). The read names the registry, which the transaction did not
+    // name before the forms and of which a start of another process locks the profiles exclusively. So the
+    // transaction first asks, by a statement of its own, for `next`, the table that its next statement asks for
+    // first: it asks for the tables that a start locks in the order of the release before the forms, and reads the
+    // registry behind them (the stored-vectors specification, section 17, A10; the rule is StoredVector's).
+    def form(c: Connection,next: String): StoredVector = {
+      Sql.exec(c,s"LOCK TABLE $next IN ACCESS SHARE MODE")
+      StoredVector.ofProfile(c,claim.profile).getOrElse(throw DomainError("internal","a publication under a profile that is not registered"))
+    }
     val stored=new ProblemRows.Stored {
       private var finals=(0,Vector.empty[ProblemRows.Final])
       // A passage's pieces are consecutive: one batch of final passages read at a time.
@@ -842,13 +849,16 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] =
         staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.carried(c,parent.generation,ordinals))
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] =
-        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until,form(c)))
+        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until,form(c,"ch_generations")))
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       staging(claim,staged.generation,StagedLock.Write) { c =>
-        val vectors=form(c)
-        Check(batch.forall(PublicationRules.embedded(_,config.embedding.dimensions,vectors)),"invalid","publication embedding")
-        PassageStorage.writePieces(c,claim,staged.generation,batch,rows.parent,vectors)
+        // A batch without a piece writes its resume point alone, as before the forms: it reads no form.
+        if(batch.nonEmpty) {
+          val vectors=form(c,"ch_chunks")
+          Check(batch.forall(PublicationRules.embedded(_,config.embedding.dimensions,vectors)),"invalid","publication embedding")
+          PassageStorage.writePieces(c,claim,staged.generation,batch,rows.parent,vectors)
+        }
         Check(PassageStorage.resume(c,claim,staged.copy(step=step)),"internal","staged generation resume point not recorded")
       }
       attemptOf(claim).advance()

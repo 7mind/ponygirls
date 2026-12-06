@@ -91,8 +91,20 @@ object PassageStorage {
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16): the form of the generation's own space,
     * whatever the configured one is, so that after a change of the embedding space a generation of the earlier space
     * is retired as that space stores its vectors. A generation whose profile has no row of the registry is retired
-    * as one of the form `piece`: it has no table of references and so no reference. */
-  private def form(c: Connection,generation: UUID): StoredVector = StoredVector.ofGeneration(c,generation).getOrElse(StoredVector.Piece)
+    * as one of the form `piece`: it has no table of references and so no reference.
+    *
+    * The read stands before the unit's statement, which is built from the form, and names ch_generations and the
+    * registry. Before it the unit asks, by a statement of its own, for the tables that its statement (`todo` and
+    * [[unserve]]) asks for before ch_generations, in that statement's order: ch_chunks, ch_search_chunks,
+    * ch_sources. So the unit asks for the tables that a start locks in the order in which the release before the
+    * forms asked for them, and holds ch_chunks when it reads the registry (that specification's section 17, A10; the
+    * rule is [[StoredVector]]'s). A start of another process locks ch_chunks exclusively before ch_generations and
+    * the registry's profiles, at every start: a unit that read the form first would hold those two while it waits
+    * for ch_chunks, and the start, which holds ch_chunks, would wait for the unit. */
+  private def form(c: Connection,generation: UUID): StoredVector = {
+    Sql.exec(c,"LOCK TABLE ch_chunks,ch_search_chunks,ch_sources IN ACCESS SHARE MODE")
+    StoredVector.ofGeneration(c,generation).getOrElse(StoredVector.Piece)
+  }
   /** The test by which `todo` selects a chunk `ch` beside "it has a search row": it still has what a unit takes
     * from a chunk that it frees. Of the form `piece` a vector in its row; of the form `text` a reference. */
   private def holds(stored: StoredVector): String = stored match {

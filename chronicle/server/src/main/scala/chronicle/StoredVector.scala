@@ -16,7 +16,20 @@ import java.util.UUID
   * Where a form is read (the specification's section 17, A1). Every transaction whose statements depend on the form
   * of a space reads it from the space's row, by the space's id, in that transaction ([[StoredVector.of]]); one that
   * reads that row anyway takes the form from the same read. The form of a registered space never changes, so the
-  * read is exact, and no value of it is kept in the process. */
+  * read is exact, and no value of it is kept in the process.
+  *
+  * Where in its transaction (the same section, A10). A start of another process locks tables exclusively at every
+  * start, in one transaction and in the order of its migrations, and keeps each to that transaction's end:
+  * ch_chunks first (migration 001), ch_generations (008) and the registry's ch_index_profiles (011) among those
+  * after it; the registry's ch_embedding_spaces at the first application of migration 042 alone. A transaction
+  * that holds one of them and then asks for one that the start locked earlier waits for the start while the start
+  * waits for it, and PostgreSQL ends one of the two. So a transaction that the release before the forms had asks
+  * for those tables in the order in which it asked for them in that release, on a space of either form. A read of
+  * a form by a profile or by a generation ([[StoredVector.ofProfile]], [[StoredVector.ofGeneration]]) names tables
+  * that such a transaction did not name at that point; where its next statement cannot be built without the form,
+  * the transaction first asks, by a statement of its own (`LOCK TABLE … IN ACCESS SHARE MODE`), for what that
+  * statement asked for first, and reads the form then: a publication's batch and its read of the parent's pieces
+  * (PostgresArchive), and the two units of a retirement of search rows (PassageStorage). */
 sealed trait StoredVector {
   /** The form's name in `ch_embedding_spaces.vector_form`. */
   def form: String
