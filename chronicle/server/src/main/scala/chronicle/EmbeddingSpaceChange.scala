@@ -52,19 +52,68 @@ object EmbeddingSpaceChange {
   /** The record of the latest retargeting; none on a database that no start retargeted. */
   def latest(c: Connection): Option[Record] = Sql.one(c,s"SELECT ${Record.columns} FROM ch_embedding_space_changes ORDER BY id DESC LIMIT 1")(Record.read)
 
+  /** The profile that owners are moved to, as the statements of this module read it: the relation `n` of its four
+    * values, `(profile,embedding_space,policy,descriptor)`. `relation` is the query that gives the one row, for a
+    * statement that names it `n` in its `WITH`; `joined` is the same row as a joined relation of that name. Two
+    * forms, and the parts below ([[selection]], [[heads]], [[rowState]], [[rowHeads]]) are the same texts over
+    * either. */
+  final case class Destination private (relation: String,joined: String)
+  object Destination {
+    /** The registry's row of the profile that the form's one parameter names: what a start reads, which registers
+      * the deployment's profile before it retargets. For a profile that no row registers there is no `n`, and nobody
+      * is selected. */
+    val registered: Destination = Destination("SELECT profile,embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?","ch_index_profiles n ON n.profile=?")
+    /** The four values themselves, the form's four parameters in the relation's order, the descriptor as its JSON
+      * text: for a reader that asks what a start under a profile would do before any row registers that profile
+      * ([[EmbeddingChangeCount]]). A start registers its profile from the same four values, so both forms give one
+      * `n` once it has. */
+    val values: Destination = {
+      val row="SELECT ?::text AS profile,?::text AS embedding_space,?::text AS policy,?::jsonb AS descriptor"
+      Destination(row,s"($row) n ON true")
+    }
+  }
   /** Who is retargeted (U7.R1), over stored rows: the owners whose target `t` is a registered profile `p` of the
-    * policy and the descriptor of the deployment's profile `n` (the statement's one parameter) on another embedding
-    * space, each with that target, in the order of the owner ids. An owner whose target is of another policy or
-    * descriptor, or is not a registered profile, is not selected and keeps its target. Apart from what the
-    * retargeting writes, so that a reader can ask who a start would move. */
-  val selection =
-    """SELECT t.owner,t.profile FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile JOIN ch_index_profiles n ON n.profile=?
+    * policy and the descriptor of the destination `n` (its form's parameters) on another embedding space, each with
+    * that target, in the order of the owner ids. An owner whose target is of another policy or descriptor, or is not
+    * a registered profile, is not selected and keeps its target. Apart from what the retargeting writes, so that a
+    * reader can ask who a start would move. */
+  def selection(n: Destination): String =
+    s"""SELECT t.owner,t.profile FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile JOIN ${n.joined}
       WHERE t.profile<>n.profile AND p.policy=n.policy AND p.descriptor=n.descriptor AND p.embedding_space<>n.embedding_space ORDER BY t.owner"""
   /** The live sources of the selected owners (the parameter, an array of owner ids), their rows locked in the order
     * of their ids, as an owner's rebuild locks them (ReindexCohort): a purge, which takes no target row and marks its
     * source's row first, and a revision switch take effect before this or after it. */
   private val sourcesLocked =
     "SELECT count(*) FROM (SELECT s.id FROM ch_sources s WHERE s.owner=ANY(?::text[]) AND NOT s.tombstone ORDER BY s.id FOR UPDATE OF s) locked"
+  /** Whether the source `s` is published under the destination's profile `n.profile` at its head: such a session is
+    * embedded under the destination's space already, and gets no job (U7.R5). The profile is compared by its id
+    * alone, so the answer is the same where no row registers it. */
+  private[chronicle] val publishedAtHead = "EXISTS(SELECT 1 FROM ch_generations g WHERE g.id=s.published AND g.profile=n.profile AND g.revision=s.revision)"
+  /** The heads that a retargeting acts on (U7.R5), over `x_moved(owner,earlier)`, the selected owners with their
+    * earlier targets, and the destination `n`: the live sources of those owners whose head revision has a job under
+    * the owner's earlier target, unless the source is published under the destination's profile at its head
+    * ([[publishedAtHead]]); each with that job's id, its run, its state and its place in the claim order, and with
+    * `head_published`, whether the head revision is published under a registered profile of the destination's
+    * policy and descriptor. `scope` narrows the sources: nothing for a start, which takes every one, and a
+    * condition on `s` for a reader of one source. */
+  private[chronicle] def heads(scope: String): String =
+    s"""SELECT s.id,s.revision,j.id AS earlier_job,j.run_id AS earlier_run,j.state,j.attempts,j.error,j.failure_stage,j.waiting_since,j.bulk,
+          EXISTS(SELECT 1 FROM ch_generations g JOIN ch_index_profiles gp ON gp.profile=g.profile
+            WHERE g.id=s.published AND g.revision=s.revision AND gp.policy=n.policy AND gp.descriptor=n.descriptor) AS head_published
+        FROM x_moved m CROSS JOIN n JOIN ch_sources s ON s.owner=m.owner AND NOT s.tombstone
+          JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile=m.earlier
+        WHERE NOT $publishedAtHead$scope"""
+  /** The row of U7.R5 for a head `h` of [[heads]], in three parts that the retargeting and a reader of what it would
+    * do compose alike. `carried`: the job under the earlier target had failed and the head is not published under
+    * the destination's annotation identity, so the failure is carried: the job under the destination's profile is
+    * Failed, with that job's error, failure stage and attempts. `rowState`: the state of the job that a head gets,
+    * Failed where the failure is carried and Queued otherwise. `rowHeads`: the heads that get a job at all, which is
+    * every head but one whose job under the earlier target is Complete while the head is not published under the
+    * destination's annotation identity: nothing of that identity is published there to embed again, and no work is
+    * pending. */
+  private[chronicle] val carried = "h.state='Failed' AND NOT h.head_published"
+  private[chronicle] val rowState = s"CASE WHEN $carried THEN 'Failed' ELSE 'Queued' END"
+  private[chronicle] val rowHeads = "FROM heads h CROSS JOIN n WHERE NOT (h.state='Complete' AND NOT h.head_published)"
   /** The one statement that retargets (U7.R3 step 3, U7.R4, U7.R5, U7.R30, U7.R8). Its parameters: the selected owners
     * and their earlier targets, two arrays aligned by position (`x_moved`), and the deployment's profile (`n`, its
     * registered row). Every part reads the rows as they were before the statement.
@@ -72,7 +121,7 @@ object EmbeddingSpaceChange {
     *  - `heads`: the live sources of those owners whose head revision has a job under the owner's earlier target,
     *    unless the source is published under the deployment's profile at its head; with that job's id, the run and
     *    the state it has before the statement, and whether the head revision is published under a registered
-    *    profile of the deployment's policy and descriptor.
+    *    profile of the deployment's policy and descriptor ([[heads]]).
     *  - `ended`: every unfinished job of another profile than the deployment's (held, deferred and leased ones
     *    included) ends: Failed [[superseded]], no failure stage, its fence one higher, no lease, another run.
     *    `chains` and `markers`: its partial answers and chain markers go, as Jobs.supersede deletes them.
@@ -83,24 +132,19 @@ object EmbeddingSpaceChange {
     *    and fresh where they are NULL). Complete or Failed, the head published under the deployment's annotation
     *    identity: Queued, no attempt charged, as bulk work from the transaction's time. Failed, the head not so
     *    published: Failed, with that job's error, failure stage and attempts. Complete, the head not so published:
-    *    none. A row of that source, revision and profile that exists is written instead of inserted, as an owner's
-    *    rebuild writes such a row: the fence one higher, another run, no lease, no transient count, its progress
-    *    cleared.
+    *    none ([[carried]], [[rowState]], [[rowHeads]]). A row of that source, revision and profile that exists is
+    *    written instead of inserted, as an owner's rebuild writes such a row: the fence one higher, another run, no
+    *    lease, no transient count, its progress cleared.
     *  - `continued`: the run of each job of `made` that stands in the place of an unfinished or a failed one
     *    continues the run that job had before the statement.
     *  - the statement itself inserts the record of the retargeting, with the transaction's time and the counts. */
   private val statement =
     s"""WITH x_moved(owner,earlier) AS MATERIALIZED (SELECT * FROM unnest(?::text[],?::text[])),
-      n AS MATERIALIZED (SELECT profile,embedding_space,policy,descriptor FROM ch_index_profiles WHERE profile=?),
+      n AS MATERIALIZED (${Destination.registered.relation}),
       moved AS (
         UPDATE ch_owner_targets t SET profile=n.profile,epoch=t.epoch+1 FROM x_moved m,n WHERE t.owner=m.owner RETURNING t.owner,m.earlier),
       heads AS MATERIALIZED (
-        SELECT s.id,s.revision,j.id AS earlier_job,j.run_id AS earlier_run,j.state,j.attempts,j.error,j.failure_stage,j.waiting_since,j.bulk,
-          EXISTS(SELECT 1 FROM ch_generations g JOIN ch_index_profiles gp ON gp.profile=g.profile
-            WHERE g.id=s.published AND g.revision=s.revision AND gp.policy=n.policy AND gp.descriptor=n.descriptor) AS head_published
-        FROM x_moved m CROSS JOIN n JOIN ch_sources s ON s.owner=m.owner AND NOT s.tombstone
-          JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile=m.earlier
-        WHERE NOT EXISTS(SELECT 1 FROM ch_generations g WHERE g.id=s.published AND g.profile=n.profile AND g.revision=s.revision)),
+        ${heads("")}),
       ended AS (
         UPDATE ch_jobs j SET state='Failed',error='$superseded',failure_stage=NULL,fence=j.fence+1,lease_until=NULL,run_id=gen_random_uuid()
         FROM ch_sources s JOIN x_moved m ON m.owner=s.owner CROSS JOIN n
@@ -116,13 +160,13 @@ object EmbeddingSpaceChange {
       made AS (
         INSERT INTO ch_jobs(id,session_id,revision,profile,state,attempts,error,failure_stage,waiting_since,bulk)
         SELECT gen_random_uuid(),h.id,h.revision,n.profile,
-          CASE WHEN h.state='Failed' AND NOT h.head_published THEN 'Failed' ELSE 'Queued' END,
-          CASE WHEN h.state='Failed' AND NOT h.head_published THEN h.attempts ELSE 0 END,
-          CASE WHEN h.state='Failed' AND NOT h.head_published THEN h.error END,
-          CASE WHEN h.state='Failed' AND NOT h.head_published THEN h.failure_stage END,
+          $rowState,
+          CASE WHEN $carried THEN h.attempts ELSE 0 END,
+          CASE WHEN $carried THEN h.error END,
+          CASE WHEN $carried THEN h.failure_stage END,
           CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.waiting_since,now()) ELSE now() END,
           CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.bulk,false) ELSE true END
-        FROM heads h CROSS JOIN n WHERE NOT (h.state='Complete' AND NOT h.head_published)
+        $rowHeads
         ON CONFLICT(session_id,revision,profile) DO UPDATE SET state=excluded.state,attempts=excluded.attempts,fence=ch_jobs.fence+1,run_id=gen_random_uuid(),
           lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
           waiting_since=excluded.waiting_since,bulk=excluded.bulk
@@ -136,7 +180,7 @@ object EmbeddingSpaceChange {
         (SELECT count(*) FROM made WHERE state='Queued'),(SELECT count(*) FROM made WHERE state='Failed'),(SELECT count(*) FROM continued),(SELECT count(*) FROM chains)
       FROM n"""
   val readCommitted = "the owners of another embedding space are retargeted in a read-committed transaction"
-  /** Retargets the owners that [[selection]] selects for the deployment's profile `profile`, in the caller's
+  /** Retargets the owners that [[selection]] selects for the deployment's registered profile `profile`, in the caller's
     * transaction, which is a start's first one: after the profile is registered and every user has a target. In this
     * order (U7.R3):
     *  1. the target rows of the selected owners are locked FOR UPDATE, in the order of the owner ids;
@@ -157,7 +201,7 @@ object EmbeddingSpaceChange {
     * table is made: the owners that step 1 selected are the parameters of the two statements after it. */
   def retarget(c: Connection,profile: String): Unit = {
     Check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"internal",readCommitted)
-    val moved=Sql.rows(c,s"$selection FOR UPDATE OF t",profile)(r => (r.getString(1),r.getString(2)))
+    val moved=Sql.rows(c,s"${selection(Destination.registered)} FOR UPDATE OF t",profile)(r => (r.getString(1),r.getString(2)))
     if(moved.nonEmpty) {
       def texts(values: List[String]): java.sql.Array = c.createArrayOf("text",values.toArray[AnyRef])
       Using.resource(c.prepareStatement(sourcesLocked)) { locking => locking.setArray(1,texts(moved.map(_._1))); Using.resource(locking.executeQuery())(_ => ()) }
