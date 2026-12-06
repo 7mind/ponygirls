@@ -225,3 +225,39 @@ parts of CC.N13 among them (`20261206T092530Z-s2-swap.log`).
 | `20261206T092248Z-s2-pins.log` | the three pins on the refactored read: 28, 19 and 18 cases, none failed | 13.40, – |
 | `20261206T092719Z-s2-u7.log` | the plan's U7 set and the five suites that the plan names for this slice: 17 suites, 242 cases, none failed | 22.18, – |
 | `20261206T093203Z-s2-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 12.67, – |
+
+## Slice S3: the ninth change, `StoredMessages` is given how a read runs (CC.R9, the job's side)
+
+### What was built, and where
+
+- `RevisionContent.scala`: `StoredMessages.Reads` (`:179-181`), how one read of a revision's messages runs, and
+  `StoredMessages.transactions(db)` (`:184-186`), each read a transaction of its own on `db`, which is what a claim
+  had. The class takes a `Reads` in the place of the `Database` (`:112`), and its three ways of a read (`:130-132`:
+  the values of a large message alone, a run of values whose sizes are held, the sizes and then a run) call it
+  where they called `db.transaction`.
+- `Database.scala:544`: a claim's reader is `new StoredMessages(StoredMessages.transactions(db),stored,count)`.
+
+### The changed line of the test tree (CC.R15)
+
+`OversizeGuardTest.scala:198`: `new StoredMessages(db,…)` became `new StoredMessages(StoredMessages.transactions(db),…)`.
+With S2's three it is the fourth and last call site that CC.R15 names.
+
+### What differs from the plan, and from the specification's letter
+
+Nothing. A job's reads are transactions of their own as before: the pinned attempt has the pool's statement at
+each borrow before every read, and it is unchanged.
+
+### What the next slice must know
+
+- A `Reads` must end a read so that the two planner settings of `keyed` are no longer in force: `transactions`
+  does it by ending the transaction. The count's form is the unit's connection inside a savepoint that is rolled
+  back and released (CC.R9); a release without the rollback keeps the settings (X7).
+- The reader's state between reads (the sizes of the next 64 positions) is in the JVM, not in the transaction: it is
+  the same under either form.
+
+### Runs
+
+| Log | Result | Load before, after |
+|---|---|---|
+| `20261206T093501Z-s3.log` | the three pins, `OversizeGuardTest`, `SessionReadsPostgresTest`, the two legs of `PassageWorkerContract`: 7 suites, 128 cases, none failed | 11.31, – |
+| `20261206T093826Z-s3-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 12.29, – |
