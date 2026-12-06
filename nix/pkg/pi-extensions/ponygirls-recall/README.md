@@ -151,21 +151,29 @@ its rule there. This is the contract, for any source and any guard:
   details }`: the tool whose result the text came from, and that result's own `details`, unchanged. An outcome
   carries the result's `details` for this. An error of the tool is not a reading of hits and is not marked.
 - **The answer keeps that source's text in a content block of its own**: its group, or its line among the sources
-  without hits. Everything else of the answer is in the blocks around it. The blocks joined are the text the answer
-  has as one block, so the layout is the same; where the source's text stands in it is found by the text itself.
+  without hits. Everything else of the answer is in the blocks around it. Pi joins the text blocks of a result
+  with a line break where it sends them to a provider; the blocks are cut at the ends of lines and each but the
+  last is without its last line break, so what a provider gets is the text the answer has as one block. Where the
+  source's text stands in the answer is found by the text itself.
 - **The result's `details` name each such block**:
 
   ```json
   { "notice": "…", "groups": [], "silent": [],
     "forwarded": [ { "tool": "blabber",
                      "details": { "action": "search", "v": 1, "endpoint": "…", "owner": "…", "room": "…" },
-                     "block": 1 } ] }
+                     "block": 1,
+                     "sha256": "…" } ] }
   ```
 
-  `forwarded` is a list of `{ tool, details, block }`: the name of the tool, the `details` of its result as the tool
-  gave them, and the index of the block in the result's `content`. An extension that guards results of `tool`
-  reads this member of any tool's result, decides by `details` as it decides for its own result, and replaces
-  that block and no other.
+  `forwarded` is a list of `{ tool, details, block, sha256 }`: the name of the tool, the `details` of its result
+  as the tool gave them, the index of the block in the result's `content`, and the SHA-256 of that block's text
+  (UTF-8, in hexadecimal). An extension that guards results of `tool` reads this member of any tool's result,
+  decides by `details` as it decides for its own result, and replaces that block and no other. The digest is how
+  it knows the block again: pi can edit the content of a result in the context afterwards (a context edit, as the
+  context archive makes) and leaves the `details` as they were, so the index alone may come to name another block.
+- **The `details` hold nothing of what a marked source found**: its hits are there, each without its line and
+  its excerpt. Pi hands a result's `details` to a provider's adapter with the message (pi's own encoders send the
+  content alone), so the text of a guarded source is in its block and nowhere else in the result.
 - **An answer without a marked source is one block**, and its `details` have no `forwarded`: the same result as
   before this contract.
 
@@ -173,10 +181,11 @@ Blabber's side is in `nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Searc
 forwards". The two extensions share no code: each states this shape, and a test of each holds it
 (`tests/blabber.test.mjs` here, `tests/forwarded.test.mjs` there). Only Blabber uses it now.
 
-What this does not cover is what Blabber's own guard does not cover either: the values of the answer in `details`
-(with the excerpts) stay in the session as the content does and are not sent to a provider; a compaction summary,
-the context archive (and `context_recall` on what it archived) and the Historian's capture read the session's
-entries, where a result is whole.
+What this does not cover: a compaction summary, the context archive (and `context_recall` on what it archived)
+and the Historian's capture read the session's entries, where a result is whole. Blabber's own guard does not
+reach those either, but the two are not alike everywhere: the context archive takes a result of 4,096 characters
+or more, which an answer of `recall` with several groups is and a short search result of `blabber` is not, so an
+excerpt in such an answer can be archived and found again where the search's own result would not have been.
 
 ## A source
 
