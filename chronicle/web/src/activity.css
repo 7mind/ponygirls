@@ -90,6 +90,8 @@ a.attention-item:focus-visible{outline:2px solid var(--focus);outline-offset:-2p
 .usage-table tbody th{font-weight:var(--weight-regular);color:var(--text);text-align:left}
 .usage-main{display:block;white-space:nowrap;font-weight:var(--weight-semibold);font-variant-numeric:tabular-nums}
 .usage-settings{grid-template-columns:200px minmax(0,1fr)}
+/* Under the shared Models view the live table's heading row is a block of the section's stack, as far from the table as from the view. */
+.models-now-head{margin-bottom:0}
 
 /* Maintenance */
 .activity-maintenance{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-4)}

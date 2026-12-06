@@ -6,17 +6,30 @@ import { extname, join, resolve, sep } from 'node:path';
 interface SharedAsset { readonly name: string; readonly contentType: string; read(): Promise<string | Uint8Array> }
 interface IconModule { iconSprite(): string }
 function sharedRoot(variable: string, fallback: string): string { const value = process.env[variable]; return value === undefined ? fileURLToPath(new URL(fallback, import.meta.url)) : value; }
+// The name under which the dashboard's sources import the client module of the shared Models view, for the one constant they
+// take of it (src/models-web.d.ts), and the id that module is loaded under: its own source, read under the view's root where the
+// dashboard is built or served, wherever that root is (the sources of a Nix build hold no path to it).
+const MODELS_CLIENT = 'models-web/models-client.js', LOADED_MODELS_CLIENT = `\0${MODELS_CLIENT}`;
 function sharedAssets(): Plugin {
-  const account = sharedRoot('ACCOUNT_WEB_ROOT', '../../shared/account-web/'), ui = sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/');
+  const account = sharedRoot('ACCOUNT_WEB_ROOT', '../../shared/account-web/'), models = sharedRoot('MODELS_WEB_ROOT', '../../shared/models-web/'), ui = sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/');
   const file = (root: string, path: string, name: string, contentType: string): SharedAsset => ({ name, contentType, read: async () => readFileSync(join(root, path)) });
   const assets: readonly SharedAsset[] = [
     file(account, 'account.js', 'account.js', 'text/javascript'), file(account, 'account-client.js', 'account-client.js', 'text/javascript'), file(account, 'account.css', 'account.css', 'text/css'),
+    file(models, 'models.js', 'models.js', 'text/javascript'), file(models, 'models-client.js', 'models-client.js', 'text/javascript'), file(models, 'models.css', 'models.css', 'text/css'),
     file(ui, 'tokens.css', 'ui/tokens.css', 'text/css'), file(ui, 'components.css', 'ui/components.css', 'text/css'), file(ui, 'theme-init.js', 'ui/theme-init.js', 'text/javascript'),
     file(ui, 'fonts/InterVariable.woff2', 'ui/fonts/InterVariable.woff2', 'font/woff2'), file(ui, 'fonts/LICENSE.txt', 'ui/fonts/LICENSE.txt', 'text/plain'),
     { name: 'ui/icons.svg', contentType: 'image/svg+xml', read: async () => (await import(pathToFileURL(join(ui, 'icons.js')).href) as IconModule).iconSprite() },
   ];
   return {
     name: 'shared-assets',
+    resolveId(source) { return source === MODELS_CLIENT ? LOADED_MODELS_CLIENT : null; },
+    load(id) {
+      if (id !== LOADED_MODELS_CLIENT) return null;
+      const source = join(models, 'models-client.js');
+      // The module is made of this file: an edit of it invalidates the module in a running development server.
+      this.addWatchFile(source);
+      return readFileSync(source, 'utf8');
+    },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
         const name = new URL(request.url!, 'http://localhost').pathname.slice(1), asset = assets.find(candidate => candidate.name === name);

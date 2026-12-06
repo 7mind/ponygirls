@@ -22,9 +22,10 @@ import '../activity.css';
 
 /** Routing of a retained view (App): whether it is shown, the current route and the router. */
 export interface ActivityRouting { readonly active: boolean; readonly route: Route; readonly router: HashRouter }
-interface ActivityProps { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo; actions: MutationState; routing: ActivityRouting }
+/** `modelsView`: whether the section Models shows the shared Models view above its live table (App, `useModelsView`). */
+interface ActivityProps { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo; actions: MutationState; routing: ActivityRouting; modelsView: boolean }
 const SECTIONS: readonly { readonly section: ActivitySection; readonly label: string }[] = [
-  { section: 'overview', label: 'Overview' }, { section: 'collectors', label: 'Collectors' }, { section: 'jobs', label: 'Jobs' }, { section: 'usage', label: 'Model usage' }, { section: 'maintenance', label: 'Maintenance' },
+  { section: 'overview', label: 'Overview' }, { section: 'collectors', label: 'Collectors' }, { section: 'jobs', label: 'Jobs' }, { section: 'models', label: 'Models' }, { section: 'maintenance', label: 'Maintenance' },
 ];
 const POLL_SECONDS = ACTIVITY_POLL_INTERVAL_MS / 1000;
 // The summary read needs the owner-wide counts only; the stale read also names the first stale collectors (Overview).
@@ -48,7 +49,7 @@ function useClaimSummary(connection: ChronicleConnection, stats: ManagerStats, u
 }
 
 export function Activity(props: ActivityProps) { return <OwnerActivity key={props.user.id} {...props}/>; }
-function OwnerActivity({ connection, stats, user, actions, routing }: ActivityProps) {
+function OwnerActivity({ connection, stats, user, actions, routing, modelsView }: ActivityProps) {
   const cache = useContext(RouteStateContext);
   if (cache === null) throw new Error('Activity requires a RouteStateContext provider');
   const section = sectionOf(routing.route), canRead = user.scopes.includes(Scope.Read), connected = stats.activeId !== null;
@@ -76,12 +77,12 @@ function OwnerActivity({ connection, stats, user, actions, routing }: ActivityPr
   const stale = useCollectorSnapshot(connection, stats, user, 'activity-stale', STALE_EXPRESSION, STALE_NAMES, refreshKey, canRead);
   const unreported = useCollectorSnapshot(connection, stats, user, 'activity-unreported', UNREPORTED_EXPRESSION, COUNT_LIMIT, refreshKey, canRead && section === 'overview');
   const claimSummary = useClaimSummary(connection, stats, user, refreshKey, canRead && section === 'jobs');
-  const usage = useModelUsage(connection, stats, user, routing.active && canRead && (section === 'overview' || section === 'usage'));
+  const usage = useModelUsage(connection, stats, user, routing.active && canRead && (section === 'overview' || section === 'models'));
   const snapshots: Snapshots = { summary, stale, unreported };
   const refreshNow = () => setRefresh(value => value + 1);
   if (!canRead) return <main className="activity-view" aria-label="Activity"><div className="page"><div className="notice notice-danger" role="alert"><Glyph name="alert"/><div>Read scope is required to view your activity.</div></div></div></main>;
   const failed = summary.meta === null ? null : summary.meta.current.failed, staleCount = stale.meta === null ? null : stale.meta.totalCollectors;
-  const badges: Readonly<Record<ActivitySection, { text: string; title: string; variant: string } | undefined>> = { overview: undefined, usage: undefined, maintenance: undefined,
+  const badges: Readonly<Record<ActivitySection, { text: string; title: string; variant: string } | undefined>> = { overview: undefined, models: undefined, maintenance: undefined,
     collectors: staleCount !== null && staleCount > 0n ? { text: `${staleCount.toLocaleString()} stale`, title: count(staleCount, 'stale collector', 'stale collectors'), variant: 'count count-attn' } : undefined,
     jobs: failed !== null && failed > 0n ? { text: `${failed.toLocaleString()} failed`, title: count(failed, 'failed current job', 'failed current jobs'), variant: 'count count-danger' } : undefined,
   };
@@ -102,7 +103,12 @@ function OwnerActivity({ connection, stats, user, actions, routing }: ActivityPr
     {section === 'overview' && <Overview user={user} snapshots={snapshots} usage={usage}/>}
     {section === 'collectors' && <Collectors connection={connection} stats={stats} user={user} refresh={refreshKey} refreshNow={refreshNow}/>}
     {section === 'jobs' && <Jobs connection={connection} stats={stats} user={user} actions={actions} refresh={refreshKey} refreshNow={refreshNow} claimSummary={claimSummary.meta}/>}
-    {section === 'usage' && <section className="page page-narrow" aria-label="Model usage" data-view="activity-usage"><ModelUsageView usage={usage} connected={connected}/></section>}
+    {/* The section Models. Where the server has the shared Models view (shared/models-web), its module fills the outlet, above the live table
+        under "Right now"; else the section is the live table's own, as before the view. React gives the outlet no child and never makes
+        another element of its node: each form of the section has its key, so the outlet goes whole when the server says that it has no view. */}
+    {section === 'models' && (modelsView
+      ? <section key="models" className="page page-narrow" aria-label="Models" data-view="activity-models"><div className="stack-lg"><div data-models-outlet="embedded" className="stack-lg"/><ModelUsageView usage={usage} connected={connected} place="under-models"/></div></section>
+      : <section key="usage" className="page page-narrow" aria-label="Model usage" data-view="activity-usage"><div className="stack-lg"><ModelUsageView usage={usage} connected={connected} place="page"/></div></section>)}
     {section === 'maintenance' && <Maintenance connection={connection} stats={stats} user={user} actions={actions} summary={summary.meta} switchPending={switchPending} setSwitchPending={setSwitchPending} refresh={refreshNow}/>}
   </main>;
 }

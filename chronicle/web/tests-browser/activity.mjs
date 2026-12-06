@@ -1,7 +1,9 @@
-// Activity view (redesign spec §3.1, unit UX-C5): Overview, Collectors, Jobs and Model usage; one scenario script, runnable
+// Activity view (redesign spec §3.1, unit UX-C5): Overview, Collectors, Jobs and Models; one scenario script, runnable
 // alone. Cases moved here from activity-tables.mjs, ux.mjs, run.mjs, goal50.mjs, usage-presentation.mjs, filter-table-ux.mjs,
 // source-filters.mjs, rebuild.mjs, prior-error-regression.mjs and ui-controls.mjs, plus the fresh checks of spec §8 items 1–5,
-// 7 and 9. Maintenance (retry and rebuild) is activity-maintenance.mjs.
+// 7 and 9. Maintenance (retry and rebuild) is activity-maintenance.mjs. The scripted server of these cases has no Models view
+// (fixture.mjs, `models`), so the tab Models opens the live table's own section, named Model usage; the section with the view
+// is activity-models.mjs.
 import assert from 'node:assert/strict';
 import { ChronicleFixture, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
 import { NOW } from './goal50-fixture.mjs';
@@ -37,7 +39,7 @@ try {
     const { context, page, fixture } = await scene(rig, { route: '/activity', configure: largeFixture });
     await region(page, 'Overview').waitFor();
     assert.deepEqual(await sections(page).locator('a[aria-current="page"]').allInnerTexts(), ['Overview']);
-    for (const [name, hash] of [['Collectors', '#/activity/collectors'], ['Jobs', '#/activity/jobs'], ['Model usage', '#/activity/usage'], ['Maintenance', '#/activity/maintenance'], ['Overview', '#/activity']]) {
+    for (const [name, hash] of [['Collectors', '#/activity/collectors'], ['Jobs', '#/activity/jobs'], ['Models', '#/activity/models'], ['Maintenance', '#/activity/maintenance'], ['Overview', '#/activity']]) {
       await open(page, name); assert.equal(await page.evaluate(() => location.hash), hash);
       assert.equal(await sections(page).locator('a[aria-current="page"]').count(), 1); assert.match(await sections(page).locator('a[aria-current="page"]').innerText(), new RegExp(`^${name}`));
       assert.deepEqual(await scrollers(page), [], `${name}: no inner scroller`);
@@ -60,7 +62,7 @@ try {
     for (const [viewport, scheme] of [[LAPTOP, 'light'], [PHONE, 'dark']]) {
       const { context, page, fixture: scripted } = await scene(rig, { route: '/activity', viewport, scheme, configure: fixture => { largeFixture(fixture); fixture.activityJobs = fixture.activityJobs.map((item, index) => index === 1 ? item.with({ session: item.session.with({ metadata: item.session.metadata.with({ title: 'Literal 猫🦄 <script>not markup</script> '.repeat(40), gitBranch: 'long-value-'.repeat(12) }) }) }) : item); } });
       await region(page, 'Overview').locator('.tile-value').first().waitFor(); assert.equal(await horizontalOverflow(page), false, `${viewport.width} Overview`);
-      for (const name of ['Collectors', 'Jobs', 'Model usage', 'Maintenance']) { await open(page, name); assert.equal(await horizontalOverflow(page), false, `${viewport.width} ${name}`); assert.deepEqual(await scrollers(page), [], `${viewport.width} ${name}`); }
+      for (const name of ['Collectors', 'Jobs', 'Models', 'Maintenance']) { await open(page, name); assert.equal(await horizontalOverflow(page), false, `${viewport.width} ${name}`); assert.deepEqual(await scrollers(page), [], `${viewport.width} ${name}`); }
       await open(page, 'Jobs'); assert.equal(await table(page, 'jobs').evaluate(element => getComputedStyle(element).display), 'table');
       assert.equal(await row(page, 'jobs', scripted.activityJobs[1].job.id).locator('a.cell-title').evaluate(element => element.textContent.includes('<script>') && element.children.length === 0), true, 'metadata stays literal text');
       await context.close();
@@ -534,7 +536,7 @@ try {
 
   await rig.run('model usage shows exactly four purposes with unknown, no-report, zero, N/A and i64 values, explains them in a popover and lists the settings', async () => {
     for (const scheme of ['light', 'dark']) {
-      const { context, page, fixture } = await scene(rig, { route: '/activity/usage', scheme, configure: fixture => {
+      const { context, page, fixture } = await scene(rig, { route: '/activity/models', scheme, configure: fixture => {
         const base = fixture.usage(), empty = new api.TokenRateWindow(0n, 0n, 0n, undefined, 51586n), unknown = new api.TokenRateWindow(0n, 0n, 1n, undefined, undefined), zero = new api.TokenRateWindow(0n, 1n, 0n, 0, 0n);
         fixture.usage = () => base.with({ samples: base.samples.map(sample => sample.purpose === api.ModelPurpose.Annotation ? sample.with({ inFlight: 2, finishedCalls: 0n, failedCalls: 0n, cancelledCalls: 0n, invalidUsageCalls: 0n, input: empty, output: empty, reasoningSubset: empty }) : sample.purpose === api.ModelPurpose.DocumentEmbedding ? sample.with({ inFlight: 0, finishedCalls: 1n, input: unknown }) : sample.purpose === api.ModelPurpose.QueryEmbedding ? sample.with({ inFlight: 0, finishedCalls: 1n, input: zero }) : sample) });
       } });
@@ -559,7 +561,7 @@ try {
   });
 
   await rig.run('usage coalesces slow polls, and an authority error or an account change erases earlier samples', async () => {
-    const { context, page, fixture } = await scene(rig, { route: '/activity/usage', configure: fixture => { fixture.holdUsage = true; } });
+    const { context, page, fixture } = await scene(rig, { route: '/activity/models', configure: fixture => { fixture.holdUsage = true; } });
     const usage = region(page, 'Model usage'), table = usage.getByRole('table', { name: 'Completed model call usage', exact: true });
     await fixture.waitCall(api.Operation_ModelUsage, 1); await advanceClock(page, ACTIVITY_POLL_INTERVAL_MS * 2 + 100);
     assert.equal(fixture.usagePending.length, 1, 'a slow read is never overlapped');
