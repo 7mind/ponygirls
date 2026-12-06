@@ -84,7 +84,9 @@ def parts_of_clickhouse(files):
 
 def registrations(contract, where):
     """The cases of a contract as its source registers them: (the parts, the name, whether the name is written over
-    values) for each `on(parts)(name)`, and the number of cases registered without a part."""
+    values) for each `on(parts)(name)`, and the number of cases registered without a part. The third is 'some' for a
+    registration whose parts depend on the value it is written over (`if(value) StorePart.A else StorePart.B`): it is
+    counted for every part it names, and of its cases those wait whose value asks for a part that the store lacks."""
     text = where[contract]
     start = re.search(r'abstract class %s\b' % contract, text).start()
     later = [found.start() for found in re.finditer(r'(?m)^abstract class \w+', text) if found.start() > start]
@@ -93,7 +95,7 @@ def registrations(contract, where):
         if marker in body:
             body = body[:body.index(marker)]
     # The parts are an expression: a list of parts, or a list with further parts (`worked++List(StorePart.Accounts)*`).
-    by_part = [(sorted(set(re.findall(r'StorePart\.(\w+)', parts))), name, bool(interpolated))
+    by_part = [(sorted(set(re.findall(r'StorePart\.(\w+)', parts))), name, 'some' if re.search(r'\bif\s*\(', parts) else bool(interpolated))
                for parts, interpolated, name in re.findall(r'\bon\(((?:[^()]|\([^()]*\))*)\)\((s?)"((?:[^"\\]|\\.)*)"', body)]
     plain = len(re.findall(r'(?m)^\s*(?:\w+(?:\.\w+)*\.foreach \{ \w+ => )?test\(s?"', body))
     return by_part, plain
@@ -167,7 +169,7 @@ def main(arguments):
             print()
             print('%s: %d registrations by part and %d without a part; %d wait:' % (contract, registered, plain, len(wait)))
             for parts, name, interpolated in wait:
-                print('  - %s%s\n      waits for: %s' % (name[:150] + ('...' if len(name) > 150 else ''), ' (a case for each value it is written over)' if interpolated else '', ', '.join(parts)))
+                print('  - %s%s\n      waits for: %s' % (name[:150] + ('...' if len(name) > 150 else ''), ' (of the cases it is written over, those whose value asks for the part; the others run)' if interpolated == 'some' else ' (a case for each value it is written over)' if interpolated else '', ', '.join(parts)))
     bad = sorted(suite for suite in ran if any(ran[suite][1:]))
     if unlisted:
         print('\nReported with ClickHouse in the name and neither a leg nor a suite of the storage: %s' % ', '.join(unlisted))
