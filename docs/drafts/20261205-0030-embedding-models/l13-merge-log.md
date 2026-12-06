@@ -295,7 +295,8 @@ branch.
 Inside `nix develop .#chronicle`, one sbt at a time, on one PostgreSQL cluster of the unit's own, made as
 `chronicle/scripts/test-postgres.sh` makes one, with the runner's marker, its data and `TMPDIR` under
 `/mnt/dev-data/pavel-legacy-rehearsal/l13.395Q/`. Nothing was started at a 1-minute load of 60 or more. Times in
-UTC, 2026-12-06.
+UTC, 2026-12-06. The scripts that made the cluster and ran the suites and the lanes are in `E/scripts/`; the
+cluster was stopped, and that directory and the lanes' `TMPDIR` were removed, when the unit ended.
 
 | Log (under `E/`) | Tree | What | Result | Load at its start |
 |---|---|---|---|---|
