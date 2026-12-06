@@ -23,8 +23,9 @@ object PostgresAdapter extends StoreAdapter {
     * collector reports, with every table that references one of them (CASCADE: revisions, jobs and their checkpoints and
     * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
     * every owner target, set to `config`'s profile at epoch 0; and every registered profile and embedding space but
-    * `config`'s own, with the records of a retargeting ([[unregistered]]). What a start writes alike for every case
-    * stays: users, the profile and the space of `config`, the schema ledger, and the security epoch, which only grows.
+    * `config`'s own, with the records of a retargeting, and every user that `config` does not declare
+    * ([[unregistered]]). What a start writes alike for every case stays: the users of `config`, its profile and its
+    * space, the schema ledger, and the security epoch, which only grows.
     * A configured static token goes with the tokens; a case that needs one starts the database again. Reached through
     * [[database]] only, which has refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
@@ -43,15 +44,45 @@ object PostgresAdapter extends StoreAdapter {
     * space of an annotation identity is registered, and whether a retargeting is on record
     * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1, U7.R8, U7.R11, U7.R31). So a case
     * finds the registry of its own configuration alone and no record, and one that needs a second space registers it
-    * itself. Called in the caller's transaction by every reset that follows a start of `config`: this adapter's
-    * ([[empty]]) and that of each suite that has a fixture of its own, where the sources are emptied; and by this
-    * adapter when a case ends, for what the case's starts registered. The runs that jobs continue
-    * (ch_run_continuations) go with their jobs, where the sources are emptied. Nothing references a registry row by a
-    * foreign key: a target, a job or a generation that is left naming a removed profile names an unregistered one. */
-  def unregistered(c: java.sql.Connection,config: Config): Unit = {
+    * itself. With them go the users that `config` does not declare ([[undeclared]]): a case begins with the users of
+    * its own configuration alone. Called in the caller's transaction by every reset that follows a start of `config`:
+    * this adapter's ([[empty]]) and that of each suite that has a fixture of its own, where the sources are emptied.
+    * The runs that jobs continue (ch_run_continuations) go with their jobs, where the sources are emptied. Nothing
+    * references a registry row by a foreign key: a target, a job or a generation that is left naming a removed profile
+    * names an unregistered one. */
+  def unregistered(c: java.sql.Connection,config: Config): Unit = { registry(c,config); undeclared(c,config) }
+  /** The registry's part of [[unregistered]]: the profiles, the embedding spaces and the records. Alone it is what
+    * this adapter takes back when a case ends, for what the case's starts registered: the case's sources are still
+    * there then, and no user is removed. */
+  private def registry(c: java.sql.Connection,config: Config): Unit = {
     Sql.exec(c,"DELETE FROM ch_embedding_space_changes")
     Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
     Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",EmbeddingSpaceDescriptor.from(config.embedding).id); ()
+  }
+  /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
+    * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more
+    * users, a start on a pool of a case's own) stays in the group's database, disabled by the next start, with its
+    * owner target, and a later case that counts owners finds it. Which suites share a database follows from the list
+    * of all suites (project/TestGroups.scala), so without this a case passed or failed by the suites that happened to
+    * run before it. An imperative account is no declared user and goes alike, with its projection.
+    *
+    * What refers to a user, and goes here in this order. By a foreign key to ch_users: the members of its rebuild
+    * requests and the requests, its memberships, the invitations to it, its groups (with their members and
+    * invitations), its tokens, mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
+    * its owner target. By the owner's id without a foreign key: its browser sessions, the enrollments of its name and
+    * its imperative account, and its fingerprint in the shared directory (ponygirls_account_users). By a hash of the
+    * owner's id: its indexing choice. Then its row of ch_users. Its sources refer to it too, with everything of
+    * theirs: a reset calls this where the sources are emptied, and a source that is left refuses the removal (the
+    * foreign key). */
+  private def undeclared(c: java.sql.Connection,config: Config): Unit = {
+    val declared=c.createArrayOf("text",config.users.map(_.id).toArray[AnyRef])
+    def removed(statement: String): Unit = scala.util.Using.resource(c.prepareStatement(statement)) { delete => delete.setArray(1,declared); delete.executeUpdate(); () }
+    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ch_tokens" -> "owner","ch_mutations" -> "owner",
+      "ch_ingest_receipts" -> "owner","ch_collector_progress" -> "owner","ch_uploads" -> "owner","ch_owner_targets" -> "owner","ponygirls_account_sessions" -> "owner",
+      "ponygirls_imperative_enrollments" -> "username","ponygirls_imperative_users" -> "id","ponygirls_account_users" -> "id")
+      .foreach((table,column) => removed(s"DELETE FROM $table WHERE $column<>ALL(?::text[])"))
+    removed(s"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle' AND owner_key NOT IN(SELECT ${ponygirls.auth.IndexingPreferenceSql.ownerKeySql("declared.id")} FROM unnest(?::text[]) declared(id))")
+    removed("DELETE FROM ch_users WHERE id<>ALL(?::text[])")
   }
   /** Removes the owners' indexing choices: every owner's indexing is the configuration's default again. */
   private def unchosen(c: java.sql.Connection): Unit = { Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () }
@@ -59,7 +90,7 @@ object PostgresAdapter extends StoreAdapter {
     * choices that the case made are removed when it ends, as they are before it starts: the suite that follows in the
     * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off.
     * So are the profiles and embedding spaces that the case's starts registered beyond `config`'s own, and the
-    * records that they left of a retargeting ([[unregistered]]): the suite that follows may not reset them either,
+    * records that they left of a retargeting ([[registry]]): the suite that follows may not reset them either,
     * and its first start would act on them. */
   def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
   /** The refusal of a configuration that names another database than the runner's. */
@@ -73,16 +104,14 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction { c => unchosen(c); unregistered(c,config) } }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction { c => unchosen(c); registry(c,config) } }
     } finally db.close()
   }
-  /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
-    * then each such user deleted with its target, so that the next case and the next suite find the users of their own
+  /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration) when the case ends:
+    * the store emptied again, which removes every user that `config` does not declare ([[undeclared]]), so that a
+    * suite that follows with a fixture of its own, which may not reset the users, finds those of the fixtures'
     * configuration alone. */
-  private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) {
-    empty(db,config)
-    db.transaction(c => users.foreach { user => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",user); Sql.exec(c,"DELETE FROM ch_users WHERE id=?",user) })
-  }
+  private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) empty(db,config)
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = HintSchema.seeded(seed)((provided,_) => run(provided))
