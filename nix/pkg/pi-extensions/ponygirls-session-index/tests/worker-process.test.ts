@@ -6,6 +6,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { constants, getPriority } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { fileURLToPath } from 'node:url';
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex, type SessionIndex } from '../src/session-index.ts';
@@ -35,7 +36,7 @@ function corpusOf(scratch: string): { corpus: Corpus; files: Array<{ path: strin
   write(files[1]!.path, [header('two', scratch), ...entries(random, 1, 60)]);
   return { corpus, files };
 }
-const documents = (index: SessionIndex): number => index.conversation.counts().documents + index.activity.counts().documents;
+const documents = (index: SessionIndex): number => partDocuments(index.conversation) + partDocuments(index.activity);
 
 test('the constants of the process: the lowest priority, a heap of 512 MB, ten seconds to stop', () => {
   assert.equal(WORKER_PRIORITY, constants.priority.PRIORITY_LOW);
