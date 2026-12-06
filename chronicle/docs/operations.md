@@ -1927,6 +1927,12 @@ SELECT (SELECT count(*) FROM ch_lineage_retirements) AS lineages,
   (SELECT count(*) FROM ch_search_retirements) AS ranges;
 ```
 
+A row of the second or the third table that is still there after several passes names chunks that a staged or a
+published generation holds: the pass that meets it changes nothing of them, leaves the row queued, and logs a
+warning that begins `search row retirement left queued`, at every pass. No writer of this release queues such a
+row; while one is there the counts do not reach 0, and waiting does not change that. Its chunks are not deleted, so
+the rebuild loses nothing by being made with it there, and the row is looked into by its warning.
+
 The rebuild follows when all three are 0, in psql as the owner of the table:
 
 ```sql
