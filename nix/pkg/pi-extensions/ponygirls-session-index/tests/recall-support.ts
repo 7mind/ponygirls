@@ -1,0 +1,88 @@
+// What the tests of the tool share: session files of several projects, main and subagents', made of a small
+// vocabulary so that a plain scan can say which sessions a question must find; and that scan.
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Filter } from '../src/question.ts';
+import type { Redaction } from '../src/redaction.ts';
+import type { Origin, Setting } from '../src/setting.ts';
+import { activityWanted } from '../src/setting.ts';
+import { Corpus, Random, WHOLE_FILE, assistant, compaction, countedParts, isConversation, text, thinking, toolCall, toolResult, user, write, type Entry } from './support.ts';
+
+export const VOCABULARY = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel'];
+/** Words that stand only in parts of one body: `zulu` in the activity of some sessions, `yankee` in the conversation of some. */
+export const ACTIVITY_WORD = 'zulu';
+export const CONVERSATION_WORD = 'yankee';
+/** Holds every trigram of `alpha bravo` and not the text itself: the index names it a candidate of that literal. */
+export const DECOY = 'alpha zz ha b a bravo';
+const DAY = 24 * 3600 * 1000;
+export const FIRST_START = Date.parse('2026-11-01T08:00:00.000Z');
+
+export interface Fixture {
+  readonly path: string;
+  readonly origin: Origin;
+  readonly session: string;
+  readonly project: string;
+  readonly governing: string | null;
+  readonly started: number;
+}
+
+/** Sixteen sessions in three projects: ten main ones, each started a day after the one before, and six of subagents. */
+export function fixtures(corpus: Corpus, scratch: string, seed: number): Fixture[] {
+  const random = new Random(seed);
+  const projects = ['one', 'two', 'three'].map((name) => { const directory = join(scratch, `project-${name}`); mkdirSync(directory, { recursive: true }); return directory; });
+  const words = (count: number, extra: readonly string[]): string => {
+    const drawn = Array.from({ length: count }, () => VOCABULARY[random.below(VOCABULARY.length)]!);
+    for (const word of extra) drawn.splice(random.below(drawn.length + 1), 0, word);
+    return drawn.join(' ');
+  };
+  const made: Fixture[] = [];
+  const entriesOf = (at: number): Entry[] => {
+    const entries: Entry[] = [];
+    const count = 4 + random.below(10);
+    for (let entry = 1; entry <= count; entry++) {
+      const kind = random.below(5);
+      const activity = at % 3 === 0 && random.below(3) === 0 ? [ACTIVITY_WORD] : [];
+      const conversation = at % 4 === 1 && random.below(3) === 0 ? [CONVERSATION_WORD] : [];
+      if (kind === 0) entries.push(user(entry, words(2 + random.below(4), conversation)));
+      else if (kind === 1) entries.push(assistant(entry, [thinking(words(3, activity)), text(words(2 + random.below(3), conversation)), toolCall('bash', { command: words(2, activity) })]));
+      else if (kind === 2) entries.push(toolResult(entry, words(3 + random.below(6), activity)));
+      else if (kind === 3) entries.push(compaction(entry, words(3, conversation)));
+      else entries.push(assistant(entry, [toolCall('read', { path: words(1, activity) })]));
+    }
+    if (at === 5) entries.push(toolResult(90, DECOY));
+    if (at === 7) entries.push(user(91, DECOY));
+    return entries;
+  };
+  for (let at = 0; at < 16; at++) {
+    const main = at < 10;
+    const governing = main ? null : `session-${(at - 10) % 4}`;
+    const project = main ? projects[at % projects.length]! : projects[((at - 10) % 4) % projects.length]!;
+    const session = `session-${at}`;
+    const started = FIRST_START + at * DAY;
+    const path = main ? corpus.mainPath(`--p${at % projects.length}--`, session) : corpus.subagentPath(governing!, `agent-${at}`, session);
+    write(path, [{ type: 'session', version: 3, id: session, timestamp: new Date(started).toISOString(), cwd: project }, ...entriesOf(at)]);
+    made.push({ path, origin: main ? 'main' : 'subagent', session, project, governing, started });
+  }
+  return made;
+}
+
+const wordsOf = (value: string): string[] => value.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== '');
+
+/** Which sessions a question must find, by reading the files: those with a conversation part that holds what is
+ *  asked, and those with none such and an indexed activity part that does. */
+export function scanned(files: readonly Fixture[], redaction: Redaction, setting: Setting, mode: 'words' | 'literal', query: string, filter: Filter): { conversation: string[]; activity: string[] } {
+  const asked = wordsOf(query);
+  const holds = (value: string): boolean => mode === 'literal' ? value.includes(query) : asked.every((word) => wordsOf(value).includes(word));
+  const conversation: string[] = [];
+  const activity: string[] = [];
+  for (const file of files) {
+    if (filter.project !== null && file.project !== filter.project) continue;
+    if (filter.session !== null && file.session !== filter.session) continue;
+    if (filter.after !== null && file.started < filter.after) continue;
+    if (filter.before !== null && file.started >= filter.before) continue;
+    const parts = countedParts(file.path, redaction, WHOLE_FILE);
+    if (parts.some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.session);
+    else if (activityWanted(setting, file.origin) && parts.some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.session);
+  }
+  return { conversation: conversation.sort(), activity: activity.sort() };
+}
