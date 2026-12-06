@@ -142,13 +142,16 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assert(a.publish(back,Nil)); assert(new PostgresOwnerReindex(db).completed("a"))
   }}
   // PostgreSQL-only: what a start keeps, seeds and moves (slice F4; a change of the embedding space, U7.R1).
-  test("Effectual GoodCommunication: a restart under the same configuration, and a start under another annotation identity, retain owner targets and seed only genuinely new owners to preferred; a start under another embedding space of the owners' annotation identity moves their targets to its profile") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
+  test("Effectual GoodCommunication: a restart under the same configuration, and a start under another annotation identity, retain owner targets and seed only genuinely new owners to preferred; a start under another embedding space of the owners' annotation identity moves their targets to its profile") { PostgresAdapter.database(Fixtures.config()) { store =>
+    val (c,db,a,catalog)=(store.config,store.db,store.postgres,store.catalog)
     a.ingest("a",Fixtures.snapshot()); applyPlan(db,"a")
     val before=fingerprint(db,"a")++fingerprint(db,"b")
     db.initialize(); assertEquals(fingerprint(db,"a")++fingerprint(db,"b"),before)
     val owner="new-owner-"+UUID.randomUUID().toString
     val next=c.copy(users=c.users:+c.users.head.copy(id=owner,login=owner))
-    scala.util.Using.resource(new Database(next,catalog))(_.initialize())
+    // The start that declares the new owner is a process of the case's store (ContractStore.under): a user that a
+    // start declared stays in the database with its target, and the adapter takes back the ones its store declared.
+    store.under(next)
     assertEquals(db.transaction(x => Sql.one(x,"SELECT profile FROM ch_owner_targets WHERE owner=?",owner)(_.getString(1)).get),catalog.preferred.profile)
     scala.util.Using.resource(new Database(c,catalog))(_.initialize())
     def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
