@@ -177,7 +177,10 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     val byScript=state(config)
     assertEquals(headsWithoutLists(config),0)
     db.initialize()
-    assertEquals(byScript,byStart)
+    // What the script builds is what a start builds of migration 036. The index of a list's place (migration 041)
+    // stands on 036's table and went with it; the script does not build it, the start that follows does (unit U10).
+    assertEquals(byStart.objects.count(_==placeBuilt),1)
+    assertEquals(byScript,byStart.copy(objects=byStart.objects.filterNot(_==placeBuilt)))
     assertEquals(state(config),byStart)
     // Both are the lists the triggers wrote with the rows; of the metadata lists only the heads' are built again.
     assertEquals(byStart.lists,written.lists)
@@ -639,7 +642,11 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     complete(config,130)
     val applied=downScript(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan.value("DOWN036.plan"))
     assertEquals((applied.exit,applied.last),(0,"DOWN036.result|applied"),applied.all)
-    assertEquals(schema(),without)
+    // The table took the index of a list's place (migration 041) with it; the ledger keeps its row 41, and the
+    // start below builds the index again (unit U10).
+    val place="CREATE INDEX ch_search_words_place ON public.ch_search_words USING btree (uuid_send(session_id), ordinal)"
+    assert(without("indexes")(place))
+    assertEquals(schema(),without.updated("indexes",without("indexes")-place))
     assertEquals(downScript(config).last,"DOWN036.result|absent")
     // The release before migration 036 serves on it: its statement writes search rows, and nothing lists them.
     planted(config,generation(config,db),1,6)

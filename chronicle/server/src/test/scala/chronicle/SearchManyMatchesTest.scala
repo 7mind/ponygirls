@@ -466,14 +466,29 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val pass=if(q.mode==SearchMode.Hybrid && within.isDefined) LegPass.Exact else LegPass.Index
       val built=index.statement("a",q,vector,pass,within)
       // The pass through the vector index is the one kept from before; the exact pass of a scope is compared as built.
-      if(pass==LegPass.Index) assertEquals(built,before(store,"a",q,vector,within),s"$q $within")
+      if(pass==LegPass.Index && within.isEmpty) assertEquals(built,before(store,"a",q,vector,within),s"$q $within")
+      // Under a scope the statement for few matches asks a hashed set for a list row's session (unit U10): its text
+      // is the one kept from before with that clause in the place of the earlier one, which stands there once, its
+      // arguments are the same, and the two return the same rows.
+      if(pass==LegPass.Index && within.isDefined) {
+        val earlier=before(store,"a",q,vector,within)
+        assertEquals(earlier.sql.sliding(scopeBefore.length).count(_==scopeBefore),1,s"$q $within")
+        assertEquals(built,earlier.copy(sql=earlier.sql.replace(scopeBefore,scopeNow)),s"$q $within")
+        assertEquals(searches.answered(index.pageStatement(built,q)),searches.answered(index.pageStatement(earlier,q)),s"$q $within")
+        assertEquals(searches.answered(index.pageStatement(built,q))._1,1,s"$q $within")
+      }
       val (result,sent)=searches.sent(index.search("a",q,within.fold(SessionScope.none)(_ => SessionScope(List(s.inner,s.tied),Nil)),vector,ReadBudget.unrestricted))
       assertEquals(sent,List(index.bound(q).sql,index.pageStatement(built,q).sql),s"$q $within")
       assertEquals(result,searches.product.search("a",q,within.fold(SessionScope.none)(_ => SessionScope(List(s.inner,s.tied),Nil)),vector,ReadBudget.unrestricted),s"$q $within")
     }
     // Above it: the count, then the statement for many matches.
     val (_,above)=searches.sent(index.search("a",lexical(word),None))
-    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,LegPass.Index,None,true),lexical(word)).sql))
+    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,LegPass.Index,None,Ranked.Placed),lexical(word)).sql))
+    // A text with a phrase, and a text without an indexable part: the statement that reads every matching row, as before the index (unit U10).
+    for(typed <- List(s"\"$word $word\"",s"-$word")) {
+      val (_,kept)=searches.sent(index.search("a",lexical(typed),None))
+      assertEquals(kept,List(index.bound(lexical(typed)).sql,index.pageStatement(index.statement("a",lexical(typed),None,LegPass.Index,None,true),lexical(typed)).sql),typed)
+    }
     // The empty query and semantic mode count nothing and send what they sent.
     val (_,browse)=searches.sent(index.search("a",lexical(""),None))
     assertEquals(browse,Nil)
@@ -499,7 +514,13 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       val (result,sent)=searches.sent(index.search("a",q,Some(east)))
       assertEquals(sent.size,3,s"$ranking\n${sent.mkString("\n")}")
       assertEquals(sent.head,index.bound(q).sql)
-      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),pass,None,many),q).sql),ranking.toString)
+      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),pass,None,if(many) Ranked.Placed else Ranked.Every),q).sql),ranking.toString)
+      // A text with a phrase above the number: the statement that reads every matching row, as before the index, in both passes (unit U10).
+      if(many) {
+        val phrase=hybrid(s"\"$word $word\"")
+        val (_,kept)=searches.sent(index.search("a",phrase,Some(east)))
+        assertEquals(kept.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",phrase,Some(east),pass,None,true),phrase).sql),ranking.toString)
+      }
       assertEquals(sent.tail.map(_.contains(RankedSearches.manyMatches)),List(many,many))
       // The session's pieces are all among the nearest, where the rerank credits each for its own list: what the leg
       // takes does not show in the answer here, only in what was sent.
