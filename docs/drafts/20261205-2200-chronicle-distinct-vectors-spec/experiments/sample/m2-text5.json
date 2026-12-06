@@ -1,0 +1,352 @@
+{
+ "answers": {
+  "fiftieth": {
+   "queries_short_in_both": 4,
+   "queries_short_in_the_new_form_and_whole_today": 3,
+   "queries_short_today_and_whole_in_the_new_form": 2,
+   "same_ten_nearest_as_a_set": 110,
+   "same_ten_nearest_in_the_same_order": 110,
+   "short_windows": {
+    "text5": [
+     930,
+     963,
+     965,
+     968,
+     970,
+     970,
+     978
+    ],
+    "today": [
+     941,
+     948,
+     952,
+     955,
+     984,
+     998
+    ]
+   }
+  },
+  "half": {
+   "queries_short_in_both": 0,
+   "queries_short_in_the_new_form_and_whole_today": 0,
+   "queries_short_today_and_whole_in_the_new_form": 0,
+   "same_ten_nearest_as_a_set": 197,
+   "same_ten_nearest_in_the_same_order": 197,
+   "short_windows": {
+    "text5": [],
+    "today": []
+   }
+  }
+ },
+ "every_plan_of_the_new_form_is_the_ordered_scan": true,
+ "force_index": false,
+ "forms": [
+  "today",
+  "text5"
+ ],
+ "generic_plans": {
+  "text5": {
+   "ordered": true,
+   "plan": "Limit(Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))"
+  },
+  "today": {
+   "ordered": true,
+   "plan": "Limit(Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))"
+  }
+ },
+ "queries": {
+  "fiftieth": 287,
+  "half": 287
+ },
+ "ratios": [
+  {
+   "new_over_today": 1.199,
+   "order": [
+    "today",
+    "text5"
+   ],
+   "round": 1,
+   "share": "half"
+  },
+  {
+   "new_over_today": 2.055,
+   "order": [
+    "today",
+    "text5"
+   ],
+   "round": 1,
+   "share": "fiftieth"
+  },
+  {
+   "new_over_today": 1.278,
+   "order": [
+    "text5",
+    "today"
+   ],
+   "round": 2,
+   "share": "half"
+  },
+  {
+   "new_over_today": 2.401,
+   "order": [
+    "text5",
+    "today"
+   ],
+   "round": 2,
+   "share": "fiftieth"
+  }
+ ],
+ "sets": [
+  {
+   "buffers_hit": 13273535,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:02:51Z",
+   "form": "today",
+   "load_after": [
+    63.0,
+    51.3,
+    55.55
+   ],
+   "load_at_or_above_limit_at_its_end": true,
+   "load_before": [
+    39.89,
+    46.79,
+    54.28
+   ],
+   "max_ms": 198.97,
+   "median_ms": 90.63,
+   "p95_ms": 131.47,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   },
+   "round": 1,
+   "rows_least": 1000,
+   "share": "half",
+   "started": "2026-12-06T02:02:23Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 27342.8
+  },
+  {
+   "buffers_hit": 15227224,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:05:24Z",
+   "form": "text5",
+   "load_after": [
+    41.42,
+    50.88,
+    55.1
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    47.54,
+    52.8,
+    55.85
+   ],
+   "max_ms": 211.46,
+   "median_ms": 110.09,
+   "p95_ms": 162.95,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   },
+   "round": 1,
+   "rows_least": 1000,
+   "share": "half",
+   "started": "2026-12-06T02:04:51Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 32788.0
+  },
+  {
+   "buffers_hit": 83808507,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:07:05Z",
+   "form": "today",
+   "load_after": [
+    31.55,
+    43.72,
+    52.05
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    41.42,
+    50.88,
+    55.1
+   ],
+   "max_ms": 632.44,
+   "median_ms": 346.56,
+   "p95_ms": 423.19,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   },
+   "round": 1,
+   "rows_least": 941,
+   "share": "fiftieth",
+   "started": "2026-12-06T02:05:24Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 100476.0
+  },
+  {
+   "buffers_hit": 148313800,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:10:32Z",
+   "form": "text5",
+   "load_after": [
+    26.71,
+    34.68,
+    46.76
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    31.55,
+    43.72,
+    52.05
+   ],
+   "max_ms": 1322.99,
+   "median_ms": 713.98,
+   "p95_ms": 939.45,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   },
+   "round": 1,
+   "rows_least": 930,
+   "share": "fiftieth",
+   "started": "2026-12-06T02:07:05Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 206507.3
+  },
+  {
+   "buffers_hit": 15227224,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:11:05Z",
+   "form": "text5",
+   "load_after": [
+    21.6,
+    32.52,
+    45.58
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    26.71,
+    34.68,
+    46.76
+   ],
+   "max_ms": 191.85,
+   "median_ms": 108.83,
+   "p95_ms": 164.7,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   },
+   "round": 2,
+   "rows_least": 1000,
+   "share": "half",
+   "started": "2026-12-06T02:10:32Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 32473.3
+  },
+  {
+   "buffers_hit": 13273535,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:11:31Z",
+   "form": "today",
+   "load_after": [
+    20.46,
+    31.33,
+    44.84
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    21.6,
+    32.52,
+    45.58
+   ],
+   "max_ms": 202.07,
+   "median_ms": 85.47,
+   "p95_ms": 123.61,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   },
+   "round": 2,
+   "rows_least": 1000,
+   "share": "half",
+   "started": "2026-12-06T02:11:05Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 25412.0
+  },
+  {
+   "buffers_hit": 148313800,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:15:50Z",
+   "form": "text5",
+   "load_after": [
+    35.24,
+    34.43,
+    42.7
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    20.46,
+    31.33,
+    44.84
+   ],
+   "max_ms": 1567.73,
+   "median_ms": 888.13,
+   "p95_ms": 1181.56,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Nested Loop(Index Scan using tv_hnsw on tv, Sort(Nested Loop(Index Only Scan using tp5_text on tp5(SubPlan: Index Only Scan using seen_pkey on seen), Index Scan using chunks_pkey on chunks))))": 287
+   },
+   "round": 2,
+   "rows_least": 930,
+   "share": "fiftieth",
+   "started": "2026-12-06T02:11:31Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 258101.7
+  },
+  {
+   "buffers_hit": 83808507,
+   "buffers_read": 0,
+   "ended": "2026-12-06T02:17:38Z",
+   "form": "today",
+   "load_after": [
+    44.69,
+    36.67,
+    42.53
+   ],
+   "load_at_or_above_limit_at_its_end": false,
+   "load_before": [
+    35.24,
+    34.43,
+    42.7
+   ],
+   "max_ms": 708.75,
+   "median_ms": 370.78,
+   "p95_ms": 462.13,
+   "plans": {
+    "Limit(InitPlan: Index Scan using queries_qid on queries, Index Scan using pieces_hnsw on pieces(SubPlan: Index Only Scan using seen_pkey on seen))": 287
+   },
+   "round": 2,
+   "rows_least": 941,
+   "share": "fiftieth",
+   "started": "2026-12-06T02:15:50Z",
+   "statements": 287,
+   "statements_whose_plan_is_the_ordered_scan": 287,
+   "total_ms": 107497.6
+  }
+ ],
+ "settings": [
+  "SET hnsw.iterative_scan = strict_order",
+  "SET hnsw.ef_search = 1000",
+  "SET hnsw.max_scan_tuples = 200000",
+  "SET hnsw.scan_mem_multiplier = 4"
+ ],
+ "visible_pieces": {
+  "fiftieth": 32645,
+  "half": 964865
+ },
+ "window": 1000
+}

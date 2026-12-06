@@ -1,0 +1,18 @@
+# 2026-12-06T01:12:40Z m5-concurrency.sh on sample; load 32.23 36.71 35.21
+C1 a second insertion of a key that a batch of the same owner inserted and has not committed: rows inserted|seconds waited = 0|1.5; the row kept is the first's: t. The same text of another owner, meanwhile: rows inserted|seconds waited = 1|0.0
+C2 keys in opposite orders: first failed: deadlock detected; second committed
+C2 keys in one order: first committed; second committed
+C3 the three transactions on the protocol of bee3f6dbf: batch 1 committed; batch 2 failed: deadlock detected
+C3 the same three on the amended protocol, seconds from the start: batch 1 granted 0.022 (it holds 3 s); the unit, which asked at 1 s: granted 3.030 erased 0 ; batch 2, which asked at 2 s: granted 3.033; vector rows|references at the end: 2|4
+C4 a unit that asks at 0.5 s and waits at most 1 s behind a batch that holds 3 s: gave up: canceling statement due to lock timeout, SQLSTATE 55P03; the batch that asked at 1 s, behind the unit: granted 1.518 s from the start
+C5 a reference written without the owner's lock while a unit that has deleted the row has not committed: the writer: violates foreign key constraint; the vector row exists: 0
+C6 at READ COMMITTED, a reference committed after the unit's transaction began and before its lock: the unit committed; the vector row exists: 1; its references: 1
+C6 at REPEATABLE READ, a reference committed after the unit's transaction began and before its lock: the unit failed: violates foreign key constraint; the vector row exists: 1; its references: 1
+C7 at READ COMMITTED, a key committed by another batch after the transaction began: the insertion that does nothing on a conflict, then the reference: committed with its reference
+C7 at REPEATABLE READ, a key committed by another batch after the transaction began: the insertion that does nothing on a conflict, then the reference: failed: could not serialize access due to concurrent update
+C8 three references deleted by a cascade: keys logged by the row trigger|by the statement trigger with a transition table = 3|3
+C9 a vector row's ctid|xmin before and after the insertion of a reference to it: (0,21)|835 and (0,21)|835; rows updated in the table by everything above: 0
+C10 file|distinct xmin|bytes of a table before and after ADD COLUMN ... NOT NULL DEFAULT: 1876446|1|40960 and 1876446|1|40960; every row reads piece
+C11 the guarded DROP NOT NULL beside an open read, lock timeout 250 ms: a first application: canceling statement due to lock timeout; a repeated application: done without a wait
+C12 a component cast to the 2-byte type: 65504: accepted; 65519: accepted (stored as [65504,1]); 65520: out of range for type halfvec; 1e-8 becomes [0,1]
+# 2026-12-06T01:13:10Z done; load 32.82 36.45 35.17
