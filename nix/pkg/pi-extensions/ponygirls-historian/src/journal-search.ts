@@ -256,6 +256,8 @@ export class JournalSearch {
   /**
    * Puts the latest revisions that are not among `held`, the newest first, an episode a transaction. The time and the
    * number of episodes of a call are spent on these alone: a held revision costs no question and no look at the clock.
+   * `held` is of a read that has ended, so the index is asked again about each revision that is to be put: one that
+   * another session put meanwhile is left alone and not counted.
    */
   private bringUpToDate(index: SearchIndex, latest: readonly Revision[], held: ReadonlySet<Revision>): void {
     const started = this.ports.now();
@@ -263,6 +265,7 @@ export class JournalSearch {
     for (const revision of latest) {
       if (held.has(revision)) continue;
       if (put === MAX_EPISODES_INDEXED_A_CALL || this.ports.now() - started >= INDEXING_BUDGET_MILLISECONDS) return;
+      if (holdsRevision(key => index.digestOf(key), revision)) continue;
       const digest = revisionDigest(revision);
       index.transaction(() => {
         const texts = searchedTexts(revision);
@@ -285,16 +288,16 @@ export class JournalSearch {
   }
 }
 
-/** Whether an index of these digests holds a revision: every one of its documents is there under the revision's digest. */
-function holdsRevision(digests: ReadonlyMap<string, string>, revision: Revision): boolean {
+/** Whether an index that holds these digests holds a revision: every one of its documents is there under the revision's digest. `digestOf` gives the digest held under a key, if any. */
+function holdsRevision(digestOf: (key: string) => string | null | undefined, revision: Revision): boolean {
   const digest = revisionDigest(revision);
-  return digests.get(titleKey(revision.episodeId)) === digest && revision.claims.every((_, position) => digests.get(claimKey(revision.episodeId, position)) === digest);
+  return digestOf(titleKey(revision.episodeId)) === digest && revision.claims.every((_, position) => digestOf(claimKey(revision.episodeId, position)) === digest);
 }
 
 /** The revisions of `latest` that the index holds, by one reading of all its digests. Inside a read of the caller's it is of that read's state. */
 export function heldRevisions(index: SearchIndex, latest: readonly Revision[]): ReadonlySet<Revision> {
   const digests = index.digests();
-  return new Set(latest.filter(revision => holdsRevision(digests, revision)));
+  return new Set(latest.filter(revision => holdsRevision(key => digests.get(key), revision)));
 }
 
 /** A page of what was found, in the journal's order. An empty page has one meaning, as in the engine: nothing holds what was asked. */

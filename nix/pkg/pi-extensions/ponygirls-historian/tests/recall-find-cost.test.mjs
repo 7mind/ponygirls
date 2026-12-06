@@ -47,7 +47,8 @@ test('a find reaches a revision that the index does not hold however many it hol
     assert.deepEqual([found.total, found.unindexed, found.hits.map(nameOf)], [1, 0, [named(oldest.episodeId, 0)]], mode);
   }
   assert.equal(clock.time, 2 * step, 'the clock was read when the first call began and before the one episode it put, and by the second call not at all');
-  assert.deepEqual([watch.calls.put, watch.calls.transaction, watch.calls.digestOf], [2, 1, 2], 'one episode was put, and a digest asked for each of its two documents alone');
+  // The digest of the episode's title is asked before its transaction (it is not there: the episode is to be put), and those of its two documents inside it.
+  assert.deepEqual([watch.calls.put, watch.calls.transaction, watch.calls.digestOf], [2, 1, 3], 'one episode was put, and digests were asked for its documents alone');
   assert.equal(documentsIn(journal.searchDirectory), 2 * held + 2);
 });
 
@@ -73,13 +74,35 @@ test('the calls a find makes of the index do not grow with the journal or with t
     assert.deepEqual(made[episodes].absent, { calls: { read: 1, digests: 1, wordKeys: 1 }, total: 0, unindexed: 0 }, `${episodes} episodes, no hit`);
 
     // Two episodes gain a revision: the call that puts them reads the digests before and after, and asks a digest
-    // for each document it puts and for nothing else.
+    // for the documents of these two alone: of each the title's before its transaction (it is of the revision
+    // before: the episode is to be put), and inside the transaction every document's.
     const revised = [revisionOf(episodes, 2, 'Needle, revised', ['a needle here', 'and a new claim', 'and another', 'and a fourth']), revisionOf(episodes - 1, 2, 'Needle, revised', ['one claim'])];
     journal.latest = [...revised, ...latest.slice(2)];
     const putting = await calls({ query: 'needle' });
     // Five and two documents; a removal is tried for each claim that the revision before had beyond the new one, and once more.
-    assert.deepEqual(putting, { calls: { read: 2, digests: 2, transaction: 2, digestOf: 7, put: 7, remove: 4, wordKeys: 1 }, total: 3 * episodes - 3, unindexed: 0 }, `${episodes} episodes, a call that puts two`);
+    assert.deepEqual(putting, { calls: { read: 2, digests: 2, transaction: 2, digestOf: 9, put: 7, remove: 4, wordKeys: 1 }, total: 3 * episodes - 3, unindexed: 0 }, `${episodes} episodes, a call that puts two`);
     assert.deepEqual((await calls({ query: 'needle' })).calls, { read: 1, digests: 1, wordKeys: 1 }, 'and the next call puts nothing');
   }
   assert.deepEqual(Object.values(made[300]).map(({ calls }) => calls), Object.values(made[30]).map(({ calls }) => calls), 'ten times the episodes and the hits, the same calls');
+});
+
+test('what another session put while a call was about to bring the index up to date is not put again and not counted', async t => {
+  const episodes = MAX_EPISODES_INDEXED_A_CALL + 6;
+  const journal = journalOf(t, 'recall-cost-meanwhile', Array.from({ length: episodes }, (_, at) => revisionOf(episodes - at, 1, `Episode ${at}`, ['a claim with a needle'])));
+  const one = watchedPorts(steppingClock(0)), two = watchedPorts(steppingClock(0));
+  const toolOne = toolOn(t, journal, one.ports), toolTwo = toolOn(t, journal, two.ports);
+  // The first session has read that the index holds nothing; before it asks about the first episode it is to put,
+  // the second session puts them all.
+  let filledMeanwhile = false;
+  one.before = name => {
+    if (name !== 'digestOf' || filledMeanwhile) return;
+    filledMeanwhile = true;
+    for (let calls = 0; calls < 2; calls++) toolTwo.search.find(journal.latest, 'words', 'needle', 0, 1);
+    assert.equal(two.calls.put, 2 * episodes);
+  };
+  const found = await toolOne.details({ action: 'find', query: 'needle', limit: 1 });
+  assert.equal(filledMeanwhile, true);
+  assert.deepEqual([found.total, found.unindexed], [episodes, 0], 'the answer is of the index as the question found it');
+  assert.deepEqual([one.calls.put, one.calls.transaction, one.calls.digestOf], [undefined, undefined, 2 * episodes], 'the first session asked about every episode and wrote nothing');
+  assert.equal(documentsIn(journal.searchDirectory), 2 * episodes);
 });

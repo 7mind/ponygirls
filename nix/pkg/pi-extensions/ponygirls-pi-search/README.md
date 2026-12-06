@@ -82,8 +82,8 @@ one meaning: no chunk in scope matches. Within the bound every query is answered
 **`wordKeys(query, scope)`** is the set of the keys of the documents in scope of which some chunk matches as
 `words` says: the keys that the pages of `words(query, scope, …)` name, all pages together, each once. It ranks
 nothing and reads them in one statement, so its cost is one row a matching chunk, and under a scope of keys also
-the reading of that scope (on the same host and index 44 ms for 29,200 documents of 68,000 without a scope, 146 ms
-under a scope of all 68,000 keys). It is for a consumer that wants every document holding the words and orders them itself; reading
+the reading of that scope (on the same host and index 44 ms for 29,200 documents of 68,000 without a scope,
+146 ms under a scope of all 68,000 keys). It is for a consumer that wants every document holding the words and orders them itself; reading
 the pages of `words` to the end costs a count and a sorted statement over all matches for every hundred of them.
 It refuses a query as `words` does (`query-too-long`, `no-word`, `word-too-long`); no match is the empty set.
 
@@ -157,9 +157,9 @@ transaction; `transaction(body)` makes the calls of `body` one transaction that 
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
 with SQLite's error.
 
-**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `digests`, `counts`,
-`literalCandidates`, `words`, `wordKeys`, `anyWords`, and the synchronous reading calls of the vectors and the graph) read one
-state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
+**`read(body)`** runs `body` in one read transaction: the reading members it calls (`digestOf`, `digests`,
+`counts`, `literalCandidates`, `words`, `wordKeys`, `anyWords`, and the synchronous reading calls of the vectors
+and the graph) read one state of the index, the one of the first read. It takes no write lock, which `transaction` does. **The
 transaction ends when `body` returns, so `body` is synchronous.** A body that returns a promise is not accepted by
 the type (`Synchronous<T>`), and is refused when it is run (`ReadBodyNotSynchronous`): what is refused then is
 what the language awaits, an object or a function with a callable `then`, also where the type does not know it
