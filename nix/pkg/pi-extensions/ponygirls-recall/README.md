@@ -112,6 +112,11 @@ Sources without hits:
 - **Then every source that gave no hits**, each with its status and the reason: `empty` (with the mode and what
   was searched), `failed`, `timed out`, `unavailable`, `not installed`, `not applicable to this query`. Every
   source that was named is in an answer once, with a group or with such a line.
+- **Every text that a source hands over is one line within a bound**, made so in the one place that lays the
+  answer out, before anything is measured: a hit's line and its excerpt (above), the mode a source names (40
+  characters), what it says was searched (400), its statement that it did not search everything (300) and a reason
+  (300). So a text of a service cannot begin a line of the answer, and a long one costs no other source its hits.
+  A read line's arguments are written as JSON, in which a line break is an escape.
 - **The whole is at most 12,000 characters** (`ANSWER_MAX_CHARS`, the page of a read of the two local tools).
   What the first line and the status lines leave is shared equally by the groups. A hit that does not fit its
   group's share is left out whole with those after it, and the group says how many were left out and that a call
@@ -202,18 +207,21 @@ client or wire contract is changed.
   microsecond that is not before it, and `before` as the last microsecond before it, in UTC with six digits: a date
   is the beginning of that day in UTC, and a time of finer precision than a microsecond is not cut short but taken
   to the next microsecond. Chronicle places the years 0001 to 9999; for a date outside them the source is not
-  applicable.
+  applicable. The heading of a dated call says what the service was asked for (`asked for sessions that started
+  from … to …`), not what `recall` found to be so.
 - **What a source is known to refuse is not sent**: a query beyond its longest, a project beyond Chronicle's
   longest, a date outside Chronicle's years. The source is *not applicable to this query*, with the reason and
   without a call.
-- **A hit is shown only if it is what was asked for and can be read.** Under the scope `project` every hit must be
-  of that project by its own coordinates (the project of a Haystack key, a Chronicle session's project, a Manure
-  artifact's project path), and under dates a Chronicle session's start must lie within them; a read call must be
+- **A hit is shown only if it is of the project that was asked for and can be read.** Under the scope `project`
+  every hit must be of that project by its own coordinates (the project of a Haystack key, a Chronicle session's
+  project, a Manure artifact's project path); a read call must be
   one its tool takes (a Haystack key of two parts in its one canonical writing; a Chronicle span that does not end
   before it starts and holds at most 2,048 bytes, a message id of at most 256 units, numbers within the tool's 32
-  bits; a Manure id of 32 hexadecimal digits). An answer that holds a hit of another project, outside the dates,
-  of a project or start that cannot be told, or with a coordinate its read tool refuses, is `unreadable` as a
-  whole: none of its hits is shown.
+  bits; a Manure id of 32 hexadecimal digits). An answer that holds a hit of another project, of a project that
+  cannot be told, or with a coordinate its read tool refuses, is `unreadable` as a whole: none of its hits is
+  shown. The project of a returned hit is checked exactly; its dates are the service's: how a start is placed in
+  time is Chronicle's to say, `recall` does not hold a returned start against `after` and `before`, and each hit
+  shows its start as the service wrote it.
 - **The read tools of Chronicle and Manure are deferred** in the shipped configuration: a model loads them with
   pi's `tool_search` before it can call the read line of a hit. A later unit lets `recall` read.
 - **An adapter reads the structured content**, not the text a model would get, which pi cuts above 20 KB:
