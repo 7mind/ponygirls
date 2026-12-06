@@ -241,8 +241,8 @@ test('an index built without the rule holds the guarded text; no answer of it cl
         assert.ok(!JSON.stringify(answer).includes('Mara') && !JSON.stringify(answer).includes('quiet'));
         assert.equal(answerText({ kind: 'answered', answer }, 0, 4_000).split('\n')[1], 'The index is not built yet, or is being built again: this answer is not whole.');
       }
-      assert.ok(between[0]!.kind === 'found' && between[0]!.hits.every((hit) => hit.excerpt === null));
-      assert.ok(between[1]!.kind === 'found' && between[1]!.sessions === 0 && !between[1]!.exact);
+      // Nothing of such an index is searched: a search would say of the guarded text whether it holds what is asked.
+      for (const answer of between.slice(0, 2)) assert.ok(answer.kind === 'found' && answer.sessions === 0 && answer.hits.length === 0 && answer.unreadable === 0 && answer.unchecked === 0);
       assert.ok(between[4]!.kind === 'read' && between[4]!.passageGone && between[4]!.entries.every((entry) => !entry.asked));
 
       // One pass of this unit's worker.
