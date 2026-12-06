@@ -14,7 +14,8 @@
  *
  * For each size: the first find on an empty index, for the widest word; then finds for a word that no text holds
  * until every episode is held or five in a row put none (the filling has stopped), as a session fills an index (at
- * most 64 episodes and 100 ms a call); then, as the median of five calls: a find for two rare words, for the widest
+ * most 64 episodes and 100 ms of putting a call), with the median and the longest of these calls; then, as the
+ * median of five calls: a find for two rare words, for the widest
  * word (its first page, and a page from the middle of its hits), and for a literal. The index lives in a directory
  * made under $XDG_RUNTIME_DIR and removed at the end, on a failure and on a signal too. Synthetic text only; no
  * model, no network.
@@ -61,7 +62,7 @@ const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.l
 const breath = () => new Promise((resolve) => { setImmediate(resolve); });
 
 let state = SEED >>> 0;
-/** A deterministic number below `bound` (mulberry32). */
+/** A deterministic number below `bound` (mulberry32). The stream begins anew for each size, so a size's journal is the same whatever sizes are run with it. */
 function below(bound) {
   state = (state + 0x6d2b79f5) >>> 0;
   let mixed = state;
@@ -91,8 +92,9 @@ process.on('exit', () => {
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
 
 console.log(`synthetic journals: ${1 + CLAIMS_AN_EPISODE} texts an episode, ${WORDS_A_TEXT} words a text, the widest word in ${WIDEST_SHARE * 100}% of the texts; times in ms, after the filling the median of ${REPEATS} calls`);
-console.log('episodes  texts first-call fill-calls  fill-s left-unindexed rare-words widest-first-page widest-middle-page (hits) literal');
+console.log('episodes  texts first-call fill-calls  fill-s fill-call-median fill-call-longest left-unindexed rare-words widest-first-page widest-middle-page (hits) literal');
 for (const episodes of sizes) {
+  state = SEED >>> 0;
   const latest = syntheticJournal(episodes);
   const search = new JournalSearch(SYSTEM_SEARCH_PORTS, join(scratch, String(episodes)));
   opened.push(() => search.close());
@@ -103,9 +105,12 @@ for (const episodes of sizes) {
   // Filling, by finds for a word that no text holds; the first find is counted with them.
   const fillStarted = now();
   let fillCalls = 1, stalled = 0;
+  const fillTimes = [];
   while (unindexed !== 0 && stalled < STALLED_CALLS) {
     await breath();
+    const callStarted = now();
     const left = search.find(latest, 'words', 'absentword', 0, 1).unindexed;
+    fillTimes.push(now() - callStarted);
     fillCalls++;
     stalled = left < unindexed ? 0 : stalled + 1;
     unindexed = left;
@@ -129,6 +134,6 @@ for (const episodes of sizes) {
   const rareTime = await timed('words', rare, first), widestFirst = await timed('words', WIDEST_WORD, first), widestMiddle = await timed('words', WIDEST_WORD, middle), literalTime = await timed('literal', literal, first);
   search.close();
 
-  console.log(`${String(episodes).padStart(8)} ${String(latest.length * (1 + CLAIMS_AN_EPISODE)).padStart(6)} ${firstCall.toFixed(0).padStart(10)} ${String(fillCalls).padStart(10)} ${fillSeconds.toFixed(1).padStart(7)} ${String(unindexed).padStart(14)} ` +
+  console.log(`${String(episodes).padStart(8)} ${String(latest.length * (1 + CLAIMS_AN_EPISODE)).padStart(6)} ${firstCall.toFixed(0).padStart(10)} ${String(fillCalls).padStart(10)} ${fillSeconds.toFixed(1).padStart(7)} ${(fillTimes.length === 0 ? 0 : median(fillTimes)).toFixed(0).padStart(16)} ${Math.max(0, ...fillTimes).toFixed(0).padStart(17)} ${String(unindexed).padStart(14)} ` +
     `${rareTime.ms.toFixed(0).padStart(10)} ${widestFirst.ms.toFixed(0).padStart(17)} ${widestMiddle.ms.toFixed(0).padStart(18)} (${widestFirst.total}) ${literalTime.ms.toFixed(0).padStart(7)}`);
 }

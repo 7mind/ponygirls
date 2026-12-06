@@ -30,8 +30,8 @@ index.close();
 is; another digest replaces the document's entries. The engine never computes a digest. `digestOf`, `remove` (whether
 a document was removed) and `counts` (documents and chunks) read and change the same store. `digests()` is the
 digest under every key the index holds, as a map: what `digestOf` says of each, read in one statement. Its cost is
-one row a document (72 ms for 68,000 documents, measured once on a busy host of 128 processors), so a consumer
-that wants the digests of most of its documents asks it once and not `digestOf` for each. A text is any JavaScript
+one row a document, so a consumer that wants the digests of most of its documents asks it once and not `digestOf`
+for each. A text is any JavaScript
 string. A key and a digest are well-formed strings without U+0000 of at most 1,024 UTF-16 units
 (`MAX_NAME_UNITS`); another one is refused (`name-not-storable`), because SQLite would store an unpaired surrogate as
 U+FFFD and so two keys as one. Such a key in a scope, in `digestOf` or in `remove` names no document.
@@ -82,8 +82,7 @@ one meaning: no chunk in scope matches. Within the bound every query is answered
 **`wordKeys(query, scope)`** is the set of the keys of the documents in scope of which some chunk matches as
 `words` says: the keys that the pages of `words(query, scope, …)` name, all pages together, each once. It ranks
 nothing and reads them in one statement, so its cost is one row a matching chunk, and under a scope of keys also
-the reading of that scope (on the same host and index 44 ms for 29,200 documents of 68,000 without a scope,
-146 ms under a scope of all 68,000 keys). It is for a consumer that wants every document holding the words and orders them itself; reading
+the reading of that scope. It is for a consumer that wants every document holding the words and orders them itself; reading
 the pages of `words` to the end costs a count and a sorted statement over all matches for every hundred of them.
 It refuses a query as `words` does (`query-too-long`, `no-word`, `word-too-long`); no match is the empty set.
 

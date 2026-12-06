@@ -7,7 +7,11 @@
  *
  *   sdk=$(nix build --no-link --print-out-paths .#pi-coding-agent)/lib/node_modules/pi-monorepo
  *   search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
- *   node journal-replay.mjs --sdk "$sdk" --search "$search" PROJECTS_DIRECTORY
+ *   node journal-replay.mjs --sdk "$sdk" --search "$search" [--extension HISTORIAN_DIRECTORY] PROJECTS_DIRECTORY
+ *
+ * `--extension` names the directory of the Historian extension whose code is replayed (default: this repository's),
+ * so that the sources of another commit can be replayed with their engine; `../ponygirls-inbox/src/project.ts`, which
+ * the store imports, must stand beside it.
  *
  * With the three options `--operation URL --manifest URL --credential FILE` (the embedding service's operation and
  * manifest addresses and the path of its key file) it also tries the mode hybrid of `find` against that service: how
@@ -38,6 +42,10 @@
  * tool's pages of a case, they are asked again, and after the last time they are counted as not settled and not
  * compared. Between two calls the replay lets the event loop run, so that a signal ends it and removes its index. It
  * writes to standard error, as it goes, the seconds of each part of each journal.
+ *
+ * It also times the tool's own calls as a session makes them, one each, on a second index of the journal: `list`,
+ * `read` of the newest episode, and finds on the empty index, while it fills and when it is full, among them a find
+ * for the word that most texts of the journal hold.
  */
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -47,8 +55,8 @@ import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = 'usage: node journal-replay.mjs --sdk PI_SDK_ROOT --search PI_SEARCH_PACKAGE [--operation URL --manifest URL --credential FILE] PROJECTS_DIRECTORY';
-const EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
+const USAGE = 'usage: node journal-replay.mjs --sdk PI_SDK_ROOT --search PI_SEARCH_PACKAGE [--extension HISTORIAN_DIRECTORY] [--operation URL --manifest URL --credential FILE] PROJECTS_DIRECTORY';
+const OWN_EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
 const JOURNAL_FILE = 'journal.sqlite';
 const SEED = 20261205;
 const WORD_QUERIES = 20;
@@ -65,6 +73,14 @@ const ABSENT_UNITS = 24;
 const DRAW_ATTEMPTS = 500;
 /** How often `find` is called to fill an index before the replay says that it does not fill. */
 const MAX_FILL_CALLS = 500;
+/** After so many finds in a row that put no episode into the index, its filling is said to have stopped. */
+const STALLED_CALLS = 5;
+/** How often a call is made whose time is given as a median. */
+const TIMED_REPEATS = 5;
+/** The queries of the tool's own calls are drawn by a stream of their own, so that they do not move the cases. */
+const OWN_CALLS_SEED = 1000;
+const OWN_QUERY_WORDS = 2;
+const OWN_LITERAL_UNITS = 16;
 /** How often a comparison is made again because the journal gained a revision while it ran. */
 const MAX_REPEATS = 3;
 /** How many pages of an answer the tool is asked for from its beginning; of a longer answer the last page is asked for too. */
@@ -89,16 +105,17 @@ function argumentsOf(argv) {
   const named = {};
   const positional = [];
   for (let at = 0; at < argv.length; at++) {
-    if (['--sdk', '--search', '--operation', '--manifest', '--credential'].includes(argv[at])) named[argv[at].slice(2)] = argv[++at];
+    if (['--sdk', '--search', '--extension', '--operation', '--manifest', '--credential'].includes(argv[at])) named[argv[at].slice(2)] = argv[++at];
     else positional.push(argv[at]);
   }
   if (named.sdk === undefined || named.search === undefined || positional.length !== 1) throw new Error(USAGE);
   const service = [named.operation, named.manifest, named.credential];
   if (service.some((value) => value !== undefined) && service.some((value) => value === undefined)) throw new Error(USAGE);
   const embedding = named.operation === undefined ? null : { operationUrl: named.operation, manifestUrl: named.manifest, credentialFile: named.credential };
-  return { sdk: named.sdk, search: named.search, projects: positional[0], embedding };
+  return { sdk: named.sdk, search: named.search, extension: named.extension === undefined ? null : named.extension, projects: positional[0], embedding };
 }
 const options = argumentsOf(process.argv.slice(2));
+const EXTENSION = options.extension === null ? OWN_EXTENSION : pathToFileURL(options.extension.endsWith('/') ? options.extension : `${options.extension}/`);
 
 /** The entry module of a package, as its package.json exports it. */
 function entryOf(root) {
@@ -298,7 +315,7 @@ console.log(`host: ${cpus().length} processors, load average ${load()} at the st
 console.log(`a find is asked for pages of ${MAX_PAGE_ITEMS}; times in ms; a text is a title or a claim of a latest revision`);
 
 const exceptions = new Tally();
-const rows = { sizes: [], read: [], fill: [], find: [], cost: [], hits: [], parts: [], embedded: [], proxy: [], known: [] };
+const rows = { sizes: [], read: [], calls: [], fill: [], find: [], cost: [], hits: [], parts: [], embedded: [], proxy: [], known: [] };
 // The embedding service of the trial of the mode hybrid; no request is made here.
 const service = options.embedding === null ? null : embeddingService({ ...options.embedding, model: null, revision: null, dimensions: null, sendDimensions: null,
   queryPrefix: null, documentPrefix: null, normalization: null, ...EMBEDDING_BOUNDS }, nodeEmbeddingDependencies());
@@ -379,6 +396,66 @@ async function replay(index, { path, bytes }) {
     if (state() === before || listRefused) listJoins = joins;
   }
   partEnds('list');
+
+  // The tool's own calls, one each, as a session makes them, on an index of their own: with the index empty, while
+  // it fills, and with every episode held. The queries are two words and a literal of the journal, and its most
+  // frequent word: the one that most texts hold.
+  if (texts.length > 0) {
+    const ownSearch = new JournalSearch(SYSTEM_SEARCH_PORTS, join(scratch, `${index + 1}-calls`));
+    opened.push(() => ownSearch.close());
+    const own = toolOver(reader, ownSearch);
+    const ownRandom = new Random(SEED + OWN_CALLS_SEED + index);
+    const ownDrawn = (make, otherwise) => { for (let attempt = 0; attempt < DRAW_ATTEMPTS; attempt++) { const value = make(); if (value !== null) return value; } return otherwise; };
+    const twoWords = ownDrawn(() => {
+      const text = texts[ownRandom.below(texts.length)];
+      const found = runs(text.slice(ownRandom.below(text.length))).filter((word) => word.length >= WORD_UNITS_FROM && word.length <= WORD_UNITS_TO).slice(1, 1 + OWN_QUERY_WORDS);
+      return found.length === OWN_QUERY_WORDS ? found.join(' ') : null;
+    }, 'a');
+    const literal = ownDrawn(() => {
+      const text = texts[ownRandom.below(texts.length)];
+      if (text.length < OWN_LITERAL_UNITS) return null;
+      const drawn = text.slice(ownRandom.below(text.length - OWN_LITERAL_UNITS + 1)).slice(0, OWN_LITERAL_UNITS);
+      return drawn.trim().length > 0 ? drawn : null;
+    }, 'a');
+    const textsHolding = new Map();
+    for (const text of texts) for (const word of new Set([...words(text), ...parts(text)])) textsHolding.set(word, (textsHolding.get(word) ?? 0) + 1);
+    const widest = [...textsHolding].reduce((most, entry) => entry[1] > most[1] ? entry : most, ['a', 0])[0];
+    /** One call: its time, and its answer or null where it threw. */
+    const timed = async (params) => {
+      await breath();
+      const started = now();
+      const answer = await outcome(() => own(params));
+      const time = now() - started;
+      if (answer.value === undefined) { exceptions.add(answer.kind); return { ms: time, value: null }; }
+      return { ms: time, value: answer.value };
+    };
+    const medianOf = async (params) => {
+      const times = [];
+      let value = null;
+      for (let repeat = 0; repeat < TIMED_REPEATS; repeat++) { const call = await timed(params); times.push(call.ms); value = call.value; }
+      return { ms: median(times), value };
+    };
+    const listed = await timed({ action: 'list' }), readNewest = await timed({ action: 'read', episodeId: latest[0].episodeId });
+    const first = await timed({ action: 'find', query: twoWords }), second = await timed({ action: 'find', query: twoWords }), third = await timed({ action: 'find', mode: 'literal', query: literal });
+    // The filling goes on by finds of the two words until nothing is unindexed, or no call puts an episode any more.
+    let ownCalls = 3, left = third.value === null ? null : third.value.unindexed, stalled = 0, longestFilling = Math.max(first.ms, second.ms, third.ms);
+    while (left !== null && left > 0 && stalled < STALLED_CALLS && ownCalls < MAX_FILL_CALLS) {
+      const filling = await timed({ action: 'find', query: twoWords, limit: 1 });
+      ownCalls++;
+      longestFilling = Math.max(longestFilling, filling.ms);
+      const leftNow = filling.value === null ? null : filling.value.unindexed;
+      stalled = leftNow !== null && leftNow < left ? 0 : stalled + 1;
+      left = leftNow;
+    }
+    const fullWords = await medianOf({ action: 'find', query: twoWords }), fullLiteral = await medianOf({ action: 'find', mode: 'literal', query: literal });
+    const widestFirst = await medianOf({ action: 'find', query: widest });
+    const widestHits = widestFirst.value === null ? null : widestFirst.value.total;
+    const widestMiddle = widestHits === null ? { ms: Number.NaN } : await medianOf({ action: 'find', query: widest, offset: Math.floor(widestHits / 2) });
+    ownSearch.close();
+    rows.calls.push(`${number} ${ms(listed.ms).padStart(6)} ${ms(readNewest.ms).padStart(11)} ${ms(first.ms).padStart(11)} ${ms(second.ms).padStart(12)} ${ms(third.ms).padStart(7)} | ${String(ownCalls).padStart(10)} ${ms(longestFilling).padStart(12)} ${String(left).padStart(14)} | ` +
+      `${ms(fullWords.ms).padStart(9)} ${ms(fullLiteral.ms).padStart(7)} ${ms(widestFirst.ms).padStart(17)} ${ms(widestMiddle.ms).padStart(18)} ${String(widestHits).padStart(11)} ${String(texts.length).padStart(8)}`);
+  }
+  partEnds('own calls');
   rows.read.push(`${number} ${String(answered + readKinds.total).padStart(9)} ${String(answered).padStart(8)} ${String(readKinds.total).padStart(5)} ${String(pagesRead).padStart(6)} ${String(largestText).padStart(13)} ${String(mostPages).padStart(10)} ` +
     `${ms(readTime).padStart(8)} ${String(listJoins).padStart(10)}  ${readKinds}`);
 
@@ -431,18 +508,19 @@ async function replay(index, { path, bytes }) {
   const checks = { claims: 0, readBegins: 0, excerptHolds: 0, titles: 0 };
   for (const { mode, query } of cases) {
     await breath();
-    // The whole answer, through the index and without it, over one reading of the journal.
-    const read = reader.latest();
-    const wholeIndexed = wholeFound(search, read, mode, query), wholeScanned = wholeFound(scanning, read, mode, query);
-    // The tool's pages: every call reads the journal again, so they are compared only where it stayed as it was.
-    let indexed, scanned, settled, ofWhole;
+    // The whole answer, through the index and without it, over one reading of the journal; and the tool's pages, each
+    // call of which reads the journal again. The pages are compared, with each other and with the whole answer, only
+    // where the journal stayed as it was from before that reading to after the last page.
+    let wholeIndexed, wholeScanned, indexed, scanned, settled, ofWhole;
     for (let attempt = 0; ; attempt++) {
       const before = state();
-      const whole = attempt === 0 ? wholeIndexed : wholeFound(search, reader.latest(), mode, query);
+      const read = reader.latest();
+      wholeIndexed = wholeFound(search, read, mode, query);
+      wholeScanned = wholeFound(scanning, read, mode, query);
       indexed = await pagesAnswer(call, mode, query);
       scanned = await pagesAnswer(scan, mode, query);
       settled = state() === before;
-      ofWhole = pagesOfWhole(indexed, whole);
+      ofWhole = pagesOfWhole(indexed, wholeIndexed);
       if (settled || attempt === MAX_REPEATS) break;
       repeated++;
     }
@@ -588,6 +666,9 @@ for (const row of rows.sizes) console.log(row);
 console.log('\nread of every revision of every episode, page by page to the end; list in pages');
 console.log('journal revisions answered threw  pages largest-chars most-pages       ms list-joins  threw by kind');
 for (const row of rows.read) console.log(row);
+console.log(`\nthe tool's own calls, on an index of their own: the first calls of a session on an empty index (list, read of the newest episode, a find by two words twice, a find by a literal); the calls until nothing is unindexed, these three among them; then with that index, the median of ${TIMED_REPEATS} calls`);
+console.log('journal   list read-newest words-first words-second literal | fill-calls longest-call left-unindexed | two-words literal widest-first-page widest-middle-page widest-hits of-texts');
+for (const row of rows.calls) console.log(row);
 console.log('\nfind, filling an empty index: calls until unindexed is 0');
 console.log('journal first-call-ms first-unindexed calls total-ms last-unindexed index-MB index-failed');
 for (const row of rows.fill) console.log(row);
@@ -616,7 +697,7 @@ if (service !== null) {
   console.log(`the embedding service: ${serviceFailure === null ? 'answered every request the trial needed' : `did not answer as it must, and the trial of the mode stopped (${serviceFailure})`}`);
 }
 console.log('\nthe parts of a replay, seconds');
-console.log('journal    sizes     read     list  filling  answers');
+console.log('journal    sizes     read     list own-calls filling  answers');
 for (const row of rows.parts) console.log(row);
 /**
  * The names that a running session makes and removes beside a journal: SQLite's own files of a write, the lock of a
