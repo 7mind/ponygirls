@@ -695,6 +695,8 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     made.summed()
     assert(made.last.matches("embedding change count incomplete: 1 of 3 sessions walked in \\d+ s"),made.last)
     assert(!made.complete,"a count with a session that was not walked is not complete")
+    // Each is named with its reason, in the order of the sessions' ids, after the totals and before the last line (the specification's amendment E7).
+    assertEquals(made.lines.drop(made.lines.indexOf(made.totals.last)+1).init,List(of("timeout")->"timeout",of("lock")->"lock").sortBy(_._1.toString).map((session,reason) => s"embedding change count notWalked session=$session owner=a reason=$reason"))
   }}
 
   test("CC.N4, a lost connection: a unit whose connection ends does not end as a session that was not walked: the count ends there with the one line of a failed command, no last line is written, and no later session is read") { database { s =>
@@ -782,6 +784,32 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     }
   }}
 
+  test("the faulty and the notWalked sessions are named (the specification's amendment E7): after the lines of the codes and before the last line, in the order of the owners' ids and then of the sessions' ids, first a line for each faulty session with its id, its owner and the failure's code, then a line for each session that was not walked with its reason; an owner's id is written there as in its own line") { database { first =>
+    val odd="two words"
+    val declared=first.config.copy(maxIndexingBudgetBytes=50000,users=first.config.users:+first.config.users.head.copy(id=odd,login="odd"))
+    val s=first.under(declared)
+    // For each of two owners: a session whose decision does not hash to its output hash, one with a message beyond the budget, one whose unit waits out a lock, and one that is walked.
+    val made=List("a"->"a",odd->"\"two words\"").zipWithIndex.map { case ((owner,written),at) =>
+      val corrupt=publishedBy(s,owner,one(s"corrupt-$at"))
+      assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints k SET output_hash=repeat('0',64) FROM ch_jobs j WHERE j.id=k.job_id AND j.session_id=? AND k.stage='Annotation'",corrupt)),1)
+      (written,List(corrupt->"internal",publishedBy(s,owner,List(message(s"beyond-$at",0,"x"*20000)))->IndexingBudget.exceededCode),publishedBy(s,owner,one(s"locked-$at")),publishedBy(s,owner,one(s"walked-$at")))
+    }
+    val locked=made.map(_._3).toSet
+    val held=new ConcurrentHashMap[UUID,Held]()
+    val counted=EmbeddingChangeCountCases.counted(s,declared,{
+      // The unit's limit is set on its own connection; its next statement reads ch_jobs, which another connection holds.
+      case Moment.Begun(session,c) if locked(session) => Sql.exec(c,"SET LOCAL lock_timeout='300ms'"); held.put(session,new Held(s,"ch_jobs")); ()
+      case Moment.Classed(session,_) => Option(held.remove(session)).foreach(_.release())
+      case _ => ()
+    })
+    val faulty=made.flatMap((written,sessions,_,_) => sessions.sortBy(_._1.toString).map((session,code) => s"embedding change count faulty session=$session owner=$written code=$code"))
+    val notWalked=made.map((written,_,session,_) => s"embedding change count notWalked session=$session owner=$written reason=lock")
+    assertEquals(counted.lines.drop(counted.lines.indexOf(counted.totals.last)+1),List("embedding change count faulty code=index-budget-exceeded sessions=2","embedding change count faulty code=internal sessions=2")++faulty++notWalked:+counted.last)
+    assert(counted.last.matches("embedding change count incomplete: 6 of 8 sessions walked in \\d+ s") && !counted.complete,counted.last)
+    assertEquals(counted.owners.map(ownerOf),List("a","b","c",odd),"the owners in the order of their ids, which is the order of the named sessions' owners")
+    counted.lines.foreach(line => assert(line.forall(char => char>=' ' && char<='~'),line))
+  }}
+
   test("CC.N10: a session whose taken decision does not hash to its output hash and one whose decision does not decode are faulty under internal, and a session with a message beyond the indexing budget is faulty under index-budget-exceeded; a line for each code, and the count completes; after a start the worker ends internal on each of the first two sessions' jobs, and the third's job fails index-budget-exceeded for good") { database { first =>
     // The process's budget of a message: 7 times a message's stored text is within it for every message but one.
     val s=first.under(first.config.copy(maxIndexingBudgetBytes=50000))
@@ -797,10 +825,15 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     val fine=publishedBy(s,"a",one("fine"))
     val made=counted(s,s.config)
     assertEquals(made.classes,Map(corrupt->Outcome.Faulty("internal"),undecodable->Outcome.Faulty("internal"),beyond->Outcome.Faulty(IndexingBudget.exceededCode),fine->Outcome.Verified))
+    // Each faulty session is named with the failure's code, in the order of the sessions' ids, after the lines of the codes (the specification's amendment E7).
+    val named=List(corrupt->"internal",undecodable->"internal",beyond->IndexingBudget.exceededCode).sortBy(_._1.toString).map((session,code) => s"embedding change count faulty session=$session owner=a code=$code")
     assertEquals(made.lines.drop(2).init,List(
       s"embedding change count owner=a indexing=on ${stated("sessions"->4,"verified"->1,"faulty"->3)}",s"embedding change count owner=b indexing=on ${stated()}",s"embedding change count owner=c indexing=on ${stated()}",
       s"embedding change count total indexing=on owners=3 ${stated("sessions"->4,"verified"->1,"faulty"->3)}",s"embedding change count total indexing=off owners=0 ${stated()}",
-      "embedding change count faulty code=index-budget-exceeded sessions=1","embedding change count faulty code=internal sessions=2"))
+      "embedding change count faulty code=index-budget-exceeded sessions=1","embedding change count faulty code=internal sessions=2")++named)
+    // A failure's detail, which holds sizes and what the failure found, is in no line: of the three failures here, "corrupt checkpoint output",
+    // "invalid accepted checkpoint payload" and "message 0 of ... stored bytes would take ... bytes to decode, above the budget of 50000".
+    List("corrupt","invalid","payload","stored bytes","would take","budget of").foreach(part => assert(!made.lines.exists(_.contains(part)),s"'$part' of a failure's detail is in a line"))
     made.summed()
     assert(made.last.matches("embedding change count complete: 4 of 4 sessions walked in \\d+ s") && made.complete,made.last)
     // After a start: the worker over the four jobs, one at a time. It ends `internal` twice, and goes on otherwise.

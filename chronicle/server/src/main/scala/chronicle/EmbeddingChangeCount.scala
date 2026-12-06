@@ -433,7 +433,8 @@ object EmbeddingChangeCount {
     })
   })
   /** The lines of the count, on standard output. They hold owners' ids ([[Lines.ownerId]]), a profile's id, fixed
-    * codes of the server and counts; never a session's id, a candidate's id or text. */
+    * codes of the server, counts, and the ids of the faulty sessions and of those that were not walked; never the
+    * id of another session, a candidate's id or text. */
   object Lines {
     private val prefix="embedding change count"
     private def numbers(outcomes: List[Outcome]): String = {
@@ -470,7 +471,12 @@ object EmbeddingChangeCount {
     /** What follows the last owner, before the last line: the total of the owners that a claim would ask and the
       * total of the others; a line for each of the `candidates` candidates, in their order, by its place from 1,
       * with the sessions whose continuation was whole and in which it verified a decision, and the windows that it
-      * verified in them; and a line for each code under which a session was faulty, in the order of the codes. */
+      * verified in them; a line for each code under which a session was faulty, in the order of the codes; and
+      * then the sessions that an operator must find, each named in a line of its own, in the list's order (the
+      * owners' ids, then the sessions' ids): first each faulty session with its owner and the failure's code,
+      * which is resolved before a change, then each session that was not walked with its owner and the reason,
+      * which keeps a count incomplete. A line holds the failure's code and nothing of its detail, which can hold
+      * sizes and values. */
     def tail(owners: List[(Owner,List[Outcome])],candidates: Int): List[String] = {
       val totals=List(true,false).map { on =>
         val of=owners.filter(_._1.indexing==on)
@@ -480,7 +486,10 @@ object EmbeddingChangeCount {
       val whole=outcomes.collect { case Outcome.Unmatched(_,_,Continued.Whole(windows)) => windows }
       val verified=(1 to candidates).toList.map(place => s"$prefix candidate=$place sessions=${whole.count(_.contains(place))} windows=${whole.map(_.getOrElse(place,0)).sum}")
       val faulty=outcomes.collect { case Outcome.Faulty(code) => code }.groupMapReduce(identity)(_ => 1)(_+_).toList.sortBy(_._1).map((code,sessions) => s"$prefix faulty code=$code sessions=$sessions")
-      totals++verified++faulty
+      val sessions=owners.flatMap((owner,of) => owner.sessions.zip(of).map((session,outcome) => (session,ownerId(owner.id),outcome)))
+      val faultySessions=sessions.collect { case (session,owner,Outcome.Faulty(code)) => s"$prefix faulty session=$session owner=$owner code=$code" }
+      val notWalked=sessions.collect { case (session,owner,Outcome.NotWalked(why)) => s"$prefix notWalked session=$session owner=$owner reason=${why match { case Missed.Timeout => "timeout"; case Missed.Lock => "lock" }}" }
+      totals++verified++faulty++faultySessions++notWalked
     }
     /** The last line, which says `complete` only where every listed session was walked. */
     def last(owners: List[(Owner,List[Outcome])],seconds: Long): String = {
