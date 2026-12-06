@@ -88,7 +88,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => p
 
 const { openSessionIndex } = await moduleOf('session-index.ts');
 const { repositoryRedaction } = await moduleOf('redaction.ts');
-const { ask, QUESTION_THREAD } = await moduleOf('asking.ts');
+const { ask, QUESTION_THREAD, WALL_CLOCK } = await moduleOf('asking.ts');
 const { QUESTION_BOUND_MILLISECONDS } = await moduleOf('question.ts');
 const { linesOf } = await moduleOf('lines.ts');
 const { readEntry, bodyOf } = await moduleOf('parts.ts');
@@ -196,7 +196,7 @@ async function group(label, questions) {
   for (const made of questions) {
     const question = typeof made === 'function' ? made(before) : made;
     const started = performance.now();
-    const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
     times.push(performance.now() - started);
     before = outcome.kind === 'answered' && outcome.answer.kind !== 'refused' ? outcome.answer : null;
     if (outcome.kind === 'timed-out') counted.timedOut += 1;
@@ -233,7 +233,7 @@ const places = Array.from({ length: Math.min(20, hitsSeen.length) }, () => hitsS
   const counted = { timedOut: 0, failed: 0, refused: 0, entries: 0, passages: 0 };
   for (const place of places) {
     const started = performance.now();
-    const outcome = await ask({ root, question: { kind: 'read', session: place.session, place: place.place, direction: 'around', setting: SETTING, ownFile: null }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question: { kind: 'read', session: place.session, place: place.place, direction: 'around', setting: SETTING, ownFile: null }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
     times.push(performance.now() - started);
     if (outcome.kind === 'timed-out') counted.timedOut += 1;
     else if (outcome.kind === 'failed') counted.failed += 1;
