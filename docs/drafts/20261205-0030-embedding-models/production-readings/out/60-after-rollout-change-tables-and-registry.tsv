@@ -1,0 +1,3 @@
+read_at_utc	space_changes	run_continuations	embedding_spaces	profiles	identities_with_more_than_one_space	owner_targets	profiles_targeted	adoptions	adoptions_by_source_and_id_prefix	jobs_by_state	jobs_superseded_by_a_change
+2026-12-06 10:34:47.880268	0	0	1	4	0	2	1	1	declared:dd7f554c00b0	Complete=44403 Failed=22262 Queued=7 Running=4	0
+(1 row)

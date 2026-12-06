@@ -1,0 +1,89 @@
+QUERY PLAN
+GroupAggregate  (cost=3308.88..88468.77 rows=11 width=72) (actual time=19334.473..19334.504 rows=1.00 loops=1)
+  Group Key: (CASE WHEN (gp.embedding_space = 'dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be'::text) THEN 'embedded'::text WHEN (q.id IS NOT NULL) THEN 'pending'::text ELSE 'failed'::text END)
+  Buffers: shared hit=53053 read=12796 dirtied=409
+  I/O Timings: shared read=18771.222
+  CTE o
+    ->  Nested Loop Left Join  (cost=0.00..2.06 rows=2 width=40) (actual time=0.091..0.095 rows=2.00 loops=1)
+          Join Filter: (t.owner = u.id)
+          Rows Removed by Join Filter: 1
+          Buffers: shared hit=2
+          ->  Seq Scan on ch_users u  (cost=0.00..1.02 rows=2 width=8) (actual time=0.042..0.043 rows=2.00 loops=1)
+                Filter: enabled
+                Buffers: shared hit=1
+          ->  Materialize  (cost=0.00..1.01 rows=1 width=64) (actual time=0.023..0.023 rows=1.50 loops=2)
+                Storage: Memory  Maximum Storage: 17kB
+                Buffers: shared hit=1
+                ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=64) (actual time=0.037..0.037 rows=2.00 loops=1)
+                      Buffers: shared hit=1
+  ->  Sort  (cost=3306.82..3312.39 rows=2228 width=56) (actual time=239.018..243.047 rows=13300.00 loops=1)
+        Sort Key: (CASE WHEN (gp.embedding_space = 'dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be'::text) THEN 'embedded'::text WHEN (q.id IS NOT NULL) THEN 'pending'::text ELSE 'failed'::text END)
+        Sort Method: quicksort  Memory: 1086kB
+        Buffers: shared hit=37864 read=168
+        I/O Timings: shared read=161.563
+        ->  Hash Left Join  (cost=1945.47..3182.92 rows=2228 width=56) (actual time=24.444..236.568 rows=13300.00 loops=1)
+              Hash Cond: ((s.id = q.session_id) AND (s.revision = q.revision) AND (o.target = q.profile))
+              Join Filter: ((gp.embedding_space <> 'dd7f554c00b0b4e81b7bd053acd393da715d046892b5e130c4b224b9439f26be'::text) AND (o.target = 'd2adcf6e3134782cb630150eb842880b91981b66bd83ee16730c2b63e0302983'::text))
+              Rows Removed by Join Filter: 9
+              Buffers: shared hit=37861 read=168
+              I/O Timings: shared read=161.563
+              ->  Nested Loop Left Join  (cost=1930.91..3145.25 rows=2228 width=108) (actual time=24.286..233.261 rows=13300.00 loops=1)
+                    Buffers: shared hit=37840 read=168
+                    I/O Timings: shared read=161.563
+                    ->  Hash Join  (cost=1930.62..2418.79 rows=2228 width=100) (actual time=24.144..37.264 rows=13300.00 loops=1)
+                          Hash Cond: (s.owner = o.id)
+                          Buffers: shared hit=1457
+                          ->  Hash Join  (cost=1930.56..2388.09 rows=2228 width=74) (actual time=24.029..35.117 rows=13300.00 loops=1)
+                                Hash Cond: (s.published = g.id)
+                                Buffers: shared hit=1455
+                                ->  Seq Scan on ch_sources s  (cost=0.00..385.01 rows=13401 width=42) (actual time=0.042..2.964 rows=13334.00 loops=1)
+                                      Filter: (NOT tombstone)
+                                      Buffers: shared hit=251
+                                ->  Hash  (cost=1839.18..1839.18 rows=7310 width=48) (actual time=23.929..23.933 rows=44264.00 loops=1)
+                                      Buckets: 65536 (originally 8192)  Batches: 1 (originally 1)  Memory Usage: 5397kB
+                                      Buffers: shared hit=1204
+                                      ->  Hash Join  (cost=1.09..1839.18 rows=7310 width=48) (actual time=0.106..14.714 rows=44264.00 loops=1)
+                                            Hash Cond: (g.profile = gp.profile)
+                                            Buffers: shared hit=1204
+                                            ->  Seq Scan on ch_generations g  (cost=0.00..1641.63 rows=43863 width=81) (actual time=0.052..7.085 rows=44407.00 loops=1)
+                                                  Buffers: shared hit=1203
+                                            ->  Hash  (cost=1.07..1.07 rows=1 width=64) (actual time=0.036..0.037 rows=2.00 loops=1)
+                                                  Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                                  Buffers: shared hit=1
+                                                  ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.07 rows=1 width=64) (actual time=0.029..0.030 rows=2.00 loops=1)
+                                                        Filter: (policy = 'ContextAwareProblemsV1'::text)
+                                                        Rows Removed by Filter: 2
+                                                        Buffers: shared hit=1
+                          ->  Hash  (cost=0.04..0.04 rows=2 width=64) (actual time=0.100..0.102 rows=2.00 loops=1)
+                                Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                Buffers: shared hit=2
+                                ->  CTE Scan on o  (cost=0.00..0.04 rows=2 width=64) (actual time=0.093..0.096 rows=2.00 loops=1)
+                                      Storage: Memory  Maximum Storage: 17kB
+                                      Buffers: shared hit=2
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.33 rows=1 width=24) (actual time=0.014..0.014 rows=0.75 loops=13300)
+                          Index Cond: (generation = g.id)
+                          Index Searches: 13300
+                          Buffers: shared hit=36383 read=168
+                          I/O Timings: shared read=161.563
+              ->  Hash  (cost=14.37..14.37 rows=11 width=101) (actual time=0.133..0.134 rows=10.00 loops=1)
+                    Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                    Buffers: shared hit=21
+                    ->  Index Scan using ch_jobs_claim on ch_jobs q  (cost=0.29..14.37 rows=11 width=101) (actual time=0.056..0.127 rows=10.00 loops=1)
+                          Index Cond: (state = ANY ('{Queued,Running}'::text[]))
+                          Index Searches: 1
+                          Buffers: shared hit=21
+  SubPlan 2
+    ->  Aggregate  (cost=38.20..38.21 rows=1 width=8) (actual time=5.691..5.691 rows=1.00 loops=3349)
+          Buffers: shared hit=15189 read=12628 dirtied=409
+          I/O Timings: shared read=18609.659
+          ->  Index Only Scan using ch_chunks_order on ch_chunks c  (cost=0.56..35.15 rows=1222 width=0) (actual time=2.797..5.665 rows=310.67 loops=3349)
+                Index Cond: (generation = g.id)
+                Heap Fetches: 2417
+                Index Searches: 3349
+                Buffers: shared hit=15189 read=12628 dirtied=409
+                I/O Timings: shared read=18609.659
+Planning:
+  Buffers: shared hit=859
+Planning Time: 3.734 ms
+Execution Time: 19334.984 ms
+(87 rows)
