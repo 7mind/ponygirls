@@ -59,6 +59,8 @@ const found = Type.Object({
   kind: Type.Literal('found'),
   hits: Type.Array(hit),
   sessions: count, exact: Type.Boolean(), cut: Type.Boolean(),
+  // Whether the session that asks is one of the sessions counted; an answer of the tool before it said so has none.
+  ownAmong: Type.Optional(Type.Boolean()),
   unchecked: count, unreadable: count, undecided: count,
   state: Type.Object({ built: Type.Boolean(), unread: Type.Object({ files: count, bytes: count }), activityMissing: Type.Object({ files: count }), activityToRemove: count, retired: count }),
 });
@@ -115,10 +117,13 @@ function hitOf(each: Static<typeof hit>, scope: SourceQuery['scope']): RecallHit
 
 /** How many sessions the tool says match: the count, or that it is a least count. */
 const countText = (answer: Found): string => `${answer.exact ? '' : 'at least '}${many(answer.sessions, 'session matches', 'sessions match')}`;
+/** What the tool says of the session that asks: it is one of the sessions counted. Its hit, where it is shown, is marked too. */
+const OWN_AMONG = 'this session is one of the sessions counted';
 
 /**
  * What the tool says of its own answer that makes it less than whole, in its figures, as one note; null where the
- * answer is whole. First what bears on the hits and their count, then how far the index is. The candidates that were
+ * answer is whole, and that the session that asks is among the sessions counted, which the count alone does not say.
+ * First what bears on the hits and their count, then how far the index is. The candidates that were
  * not compared or could not be read back are said whether the count of sessions is exact or not: where all of them
  * are in sessions that are hits no session is missing, and further passages of those sessions are not known.
  */
@@ -130,6 +135,7 @@ function noteOf(answer: Found): string | null {
   const missing = answer.undecided === 0 ? 'all of these in sessions that are hits, so no session is missing' : `${answer.undecided} of these in sessions that are no hit, so sessions may be missing`;
   if (open.length > 0) said.push(`${answer.exact ? '' : `${countText(answer)}: `}${open.join(', ')}; ${missing}`);
   else if (!answer.exact) said.push(countText(answer));
+  if (answer.ownAmong === true) said.push(OWN_AMONG);
   if (answer.cut) said.push("the search was ended within the tool's time before these hits were all of the page");
   if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
   if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
@@ -151,7 +157,7 @@ function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
   if (!Check(found, answer)) return { kind: 'unreadable' };
   // The tool ended the search before it gave a hit of the page: what it counted is said, and nothing is shown as found or as not found.
   if (answer.cut && answer.hits.length === 0) {
-    return { kind: 'timed-out', reason: `the tool ended the search within its time before it gave a hit: ${countText(answer)}, and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before` };
+    return { kind: 'timed-out', reason: `the tool ended the search within its time before it gave a hit: ${countText(answer)}${answer.ownAmong === true ? ` (${OWN_AMONG})` : ''}, and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before` };
   }
   // One hit a session: where the count is exact it is the count of the sessions that match.
   return { kind: 'hits', hits: answer.hits.map(each => hitOf(each, query.scope)), total: answer.exact ? answer.sessions : null, partial: noteOf(answer) };

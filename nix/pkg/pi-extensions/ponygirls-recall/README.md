@@ -244,21 +244,25 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
 | `limit` | passed; the first page only, without a view |
 | Query | what the tool refuses is not sent, and the source is not applicable with the bound: by words more than 1,024 UTF-16 units, no word at all (no run of letters or digits), a word of more than 255 bytes in lower case; an exact text of fewer than 3 characters, more than 1,024 units, or with half of a character pair |
 | Its tool is offered | while the session index is switched on for the session; switched off, the tool is registered hidden and the source is *unavailable* |
-| A hit | one a session: `session <id>`, then in brackets what marks it (`this session`, a subagent's session and of which), the kind of the passage and whether it matched in the conversation or in the activity only, the start, and the name (or the beginning of the first prompt) and the project, the project first where every project was searched. The excerpt is the tool's |
-| A hit is read with | `read` with the session's id and the hit's `place`, which shows the passage in its place |
+| A hit | one a session: `session <id>`, then in brackets what marks it (`this session`, that it has no read line and why, a subagent's session and of which), the kind of the passage and whether it matched in the conversation or in the activity only, the start, and the name (or the beginning of the first prompt) and the project, the project first where every project was searched. The excerpt is the tool's |
+| A hit is read with | `read` with the session's id and the hit's `place`, which shows the passage in its place. A hit whose passage the tool can no longer read from the session file (it gives no excerpt) has no read line: a read at its place would show what stands there now, not what matched |
 | Counts | the sessions that match, where the tool says the count is exact; else none (`of an uncounted number`) |
 
 - **It reads the result's `details`**, in which the tool gives its answer as data, and never the text of an
   answer. Members it does not know are passed over; an answer of another form (another `kind`, a count that is no
   number, a place that is not a hit's, an id that is no text) is `unreadable`, and no hit is made of it.
-- **What the tool says of its own answer is the group's note**, in the tool's figures: a count that is "at least"
-  with how many candidates were not compared or could not be read back and how many of them are in sessions that
-  are no hit; a search that the tool ended before the page was full; an index that is not built, has not read
-  session files (how many, how many bytes), has not indexed the activity of sessions, or is removing what it
-  holds of some. The hits of such an answer are shown: the tool gives them as hits. With no hit the source is
+- **What the tool says of its own answer is the group's note**, in the tool's figures: how many candidates of an
+  exact text were not compared or could not be read back, and whether all of them are in sessions that are hits
+  (then the count is exact and no session is missing; further passages of those sessions are not known) or some
+  are in sessions that are no hit (then the count is "at least"); that the session that asks is one of the
+  sessions counted (`ownAmong`); a search that the tool ended before the page was full; an index that is not
+  built, has not read session files (how many, how many bytes), has not indexed the activity of sessions, or is
+  removing what it holds of some. The hits of such an answer are shown: the tool gives them as hits. With no hit the source is
   `empty` with the same note, so "empty" beside "the index has not read 31 session files yet" is not "nothing found".
 - **A question that the tool ended at its own bound is the source's `timed out`**; a refusal and any other error
-  are its failure, with the tool's reason. Neither has hits. An error result has no `details`: of its text the
+  are its failure, with the tool's reason. Neither has hits. An answer whose search the tool ended before it gave
+  a single hit of the page is `timed out` as well, with the tool's count in the reason (`4 sessions match, and none
+  is shown`): it is neither "nothing found" nor a group without a hit. An error result has no `details`: of its text the
   adapter reads whether it begins as the tool begins the answer of a question it ended (`Not answered: the
   question did not end within`), and otherwise hands the text on as the reason. This is the one place where a
   text of the tool decides anything; if the tool words it otherwise one day, such an answer is a failure with that
@@ -266,18 +270,23 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
 - **The bound.** A local source has 5 s (`LOCAL_SOURCE_BOUND_MS`); the tool starts a process for each question
   and ends it after 4 s (`QUESTION_BOUND_MILLISECONDS` of the session index). Measured in the fixture session of
   the recording, on this repository's build host: a question that the tool ended came back after 4,002 ms, which
-  leaves 998 ms of the 5 s; an ordinary question took 228 to 498 ms and a refused one 231 to 270 ms, most of it
+  leaves 998 ms of the 5 s; an ordinary question took 212 to 291 ms and a refused one 214 to 236 ms, most of it
   the start of the question's process (the durations are in the fixture, a case each). `recall`'s bound was not changed. Where a host is so loaded that the
   tool's answer of an ended question takes a second more, the source is `timed out` by `recall`'s own bound
   instead, with `recall`'s reason; the status is the same.
 - **This session is among the sessions.** The index reads the file of the session that asks, a few seconds behind:
   an earlier call of `recall` or of `session_recall` with the same words is a tool call of this session and
   matches in the activity. The tool marks such a hit, and its line begins `session <id> (this session)`.
-- **A session's own texts cannot write the answer's lines.** A name, a first prompt, a project path and an excerpt
-  pass the layout's one-line bounds like every source's texts; the name is cut at 60 characters where it stands,
-  so that what follows it is still said. An id of more than 128 characters (pi's own have 36) is not named in a
-  read line: the hit is shown without one and says so. In a read line's JSON the two characters that end a line
-  and that JSON leaves as they are (U+2028, U+2029) are written as escapes, for every source.
+- **A session's own texts cannot write the answer's lines.** A name, a first prompt, a project path, a start, an
+  id and an excerpt pass the layout's one-line bounds like every source's texts, and in a hit's line each text of
+  the session's file is a quoted text (an id and a start stand bare where they are of the form pi writes), so
+  that a project path `/srv/a; named "x"` or an id `abc (this session)` reads as a path and an id. The name is cut
+  at 60 characters at its end and the project at 60 at its beginning, so that what follows is still said. Every
+  line end of the Unicode Standard becomes a space in such a text, U+0085 too, which the language does not count
+  as white space; in a read line's JSON the three that JSON leaves as they are (U+0085, U+2028, U+2029) are
+  written as escapes, for every source. A read line names the id whole, whatever its length up to 1,024
+  characters of its JSON (`SESSIONS_LONGEST_ID_JSON`: pi's own ids have 36; with seven sources answering a group
+  has about 1,600 characters); a hit of a session with a longer id is shown without a read line and says so.
 
 ### The three remote sources
 
@@ -420,16 +429,20 @@ expect. The cases beside them, of exactly 2,048 units, are answered; that pair i
 with the services' code (`RetrievalUnit.MaxQueryLength`).
 
 `sessions` needs no server and no database. Its script (`tests/real/sessions.mjs`) writes session files as pi
-writes them (`tests/sessions-files.mjs`: seven sessions, of the asking session's project and of another, one of
-them a subagent's, one that matches in a tool call only), switches the session index on for the account of the
+writes them (`tests/sessions-files.mjs`: nine sessions, of the asking session's project and of another, one of
+them a subagent's, one that matches in a tool call only, one whose id has 129 characters), switches the session index on for the account of the
 run, starts a session of Pi with the extension of this checkout, waits until the extension's own worker has read
 the files (asked through the tool), and records the outcome of each case's call with its `details` and how long it
-took, and every hit's read call. A line of one file is changed in place after it was indexed, for a count "at
-least". One case makes the question's own call of Git never return (a `git` of the run first in `PATH` for that
+took, and every hit's read call. A line of each of two files is changed in place after it was indexed: for a
+count "at least", for a hit whose passage can no longer be read, and for an exact count beside a candidate that
+cannot be read. One case makes the question's own call of Git never return (a `git` of the run first in `PATH` for that
 call), so that the tool ends the question at its bound: that is the recorded answer of an ended question and its
-duration. Three more sessions record an index that is behind (24 files of 4 MB beside the seven, asked while the
+duration. Three more sessions record an index that is behind (24 files of 4 MB beside the nine, asked while the
 worker reads), a session that finds its own earlier call, and a session with the index switched off (the tool as
-registered there, and the answer of `recall`). The cases are `tests/sessions-cases.mjs`.
+registered there, and the answer of `recall`). The cases are `tests/sessions-cases.mjs`. Two states of an answer
+need the tool's clock to end a comparison or a ranking part of the way, which a session cannot arrange: candidates
+not compared beside an exact count, and a search ended before its first hit. They are tested on a recorded answer
+with those members set, as the session index's own tests produce them (`exactness.test.ts`, `find.test.ts`).
 
 Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster included, and is removed when the
 run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
