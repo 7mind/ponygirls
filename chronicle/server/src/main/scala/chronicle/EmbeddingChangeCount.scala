@@ -221,30 +221,41 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
       case failed: StorageFailure if failed.failureClass==StorageFailureClass.DeadlineExceeded => Outcome.NotWalked(Missed.Timeout)
       case failed: StorageFailure if failed.failureClass==StorageFailureClass.LockTimeout => Outcome.NotWalked(Missed.Lock)
     }
+  /** One step of the count: a blocking section, which a stop does not interrupt, and after it a boundary at which a
+    * stop that arrived meanwhile takes effect, before anything of the next step is done or printed. The boundary is
+    * `IO.cede`. The runtime's loop ends a canceled fiber before its next node (cats-effect 3.7.1, `IOFiber.runLoop`:
+    * `if (shouldFinalize())`), and what makes another thread's request visible to the loop is its read barrier,
+    * which it makes when a fiber resumes ("insert a read barrier after every async boundary", `IOFiber.run`) and
+    * otherwise only every `cancelationCheckThreshold` nodes: after a blocking section alone the request is seen in
+    * practice, and after the boundary by the runtime's own rule. */
+  private def step[A](work: => A): IO[A] = IO.blocking(work) <* IO.cede
   /** The count: the list, then each listed session in the list's order, each in a unit of its own; `print` is given
     * each line of [[EmbeddingChangeCount.Lines]] when what it says is complete, and `observe` each moment of the
-    * walk ([[EmbeddingChangeCount.Moment]]). One blocking section a unit, so that a stop takes effect when the unit
-    * in hand has ended: nothing is printed after it. A failure of the list's unit, and what [[session]] raises, end
-    * the count where they happen: no line follows, the last one included. Answers whether the count is complete:
-    * every listed session was walked. An answer of an incomplete count, and no answer, decide nothing. */
+    * walk ([[EmbeddingChangeCount.Moment]]). A stop takes effect when the step in hand has ended ([[step]]): the
+    * list's unit, the lines that follow the list, a session's unit, an owner's line, the totals with the lines that
+    * follow them, and the last line are a step each, and nothing is done or printed after the step in which the
+    * stop arrived. The last line is a step of its own, so that a count that was stopped while its totals were being
+    * written writes none. A failure of the list's unit, and what [[session]] raises, end the count where they
+    * happen: no line follows, the last one included. Answers whether the count is complete: every listed session
+    * was walked. An answer of an incomplete count, and no answer, decide nothing. */
   def run(observe: Moment => Unit,print: String => Unit): IO[Boolean] = IO.monotonic.flatMap { began =>
-    IO.blocking(listed(observe)).flatMap { list =>
+    step(listed(observe)).flatMap { list =>
       val identity=resolution.decision match {
         case _: Adoption.Kept => "kept"
         case _: Adoption.Adopted => "adopted"
         case _: Adoption.Unverified => "unverified"
       }
-      val counted=IO.blocking {
+      val counted=step {
         Lines.head(list,resolved.profile,identity,candidates.size).foreach(print)
         observe(Moment.Listed)
       } *> list.owners.traverse { owner =>
-        owner.sessions.traverse(id => IO.blocking { observe(Moment.Before(id)); val outcome=session(list.destination,id,observe); observe(Moment.Classed(id,outcome)); outcome })
-          .flatTap(outcomes => IO.blocking(print(Lines.owner(owner,outcomes))))
+        owner.sessions.traverse(id => step { observe(Moment.Before(id)); val outcome=session(list.destination,id,observe); observe(Moment.Classed(id,outcome)); outcome })
+          .flatTap(outcomes => step(print(Lines.owner(owner,outcomes))))
           .map(owner -> _)
       }
       counted.flatMap { owners =>
         val complete=owners.forall(_._2.forall(outcome => !outcome.isInstanceOf[Outcome.NotWalked]))
-        IO.monotonic.flatMap(ended => IO.blocking(Lines.tail(owners,candidates.size,(ended-began).toSeconds).foreach(print)).as(complete))
+        IO.monotonic.flatMap(ended => step(Lines.tail(owners,candidates.size).foreach(print)) *> step(print(Lines.last(owners,(ended-began).toSeconds))).as(complete))
       }
     }
   }
@@ -456,12 +467,11 @@ object EmbeddingChangeCount {
       }.mkString("\"","","\"")
     /** A selected owner's line, when its last session is done. */
     def owner(of: Owner,outcomes: List[Outcome]): String = s"$prefix owner=${ownerId(of.id)} indexing=${indexing(of.indexing)} ${numbers(outcomes)}"
-    /** What follows the last owner: the total of the owners that a claim would ask and the total of the others; a
-      * line for each of the `candidates` candidates, in their order, by its place from 1, with the sessions whose
-      * continuation was whole and in which it verified a decision, and the windows that it verified in them; a
-      * line for each code under which a session was faulty, in the order of the codes; and the last line, which
-      * says `complete` only where every listed session was walked. */
-    def tail(owners: List[(Owner,List[Outcome])],candidates: Int,seconds: Long): List[String] = {
+    /** What follows the last owner, before the last line: the total of the owners that a claim would ask and the
+      * total of the others; a line for each of the `candidates` candidates, in their order, by its place from 1,
+      * with the sessions whose continuation was whole and in which it verified a decision, and the windows that it
+      * verified in them; and a line for each code under which a session was faulty, in the order of the codes. */
+    def tail(owners: List[(Owner,List[Outcome])],candidates: Int): List[String] = {
       val totals=List(true,false).map { on =>
         val of=owners.filter(_._1.indexing==on)
         s"$prefix total indexing=${indexing(on)} owners=${of.size} ${numbers(of.flatMap(_._2))}"
@@ -470,8 +480,13 @@ object EmbeddingChangeCount {
       val whole=outcomes.collect { case Outcome.Unmatched(_,_,Continued.Whole(windows)) => windows }
       val verified=(1 to candidates).toList.map(place => s"$prefix candidate=$place sessions=${whole.count(_.contains(place))} windows=${whole.map(_.getOrElse(place,0)).sum}")
       val faulty=outcomes.collect { case Outcome.Faulty(code) => code }.groupMapReduce(identity)(_ => 1)(_+_).toList.sortBy(_._1).map((code,sessions) => s"$prefix faulty code=$code sessions=$sessions")
+      totals++verified++faulty
+    }
+    /** The last line, which says `complete` only where every listed session was walked. */
+    def last(owners: List[(Owner,List[Outcome])],seconds: Long): String = {
+      val outcomes=owners.flatMap(_._2)
       val walked=outcomes.count(outcome => !outcome.isInstanceOf[Outcome.NotWalked])
-      totals++verified++faulty:+s"$prefix ${if(walked==outcomes.size) "complete" else "incomplete"}: $walked of ${outcomes.size} sessions walked in $seconds s"
+      s"$prefix ${if(walked==outcomes.size) "complete" else "incomplete"}: $walked of ${outcomes.size} sessions walked in $seconds s"
     }
   }
 }

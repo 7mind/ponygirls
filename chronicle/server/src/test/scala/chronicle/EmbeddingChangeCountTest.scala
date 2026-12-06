@@ -754,6 +754,34 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     }
   }}
 
+  test("CC.N4, a stop while the totals are written (the specification's amendment E6): the last line is a step of its own, so a count that is stopped while the line of its first total is being written ends when the lines of that step are written, and writes no last line, neither complete nor incomplete") { database { s =>
+    publishedBy(s,"a",one("stopped at the totals"))
+    val (writing,proceed)=(new java.util.concurrent.CountDownLatch(1),new java.util.concurrent.CountDownLatch(1))
+    val held=new java.util.concurrent.atomic.AtomicBoolean(true)
+    val printed=new ConcurrentLinkedQueue[String]()
+    scala.util.Using.resource(new Database(s.config,IndexProfileCatalog.current(s.config))) { db =>
+      val count=new EmbeddingChangeCount(db,s.config,EmbeddingResolution.declared(s.config,db.transaction(EmbeddingLedger.saved)),Nil,EmbeddingChangeCount.once).run(_ => (),line => {
+        // The line of the first total: its writing goes on when the case lets it, which is after the stop was asked for.
+        if(line.startsWith("embedding change count total indexing=on ")) { writing.countDown(); held.set(proceed.await(50,java.util.concurrent.TimeUnit.SECONDS)) }
+        printed.add(line); ()
+      })
+      val (ended,stop)=count.unsafeToFutureCancelable()
+      assert(writing.await(60,java.util.concurrent.TimeUnit.SECONDS),"no total was written")
+      val stopping=stop()
+      Thread.sleep(500)
+      assert(!stopping.isCompleted,"the stop took effect while a line was being written")
+      proceed.countDown()
+      scala.concurrent.Await.result(stopping,60.seconds)
+      assert(held.get,"the writing was let go on by the case, after the stop was asked for")
+      val lines=printed.asScala.toList
+      assert(!lines.exists(line => line.startsWith("embedding change count complete") || line.startsWith("embedding change count incomplete")),s"a last line after the stop: ${lines.last}")
+      assertEquals(lines.map(_.split(' ').take(5).mkString(" ")),List("embedding change count: counted=new-space profile="+s.config.profile,"embedding change count unselected atDestinationOwners=0",
+        "embedding change count owner=a indexing=on","embedding change count owner=b indexing=on","embedding change count owner=c indexing=on",
+        "embedding change count total indexing=on","embedding change count total indexing=off"),"the lines of the step in hand, and no line after it")
+      intercept[java.util.concurrent.CancellationException](scala.concurrent.Await.result(ended,60.seconds))
+    }
+  }}
+
   test("CC.N10: a session whose taken decision does not hash to its output hash and one whose decision does not decode are faulty under internal, and a session with a message beyond the indexing budget is faulty under index-budget-exceeded; a line for each code, and the count completes; after a start the worker ends internal on each of the first two sessions' jobs, and the third's job fails index-budget-exceeded for good") { database { first =>
     // The process's budget of a message: 7 times a message's stored text is within it for every message but one.
     val s=first.under(first.config.copy(maxIndexingBudgetBytes=50000))
