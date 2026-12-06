@@ -525,8 +525,9 @@ one that its group or others can enter.
   The 100 ms are of the putting. Reading all digests, twice in such a call, and
   reading the texts that are not indexed yet come on top: a filling call took 62 ms
   at 1,700 synthetic episodes and 275 ms at 17,000. An episode that the call read as
-  not held is asked about once more before it is put, so what another session put
-  meanwhile is neither put again nor counted.
+  not held is asked about again, before its transaction and inside it. Only an
+  episode that the call itself put counts among its 64: not one that another session
+  put meanwhile, and not one that the index holds under a later revision.
 - **An answer never depends on how much the index holds.** The question to the index
   and the check of which episodes it holds are one read transaction of the index, so a
   session that replaces an episode's documents meanwhile cannot change an answer.
@@ -550,9 +551,14 @@ one that its group or others can enter.
   tool is offered asks the open journal whether it has an episode, one statement at
   each publication of the status, and reads the configuration once more only while
   it has none. Each `find` reads every latest revision from the journal and all
-  digests of the index, once (twice in a call that puts episodes: before, to know
-  which, and in the read transaction of its question), and asks the index one
-  question. Its time grows in proportion to the journal and to the texts that the
+  digests of the index. A `find` that finds every latest revision held reads them
+  once and answers its question in that same read. One that finds a revision not
+  held reads them once more, in the read transaction of its question, after its
+  puts, whether or not it could put anything: what is to be put must be known
+  before the puts, a write is refused inside a read, and which revisions are held
+  must be read with the question. The second reading took 60 to 70 ms of a filling
+  call's 275 ms at 17,000 synthetic episodes. Either `find` asks the index one
+  question, and a digest by itself only for the episodes it is about to put. Its time grows in proportion to the journal and to the texts that the
   index names, each of which is read: on synthetic episodes of the shape of a real
   journal a search for a word that 73% of the texts hold took 19 ms at 1,700 episodes
   and about 230 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
@@ -571,10 +577,7 @@ one that its group or others can enter.
   committed between two pages brings its episode to the front. The engine has no
   stemming, takes a text of a script without spaces as one word from punctuation to
   punctuation (the literal mode finds a term inside it), and folds a capital sigma
-  by its surroundings. The engine gives one digest a call: a `find` asks for the
-  digest of every document twice. A journal so large
-  that those digests take more than the 100 ms never has its oldest episodes
-  indexed; they are read from the journal each time. An evidence record whose time,
+  by its surroundings. An evidence record whose time,
   actor or session is not text as the Historian writes it refuses `read`, and a
   `find` that hits a claim of that revision, with a reason that holds nothing of the
   record.
