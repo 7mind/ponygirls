@@ -637,16 +637,27 @@ def what_is_read(student, views, runs):
     return out
 
 
-def embedded_from(student, setting, model, directory):
-    """Refuses unless every table of vectors of the chosen model that a run of the setting ranks with says it was
-    embedded from `directory`, the chosen run's delivered directory (embed.py's record of a table of vectors names
-    the model directory). The reserved run's R, T and H and its corpora are the whole run's by links."""
+def embedded_from(student, setting, models, chosen, directory):
+    """Refuses unless every table of vectors that a run of the setting ranks with says it was embedded from one
+    model directory for each model of `models` (embed.py's record of a table names the directory): the queries'
+    tables, which are embedded after the manifest, from the directory the corpus's tables, which the manifest
+    holds, were embedded from; and for the model `chosen` that directory is `directory`, the chosen run's delivered
+    directory. The reserved run's R, T and H are the whole run's by links, and so must its corpora's vectors be."""
     tables = {setting.whole: ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S"), setting.reserved: ("queries/S",)}
-    for run, names in tables.items():
-        for name in names:
-            path = os.path.join(student, "runs", run, "vectors", model, name + ".json")
-            if os.path.realpath(store.required_json(path)["model_path"]) != os.path.realpath(directory):
-                raise SystemExit("refused: %s does not say that it was embedded from the chosen run's delivered directory" % path)
+    for model in models:
+        of_the_corpus = None
+        for run, names in tables.items():
+            for name in names:
+                path = os.path.join(student, "runs", run, "vectors", model, name + ".json")
+                said = os.path.realpath(store.required_json(path)["model_path"])
+                if model == chosen and said != os.path.realpath(directory):
+                    raise SystemExit("refused: %s does not say that it was embedded from the chosen run's delivered directory" % path)
+                of_the_corpus = said if of_the_corpus is None else of_the_corpus
+                if said != of_the_corpus:
+                    raise SystemExit("refused: %s does not say that it was embedded from the directory the corpus's vectors of %s were embedded from" % (path, model))
+        for corpus in ("chronicle", "haystack"):
+            if os.path.realpath(os.path.join(student, "runs", setting.reserved, "vectors", model, corpus)) != os.path.realpath(os.path.join(student, "runs", setting.whole, "vectors", model, corpus)):
+                raise SystemExit("refused: the reserved run's vectors of %s for model %s are not the whole run's" % (corpus, model))
 
 
 def accounted(view, judge, runs):
@@ -812,8 +823,9 @@ def verdict_of(outcomes):
 def final_reading(setting, student_dir):
     """The one scoring of a setting's two runs (final_prepare.FINAL for the final test). It reads the manifest and
     nothing else for what to score: every member is computed again (final_prepare.verified_manifest); each slice
-    of each run must hold a ranking of exactly the manifest's lists; the chosen model's vectors must say that they
-    are of the delivered directory; each of the manifest's three judges must have its view, of its model, with
+    of each run must hold a ranking of exactly the manifest's lists; every model's vectors must say that they are of
+    one directory, the corpus's (which the manifest holds) and the queries', and the chosen model's of the delivered
+    directory; each of the manifest's three judges must have its view, of its model, with
     its checked-in loading options, of these runs, and a store that its own log accounts for (accounted) and whose
     answers are those the final run's own jobs appended under that judge (bound); a judge
     with a pooled pair that has no answer, or one that can still be asked again, is a part that is missing, and
@@ -845,7 +857,7 @@ def final_reading(setting, student_dir):
                 raise SystemExit("refused: run %s, slice %s: the rankings are not the manifest's (without a ranking: %s; not in the manifest: %s)" % (
                     run, name, ", ".join(sorted(wanted - ranked)) or "none", ", ".join(sorted(ranked - wanted)) or "none"))
     chosen_run = manifest["choice"]["run"]
-    embedded_from(student, setting, os.path.basename(chosen_run), os.path.join(student, chosen_run, "delivered"))
+    embedded_from(student, setting, final_prepare.corpus_models(chosen_run), os.path.basename(chosen_run), os.path.join(student, chosen_run, "delivered"))
     views, logs, states = {}, {}, {}
     for judge in manifest["judges"]:
         key = judge["key"]

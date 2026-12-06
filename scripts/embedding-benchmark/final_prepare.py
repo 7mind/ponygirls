@@ -35,7 +35,10 @@ chosen, over queries that nothing before the choice has read.
               exclusion tables, as `queries` and each written slice recorded them; the draw of the two slices; for
               each of the two runs the query tables and their records (a table holds the number of lines its
               record says, and a written slice the pieces of the draw), the audit of A2, the corpus export's
-              identity; the arms (final_arms: none added, none left out) and the lists a run holds
+              identity; the corpus's payload that the runs read after the manifest (CORPUS_TABLES: the texts the
+              pool gives the judges and the table of records the rankings count by; CORPUS_VECTORS: the tables of
+              vectors the rankings reuse, of each of the four models); the arms (final_arms: none added, none left
+              out) and the lists a run holds
               (final_rankings: every width the harness writes of the arms' models, as the plan's section 6 says of
               the pool); the three judges (JUDGES: the first judge, who must be the judge by whose grades the
               choice was made, and the judge of another family, by both of whose grades the rule must hold, and
@@ -501,6 +504,14 @@ WHOLE_MEMBERS = ("queries/R.jsonl", "queries/T.jsonl", "queries/H.jsonl", "queri
                  "chronicle/sessions.jsonl", "prepare.json", "results/audit-queries.json", "results/audit-queries.jsonl")
 RESERVED_MEMBERS = ("queries/R.jsonl", "queries/T.jsonl", "queries/H.jsonl", "queries/S.jsonl", "queries/S.record.json", "reserve.json", "prepare.json")
 DRAW = "synthetic-draw.json"
+# The corpus's payload that the runs read after the manifest is written, below <student-dir>/runs/<the whole run>:
+# the texts that pool.py gives the judges, the table of Haystack's records that rank.py counts the pieces of a
+# record by (Chronicle's, chronicle/sessions.jsonl, is a member of the run), and for each model of corpus_models
+# the tables of vectors that rank.py reuses (the corpora were embedded for the tuning run and are not embedded
+# again) with their records. The reserved run has all of them by links. The manifest holds each by its SHA-256: a
+# passage or a vector that changes after the manifest would be graded, or ranked, as another export's.
+CORPUS_TABLES = ("chronicle/texts.jsonl", "haystack/texts.jsonl", "haystack/records.jsonl")
+CORPUS_VECTORS = ("chronicle/texts.f16.npy", "chronicle/texts.json", "haystack/texts.f16.npy", "haystack/texts.json")
 OCTOBER_STUDENT, TEACHER_ARM = "student", "reference-full"
 # The judges of the final test (the owner's decision of 2026-12-06T00:37:36Z, the plan's 12.8): the rule must hold
 # by the grades of the first judge, by whose grades the choice was made, and by the grades of the judge of another
@@ -533,6 +544,12 @@ def final_rankings(chosen_run):
     full width, the random control. A run of the final test holds a ranking of each of these and of no other."""
     widths = ["%s-%d" % (model, width) for model in ("eg2", os.path.basename(chosen_run), OCTOBER_STUDENT) for width in benchmark_eval.WIDTHS]
     return sorted(widths + [name for name, _, _ in benchmark_eval.TWO_STAGE] + [TEACHER_ARM, benchmark_eval.RANDOM_ARM])
+
+
+def corpus_models(chosen_run):
+    """The names under which a run keeps the vectors of the models the final test ranks with (the launcher's): the
+    stock model, the chosen checkpoint, the October student, the teacher. The random control has no vectors."""
+    return ["eg2", os.path.basename(chosen_run), OCTOBER_STUDENT, "reference"]
 
 
 def commit_of(directory):
@@ -642,13 +659,19 @@ def manifest_now(setting, student, judge_dirs, arms, rankings):
                 raise SystemExit("refused: the exclusion table %s is not as it was when %s" % (", ".join(differing), said_by))
         if name == "S2r" and written["exclusion_tables"].get("S2") != runs[setting.whole]["queries/S.jsonl"]:
             raise SystemExit("refused: S2r was written against another S2 than the whole run holds")
+    # The corpus's payload: the texts the pool reads and the tables of vectors the rankings reuse.
+    corpus = {name: member(os.path.join(whole, name)) for name in CORPUS_TABLES}
+    corpus.update({"vectors/%s/%s" % (model, name): member(os.path.join(whole, "vectors", model, name)) for model in corpus_models(chosen["run"]) for name in CORPUS_VECTORS})
+    for name in ("chronicle", "haystack"):
+        if os.path.realpath(os.path.join(reserved, name)) != os.path.realpath(os.path.join(whole, name)):
+            raise SystemExit("refused: the reserved run's %s is not the whole run's" % name)
     exports = store.required_json(os.path.join(whole, "prepare.json"))["exports"]
     if store.required_json(os.path.join(reserved, "prepare.json"))["exports"] != exports or store.required_json(laid["inputs"]["files"]["export/prepare.json"]["path"])["exports"] != exports:
         raise SystemExit("refused: the runs are not of one export of the corpora")
     return {"of": kind_of(setting), "window": [setting.limit, setting.end],
             "choice": {"sha256": member(os.path.join(student, "choice.json")), "recipe": chosen["recipe"], "seed": chosen["seed"], "run": chosen["run"], "recorded_at": choice["recorded_at"]},
             "delivered": {"identity": student_data.files_identity(delivered), "files": dict(sorted(delivered.items()))},
-            "inputs": inputs, "exclusion_tables": exclusion, "draw": member(draw_path), "runs": runs, "corpus_exports": exports,
+            "inputs": inputs, "exclusion_tables": exclusion, "draw": member(draw_path), "runs": runs, "corpus": corpus, "corpus_exports": exports,
             "arms": list(arms), "rankings": list(rankings), "judges": judges, "prompt": benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT),
             "scripts": {"commit": scripts_commit()}}
 
