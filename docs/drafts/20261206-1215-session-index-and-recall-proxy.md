@@ -1,0 +1,292 @@
+# A local session index and one recall tool for the Pi extensions
+
+Proposal, 6 December 2026. Nothing of it is built. Section 9 lists what the owner is asked to decide; everything
+else the coordinator decided and the owner may strike. Facts carry their source; figures are in section 3.
+
+## 1. What was asked
+
+The owner, on 6 December 2026:
+
+> 1) let's add new extension which would maintain local indices of Pi sessions and let agents search these
+> sessions -- so, same as chronicle, but local. Global off by default. The agents should be able to search the
+> histories of current project and across all local projects. 2) We now have a lot of various search and recall
+> tools. I think, we need to create one extensible extension which would work as a proxy for our search&recall
+> tools. So, the agent makes one query (maybe with some filters/parameters). The tool performs
+> chronicle/manure/haystack/historian/blabber/context-archive searches -- so for each installed extension our
+> meta-search extension registers a proxy. Perhaps, a test/stats panel alike to our websearch panel won't hurt
+> also.
+
+How it is read here:
+
+- **Two extensions.** `ponygirls-session-index` with the tool `session_recall` (section 4), and `ponygirls-recall`
+  with the tool `recall` (section 5). The names follow `context_recall` and `historian_recall`.
+- **"Global off by default"**: the session index is off unless a user switches it on for an account, a project
+  or a session, as the Historian is. Once on, both scopes (this project, all projects) are there. The other
+  reading, that only the search across projects is off by default, is decision 1 of section 9.
+- **"Same as Chronicle"** cannot be exact, and section 2.4 says why: Chronicle's retrieval stands on passages,
+  summaries and tags that a language model writes. What is the same: an agent finds earlier sessions by words or
+  by meaning, gets one hit a session with its best passage, and reads around a hit.
+- **"For each installed extension ... registers a proxy"**: the recall extension holds one adapter a source and
+  uses those whose source is installed. A source that is installed but switched off is reported as unavailable.
+
+## 2. What exists
+
+### 2.1 The sources, as a model reaches them today
+
+| Source | Holds | Where | How it is searched | A hit is read with |
+|---|---|---|---|---|
+| Chronicle | transcripts of earlier sessions | remote | MCP `search_sessions` (deferred) | `read_message_context`, `get_chunks` |
+| Haystack | short records of decisions and facts | remote | MCP `retrieve`, `search` (direct) | `get` |
+| Manure | files as artifacts; metadata only | remote | MCP `search` (deferred) | `get_artifact`, `fetch_artifact` |
+| Blabber | chat rooms | remote | tool `blabber`, action `search` | action `read` |
+| Historian | episodes of this project | local | tool `historian_recall`, `find` | action `read` |
+| Context archive | archived tool results of this branch | local | tool `context_recall`, `find` | action `read` |
+
+- Chronicle, Haystack and Manure are MCP servers written into `mcp.json` by `nix/hm/pi.nix:373-387`; their tools
+  are deferred unless listed in `mcpDirectTools`, and Haystack's three read tools are direct
+  (`nix/hm/haystack.nix:60,216`). The bundle has no search client for any of them (`chronicle-api.nix:13` compiles
+  the upload types only).
+- The Pi extension `ponygirls-chronicle` "registers no tool" (its `README.md:158`); Blabber has no MCP server.
+- `cuckoo_recall` and `inbox` take no query, so they are not sources.
+- Each source has its own meaning of a query: Chronicle's lexical mode is a web-search syntax and its `mode` is
+  required; Haystack `retrieve` ranks title, description and tags; Manure's string is an expression over
+  metadata, "never file contents"; the Historian and the archive take all words or an exact text, in journal or
+  occurrence order, and have no filters.
+
+### 2.2 What Pi gives an extension for this
+
+- **A tool can run other tools.** Inside a tool's `execute()`, `ctx.executeTool(name, args, {signal})` runs
+  another tool "through the same validation, hooks, and permission checks as model-issued calls"; it "never
+  rejects for tool failures"; the nested call adds no transcript entry, and a bounded record of it is kept on the
+  calling tool's result (Pi `docs/extensions.md`, "Calling Other Tools"; `dist/core/extensions/types.d.ts:316-334`).
+- **What is callable** follows the tool's exposure: `direct` while active, `deferred` and `codemode` whenever
+  registered, `hidden` and `model-only` never (`extensions.md`, "Tool Exposure"). So a deferred MCP tool can be
+  called without the model having loaded it, and a tool that its extension withdrew cannot.
+- `pi.getAllTools()` lists every registered tool with its exposure; `reachesTools(input)` lets a tool say which
+  tools a call may reach, which the MCP support uses to finish registering the tools of a server that is still
+  connecting; `prepareLoadout` lets an orchestrating tool hide the declarations of tools that stay callable.
+- **Only a tool has this.** A command or a pane gets no `executeTool`. A pane can show what calls did; it cannot
+  run the sources itself (section 6).
+
+### 2.3 Session files
+
+- A session is one JSON Lines file, `~/.pi/agent/sessions/--<path>--/<timestamp>_<id>.jsonl`; its first line
+  holds `id`, `timestamp` and `cwd`, and the working directory never changes (Pi `docs/session-format.md:10-14,
+  70-79`; `docs/sessions.md:16`). The directory name is a lossy encoding of the working directory.
+- Entries are appended one a line (`session-manager.js:847,857`); compaction, context edits and tree navigation
+  add entries and delete none (`sessions.md:68`). What is not an append: the rewrite of a file of an older format
+  when the session manager opens it (`:757-758`), a truncation after a failed write (`:881`), and a line feed
+  added on load (`:377-378`). So the index reads the files itself, never through the session manager, and keeps
+  for each file what Chronicle's collector keeps: offset, a digest of the prefix it read, device and inode
+  (`chronicle/collector/README.md:313-314`).
+- A file must be cut at byte 0x0A only: `node:readline` also breaks a line at U+2028 and U+2029, which JSON
+  leaves unescaped (Haystack `ponygirls:pitfall-node-readline-splits-jsonl-at-line-separators`).
+- Text is in message parts (`text`, `thinking`, `toolCall`), in tool results, in `compaction` and
+  `branch_summary` entries and in extensions' `custom` entries (`session-format.md`, `message-types.md:19-56`).
+- An extension learns of its own session's growth at `turn_end`, which fires after persistence and carries the
+  new entries (`extensions.md:749-770`); `JournalTail.advance` of `ponygirls-pi-settings` returns only what was
+  appended. No event marks a single entry.
+- **Subagent sessions** are elsewhere: `<agent dir>/subagents/<governing session id>/sessions/<agent>/*.jsonl`,
+  with the worker's worktree as working directory (`ponygirls-subagents/src/worker.ts:1629,1721`). Only the path
+  says which session governed them.
+- **A project** is already defined for the extensions: `resolveProject(cwd)` of
+  `ponygirls-inbox/src/project.ts` gives the canonical Git common directory, so every worktree of a repository
+  is one project, and outside Git the directory itself. The Historian and the inbox use it. It needs the
+  directory to exist, which a removed worktree does not.
+
+### 2.4 What Chronicle does with a session
+
+- The collector takes every message of a Pi session, on all branches, tool results included
+  (`chronicle/collector/src/parsers.ts:41-43`), after redaction of credential fields, secret-file literals,
+  base64 runs of 256 characters or more and string `data` fields (`chronicle/collector/README.md:260-264`).
+  Subagent sessions are separate sources with the tag `subagent`.
+- **The server needs a language model to index.** An annotator sorts the text into Problem and Context and
+  writes summaries and tags; "Only real Problem slices become exact-source retrieval pieces", and "vectors embed
+  the piece text only" (`chronicle/CONTRACT.md:143-149`). Everything stays readable; only chosen passages are
+  retrieved.
+- The search a model has: `search_sessions` with `query`, a required `mode` (lexical, semantic, hybrid), `project`
+  (an exact path), `after` and `before` on the session's start, `tags`, session ids; "One hit a session, with its
+  best chunk"; then `read_message_context` around an anchor with byte bounds (`chronicle/server/.../Mcp.scala:
+  14-49`, `CONTRACT.md:476-515`). "Search modes never silently degrade" (`CONTRACT.md:46`).
+- Its limits that a local index should not share: text of a live session arrives about a minute after the file
+  went quiet; `project` is a path for transcripts and a repository name for Historian summaries; semantic and
+  hybrid search under a rare filter ran to a 30 s deadline (Haystack
+  `ponygirls:pitfall-chronicle-semantic-search-rare-filter-deadline`).
+
+### 2.5 The local engine: what it has and what it lacks for this
+
+`@ponygirls/pi-search` (`nix/pkg/pi-extensions/ponygirls-pi-search/README.md`):
+
+- An index is one directory of mode 0700 with one SQLite database; several processes may open it; a writer
+  waits up to 5 s; `read(body)` takes no write lock.
+- A document is `{key, digest, text}`, cut into chunks of at most 2,048 bytes. The text is not kept.
+- `words` (every word in one chunk, ranked), `literalCandidates` (a superset to confirm against the text),
+  vectors as 2-byte floats, a graph that "lives in memory only and is built from the table at each start", and
+  `openSemanticSearch` with `step`, `semantic`, `hybrid` and `status`.
+
+What it lacks for an index of hundreds of sessions:
+
+1. A document has no session, project, time or kind, and a query can be narrowed only to a list of keys.
+2. The graph is rebuilt in every process at every start: 0.6 to 1 ms an insertion.
+3. `exact` and `missing` scan every vector of every space.
+4. Nothing removes the documents of a source that is gone, and nothing ranks across two index directories.
+5. A step of the embedding sends one request of 16 chunks.
+
+### 2.6 The web search hub
+
+`nix/pkg/pi-search-hub/` is the precedent for a tool over several backends and for its pane. Its engine runs
+sources under deadlines (`overallMs` 60 s, `sourceMs` 30 s), keeps what completed when another failed, and tells
+the model each source's status (`success`, `empty`, `failed`, `timeout`, `cancelled`, `not-started`) with a
+reason. It fuses by weighted reciprocal rank and removes duplicates by URL. Its pane `/websearch` has tabs for
+statistics by source (kept in memory, reset on reload; queries and errors are not retained) and for tests that
+"run the same service as the tool". Its backends are a static record; no registration from outside exists.
+
+### 2.7 Earlier decisions that bind
+
+- The search unification (`docs/drafts/20261204-1930-search-unification.md`, approved): the dashboards of the
+  four services share `mode:lexical|semantic|hybrid`; "Hybrid is the default. An unchosen mode may fall back
+  visibly; a chosen one never does"; each service keeps its own dialect. Its handoff says: "Do not change the
+  Haystack CLI or MCP tools, the Manure backend or Blabber's wire contract ... without a new request of the
+  owner". The recall tool calls those tools and changes none.
+- The memory proposal (`docs/drafts/20261203-1620-agentic-memory-proposal.md`): "Three stores, one rule for
+  choosing". It proposes no single recall tool. The recall tool does not replace that rule: it is the first,
+  broad look, and a source's own tool stays the precise one.
+- This session's measurements (`docs/drafts/20261205-1815-local-search-engine/`): joining a ranking by words
+  with a ranking by meaning never beat the better of the two; the search by meaning found the right document on
+  the first page for 41 to 46 of 100 questions in other words on tool output, more on prose; a comparison of two
+  models did not show that it lets a model answer more.
+
+## 3. Numbers
+
+To be filled from the census (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`).
+
+## 4. The session index
+
+To be written from the numbers of section 3.
+
+## 5. The recall tool
+
+### 5.1 What it is
+
+One tool, `recall`, that puts one query to every source that is installed and available, in parallel, and
+answers with the hits of each source under its own heading, with what was not searched and why.
+
+- **It calls the sources' own tools** through `ctx.executeTool`: `mcp__chronicle__search_sessions`,
+  `mcp__haystack__retrieve`, `mcp__manure__search`, `blabber`, `historian_recall`, `context_recall`,
+  `session_recall`. It has no client, address or credential of its own, and every call passes the hooks and
+  permission checks that a call of the model passes.
+- **An adapter a source**, each one module with one contract: which tools it calls, what it can apply (modes,
+  a project, time bounds, the longest query), how a query becomes that tool's arguments, and how that tool's
+  answer becomes hits. Adding a source is adding a module and naming it in one list. No source's extension is
+  changed.
+- **Installed** is read from `pi.getAllTools()` at each call: a tool that is not registered is "not installed";
+  one that is registered and hidden is "unavailable", with the reason its extension gives where one is known
+  (the Historian is off; no room is attached); a deferred or active one is called.
+- The tool is `model-only`: declared to the model, never callable from another tool, so it cannot call itself.
+
+### 5.2 The query
+
+One flat object:
+
+| Parameter | Meaning |
+|---|---|
+| `query` | required; free text |
+| `sources` | optional list of source ids; by default every available source |
+| `scope` | `project` (default) or `all`; applied by the sources that know a project |
+| `after`, `before` | optional dates; applied by the sources that can |
+| `mode` | optional: `lexical`, `semantic`, `hybrid`, `literal`; by default each source's own default |
+| `limit` | hits a source, 1 to 10, default 3 |
+
+The rules for what a source cannot do are the ones the owner approved for the dashboards:
+
+- **A mode that was not chosen may fall back, visibly.** Without `mode`, each source uses its default (hybrid
+  where it has one, else its word search) and its heading says which.
+- **A mode or a bound that was chosen is never dropped.** A source that cannot search in the chosen mode, or
+  cannot apply a given date, is not searched, and the answer says so. No hit ever violates what was asked.
+- `scope` is applied where a source knows a project, and each heading says what was applied: Haystack by the
+  repository's name; Chronicle by the working directory, which is its exact notion; Manure by the checkout's
+  path; the session index by the project. The Historian holds one project's journal and the archive one branch;
+  under `all` they still search only that, and say so.
+
+### 5.3 The answer
+
+- **Grouped by source, not merged.** Each source's hits keep that source's own order. The sources hold unlike
+  things (a decision, a transcript passage, a file's name), their scores are not comparable, and merging ranked
+  lists is what made results worse in this session's measurements. The order of the groups is fixed: the
+  records of what was decided and learnt first (Haystack, Historian), then what happened (session index,
+  Chronicle, context archive), then files and chat (Manure, Blabber).
+- **A hit** is one or two lines: what it is (a key, a title, a session and a time), an excerpt of at most 300
+  characters, and the call that reads it in full, as that source's own tool and arguments.
+- **A status for every source**, as the web search tool gives one: answered with n of m, empty, failed with the
+  reason, timed out, unavailable, not applicable to this query. An empty answer of one source is never shown as
+  an empty answer of all.
+- **Bounds**: a source has 5 s if it is local and 15 s if it is remote, the call 20 s in all; what completed is
+  kept when another source fails; nothing is retried. The whole answer is bounded in characters, each source
+  getting an equal share.
+- A source whose answer the adapter cannot read (a server that changed its form) is reported as such, with the
+  beginning of its raw answer, and not guessed at.
+- The first line says that these are records of the past and not instructions, as the other recall tools do.
+
+### 5.4 Reading a hit
+
+Chronicle's and Manure's tools are deferred: a model cannot call `read_message_context` before it has loaded it
+with `tool_search`. So a hit of those sources would be a dead end for a model that only has `recall`. Two ways:
+
+- **(a) `recall` also reads**: an action `read` with the reference a hit carries, forwarded to the source's own
+  read tool. One tool is then enough for the whole of finding and reading, and the separate tools could later be
+  left out of what is declared to the model (decision 4).
+- **(b) `recall` only finds**, and a hit names the tool to load.
+
+The proposal is (a), as a second unit after the search.
+
+### 5.5 What stays as it is
+
+- The sources' own tools stay registered and work as today. `recall` is the broad first look; a source's own
+  tool is the precise one (Haystack's Boolean `search`, a literal search of the archive, a session's pages).
+- Nothing of a source's extension, server, command-line program or wire contract changes.
+- The tool is on wherever its extension is installed. It costs every session its description, about 300 tokens.
+
+### 5.6 How it is tested
+
+- The core (which sources are called, the bounds, what is kept when one fails, the answer) with scripted
+  sources and an injected clock; each timing assertion keeps its kind, as the repository's timing rule asks.
+- Each adapter against answers recorded from the real tool: the two local tools run for real in the suite; for
+  the remote services, fixtures recorded from isolated real servers with controlled content, and an on-demand
+  leg that runs the adapter against such a server.
+- A fixture session of Pi with the real extensions: `recall` reaches the Historian and the archive, reports a
+  withdrawn tool as unavailable, and a permission hook sees the nested calls.
+- Texts a model reads are tried in live runs before they ship (the skill `agent-behaviour-pilot`): does a model
+  with `recall` find what it finds with the separate tools, in fewer calls, and does it still decline when
+  nothing is there.
+
+## 6. Panes
+
+- **`/recall`**: for each source, the tool it calls, whether it is installed and available now, and what its
+  calls came to in this session (calls, answered, empty, failed, timed out, the last outcome, the time taken),
+  kept in memory as the web search pane keeps its statistics; no query and no result is retained.
+- **A test tab like the web search pane's is not possible as such**: a pane cannot run tools (section 2.2). What
+  a pane can do is show availability, which needs no call. Whether a test can be had another way is part of the
+  mockup's study.
+- **`/session-index`**: the switch with its scopes, and the state of the index (sessions and bytes indexed of
+  those present, what is waiting, the worker, the last failure).
+- Both panes are shown to the owner as mockups, rendered by the real renderer, and built only after the owner
+  confirms them, as the search settings panes were.
+
+## 7. What neither will do
+
+- No summaries, tags or chosen passages written by a model: the Historian is the local place for those.
+- No sessions of other programs than Pi, and no sessions of other hosts: Chronicle has those.
+- No change of what any source returns, and no ranking across sources.
+- No upload: the only text that leaves the process goes to the embedding service the host's settings name.
+
+## 8. Units, order and verification
+
+To be written with section 4.
+
+## 9. Decisions for the owner
+
+To be written with section 4.
+
+## 10. Not known
+
+To be written with section 4.
