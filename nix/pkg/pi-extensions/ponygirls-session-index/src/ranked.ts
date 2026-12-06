@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import {
-  LEG_WINDOW, SearchRefusal, SearchSettingsError, SemanticRefusal, VectorGraphUnavailable, openSemanticReader, runs,
+  LEG_WINDOW, SearchRefusal, SearchSettingsError, SemanticRefusal, VectorGraphUnavailable, embeddingService, nodeEmbeddingDependencies, nodeGraphFiles,
+  nodeSearchSettingsDependencies, openSemanticReader, readSearchSettings, runs,
   type EmbeddingConfiguration, type EmbeddingService, type GraphFiles, type RankedHit as EngineHit, type SemanticReader, type SemanticRefusalReason,
 } from '@ponygirls/pi-search';
 import { EXCERPT_LEAD, excerptAt, fileOfKey, isOwn, refusalOf, sessionsOf, shown, staleView, stateOf, viewOf, type Asking } from './asked.ts';
@@ -25,6 +26,17 @@ export interface Meaning {
   readonly files: GraphFiles;
   /** Aborted when the time is over in which the embedding service may answer the query. */
   readonly expired: AbortSignal;
+}
+
+/** What a ranking needs of a Node process: the search settings of `agentDirectory`, the engine's client, the
+ *  files of the graph under `root`. The settings are read when asked for, and nothing is asked of the service. */
+export function nodeMeaning(agentDirectory: string, root: string, expired: AbortSignal): Meaning {
+  const settings = nodeSearchSettingsDependencies();
+  return {
+    configured: async () => (await readSearchSettings(agentDirectory, settings)).embedding,
+    service: (configuration) => embeddingService(configuration, nodeEmbeddingDependencies()),
+    root, files: nodeGraphFiles(), expired,
+  };
 }
 
 const SEPARATOR = ':';

@@ -231,7 +231,7 @@ export class Indexer {
           }
           await this.pass(control.setting(), control);
           // Until the next look the worker embeds, where there is something to embed, and waits otherwise.
-          if (await this.#embed(control)) continue;
+          if (await this.embed(control)) continue;
           for (let waited = 0; waited < passInterval && !control.stopped(); waited += leaseRenewal) {
             await control.sleep(Math.min(leaseRenewal, passInterval - waited));
             this.#beat('waiting');
@@ -268,7 +268,7 @@ export class Indexer {
    *  when that is due, and after each the worker hears a stop. What was appended to the session files is put by
    *  the look before, and by the next one, before another step is spent on vectors. Whether the time between
    *  two looks was used up: false where the steps ended because nothing was left to embed now. */
-  async #embed(control: Pick<Control, 'stopped'>): Promise<boolean> {
+  async embed(control: Pick<Control, 'stopped'>): Promise<boolean> {
     const { embedding, clock } = this.#ports;
     const began = clock.now();
     const followed = await embedding.follow();
