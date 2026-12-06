@@ -607,9 +607,11 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val switching=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
     change=Some(() => s.chooseIndexing("c",false))
     assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
-    // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too.
+    // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too, in that
+    // bound's words: the result of this page is beyond the result's bound as well, which refuses with the same code.
     val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*(ArchiveSearchPolicy.maximumSourceBytes.toInt+1))))
-    assertEquals(intercept[DomainError](cards(s,"c",card(""))).code,"read-budget")
+    val refused=intercept[DomainError](cards(s,"c",card("")))
+    assertEquals((refused.code,refused.detail),("read-budget","archive search source byte budget exceeded"))
     assertEquals(browse(s,"c",card("")).total,1L)
   }}
   test("authorization precedes a text operand's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the operand's vector, take no place in the reader's window") { withStore { s =>
