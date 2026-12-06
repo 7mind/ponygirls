@@ -28,7 +28,7 @@ which only the one without the watcher is always in context.
 1.8.0 as installed, `pi --mode rpc`. No claim about other models.
 
 **Arms.** `base`: the Pi configuration installed on bigvm0 on 2026-12-06 (`arm.py` without options): settings,
-`AGENTS.md`, `APPEND_SYSTEM.md`, the 40 skills and the extensions as installed; the installed inbox extension is
+`AGENTS.md`, `APPEND_SYSTEM.md`, the 39 skills and the extensions as installed; the installed inbox extension is
 byte-equal to main's. The corrected arm is registered by an amendment before its first run; its acceptance rules
 are fixed here, below.
 
