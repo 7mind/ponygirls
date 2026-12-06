@@ -5937,3 +5937,184 @@ made on them; both were right and are built.
   returns after the unit's bound, that read is a late read and fails `unit-too-long` by the engine's rule. No case
   holds it: the server's clock decides a read, the engine's controlled pace does not move it, and no case is
   decided by real time. Every body of the service uses its unit first.
+
+## 21. Chronicle on ClickHouse: what a job reads of its source's publication, and a window's decision (slice A3-3, 2026-12-06)
+
+Branch `agent/chronicle-clickhouse-decisions`, base `ee50fb073` (the tree of the landing merge with `main`);
+evidence `.local/storage-ports/evidence/chronicle-clickhouse-decisions/`. The embedding-models campaign on `main`
+gave the port `IndexCheckpoints` two members that its worker asks of every store: `publishedContent(claim)` once
+for every job and `windowDecision(claim, key, published)` for every annotation window. The merge answered both as
+not built on Chronicle's ClickHouse storage, so every case of the ClickHouse leg in which a worker runs failed
+(`failing-first-publication.log`: `PublicationClickHouseTest`, 5 of 5). This slice builds both for the state in
+which one embedding space of an annotation identity is registered. **No statement of PostgreSQL and no line of the
+in-memory archive changed, no contract case's body, name, assertion or bound, and the layout's number stays 6.**
+(`IndexCheckpoints.scala` gained comments: 21.1.)
+
+### 21.1 What the two members guarantee on each store
+
+A profile's *annotation identity* is its policy and its descriptor; registered profiles of one identity differ in
+the embedding space alone.
+
+| | PostgreSQL | in memory | ClickHouse |
+|---|---|---|---|
+| `windowDecision`, no second space of the claim's annotation identity registered | `windowWork` and nothing else (`IndexCheckpoints.decision`: `read`, `reuse`, and of `PublishedDecisions` the one question `secondSpace`) | the same (`MemoryPublications.decision`) | the same, one body for both reads (`CheckpointPorts.taken`): `Accepted`, `Reused` (the run's reference recorded by one unit, `Units.WindowDecision`) or `Undecided`, whatever `published` says, which is not read |
+| `windowDecision`, a second space registered | the rule of U7.R11 (`PublishedDecisions.read`): `Accepted`, `Reused`, `Undecided` or `Unmatched` | the same rule | **refused**: `NotBuilt`, slice A3-4; in the read and in the unit at its own head; nothing written |
+| a claim that is not current; then a key that is no decision's | `stale-claim`; `internal` | the same | the same, in either state |
+| `publishedContent` | one statement (`PublishedDecisions.published`) | `MemoryPublications.content` | one unit that only reads: the same answer in either state (21.3) |
+| `publishedContent` for a confirmed owner rebuild's run | None | None | no run of this store is a rebuild's yet (slice A5): nothing to read |
+| `checkpoint(claim, key)` of a reference, a second space registered | verifies the named decision where the content hash's check does not show it (U7.R12) | the same | the content hash's check alone, as with one space: this store records a reference by the key's content hash alone, to work of a job of the claim's own profile, and no job's run records one to a decision in that state (its first `windowDecision` is refused). Slice A3-4 builds the rule |
+
+The port's Scaladoc says the last three rows of the ClickHouse column now (`IndexCheckpoints.checkpoint`,
+`windowDecision`, `publishedContent`; commit `161195713`, comments alone): the sentence "the store on ClickHouse,
+which has no publications" was untrue since slice A3.
+
+### 21.2 The state that refuses, and what a deployment would meet
+
+The state can arise on this store: `ClickHouseStorage.firstPhase` registers the profile that a start declares
+(`ch.space`, `ch.profile`), so a start under another embedding space of the same annotation identity registers a
+second space. It retargets nobody here (the start's retargeting is slice A3-4's). The registered rows are immutable
+and nothing removes one, so **from that start on every job of that annotation identity ends at the read of its
+first window's decision**: each attempt is recorded as the worker's own fault (`worker-fault`, the line `job failed
+... exceptionClass=chronicle.storage.clickhouse.NotBuilt`), no model is called, nothing is authorized and no
+reference is recorded, until slice A3-4 is built. This slice builds no refusal of that registration. No
+configuration can select this store; the integrator lists the rule of the second space as binding before one can.
+
+The refusal is by the store's rows and never by the deployment's catalog: another process's start can register the
+space while a worker runs. The read asks at its head; the unit that records a reference asks again at its own. A
+start that commits between the two is found by the unit, which is refused `NotBuilt` and leaves nothing but the
+start's two rows; a start that commits while the unit is open refuses the unit for the other writer
+(`conflict-with-writer`: nothing of it exists), and the unit made again is refused `NotBuilt`.
+
+### 21.3 The rows read, and the units
+
+- `windowDecision`: what `windowWork` reads, in the unit's one statement of several reads: the claim's authority
+  (`ch.job`, `ch.src`, `ch.user`, `ch.target`), the run's checkpoint and reference at the key's coordinates
+  (`ch.ckpt`, `ch.ckref`), the candidates of the key's content hash by the claim's profile (`ch.ckhash`), and one
+  range more: the first page of the registry (`ch.profile`: space, policy, descriptor). The second space is
+  PostgreSQL's `secondSpace` over those rows (`Registry.secondSpace`): a row of the claim's profile's policy and
+  descriptor on another space; a second profile of the identity on the same space is none, a claim profile that
+  is not registered has none. The registry holds one row for each profile that a start ever declared: it grows
+  with the deployments' configurations and never with the archive (a page more for every 1,000 beyond the first).
+  A read first (the run's own work or a miss: one head, nothing written); where another run's decision is found,
+  one unit decides again at its own head and puts the `ch.ckref` row that `windowWork` puts.
+- `publishedContent`: one unit that only reads. The statement that reads the claim's authority gives the source's
+  row, which names the published generation and its revision, and the registry's page. None where nothing is
+  published. Else the generation's row by its key (`ch.gen`) gives its profile: None unless that profile and the
+  claim's are registered profiles of one annotation identity. A generation of the claim's revision is answered
+  with the claim's count of messages; one of another revision with its own revision's count when the two revisions
+  are of one epoch and the published one holds no more messages, by the typed columns of the two revisions' rows
+  (`Reads.extents`: `s1` the epoch, `n1` the count; no envelope is fetched). A row that is missing answers None,
+  as PostgreSQL's join does.
+
+### 21.4 The costs, pinned
+
+Statements on the engine's wire; the opening read, the read of several keys and ranges, a key, the floor after a
+statement of the storage's own, the block and its read-back are the engine's own.
+
+| Operation | Statements | Pinned in |
+|---|---|---|
+| `windowDecision`, a window no run has decided | 2 (opening read, several reads), as `windowWork` | `ClickHouseJobCostsTest` |
+| `windowDecision`, the run's own decision | 4 (+ the value's stage, floor), as `windowWork` | the same |
+| `windowDecision`, another run's decision taken by reference | 10, one block of one row version: `windowWork`'s list and block | the same |
+| `windowDecision`, a reference of the run | 5, as `windowWork` | the same |
+| the question whether a second space is registered | 0: a range of the unit's one statement | by the four above (mutation m12: a statement more fails) |
+| `publishedContent`, nothing published | 2 (opening read, several reads) | `ClickHouseJobCostsTest`; a worker's run in `ClickHousePublicationCostsTest` |
+| `publishedContent`, a generation of the claim's revision, or of another annotation identity | 3 (+ key of `ch.gen`) | `ClickHousePublicationCostsTest`, the first of the two |
+| `publishedContent`, a generation of an earlier revision | 5 (+ key of `ch.gen`, the extents of the two revisions, floor) | `ClickHousePublicationCostsTest`, a worker's run |
+
+So a job's run gains 2, 3 or 5 statements by `publishedContent` and no block, and nothing by `windowDecision` over
+the `windowWork` it replaces. A run that takes no other run's decision makes no unit of either name.
+
+### 21.5 The cases
+
+- **The leg.** The first whole run of the ClickHouse lane on the merged tree, at the commit that builds the two
+  members (`15f96b8f8`): 50 suites, 501 cases, 2 failed, both by the test adapter's `register`
+  (`first-lane-chronicle-clickhouse.log`). Every leg in which a worker runs passed.
+- **Two cases wait** on the ClickHouse leg under a new `StorePart.SecondSpace`, which the in-memory and the
+  PostgreSQL adapter have and the ClickHouse adapter lacks (commits `948581c01` and `d3afa64d1`; a registration line
+  is the only change; the first of the two is written
+  `on(StorePart.Content,StorePart.Jobs,StorePart.Publications,if(second) StorePart.SecondSpace else StorePart.Publications)(`,
+  where the repeated `StorePart.Publications` only keeps the list one level deep for the script that makes the
+  README's tables, `chronicle/scripts/clickhouse-legs.py`, which now tells such a registration as one whose part
+  depends on its value): `IndexCheckpointsTest.scala:112`, "a reference read with a key that carries no content hash: where a
+  second embedding space of the claim's annotation identity is registered, ..." (its counterpart for no second
+  space keeps running), and `:139`, "where a second embedding space of the claim's annotation identity is
+  registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at another
+  part than 0 ...". Both call `ContractStore.register`.
+- **The adapter.** No case of the state with one space needs a member that the adapter lacks. Its six members that
+  only a second space needs (`under`, `register`, `run`, `continuations`, `spaceChanges`, `references(job, run)`)
+  raise `NotBuilt` as before and name slice A3-4 (commit `62b478ace`, labels alone).
+- **This store's own**, `ClickHouseDecisionsTest`, seven cases: `publishedContent` in each answer with one space
+  (nothing before a publication; the claim's revision; a later revision of the epoch; a revision of the epoch with
+  fewer messages than the published one, a planted state; another epoch with fewer, as many and more messages;
+  under the claim's authority; no block); across profiles (another annotation identity; a profile that no start
+  registered; a second profile of the identity on the same space; another space of the identity, for a claim of
+  either space, where the decision's read is refused); `windowDecision` as `windowWork` in each answer, with the
+  row it records; the refusal by the read (the store's rows and slots unchanged); by the unit at its own head
+  (nothing but the start's two rows); behind a unit refused for the other writer; and a worker's attempt in that
+  state. The same revision's claim is the Complete job queued again as an owner's retry leaves it (slice A5),
+  planted: no port of this store gives a published revision's job a claim yet.
+
+### 21.6 The pinned case that followed the design (the owner's Q358)
+
+One, in a commit of its own (`7560627e4`): `ClickHouseJobCostsTest`, "what a claim and the operations of a claimed
+job cost: ...". The first read of the window that the case counts "as a worker without annotation continuations
+indexes it" was `windowWork` for a decision's key and is `windowDecision`, as a worker reads a decision now; the
+list is the same (`reads`) and the window's sum stays 28 statements. The old line is kept beside it, before the
+counted window. The case passed untouched: there was no failing run to keep. The lines of 21.4 are new lines of
+that case and of two cases of `ClickHousePublicationCostsTest` (commit `52fc1ea93`).
+
+### 21.7 Mutations
+
+Sixteen, each applied alone to the main sources and reverted (`mutations/`: the diff, the log, `summary.txt`); each
+fails a named case by an assertion, none by time.
+
+| Mutation | Fails |
+|---|---|
+| m01 `publishedContent` answers a generation whatever annotation identity its profile is of | `ClickHouseDecisionsTest`, "the published generation is a job's publication only where ..." |
+| m02 it does not compare the epochs of the two revisions | "what a job reads of its source's publication: ..." (another epoch, as many messages and more) |
+| m03 it does not compare the two counts of messages | the same case (the revision of the epoch with fewer messages) |
+| m04 it answers a claim that is not current | the same case |
+| m05 it answers a generation of another revision with the claim's count | the same case and the case across profiles |
+| m06 `windowDecision` takes nothing unless the caller calls the window published | four cases of the suite |
+| m07 it does not refuse a key that is no decision's | "where one embedding space ..." and "where a second embedding space ... is refused ..." |
+| m08 it answers as with one space where a second space is registered | five cases: the refusal's four and the case across profiles |
+| m09 the unit that records the reference does not ask again | "a start that registers a second embedding space after the read ... and before the unit ..." |
+| m10 a second profile of the identity on the same space counts as a second space | "where one embedding space ..." and the case across profiles |
+| m11 an annotation identity is the policy alone | the case across profiles |
+| m12 `windowDecision` reads the registry by a statement of its own | `ClickHouseJobCostsTest` |
+| m13 `publishedContent` fetches the two revisions' rows by their keys | `ClickHousePublicationCostsTest` |
+| m14 the unit of `windowDecision` has `windowWork`'s name | `ClickHouseDecisionsTest` |
+| m15 `publishedContent` reads the registry by a statement of its own | `ClickHouseJobCostsTest`, `ClickHousePublicationCostsTest` |
+| m16 a decision taken from another run is answered as the run's own | `ClickHouseDecisionsTest` |
+
+### 21.8 The suites of `main` without a ClickHouse leg, and their slices
+
+Four contract suites came with the embedding-models campaign and have an in-memory and a PostgreSQL leg alone. Each
+needs what this slice does not build, by the members of the test adapter that its cases call:
+
+| Suite | Cases | Slice |
+|---|---|---|
+| `PublishedDecisionContract` | 10 | A3-4 (the rule with a second space; `under`, `register`, `continuations`); three of its cases also need an owner's retry or rebuild (A5) |
+| `EmbeddingSpaceJobContract` | 13 | A3-4 (a job across a change of the space: `under`, `run`, the runs that a run continues) |
+| `EmbeddingSpaceStartContract` | 9 | A3-4 (the start's retargeting and its record: `under`, `spaceChanges`) |
+| `EmbeddingSpaceSearchContract` | 7 | A4b-3 (`SearchIndex.embeddingProgress`, the widths of a session's vectors), after A3-4 (`under`) |
+
+### 21.9 Found, and not changed
+
+- `checkpoint(claim, key)` of a reference by a key without a content hash reads whatever the reference names where
+  a second space is registered, as with one space (21.1): the port says so of this store; no worker reaches it
+  there. Slice A3-4.
+- `windowWork` for a decision's key records a reference by the content hash in either state, on every store: it
+  "is the same for every key and in every store". The worker asks it for embedding parts alone.
+- A start under another embedding space registers the second space and nothing refuses it (21.2): binding before
+  this store can be selected.
+- The removal of the embedding parts of ended runs (`StorePart.PartRetirement`) and `SearchIndex.embeddingProgress`
+  (A4b-3) are as the merge left them.
+
+### 21.10 Evidence and verification
+
+`failing-first-publication.log` (the base); `first-lane-chronicle-clickhouse.log` (the first lane);
+`runs/` (the suites of the inner loop); `mutations/`; the final lanes at ``d3afa64d1``:
+`final-chronicle-postgres.log` (265 suites, 3,067 cases, 0 failed, exit 0) and `final-chronicle-clickhouse.log` (50 suites, 499 cases, 0 failed, exit 0: the first lane's 501 less the two cases that wait); the fast lane
+(88 suites, 1,076 cases, 0 failed) and the backend's `Test/compile`.
