@@ -298,3 +298,49 @@ test("a tool result that carries text under another tool's guard is never archiv
   manager.appendMessage(assistant([{ type: "text", text: "Current state." }], { timestamp: 4 }));
   assert.deepEqual(archived({ manager }), [ordinary]);
 });
+
+test("a tool's own guarded result is never archived: one that says so in its details, and a search of blabber written before it said so; the same content of another tool, and another action of blabber, are taken as before", () => {
+  const big = "OWN-GUARDED-PHRASE the messages that a search of the rooms found\n" + "m".repeat(24000);
+  /** A history whose one old result is an ordinary large text result of the tool `toolName` with these details. */
+  const withResult = (toolName, details) => {
+    const manager = SessionManager.inMemory();
+    manager.appendMessage({ role: "user", content: "Search the rooms.", timestamp: 1 });
+    manager.appendMessage(assistant([{ type: "toolCall", id: "call-1", name: toolName, arguments: { action: "search", query: "phrase" } }]));
+    const output = manager.appendMessage({ role: "toolResult", toolCallId: "call-1", toolName, content: [{ type: "text", text: big }], isError: false, timestamp: 2, ...(details === undefined ? {} : { details }) });
+    manager.appendMessage(assistant([{ type: "text", text: "Current state." }], { timestamp: 3 }));
+    return { manager, output };
+  };
+  const archived = (f) => plan(f).entries.filter((entry) => entry.type === "context_edit").map((entry) => entry.targetId);
+  const found = (manager) => recallArchive(manager.getBranch(), { action: "find", query: "OWN-GUARDED-PHRASE", offset: 0, limit: 5 }).matches.length;
+  const search = { action: "search", mode: "lexical", count: 5, v: 1, endpoint: "https://blabber.example", owner: "pavel", room: "deploy-sync" };
+  const never = [
+    ["a search of blabber as this version writes it", "blabber", { ...search, guarded: true }],
+    ["a search of blabber as an earlier version wrote it: known by the tool's name and the action", "blabber", search],
+    ["an earlier search with nothing but its action", "blabber", { action: "search" }],
+    ["any tool's result that says it is guarded", "another_tool", { guarded: true }],
+    ["guarded, and holding text of other tools too", "another_tool", { guarded: true, forwarded: [{ tool: "blabber", details: search }] }],
+  ];
+  for (const [label, toolName, details] of never) {
+    const f = withResult(toolName, details);
+    assert.deepEqual(plan(f), { entries: [], reason: "no sufficiently large safe old batch" }, label);
+    assert.deepEqual([catalog(f.manager).total, found(f.manager)], [0, 0], label);
+    assert.ok(f.manager.buildSessionProjection().messages.some((message) => message.role === "toolResult" && message.content[0].text === big), `${label}: it stays in the context as it is`);
+  }
+  const taken = [
+    ["the same content and details under another tool's name, without a marker", "another_tool", search],
+    ["another action of blabber", "blabber", { action: "read", room: "deploy-sync", count: 50 }],
+    ["blabber without an action", "blabber", { room: "deploy-sync" }],
+    ["blabber without details", "blabber", undefined],
+    ["a marker that is not true", "blabber", { action: "read", guarded: false }],
+    ["a marker of another type", "another_tool", { guarded: "true" }],
+    ["a marker that is one", "another_tool", { guarded: 1 }],
+    ["a tool whose name only begins like blabber's", "blabber_other", search],
+    ["details that are a list", "another_tool", [{ guarded: true }]],
+  ];
+  for (const [label, toolName, details] of taken) {
+    const f = withResult(toolName, details);
+    assert.deepEqual(archived(f), [f.output], label);
+    apply(f.manager, plan(f).entries);
+    assert.deepEqual([catalog(f.manager).total, found(f.manager)], [1, 1], label);
+  }
+});

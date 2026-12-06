@@ -407,3 +407,89 @@ documents, 171,481 chunks), call after call until nothing was left; ms a call.
   group's 111,106 documents and 171,481 chunks fewer.
 - Not measured: a search or another writer while a removal runs; a group whose documents are spread over the whole
   index in time; an index on a disk; one run alone on a quiet host.
+
+
+## The worker (unit X2, measured)
+
+The session index's own worker (`nix/pkg/pi-extensions/ponygirls-session-index/`, at commit `9f21a47e6`, with the
+engine of the main line `950f468f9`) over every session file of this host, with the default setting: the
+conversation of every session and the activity of the main sessions. `scripts/experiments/session-index/
+worker-trial.mjs` started the worker as the extension starts it (`startWorker`: a process of its own at nice 19),
+watched the catalogue from the process that started it, killed the worker once with SIGKILL when half of the
+files' bytes were read, started another, and counted the same files again with the census's reader
+(`session-parts.mjs`) in seven threads, up to the offsets the catalogue holds. The index lived in memory-backed
+storage under `$XDG_RUNTIME_DIR` and was removed at the end. Numbers only. Run on 2026-12-06, the trial itself at
+nice 10; load average 37 to 55 throughout. The session files grew while it ran. It is the third run of the
+script on this host, one after each change of the worker: the builds took 1,553, 1,587 and 1,586 s, and each
+run ended with the same equality.
+
+| | |
+|---|---:|
+| Session files (main, subagent) | 13,213 (507; 12,706) |
+| Bytes of the files, all read | 25,136 MB |
+| The build from the first start to a worker that waits for new text | 1,586 s |
+| of them without a worker that held the lease (the kill; the expiry is 30 s) | 31 s |
+| First worker, until it was killed: text put; a second | 1,205 MB in 790 s; 1.52 MB |
+| Second worker, from its takeover: text put; a second | 911 MB in 765 s; 1.19 MB |
+| Text indexed: conversation; activity of the main sessions | 500 MB; 1,615 MB |
+| Conversation index: documents; chunks; on disk | 127,637; 341,831; 497 MB |
+| Activity index: documents; chunks; on disk | 1,076,446; 1,624,678; 1,927 MB |
+| Catalogue on disk | 21.3 MB |
+| A worker's process: peak resident memory; processor time | 389 and 380 MB; 876 and 842 s |
+| Lines that are no entry; parts the redaction could not read; sessions without a project | 0; 0; 0 |
+| Projects (135 directories of main sessions) | 29 |
+| The longest line of a session file | 4.7 MB |
+
+**Against the independent count** (108 to 110 s for the 25 GB): of 79,278 counts (one a file and a kind, in
+parts and in bytes of the redacted text) none differed from the catalogue's; the conversation index held 127,637
+documents and the count found 127,637 conversation parts; the activity index held 1,076,446 and the count found
+1,076,446 activity parts in the main sessions. This is after the kill: the worker that was killed had put parts
+beyond the offset it had recorded, and the second one arrived at the same.
+
+Text seen by kind, as the catalogue holds it and the count confirmed (parts; MB of redacted text):
+
+| Kind | Main | Subagent | Indexed under the default |
+|---|---:|---:|---|
+| user | 3,968; 1.3 | 32,086; 86.6 | both |
+| assistant | 37,227; 35.9 | 52,084; 102.0 | both |
+| summary | 953; 195.1 | 1,319; 79.4 | both |
+| thinking | 295,820; 157.5 | 838,661; 555.9 | main |
+| call | 390,596; 441.1 | 1,305,819; 1,195.6 | main |
+| result | 390,030; 1,016.7 | 1,288,297; 6,053.6 | main |
+
+**A second look**, by a new worker after the first build: it reported that it waited 7.2 s after its start, and a
+worker says so 5 s after its look has ended, so the look over 13,215 files took about two seconds (2.1 s of
+processor time, start of the process included; peak resident memory 282 MB). It put 77 documents: 21 files of
+running sessions had grown by 2.1 MB meanwhile, two files were new, none was gone. The count afterwards again
+differed in none of 79,290 counts and in neither index.
+
+**The process that hosts the worker.** Starting the worker took it 3.6 ms. The delay of its event loop, sampled
+each millisecond while it asked the catalogue once a second how far the index was (median / 99th percentile /
+longest, ms): 1.1 / 1.1 / 4.5 without a worker (30 s); 1.1 / 1.2 / 99 while the first worker built (790 s);
+1.1 / 1.1 / 109 while the second did (796 s); 1.1 / 1.3 / 38 during the second look.
+
+**A thread or a process** (`--decide 60`: 60 s each, the same loop; load 40 to 55):
+
+| | Without a worker | Worker as a process | Worker as a thread of the host |
+|---|---:|---:|---:|
+| Delay of the host's event loop, ms: median / p99 / longest | 1.1 / 1.1 / 4.6 | 1.1 / 1.2 / 75 | 1.1 / 1.1 / 40 |
+| The host: peak resident memory | | 102 MB | 404 MB |
+| The host: processor time in the 60 s | | 2.9 s | 74 s |
+| The worker's own process: peak memory; processor time | | 378 MB; 71 s | |
+| Text put | | 105 MB | 121 MB |
+
+The delay does not tell the two apart. The memory and the processor time that a thread puts into the session's
+process do, and a thread has no priority of its own.
+
+What these numbers do not show:
+
+- **The build is slower than the engine's 2.8 MB of text a second**: 1.2 to 1.5 MB a second. Beside the puts the
+  worker reads and parses all 25 GB and redacts all 9.9 GB of text, of which 7.8 GB (the subagents' activity) is
+  only counted under the default; and it ran at nice 19 on a loaded host. How the time divides was not measured.
+- A disk: the indices and the catalogue were in memory-backed storage.
+- Readers at the same time: nothing searched the indices while the worker wrote.
+- A change of the setting, a file that changed other than by an append, a change of the redaction's rules, a
+  removal that is stopped and an index that the engine emptied, on this corpus: the suite shows them on
+  generated files only.
+- The longest delays of the host's event loop (38 to 109 ms, once in several hundred seconds) were not traced to
+  a cause; the host's process read the catalogue while the worker wrote to it, and the host was loaded.
