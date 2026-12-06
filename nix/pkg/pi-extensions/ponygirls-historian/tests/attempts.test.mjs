@@ -56,6 +56,54 @@ for (const memory of [true, false]) {
   });
 }
 
+test('validation receipts copy only the known rule and schema location, not arbitrary strings', t => {
+  const { store, batch } = fixture(t, true);
+  const { id } = store.beginAttempt(batch, model, 'v1', context);
+  const detail = { rule: 'invalid-evidence-reference', path: '$.proposals[0].claims[0].evidence[0]' };
+  const failure = { ...completion, failure: 'invalid-proposals' };
+  store.finishAttempt(id, { ...failure, validation: { ...detail, received: 'PRIVATE_RESPONSE' } });
+  assert.deepEqual(store.attempts('root', 1)[0].validation, detail);
+
+  const next = store.beginAttempt(batch, model, 'v1', context);
+  for (const validation of [{ ...detail, path: '$.proposals[0].PRIVATE_FIELD' }, { ...detail, rule: 'PRIVATE_RULE' }]) {
+    assert.throws(() => store.finishAttempt(next.id, { ...failure, validation }), /Invalid response validation diagnostic/);
+  }
+  assert.throws(() => store.finishAttempt(next.id, { ...failure, outcome: 'validated', failure: null, validation: detail }), /Invalid response validation diagnostic/);
+  assert.throws(() => store.finishAttempt(next.id, { ...completion, validation: detail }), /Invalid response validation diagnostic/);
+  assert.equal(store.attempts('root', 1)[0].outcome, 'running');
+});
+
+test('the project keeps at most ten recent validation details across sessions, separately from ordinary receipts', t => {
+  const { store, path, batch } = fixture(t, false);
+  const other = evidenceFromEntry('other-native', 'other', { type: 'message', id: 'other-e', parentId: null, timestamp: '2026-11-06T17:59:00Z', message: { role: 'user', content: 'Other session', timestamp: 1 } });
+  const peer = new JournalStore(path, '/repo/.git'); t.after(() => peer.close());
+  peer.capture('other', true, [], [other], []);
+  const delayed = peer.beginAttempt(peer.batch('other', MAX_BATCH_EVENTS), model, 'v1', context);
+  const details = { ...completion, validation: { rule: 'json-syntax', path: '$' } };
+  const failed = [];
+  for (let n = 0; n < 11; n++) {
+    const { id } = store.beginAttempt(batch, model, 'v1', context);
+    store.finishAttempt(id, { ...details, endedAt: new Date(Date.parse(completion.endedAt) + n * 1000).toISOString() });
+    failed.push(id);
+  }
+  // This response finishes last, despite an earlier admission and a wall-clock adjustment.
+  peer.finishAttempt(delayed.id, { ...details, endedAt: '2026-11-06T17:59:59Z' });
+  for (let n = 0; n < 11; n++) {
+    const { id } = store.beginAttempt(batch, model, 'v1', context);
+    store.finishAttempt(id, { ...completion, outcome: 'validated', failure: null, endedAt: '2026-11-06T18:02:00Z' });
+  }
+  store.close();
+  const reopened = new JournalStore(path, '/repo/.git'); t.after(() => reopened.close());
+  const persisted = [...reopened.attempts('root', 100), ...reopened.attempts('other', 100)];
+  assert.deepEqual(persisted.filter(a => a.validation !== undefined).map(a => a.id), [...failed.slice(-9).reverse(), delayed.id]);
+  assert.deepEqual(reopened.recentResponseFailures().map(a => a.id), [delayed.id, ...failed.slice(-9).reverse()]);
+  assert.equal(reopened.attemptSummary('root').failed, 11);
+  for (const id of failed.slice(0, 2)) {
+    const receipt = persisted.find(a => a.id === id);
+    assert.equal(receipt.failure, 'invalid-json'); assert.equal(receipt.responseChars, 23);
+  }
+});
+
 test('file receipts persist across reopening and schema-1 migration preserves existing evidence', t => {
   const { store, path, batch } = fixture(t, false);
   store.close();

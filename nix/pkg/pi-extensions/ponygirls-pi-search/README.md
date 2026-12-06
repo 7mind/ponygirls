@@ -75,8 +75,11 @@ whole number from 1 to 100 (`limit-out-of-range`); an offset that is not a whole
 one meaning: no chunk in scope matches. Within the bound every query is answered, however many runs it has.
 
 **`anyWords(query, scope, page)`** ranks the chunks in scope that hold at least one of the words the query asks
-for. What a query asks for is what `words` reads in it: of each longest run of word characters its words, and its
-parts where they are other words; each asked word is one term, however often the query has it. The FTS5 expression
+for. No search of this package uses it: it was the word leg of `hybrid` for a few hours and was taken out of it
+after a measurement (below, Semantic and hybrid search); it stays for a consumer that wants this ranking and for
+the experiment that measured it. What a query asks for is what `words` reads in it: of each longest run of word
+characters its words, and its parts where they are other words; each asked word is one term, however often the
+query has it. The FTS5 expression
 is those terms joined by `OR` (`restart HTTPServer now` asks for `restart`, `httpserver`, `http`, `server`, `now`).
 The order is that of `words`: BM25 as FTS5 computes it for the expression, higher first, then the key, then the
 start. So a chunk with more of the asked words, and with rarer ones, stands before a chunk with fewer or more
@@ -713,13 +716,21 @@ of chunks without a vector and stores the vectors that come back; lets the graph
 - **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
   background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
   `VectorGraph.nearestHeld`) and returns the page of them: best first, each with the score of its stored vector.
-- **`hybrid`** asks the ranking by any word of the query (`anyWords`) for its best 100 for the same query and
-  scope, and joins that answer with the vectors' by reciprocal rank. The word leg is not the search for every word
-  (`words`): a question written as a sentence has no chunk that holds all of its words, and its word leg would be
-  empty. In the join a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that
-  leg), ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key
-  (by code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
-  100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
+- **`hybrid`** asks the word search (`words`: every word of the query in one chunk) for its best 100 for the same
+  query and scope and joins the two answers by reciprocal rank: a chunk's score is the sum, over the legs that
+  returned it, of 1 / (60 + its rank in that leg), ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval
+  core's); higher first, equal scores by key (by code point), then start. A chunk that one leg alone returned has
+  that leg's term alone. The page is of the best 100 of the join. The word leg, both counts and the graph's answer
+  are read in one state of the store.
+- **What the join is worth, as measured.** For a question written as a sentence no chunk holds every word, the
+  word leg is empty and the page is that of `semantic`; for a query of a few words that a chunk holds, the word
+  leg puts that chunk at the head. A word leg that ranks by any word of the query (`anyWords`) was tried in its
+  place and taken out again: on 100 held-out questions in other words than their passages it put the target's
+  document on the first page for 22 where `semantic` alone did for 41, and of 100 queries that quote their
+  passage it kept 78 to 87 where `words` finds 98 to 100, because the join prefers a chunk that both legs rank in
+  the middle to a chunk that one leg ranks first, and a sentence's words rank chunks that have nothing to do with
+  it (`docs/drafts/20261205-1815-local-search-engine/semantic-check-2-results.md`). No join that beats its better
+  leg has been measured here.
 - **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
   scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
   without those chunks. A hybrid page ranks such a chunk by its words where it has them. No vector that the graph
