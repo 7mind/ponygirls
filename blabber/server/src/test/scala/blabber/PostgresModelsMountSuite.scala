@@ -202,7 +202,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
   private val Unavailable = (503, "unavailable", "service unavailable", NoStore)
   /** A refusal that does not renew the session: a refusal is no answer of the view. */
   private def unrenewed(reply: Reply): (Int, String, String, List[String]) = {
-    assertEquals(reply.all("Set-Cookie"), Nil, "a refusal sets no cookie")
+    assertEquals(reply.all("Set-Cookie").size, 0, "a refusal sets no cookie")
     refusal(reply)
   }
   private def attached(server: Server, caller: Caller, session: String, nick: String): IO[Unit] = server.world.attach(caller, session, nick).void
