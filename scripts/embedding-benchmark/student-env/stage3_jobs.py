@@ -24,12 +24,13 @@ The steps, in the order the jobs' dependencies fix:
     pool;
  6. per judge (the first, the judge of another family one sequence at a time, the judge beside), and for a judge
     one run after the other: the run in the judge's view; the judge's checked-in loading options (a view takes no
-    grade without them); the pooled pairs the store lacks graded into part files (judge_parts.py grade: one part
-    for a judge that is asked in batches, as many as there are instances for the judge of another family) and
-    appended to the store whole, with one record (judge_parts.py merge), so that no answer reaches a store
-    without a record of its log; then, after both runs' gradings, the pairs without a grade asked again
-    (student_regrade.py again), the whole run's first and the reserved run's after it: the passes of one store
-    never run side by side (the count of a pair's requests is read from the store without a lock);
+    grade without them); the pooled pairs the store lacks graded into part files (one part for a judge that is
+    asked in batches, as many as there are instances for the judge of another family) and appended to the store
+    whole, with one record, so that no answer reaches a store without a record of its log; then, after both runs'
+    gradings, the pairs without a grade asked again, the whole run's first and the reserved run's after it: the
+    passes of one store never run side by side. Each of the three goes through final_writers.py, which calls
+    unit J2's judge_parts.py and student_regrade.py as they are and records, in the final run's own record, the
+    bytes each appended to the store under that judge: the scoring admits a store only by those records;
  7. the scoring (student_rule.py final: it reads the manifest and writes final/final.json once) and its tables.
 
 The judges' stores are different files, so different judges grade side by side.
@@ -156,13 +157,14 @@ for number, (role, name, _, options_file) in enumerate(final_prepare.JUDGES, sta
                                                                 "%s/runs/%s" % (STUDENT, run), "--model-dir", directory], [pools[run]] + ([merged] if merged else []))
         given = job("%s-options-%s" % (label, run), 0, "plain", [W + "/student_judge.py", "options", "--student-dir", STUDENT, "--model-dir", directory, "--file", options], [in_view])
         files = ["%s/judge/parts/%s.%d-of-%d.jsonl" % (view, run, part, parts) for part in range(1, parts + 1)]
-        graded = [job("%s-part-%d-%s" % (label, part, run), gpus, "vllm", [W + "/judge_parts.py", "grade", "--data-dir", view, "--run", run, "--slices", "R,T,H", "--model-dir", directory,
-                                                                          "--options", options, "--part", str(part), "--of", str(parts), "--out", files[part - 1]], [given])
+        of_the_judge = ["--student-dir", STUDENT, "--model-dir", directory, "--run", run, "--slices", "R,T,H"]
+        graded = [job("%s-part-%d-%s" % (label, part, run), gpus, "vllm", [W + "/final_writers.py", "grade"] + of_the_judge + ["--options", options, "--part", str(part), "--of", str(parts),
+                                                                          "--out", files[part - 1]], [given])
                   for part in range(1, parts + 1)]
-        merged = job("%s-merge-%s" % (label, run), 0, "plain", [W + "/judge_parts.py", "merge", "--data-dir", view, "--run", run, "--slices", "R,T,H", "--parts", ",".join(files)], graded)
+        merged = job("%s-merge-%s" % (label, run), 0, "plain", [W + "/final_writers.py", "merge"] + of_the_judge + ["--parts", ",".join(files)], graded)
     asked = merged
     for run in (WHOLE, RESERVED):
-        asked = job("%s-again-%s" % (label, run), gpus, "vllm", [W + "/student_regrade.py", "again", "--student-dir", STUDENT, "--run", run, "--slices", "R,T,H", "--model-dir", directory], [asked])
+        asked = job("%s-again-%s" % (label, run), gpus, "vllm", [W + "/final_writers.py", "again", "--student-dir", STUDENT, "--model-dir", directory, "--run", run, "--slices", "R,T,H"], [asked])
     read.append(asked)
 # 7. The scoring and its tables.
 scored = job("score", 0, "plain", bound("score", [W + "/student_rule.py", "final", "--student-dir", S], []), read)
