@@ -1,6 +1,6 @@
 // What the tests of the tool share: session files of several projects, main and subagents', made of a small
 // vocabulary so that a plain scan can say which sessions a question must find; and that scan.
-import { mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareInstants, stampOf, type Instant } from '../src/dates.ts';
 import type { Filter } from '../src/question.ts';
@@ -77,10 +77,49 @@ export function fixtures(corpus: Corpus, scratch: string, seed: number): Fixture
   return made;
 }
 
+/** What is appended, without the byte that ends a line, to the file that is being written: an entry the index
+ *  must not hold yet. */
+export const UNENDED_WORD = 'tailword';
+export interface JointFixtures {
+  readonly files: Fixture[];
+  /** The bytes of the line that is not ended. */
+  readonly unendedBytes: number;
+}
+
+/** The sixteen sessions and four more, each of a kind that a filter can get wrong: a subagent's session whose own
+ *  working directory is of another project than the session that governs it; a session whose working directory
+ *  is gone; a second file of a session id that another file has, in another project and of another day; and a
+ *  file whose last line is not ended. */
+export function jointFixtures(corpus: Corpus, scratch: string, seed: number): JointFixtures {
+  const files = fixtures(corpus, scratch, seed);
+  const project = (name: string): string => join(scratch, `project-${name}`);
+  const entries = (mark: string): Entry[] => [
+    user(1, `alpha bravo ${mark}`), assistant(2, [thinking(`${ACTIVITY_WORD} alpha ${mark}`), text(`golf hotel echo ${CONVERSATION_WORD}`), toolCall('bash', { command: `alpha bravo ${ACTIVITY_WORD}` })]),
+    toolResult(3, `golf hotel ${ACTIVITY_WORD} alpha`), compaction(4, 'bravo alpha charlie'),
+  ];
+  const add = (fixture: Omit<Fixture, 'lastEntry' | 'name'>, cwd: string, mark: string): Fixture => {
+    write(fixture.path, [{ type: 'session', version: 3, id: fixture.session, timestamp: new Date(fixture.started).toISOString(), cwd }, ...entries(mark)]);
+    const made = { ...fixture, lastEntry: fixture.started, name: null };
+    files.push(made);
+    return made;
+  };
+  // Governed by session-0, which is of project one; its own working directory is of project three.
+  add({ path: corpus.subagentPath('session-0', 'agent-elsewhere', 'sub-elsewhere'), origin: 'subagent', session: 'sub-elsewhere', project: project('one'), governing: 'session-0', started: FIRST_START + 3 * DAY + HOUR }, project('three'), 'delta');
+  // The nearest directory that is still there is the project's.
+  add({ path: corpus.mainPath('--gone--', 'removed-cwd'), origin: 'main', session: 'removed-cwd', project: project('two'), governing: null, started: FIRST_START + 6 * DAY + HOUR }, join(project('two'), 'gone', 'deeper'), 'echo');
+  // session-3 is of project one and of the fourth day: this file of the same id is of project two and of the twenty-first.
+  add({ path: corpus.mainPath('--twice--', 'session-3'), origin: 'main', session: 'session-3', project: project('two'), governing: null, started: FIRST_START + 20 * DAY }, project('two'), 'foxtrot');
+  const unended = add({ path: corpus.mainPath('--written--', 'being-written'), origin: 'main', session: 'being-written', project: project('three'), governing: null, started: FIRST_START + 8 * DAY + HOUR }, project('three'), 'hotel');
+  const tail = JSON.stringify(user(9, `alpha bravo ${UNENDED_WORD} ${CONVERSATION_WORD}`));
+  appendFileSync(unended.path, tail);
+  return { files, unendedBytes: Buffer.byteLength(tail) };
+}
+
 const wordsOf = (value: string): string[] => value.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== '');
 
-/** Which sessions a question must find, by reading the files: those with a conversation part that holds what is
- *  asked, and those with none such and an indexed activity part that does. */
+/** Which session files a question must find, by reading the files as far as their lines are ended: those with a
+ *  conversation part that holds what is asked, and those with none such and an indexed activity part that does.
+ *  The files are told by their paths: a session id may be that of two. */
 export function scanned(files: readonly Fixture[], redaction: Redaction, setting: Setting, mode: 'words' | 'literal', query: string, filter: Filter): { conversation: string[]; activity: string[] } {
   const asked = wordsOf(query);
   const holds = (value: string): boolean => mode === 'literal' ? value.includes(query) : asked.every((word) => wordsOf(value).includes(word));
@@ -92,8 +131,8 @@ export function scanned(files: readonly Fixture[], redaction: Redaction, setting
     if (filter.after !== null && compareInstants(at(file.started), filter.after) < 0) continue;
     if (filter.before !== null && compareInstants(at(file.started), filter.before) >= 0) continue;
     const parts = countedParts(file.path, redaction, WHOLE_FILE);
-    if (parts.some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.session);
-    else if (activityWanted(setting, file.origin) && parts.some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.session);
+    if (parts.some((part) => isConversation(part.kind) && holds(part.text))) conversation.push(file.path);
+    else if (activityWanted(setting, file.origin) && parts.some((part) => !isConversation(part.kind) && holds(part.text))) activity.push(file.path);
   }
   return { conversation: conversation.sort(), activity: activity.sort() };
 }
