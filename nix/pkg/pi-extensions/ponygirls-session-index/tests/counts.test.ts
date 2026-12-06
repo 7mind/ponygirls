@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { noText } from '../src/catalogue.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import type { Origin } from '../src/setting.ts';
@@ -43,8 +44,8 @@ test('the text seen of every kind, in parts and bytes, also of the kinds that ar
       }
       assert.equal(made.index.activity.words('überlegt', { kind: 'all' }, { limit: 10, offset: 0 }).total, 2, 'of the main sessions only');
       const documents = (origin: Origin, kinds: readonly ('user' | 'assistant' | 'summary' | 'thinking' | 'call' | 'result')[]): number => kinds.reduce((sum, kind) => sum + made.index.catalogue.textSeen(origin)[kind].parts, 0);
-      assert.equal(made.index.conversation.counts().documents, documents('main', ['user', 'assistant', 'summary']) + documents('subagent', ['user', 'assistant', 'summary']));
-      assert.equal(made.index.activity.counts().documents, documents('main', ['thinking', 'call', 'result']));
+      assert.equal(partDocuments(made.index.conversation), documents('main', ['user', 'assistant', 'summary']) + documents('subagent', ['user', 'assistant', 'summary']));
+      assert.equal(partDocuments(made.index.activity), documents('main', ['thinking', 'call', 'result']));
     } finally {
       made.close();
     }

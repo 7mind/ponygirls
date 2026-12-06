@@ -6,6 +6,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmS
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import type { SearchIndex } from '@ponygirls/pi-search';
+import { partDocuments } from '../src/engine.ts';
 import { Indexer, LIMITS, TIMES, type Clock, type Control, type IndexerOptions, type IndexerPorts, type Limits, type PassResult, type Step, type Times } from '../src/indexer.ts';
 import { groupOf } from '../src/keys.ts';
 import type { PartKind } from '../src/parts.ts';
@@ -213,7 +214,7 @@ export function documentsOf(index: SearchIndex, session: SessionIndex, corpus: C
       lines.push(`${corpus.relative(file.path)}:${offset}:${place} ${index.digestOf(key)}`);
     }
   }
-  assert.equal(index.counts().documents, lines.length, 'every document of the index is in the group of a live file');
+  assert.equal(partDocuments(index), lines.length, 'every document of the index is in the group of a live file');
   return lines.sort();
 }
 

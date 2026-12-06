@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync } from 'node:fs';
 import type { SearchIndex } from '@ponygirls/pi-search';
 import { LeaseLost, noText, type Catalogue, type SessionFile } from './catalogue.ts';
 import { sessionFiles, statusOf, type FileStatus, type FoundFile } from './discovery.ts';
-import { putPart, removeSomeOf } from './engine.ts';
+import { asHolderOf, nameHolder, putPart, removeSomeOf } from './engine.ts';
 import { LINE_FEED, linesOf } from './lines.ts';
 import { bodyOf, readEntry, type Part, type PartKind } from './parts.ts';
 import { projectOf } from './projects.ts';
@@ -141,12 +141,16 @@ export class Indexer {
 
   get holding(): boolean { return this.#holding; }
 
-  /** Takes the lease where it is free or its holder silent. */
+  /** Takes the lease where it is free or its holder silent, and then names itself the writer of both indices:
+   *  from then on no earlier holder can write to them. */
   acquire(): boolean {
-    const now = this.#ports.clock.now();
-    this.#holding = this.#ports.catalogue.acquireLease(this.#options.holder, this.#options.pid, now, this.#options.times.leaseExpiry, this.#doing);
-    if (this.#holding) this.#renewed = now;
-    return this.#holding;
+    const { catalogue, conversation, activity, clock } = this.#ports;
+    const now = clock.now();
+    this.#holding = catalogue.acquireLease(this.#options.holder, this.#options.pid, now, this.#options.times.leaseExpiry, this.#doing);
+    if (!this.#holding) return false;
+    this.#renewed = now;
+    for (const index of [conversation, activity]) nameHolder(index, this.#options.holder);
+    return true;
   }
 
   release(): void {
@@ -169,6 +173,15 @@ export class Indexer {
   #asHolder<T>(body: () => T): T {
     try {
       return this.#ports.catalogue.holding(this.#options.holder, body);
+    } catch (error) {
+      if (error instanceof LeaseLost) this.#holding = false;
+      throw error;
+    }
+  }
+
+  #inIndex<T>(index: SearchIndex, body: () => T): T {
+    try {
+      return asHolderOf(index, this.#options.holder, body);
     } catch (error) {
       if (error instanceof LeaseLost) this.#holding = false;
       throw error;
@@ -294,7 +307,7 @@ export class Indexer {
   #removeFrom(index: SearchIndex, id: number): void {
     for (let left = 1; left > 0;) {
       this.#beat('removing');
-      left = this.#step('removed', () => removeSomeOf(index, id));
+      left = this.#step('removed', () => this.#inIndex(index, () => removeSomeOf(index, id)));
     }
   }
 
@@ -406,7 +419,7 @@ export class Indexer {
     let batch = { start: from, end: from, conversation: [] as Document[], activity: [] as Document[], textBytes: 0, seen: noText(), skippedLines: 0, unreadableParts: 0, name: undefined as string | null | undefined, lastEntry: undefined as string | undefined };
     const put = (index: SearchIndex, documents: Document[], step: Step): void => {
       if (documents.length === 0) return;
-      this.#step(step, () => index.transaction(() => { for (const document of documents) putPart(index, { file: row.id, offset: document.offset, place: document.part.place }, document.part.text); }));
+      this.#step(step, () => this.#inIndex(index, () => { for (const document of documents) putPart(index, { file: row.id, offset: document.offset, place: document.part.place }, document.part.text); }));
       counter.puts += documents.length;
       for (const document of documents) counter.textBytesPut += utf8Bytes(document.part.text);
     };

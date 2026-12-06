@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { LeaseLost } from '../src/catalogue.ts';
@@ -43,11 +44,11 @@ test('a second worker gets the lease when the holder was silent for the expiry, 
       assert.deepEqual(first.index.catalogue.lease(), { holder: 'first', pid: process.pid, acquired: START, renewed: START, doing: 'starting' });
 
       // A worker without the lease writes nothing.
-      const documents = first.index.conversation.counts().documents;
+      const documents = partDocuments(first.index.conversation);
       append(corpusOf(scratch).paths[0]!, entries(new Random(22), 50, 5));
       await assert.rejects(second.pass('everything'), LeaseLost);
       assert.deepEqual(second.steps, []);
-      assert.equal(first.index.conversation.counts().documents, documents);
+      assert.equal(partDocuments(first.index.conversation), documents);
 
       // The holder is killed: it renews no more.
       clock.advance(LEASE_EXPIRY_MILLISECONDS - 1);
@@ -192,7 +193,52 @@ test('a worker that loses the lease in the middle of a file stops, and the one t
       try {
         assert.equal(alone.indexer.acquire(), true);
         await alone.pass('everything');
-        assert.deepEqual({ ...stateOf(second.index, corpus) as object }, { ...stateOf(alone.index, corpus) as object });
+        assert.deepEqual(stateOf(second.index, corpus), stateOf(alone.index, corpus));
+      } finally {
+        alone.close();
+      }
+    } finally {
+      first.close();
+      second.close();
+    }
+  });
+});
+
+test('a worker that lost the lease between the two puts of one batch writes into neither index again', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch);
+    const clock = new ManualClock(START);
+    const root = join(scratch, 'index');
+    const second = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'second', limits: SMALL });
+    let made = 0;
+    let taken = -1;
+    let activityThen = -1;
+    const first = bench({
+      root, agentDirectory: corpus.agentDirectory, clock, holder: 'first', limits: SMALL,
+      observe: (step) => {
+        made += 1;
+        // The first worker's process stands still beyond the expiry right after it put a batch's conversation
+        // parts: the next thing it does is to put that batch's activity parts, without a look at the catalogue between.
+        if (step === 'conversation-put' && first.steps.filter((earlier) => earlier === 'conversation-put').length === 3 && taken < 0) {
+          clock.advance(LEASE_EXPIRY_MILLISECONDS);
+          assert.equal(second.indexer.acquire(), true);
+          taken = made;
+          activityThen = partDocuments(second.index.activity);
+        }
+      },
+    });
+    try {
+      assert.equal(first.indexer.acquire(), true);
+      await assert.rejects(first.pass('everything'), LeaseLost);
+      assert.equal(made, taken, 'the first worker made no step after the other took the lease');
+      assert.equal(partDocuments(second.index.activity), activityThen, 'and put nothing');
+      assert.equal(first.indexer.holding, false);
+      await second.pass('everything');
+      const alone = bench({ root: join(scratch, 'alone'), agentDirectory: corpus.agentDirectory, holder: 'alone', limits: SMALL });
+      try {
+        assert.equal(alone.indexer.acquire(), true);
+        await alone.pass('everything');
+        assert.deepEqual(stateOf(second.index, corpus), stateOf(alone.index, corpus));
       } finally {
         alone.close();
       }

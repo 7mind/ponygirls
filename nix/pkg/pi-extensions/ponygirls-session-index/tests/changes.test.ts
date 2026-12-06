@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, closeSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { keyOf } from '../src/keys.ts';
 import { HEAD_WINDOW_BYTES, TAIL_WINDOW_BYTES } from '../src/windows.ts';
 import { Corpus, MARKER, NO_REDACTION, Random, WHOLE_FILE, countedParts, entries, header, holdingBench, lineOf, stateOf, toolResult, user, withScratch, write, type Bench, type Entry } from './support.ts';
@@ -159,7 +160,7 @@ test('a file that is gone has no document left, and its row is gone', async () =
       assert.equal(scene.made.index.activity.digestOf(key), null);
     }
     const left = countedParts(scene.corpus.mainPath('--project--', 'bystander'), NO_REDACTION, WHOLE_FILE).length;
-    assert.equal(scene.made.index.conversation.counts().documents + scene.made.index.activity.counts().documents, left);
+    assert.equal(partDocuments(scene.made.index.conversation) + partDocuments(scene.made.index.activity), left);
     assert.deepEqual(scene.made.index.catalogue.progress('everything').retired, 0);
   });
 });

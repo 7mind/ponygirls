@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { nearestExisting, projectOf } from '../src/projects.ts';
 import { Corpus, MARKER, header, holdingBench, user, withScratch, write } from './support.ts';
@@ -106,7 +107,7 @@ test('where Git cannot say, the session has no project, the failure is recorded,
     assert.deepEqual(failing.index.catalogue.files().map((file) => file.project), [null, null]);
     assert.match(failing.index.catalogue.failure()!.text, /Cannot resolve Git project/);
     assert.equal(asked, 1, 'one worker asks once for a directory');
-    assert.equal(failing.index.conversation.counts().documents, 2, 'the sessions are indexed all the same');
+    assert.equal(partDocuments(failing.index.conversation), 2, 'the sessions are indexed all the same');
     failing.indexer.release();
     failing.close();
 

@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import type { SearchIndex } from '@ponygirls/pi-search';
 import { groupOf } from '../src/keys.ts';
 import { repositoryRedaction, type Redaction } from '../src/redaction.ts';
@@ -59,7 +60,7 @@ test('what the two sets of rules redact reaches no index and no text read back; 
         assert.ok(read !== null);
         return read.text;
       });
-      assert.equal(texts.length, conversation.counts().documents + activity.counts().documents);
+      assert.equal(texts.length, partDocuments(conversation) + partDocuments(activity));
       for (const read of texts) for (const secret of SECRETS) assert.ok(!read.includes(secret), `${secret} is in no text read back`);
       // What was not secret is still there, around what was redacted.
       for (const [index, word] of [[activity, 'plainargument'], [conversation, 'keptword'], [activity, 'plainresult'], [conversation, 'plainsummary']] as const) {

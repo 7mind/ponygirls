@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { partDocuments } from '../src/engine.ts';
 import { keyOf } from '../src/keys.ts';
 import type { PartKind } from '../src/parts.ts';
 import { Corpus, MARKER, NO_REDACTION, WHOLE_FILE, assistant, compaction, countedParts, header, holdingBench, lineOf, message, sha256, text, thinking, toolCall, toolResult, user, withScratch } from './support.ts';
@@ -97,8 +98,8 @@ test('the parts of a file with every entry type: kinds, keys and texts; a key re
         assert.equal(other.digestOf(key), null);
         assert.deepEqual(made.index.read(key), { kind: part.kind, text: part.text, file });
       }
-      assert.equal(conversation.counts().documents, expected.filter((part) => conversationKinds.includes(part.kind)).length);
-      assert.equal(activity.counts().documents, expected.filter((part) => !conversationKinds.includes(part.kind)).length);
+      assert.equal(partDocuments(conversation), expected.filter((part) => conversationKinds.includes(part.kind)).length);
+      assert.equal(partDocuments(activity), expected.filter((part) => !conversationKinds.includes(part.kind)).length);
       // The same by the count that does not use the reader.
       assert.deepEqual(countedParts(path, NO_REDACTION, WHOLE_FILE).map((part) => ({ line: offsets.indexOf(part.offset), place: part.place, kind: part.kind, text: part.text })), expected);
 
@@ -145,8 +146,8 @@ test('a file that does not begin with a session header is not a session', async 
       const result = await made.pass('everything');
       assert.equal(result.files, 3);
       assert.deepEqual(made.index.catalogue.files().map((file) => [file.session, file.skippedLines]), [['after-noise', 1]]);
-      assert.equal(made.index.conversation.counts().documents, 1);
-      assert.equal(made.index.activity.counts().documents, 2);
+      assert.equal(partDocuments(made.index.conversation), 1);
+      assert.equal(partDocuments(made.index.activity), 2);
     } finally {
       made.close();
     }
