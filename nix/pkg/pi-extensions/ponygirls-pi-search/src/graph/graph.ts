@@ -4,7 +4,7 @@
 import { scopeJson, storeOf, type Scope, type SearchIndex } from '../search-index.ts';
 import { VectorRefusal } from '../vectors/errors.ts';
 import { unit } from '../vectors/stored-form.ts';
-import { MAX_NEAREST, MIN_NEAREST, type ChunkRef, type VectorHit, type Vectors } from '../vectors/vectors.ts';
+import { MAX_NEAREST, MIN_NEAREST, keysOf, type ChunkRef, type VectorHit, type Vectors } from '../vectors/vectors.ts';
 import { loadAddon, type AddonIndex, type GraphAddon } from './addon.ts';
 import { GraphCounts } from './counts.ts';
 import { VectorGraphRefusal } from './errors.ts';
@@ -136,7 +136,7 @@ class UsearchVectorGraph implements VectorGraph {
     // is checked against it, and the graph is left as it is.
     const committed = !this.counts.inTransaction;
     return this.counts.reading(() => {
-      const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
+      const keys = scope.kind === 'all' ? null : scopeJson(keysOf(scope));
       const space = this.counts.space();
       const small = keys !== null && (space === null || this.counts.liveInScope(space, keys, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS);
       // The exact ranking reads every stored vector of the scope, those the graph has not taken in included.
@@ -157,7 +157,7 @@ class UsearchVectorGraph implements VectorGraph {
             seen.add(id);
             const stored = live.get(id);
             if (stored === undefined) notLive.push(id);
-            else if (scope.kind === 'all' || scope.keys.has(stored.chunk.key)) hits.push({ chunk: stored.chunk, score: score(direction, stored.vector) });
+            else if (scope.kind === 'all' || keysOf(scope).has(stored.chunk.key)) hits.push({ chunk: stored.chunk, score: score(direction, stored.vector) });
           }
         }
         if (hits.length >= k || found.length < ask || ask >= held) break;

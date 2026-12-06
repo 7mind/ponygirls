@@ -11,21 +11,33 @@ import {
 } from './vectors/schema.ts';
 import { anyWordExpression, indexBody, wordExpression } from './word-tokens.ts';
 
-export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string }
-export type Scope = { readonly kind: 'all' } | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> };
+/** `group`: the name of the one group the document belongs to, within the bound of a key; absent: it belongs to none. */
+export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string; readonly group?: string }
+/** `groups`: the documents of the groups named. The vectors, the graph and the search by meaning do not take it. */
+export type Scope =
+  | { readonly kind: 'all' }
+  | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> }
+  | { readonly kind: 'groups'; readonly groups: ReadonlySet<string> };
 /** `unnarrowed`: the index can exclude no document for this literal. */
 export type Candidates = { readonly kind: 'narrowed'; readonly keys: ReadonlySet<string> } | { readonly kind: 'unnarrowed' };
 export interface Page { readonly limit: number; readonly offset: number }
 export interface WordHit { readonly key: string; readonly start: number; readonly length: number; readonly score: number }
 export interface WordPage { readonly hits: readonly WordHit[]; readonly total: number }
 export interface IndexCounts { readonly documents: number; readonly chunks: number }
+/** What one call of `removeGroup` did: how many documents it removed, and whether documents of the group are left. */
+export interface GroupRemoval { readonly removed: number; readonly more: boolean }
 
 export interface SearchIndex {
-  /** Indexes `text` under `key`. Same key and digest as held: nothing happens. Another digest: the document's
-   *  entries are replaced. The text itself is not stored. */
+  /** Indexes `text` under `key`. Same key, digest and group as held: nothing happens. Same key and digest and
+   *  another group: the group is changed and nothing else. Another digest: the document's entries are replaced.
+   *  The text itself is not stored. */
   put(document: SearchDocument): void;
   digestOf(key: string): string | null;
   remove(key: string): boolean;
+  /** Removes documents of `group` with their chunks and vectors, as `remove` does: whole documents, in the order
+   *  they were put, until those removed had `REMOVE_GROUP_CHUNKS` chunks together or none is left. `more`: call
+   *  again. */
+  removeGroup(group: string): GroupRemoval;
   counts(): IndexCounts;
   /** Every indexed document in scope whose text contains `literal` is among the keys, or the answer is `unnarrowed`. */
   literalCandidates(literal: string, scope: Scope): Candidates;
@@ -51,6 +63,9 @@ export const INDEX_VERSIONS: IndexVersions = { format: 1, wordRule: 1, chunkRule
 export const MAX_NAME_UNITS = 1024;
 export const MIN_PAGE_LIMIT = 1;
 export const MAX_PAGE_LIMIT = 100;
+/** How many chunks the documents that one `removeGroup` removes have together, at least: it bounds how long the
+ *  call holds the write lock. A document without a chunk counts as one. */
+export const REMOVE_GROUP_CHUNKS = 32;
 
 const DIRECTORY_MODE = 0o700;
 const ACCESS_OF_OTHERS = 0o077;
@@ -75,7 +90,19 @@ const SCHEMA = `
   CREATE VIRTUAL TABLE lit USING fts5(body, tokenize='trigram case_sensitive 1', detail='none', content='', contentless_delete=1);
   CREATE VIRTUAL TABLE words USING fts5(body, tokenize='ascii', content='', contentless_delete=1);
 `;
+// A document names its group by a row of `document_group`. The column is added to the table as the landed engine
+// made it, here as in an index that engine wrote, so that both have one form; the statements of that engine name
+// their columns and go on working beside it. No row of the index of the groups stands for a document without one.
+const GROUP_SCHEMA = `
+  CREATE TABLE document_group(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE) STRICT;
+  ALTER TABLE document ADD COLUMN document_group INTEGER REFERENCES document_group(id);
+  CREATE INDEX document_of_group ON document(document_group) WHERE document_group IS NOT NULL;
+`;
+const GROUP_TABLE = 'document_group';
 export const IN_SCOPE = 'AND d.key IN (SELECT value FROM json_each(?))';
+// The unary plus keeps SQLite on the plan of the search without a scope: the matches first, each then asked for its
+// group. The names that are no group's name no document.
+const IN_GROUPS = 'AND +d.document_group IN (SELECT g.id FROM document_group g WHERE g.name IN (SELECT value FROM json_each(?)))';
 const LITERAL_MATCHES = 'SELECT d.key AS key FROM lit CROSS JOIN document d ON d.id = lit.rowid WHERE lit MATCH ?';
 const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN document d ON d.id = c.document WHERE words MATCH ?';
 // bm25() is smaller for a better match.
@@ -134,7 +161,7 @@ export function unstorable(name: string): 'unpaired-surrogate' | 'null-character
   if (name.includes(NULL_CHARACTER)) return 'null-character';
   return null;
 }
-function requireStorable(field: 'key' | 'digest', name: string): void {
+function requireStorable(field: 'key' | 'digest' | 'group', name: string): void {
   const cause = unstorable(name);
   if (cause !== null) throw new SearchRefusal({ kind: 'name-not-storable', field, cause });
 }
@@ -157,14 +184,15 @@ function recordedVectorVersions(database: DatabaseSync, tables: readonly string[
   return { vectorForm: integer(row, 'stored_form'), chunkRule: integer(row, 'chunk_rule') };
 }
 
-/** Which of the two halves of a database are of `versions`. */
-function currentHalves(database: DatabaseSync, versions: IndexVersions): { readonly text: boolean; readonly vectors: boolean } {
+/** Which of the two halves of a database are of `versions`, and whether its documents can name a group. */
+function currentHalves(database: DatabaseSync, versions: IndexVersions): { readonly text: boolean; readonly vectors: boolean; readonly groups: boolean } {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => text(row, 'name'));
   const texts = recordedTextVersions(database, tables);
   const vectors = recordedVectorVersions(database, tables);
   return {
     text: texts !== null && texts.format === versions.format && texts.wordRule === versions.wordRule && texts.chunkRule === versions.chunkRule,
     vectors: vectors !== null && vectors.vectorForm === versions.vectorForm && vectors.chunkRule === versions.chunkRule,
+    groups: tables.includes(GROUP_TABLE),
   };
 }
 
@@ -225,7 +253,7 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
   const database = new DatabaseSync(directory === null ? IN_MEMORY : databaseIn(directory), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
     if (directory !== null) database.exec(FILE_SETTINGS);
-    const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors; };
+    const current = (): boolean => { const halves = currentHalves(database, versions); return halves.text && halves.vectors && halves.groups; };
     // Read first: opening an index that is current must not wait for another connection's write transaction.
     if (!current()) {
       inTransaction(database, 'IMMEDIATE', () => {
@@ -235,6 +263,8 @@ export function openSearchIndexOfVersions(directory: string | null, versions: In
           database.exec(SCHEMA);
           database.prepare('INSERT INTO version(format, word_rule, chunk_rule) VALUES(?, ?, ?)').run(versions.format, versions.wordRule, versions.chunkRule);
         }
+        // An index that the engine wrote before a document could name a group gains the groups and loses nothing.
+        if (!halves.text || !halves.groups) database.exec(GROUP_SCHEMA);
         if (!halves.vectors) {
           // The vectors go; the ids they had are not given again to the vectors that come.
           const highest = database.prepare(SELECT_HIGHEST_VECTOR_ID).get();
@@ -276,6 +306,12 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly selectVersions: StatementSync;
   private readonly selectDocument: StatementSync;
   private readonly insertDocument: StatementSync;
+  private readonly updateGroupOfDocument: StatementSync;
+  private readonly selectGroup: StatementSync;
+  private readonly insertGroup: StatementSync;
+  private readonly deleteGroup: StatementSync;
+  private readonly selectDocumentsOfGroup: StatementSync;
+  private readonly anyDocumentOfGroup: StatementSync;
   private readonly deleteDocument: StatementSync;
   private readonly insertLiteral: StatementSync;
   private readonly deleteLiteral: StatementSync;
@@ -292,10 +328,13 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly countChunks: StatementSync;
   private readonly literalAll: StatementSync;
   private readonly literalScoped: StatementSync;
+  private readonly literalGrouped: StatementSync;
   private readonly wordCountAll: StatementSync;
   private readonly wordCountScoped: StatementSync;
+  private readonly wordCountGrouped: StatementSync;
   private readonly wordPageAll: StatementSync;
   private readonly wordPageScoped: StatementSync;
+  private readonly wordPageGrouped: StatementSync;
   /** How many bodies of `read` are running, one inside the other: a call that writes is refused while any is. */
   private readers = 0;
 
@@ -303,8 +342,14 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.database = database;
     this.versions = versions;
     this.selectVersions = database.prepare('SELECT format, word_rule, chunk_rule, (SELECT stored_form FROM vector_version) AS vector_form, (SELECT chunk_rule FROM vector_version) AS vector_chunk_rule FROM version');
-    this.selectDocument = database.prepare('SELECT id, digest FROM document WHERE key = ?');
-    this.insertDocument = database.prepare('INSERT INTO document(key, digest) VALUES(?, ?)');
+    this.selectDocument = database.prepare('SELECT id, digest, document_group FROM document WHERE key = ?');
+    this.insertDocument = database.prepare('INSERT INTO document(key, digest, document_group) VALUES(?, ?, ?)');
+    this.updateGroupOfDocument = database.prepare('UPDATE document SET document_group = ? WHERE id = ?');
+    this.selectGroup = database.prepare('SELECT id FROM document_group WHERE name = ?');
+    this.insertGroup = database.prepare('INSERT INTO document_group(name) VALUES(?)');
+    this.deleteGroup = database.prepare('DELETE FROM document_group WHERE id = ?');
+    this.selectDocumentsOfGroup = database.prepare('SELECT d.id AS id, d.key AS key, (SELECT count(*) FROM chunk c WHERE c.document = d.id) AS chunks FROM document d WHERE d.document_group = ? ORDER BY d.id LIMIT ?');
+    this.anyDocumentOfGroup = database.prepare('SELECT EXISTS (SELECT 1 FROM document WHERE document_group = ?) AS n');
     this.deleteDocument = database.prepare('DELETE FROM document WHERE id = ?');
     this.insertLiteral = database.prepare('INSERT INTO lit(rowid, body) VALUES(?, ?)');
     this.deleteLiteral = database.prepare('DELETE FROM lit WHERE rowid = ?');
@@ -321,21 +366,34 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.countChunks = database.prepare('SELECT count(*) AS n FROM chunk');
     this.literalAll = database.prepare(LITERAL_MATCHES);
     this.literalScoped = database.prepare(`${LITERAL_MATCHES} ${IN_SCOPE}`);
+    this.literalGrouped = database.prepare(`${LITERAL_MATCHES} ${IN_GROUPS}`);
     this.wordCountAll = database.prepare(`SELECT count(*) AS n ${WORD_MATCHES}`);
     this.wordCountScoped = database.prepare(`SELECT count(*) AS n ${WORD_MATCHES} ${IN_SCOPE}`);
+    this.wordCountGrouped = database.prepare(`SELECT count(*) AS n ${WORD_MATCHES} ${IN_GROUPS}`);
     const hit = 'SELECT d.key AS key, c.start AS start, c.length AS length, bm25(words) AS bm25';
     this.wordPageAll = database.prepare(`${hit} ${WORD_MATCHES} ${WORD_PAGE}`);
     this.wordPageScoped = database.prepare(`${hit} ${WORD_MATCHES} ${IN_SCOPE} ${WORD_PAGE}`);
+    this.wordPageGrouped = database.prepare(`${hit} ${WORD_MATCHES} ${IN_GROUPS} ${WORD_PAGE}`);
   }
 
   put(document: SearchDocument): void {
     this.refuseInsideRead();
     requireStorable('key', document.key);
     requireStorable('digest', document.digest);
+    const group = document.group === undefined ? null : document.group;
+    if (group !== null) requireStorable('group', group);
     this.writing(() => {
       const held = this.selectDocument.get(document.key);
       if (held !== undefined) {
-        if (text(held, 'digest') === document.digest) return;
+        if (text(held, 'digest') === document.digest) {
+          // The text is the one held: at most the group is another, and then nothing but the group is written.
+          const named = group === null ? undefined : this.selectGroup.get(group);
+          const heldGroup = held['document_group'];
+          if (group === null ? heldGroup !== null : named === undefined || integer(named, 'id') !== heldGroup) {
+            this.updateGroupOfDocument.run(group === null ? null : this.groupRow(group), integer(held, 'id'));
+          }
+          return;
+        }
         this.deleteEntries(integer(held, 'id'));
       }
       // Also where no document was held: an index emptied for other text versions keeps its vectors.
@@ -348,7 +406,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
         if (!(value instanceof Uint8Array)) throw new TypeError('a stored vector is not a blob');
         this.insertVector.run(integer(vector, 'space'), document.key, document.digest, integer(vector, 'start'), integer(vector, 'length'), value);
       }
-      const id = Number(this.insertDocument.run(document.key, document.digest).lastInsertRowid);
+      const id = Number(this.insertDocument.run(document.key, document.digest, group === null ? null : this.groupRow(group)).lastInsertRowid);
       this.insertLiteral.run(id, literalForm(document.text));
       for (const chunk of chunksOf(document.text)) {
         const chunkId = Number(this.insertChunk.run(id, chunk.start, chunk.length).lastInsertRowid);
@@ -377,6 +435,32 @@ class SqliteSearchIndex implements SearchIndex, Store {
     });
   }
 
+  removeGroup(group: string): GroupRemoval {
+    this.refuseInsideRead();
+    if (unstorable(group) !== null) return { removed: 0, more: false };
+    return this.writing(() => {
+      const named = this.selectGroup.get(group);
+      if (named === undefined) return { removed: 0, more: false };
+      const row = integer(named, 'id');
+      let removed = 0;
+      // No more documents are read than the call can remove: each counts for one chunk at least.
+      for (let chunks = 0; chunks < REMOVE_GROUP_CHUNKS;) {
+        const documents = this.selectDocumentsOfGroup.all(row, REMOVE_GROUP_CHUNKS - chunks);
+        if (documents.length === 0) break;
+        for (const document of documents) {
+          if (chunks >= REMOVE_GROUP_CHUNKS) break;
+          this.deleteVectorsOfKey.run(text(document, 'key'));
+          this.deleteEntries(integer(document, 'id'));
+          removed += 1;
+          chunks += Math.max(1, integer(document, 'chunks'));
+        }
+      }
+      const more = this.count(this.anyDocumentOfGroup, row) > 0;
+      if (!more) this.deleteGroup.run(row);
+      return { removed, more };
+    });
+  }
+
   counts(): IndexCounts {
     return this.reading(() => ({ documents: this.count(this.countDocuments), chunks: this.count(this.countChunks) }));
   }
@@ -384,7 +468,13 @@ class SqliteSearchIndex implements SearchIndex, Store {
   literalCandidates(literal: string, scope: Scope): Candidates {
     const expression = trigramExpression(literal);
     if (expression === null) return { kind: 'unnarrowed' };
-    const rows = this.reading(() => scope.kind === 'all' ? this.literalAll.all(expression) : this.literalScoped.all(expression, scopeJson(scope.keys)));
+    const rows = this.reading(() => {
+      switch (scope.kind) {
+        case 'all': return this.literalAll.all(expression);
+        case 'keys': return this.literalScoped.all(expression, scopeJson(scope.keys));
+        case 'groups': return this.literalGrouped.all(expression, scopeJson(scope.groups));
+      }
+    });
     return { kind: 'narrowed', keys: new Set(rows.map((row) => text(row, 'key'))) };
   }
 
@@ -404,14 +494,29 @@ class SqliteSearchIndex implements SearchIndex, Store {
     if (!Number.isSafeInteger(page.offset) || page.offset < 0) throw new SearchRefusal({ kind: 'offset-out-of-range', offset: page.offset });
     const expression = expressionOf(query);
     return this.reading(() => {
-      const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
-      const total = keys === null ? this.count(this.wordCountAll, expression) : this.count(this.wordCountScoped, expression, keys);
+      const scoped = this.wordStatements(scope);
+      const total = this.count(scoped.count, expression, ...scoped.names);
       // An empty page has one meaning: no chunk in scope matches.
       if (page.offset > 0 && page.offset >= total) throw new SearchRefusal({ kind: 'offset-beyond-total', offset: page.offset, total });
-      const rows = keys === null ? this.wordPageAll.all(expression, page.limit, page.offset) : this.wordPageScoped.all(expression, keys, page.limit, page.offset);
+      const rows = scoped.page.all(expression, ...scoped.names, page.limit, page.offset);
       const hits = rows.map((row) => ({ key: text(row, 'key'), start: integer(row, 'start'), length: integer(row, 'length'), score: -real(row, 'bm25') }));
       return { hits, total };
     });
+  }
+
+  /** The statements of a word search under `scope`, and the names that the scope's filter reads. */
+  private wordStatements(scope: Scope): { readonly count: StatementSync; readonly page: StatementSync; readonly names: readonly string[] } {
+    switch (scope.kind) {
+      case 'all': return { count: this.wordCountAll, page: this.wordPageAll, names: [] };
+      case 'keys': return { count: this.wordCountScoped, page: this.wordPageScoped, names: [scopeJson(scope.keys)] };
+      case 'groups': return { count: this.wordCountGrouped, page: this.wordPageGrouped, names: [scopeJson(scope.groups)] };
+    }
+  }
+
+  /** The row of the group of that name, made where there is none. */
+  private groupRow(group: string): number {
+    const named = this.selectGroup.get(group);
+    return named === undefined ? Number(this.insertGroup.run(group).lastInsertRowid) : integer(named, 'id');
   }
 
   transaction<T>(body: () => T): T {
@@ -446,7 +551,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.deleteDocument.run(document);
   }
 
-  private count(statement: StatementSync, ...parameters: string[]): number {
+  private count(statement: StatementSync, ...parameters: (string | number)[]): number {
     const row = statement.get(...parameters);
     if (row === undefined) throw new Error('a count returned no row');
     return integer(row, 'n');
@@ -485,7 +590,8 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 }
 
-/** The keys of a scope that can name a document, as the JSON array that the scope filter reads. */
+/** The keys of a scope that can name a document, or its names that can name a group, as the JSON array that the
+ *  scope's filter reads. */
 export function scopeJson(keys: ReadonlySet<string>): string {
   return JSON.stringify([...keys].filter((key) => unstorable(key) === null));
 }
