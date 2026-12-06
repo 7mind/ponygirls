@@ -70,10 +70,17 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     assertEquals(claim.jobId, receipt.jobId)
     cost("renew", unit, blocks = 1, rows = 4)(assert(storage.renew(claim, 300)))
     cost("authorizeModelDispatch", reads)(storage.authorizeModelDispatch(claim))
+    // What a job reads of its source's publication, once, before its first window: a unit that only reads, of its
+    // two statements while the source has published nothing (a published generation: ClickHousePublicationCostsTest).
+    cost("publishedContent, nothing published", reads)(assertEquals(storage.publishedContent(claim), None))
+    val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
+    // A decision is read by windowDecision, which sends what windowWork sends for the same key, statement for
+    // statement: whether a second embedding space of the claim's annotation identity is registered it asks of the
+    // registry's rows, which are a range more of the one statement that reads the claim's authority.
+    cost("windowWork, a window no run has accepted", reads)(assertEquals(storage.windowWork(claim, window), None))
     // One window, as a worker without annotation continuations indexes it, with one embedding part (the design's 4.1).
     statements = 0
-    val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
-    cost("windowWork, a window no run has accepted", reads)(assertEquals(storage.windowWork(claim, window), None))
+    cost("windowDecision, a window no run has decided", reads)(assertEquals(storage.windowDecision(claim, window, false), WindowDecision.Undecided))
     cost("reserveAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, window), AnnotationReservation.Reserved(1)))
     cost("checkpoint, a window's decision accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
     cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part), None))
@@ -90,6 +97,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     cost("acceptAnnotation, a window's decision accepted", staged ++ recording, blocks = 1, rows = 3)(storage.acceptAnnotation(claim, next, 2, 0, decision))
     cost("checkpoint, a run's accepted work read", reads ++ valueRead)(assertEquals(storage.checkpoint(claim, next), Some(decision)))
     cost("windowWork, the run's own work", reads ++ valueRead)(assertEquals(storage.windowWork(claim, part), Some(WindowWork.Accepted(vectors))))
+    cost("windowDecision, the run's own decision", reads ++ valueRead)(assertEquals(storage.windowDecision(claim, next, true), WindowDecision.Accepted(decision)))
     // A window's kept parts: the first of a job also marks the job, which is written with them.
     val third = annotation(claim, 2)
     assertEquals(storage.reserveAnnotation(claim, third, false), AnnotationReservation.Reserved(1))
@@ -123,6 +131,56 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Reused(decision)))
     }
     cost("windowWork, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Accepted(decision))))
+    // The read of a decision takes the first run's decision of window 0 by the same statements and the same one row.
+    val decided = annotation(claim, 0)
+    cost("windowDecision, another run's decision taken by reference", reads ++ List("key of ch.ckpt") ++ valueRead ++ reads ++ List("key of ch.ckpt", "block", "read-back"), blocks = 1, rows = 1) {
+      assertEquals(storage.windowDecision(claim, decided, true), WindowDecision.Reused(decision))
+    }
+    cost("windowDecision, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowDecision(claim, decided, false), WindowDecision.Accepted(decision)))
+  }}
+
+  test("what the read of a window's decision costs beside a registry of more profiles than one page holds: a statement more for each further page of the registry, a full last page costing the probe of the empty next one, in the read and again in the unit that records a reference; a second embedding space registered beyond the first page is found") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val view = store(storage)
+    def cost(what: String, expected: List[String])(work: => Unit): Unit = {
+      val sentNow = sent(wire)(work)
+      println(s"chronicle-clickhouse cost: $what: ${sentNow.size}: ${sentNow.mkString(", ")}")
+      assertEquals(sentNow, expected, what)
+    }
+    val page = List("range of ch.profile")
+    val request = Fixtures.snapshot(); storage.ingest("a", request)
+    val first = owned(storage).get
+    storage.checkpoint(first, annotation(first, 0), decision)
+    view.advance(301.seconds)
+    storage.ingest("a", again(request, 1))
+    val claim = owned(storage).get
+    val own = IndexProfileCatalog.current(config).preferred
+    /** Profiles of annotation identities of their own, one each, as starts of that many configurations register them. */
+    def plant(names: Seq[String]): Unit = names.grouped(200).foreach(group => storage.writing(unit => group.foreach(name =>
+      unit.put(ProfileRow.row(own.copy(profile = name, descriptor = Json.arr(Json.fromString("planted"), Json.fromString(name))))))))
+    def registered: Int = storage.reading(unit => Users.rest(unit, ChronicleKinds.Profile, unit.range(Registry.page)).size)
+    // One profile fewer than a page: the registry travels in the statement that reads the authority.
+    plant((1 to Users.PageRows - 2).map(index => f"planted-$index%04d"))
+    assertEquals((Users.PageRows, registered), (1000, 999))
+    cost("windowDecision, a window no run has decided, a registry of 999 profiles", reads)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    // A full page: the probe of the next page, which is empty.
+    plant(List("planted-1000"))
+    assertEquals(registered, 1000)
+    cost("windowDecision, a window no run has decided, a registry of 1,000 profiles", reads ++ page)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    // A page and a half: the second page, in the read and again in the unit that records the reference.
+    plant((1001 to 1500).map(index => f"planted-$index%04d"))
+    assertEquals(registered, 1500)
+    cost("windowDecision, a window no run has decided, a registry of 1,500 profiles", reads ++ page)(assertEquals(storage.windowDecision(claim, annotation(claim, 5), true), WindowDecision.Undecided))
+    cost("windowDecision, another run's decision taken by reference, a registry of 1,500 profiles", reads ++ page ++ List("key of ch.ckpt") ++ valueRead ++ reads ++ page ++ List("key of ch.ckpt", "block", "read-back")) {
+      assertEquals(storage.windowDecision(claim, annotation(claim, 0), true), WindowDecision.Reused(decision))
+    }
+    cost("windowWork, a window no run has accepted, a registry of 1,500 profiles", reads)(assertEquals(storage.windowWork(claim, annotation(claim, 5)), None))
+    // A profile of the claim's annotation identity on another embedding space, registered beyond the first page.
+    val second = IndexProfileCatalog.current(config.copy(embedding = config.embedding.copy(revision = "another-space"))).preferred
+    val beyond = storage.reading(unit => unit.range(Registry.page).last.key)
+    storage.writing(_.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page"))))
+    assert(ProfileRow.kind.key("zz-a-second-space-beyond-the-first-page") > beyond && ProfileRow.kind.key(own.profile) < beyond, "the claim's profile is of the first page, the second space's of the second")
+    cost("windowDecision, refused by a second space of the registry's second page", reads ++ page)(intercept[NotBuilt](storage.windowDecision(claim, annotation(claim, 5), true)))
   }}
 
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>
