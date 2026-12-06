@@ -56,10 +56,13 @@ object EmbeddingLedger {
     try PostgresFailures.boundary(runtime.transaction(saved)) finally runtime.close()
   }
   /** What a start settled with the ledger: the decision it recorded, and after an adoption the owners whose target is
-    * a profile of another embedding space than the adopted manifest's. */
+    * a profile of another embedding space than the adopted manifest's once the start has retargeted
+    * ([[EmbeddingSpaceChange.retarget]]): those of another policy or descriptor than the deployment's profile, and
+    * those whose target is not a registered profile. */
   final case class Settled(decision: Adoption,strandedOwners: Int) {
     /** The lines of the start's log: the decision's (`ManifestEvent`), and after an adoption that leaves owners on a
-      * profile of another embedding space, what that means for them. */
+      * profile of another embedding space, what that means for them. The start's line of the retargeting itself is
+      * [[EmbeddingSpaceChange.Record.line]]. */
     def lines: List[String] = {
       val event=decision match {
         case Adoption.Kept(manifest) => ManifestEvent.Kept(manifest.id)
@@ -88,8 +91,9 @@ object EmbeddingLedger {
     translated(Adoption.record(ledger.on(c),resolution.saved,resolution.decision,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get))
   }
   val readCommitted = "the ledger of embedding manifests is recorded in a read-committed transaction"
-  /** The owners whose target is a profile of another embedding space than `manifest`'s, read once the start has given
-    * every user a target: after this start they are as owners are after a start with a changed `embedding` block. */
+  /** The owners whose target is a profile of another embedding space than `manifest`'s, or no registered profile,
+    * read once the start has given every user a target and has retargeted: the owners that the retargeting does not
+    * move, whose sessions are embedded again only by their own rebuild. */
   def stranded(c: Connection,manifest: EmbeddingManifest): Int =
     Sql.one(c,"SELECT count(*) FROM ch_owner_targets t LEFT JOIN ch_index_profiles p ON p.profile=t.profile WHERE p.embedding_space IS DISTINCT FROM ?",manifest.id)(_.getInt(1)).get
 }

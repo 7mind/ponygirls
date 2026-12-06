@@ -452,7 +452,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a semantic leg needs every profile of the reader's corpus in the configured embedding space; lexical search and the tag catalog do not") { withStore { s =>
+  test("a semantic leg is refused while the reader's own target, or the target of an owner of a session of the reader's corpus, is a profile that is not registered; lexical search and the tag catalog are not refused") { withStore { s =>
     val (own,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("available")))
     s.retarget("a","unresolvable")
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable"))

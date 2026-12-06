@@ -3,7 +3,11 @@
  * once it passes, the scenario fails and the next one runs (README "Between scenarios"). A limit is about four times the
  * scenario's duration observed on 2026-11-28 (at loads of 30 to 70), at least 120 s; the heartbeat's 95 s of real time
  * and the 25 s polls of part B are inside their scenarios' limits. The real embedding endpoint is the one conditional
- * scenario (listed, not run: none is configured for a run).
+ * scenario (listed, not run: none is configured for a run). The Models view's scenario, the last of part C and the
+ * one that runs alone as the check of the view's mounting, waits in real time for one minute boundary of the
+ * server's clock: after its setup, one bound of its own (90 s, `scenarios/models.ts`) is around all it checks, so
+ * its duration depends on where in a minute it begins (README, "Readings of the block"). Its limit is about four
+ * times the longest that wait allows, and is the bound of its setup too.
  */
 import type { Listed, Scenario } from "../lib/world.ts";
 import { pageThroughProxy } from "./proxy.ts";
@@ -16,6 +20,7 @@ import { piSessionsScenario, archiveScenario, restartScenario, ownAcceptScenario
 import { cutoverScenario } from "./cutover.ts";
 import { meaningScenario, realEmbeddingScenario } from "./meaning.ts";
 import { measurementScenario } from "./measurement.ts";
+import { modelsScenario } from "./models.ts";
 
 const SECOND_MS = 1000;
 const limited = (scenario: Scenario, seconds: number): Listed => ({ kind: "scenario", scenario, limitMs: seconds * SECOND_MS });
@@ -47,4 +52,5 @@ export const SCENARIOS: Listed[] = [
   limited(meaningScenario, 240),
   { kind: "conditional", scenario: realEmbeddingScenario },
   limited(measurementScenario, 600),
+  limited(modelsScenario, 300),
 ];

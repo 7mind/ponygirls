@@ -111,9 +111,21 @@ trait SearchTxn extends SearchReads:
   * adoption is recorded with. */
 final case class IndexOpening(saved: Option[AdoptedManifest],decision: Adoption,source: ManifestSource,at: java.time.Instant):
   def profile: RetrievalProfile = SearchProjection.profile(decision.manifest)
+  /** What [[record]] read of the ledger in the unit that ran it last; none before. */
+  private val recorded = new java.util.concurrent.atomic.AtomicReference(Option.empty[AdoptedManifest])
   /** Makes the decision durable in `ledger`, inside the unit of work that verifies the store and opens the index
-    * ([[ponygirls.retrieval.Adoption.record]]). */
-  def record(ledger: ManifestLedger): Unit = Adoption.record(ledger,saved,decision,source,at)
+    * ([[ponygirls.retrieval.Adoption.record]]). The adoption the ledger then holds as its last is read in the same
+    * unit, for [[adopted]]. */
+  def record(ledger: ManifestLedger): Unit =
+    Adoption.record(ledger,saved,decision,source,at)
+    recorded.set(ledger.current)
+  /** The adoption of the decision's manifest that the server runs under, as the ledger gave it in the unit that
+    * recorded the decision: the one this start made, or the one it found and kept (verified or not). Its time is the
+    * ledger's, cut as the ledger cuts it, so it is the key the readings of the index are kept under
+    * (`AdoptionKey.of`). Asked once that unit has ended; before, there is none to tell, and the question is a fault
+    * of the caller. */
+  def adopted: AdoptedManifest =
+    recorded.get.getOrElse(throw new IllegalStateException("manure invariant: the start's adoption is asked before the unit that records it"))
 
 object SearchProjection:
   // Eligibility does not change the deployed embedding profile or index format.
@@ -240,24 +252,35 @@ final class Search(store: SearchStore, root: manure.storage.RootLease, config: C
   * projected again, which is what queues the work when the profile changed. [[client]] is handed on before that (the
   * services are wired before the start runs): a call of it before the start bound the service is a fault
   * (`IllegalStateException`).
+  *
+  * No embedding call of a server passes another client than the one [[bind]] makes, and that client is given the
+  * recorder of the server's measurements: what the recorder is told is every call ([[measured]]).
   */
 final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[EmbeddingSettings]):
   private val configured = for
     embedding <- service
     block <- settings
   yield (embedding,block)
-  private val bound = new java.util.concurrent.atomic.AtomicReference(Option.empty[(BoundEmbedding,EmbeddingClient)])
+  private val bound = new java.util.concurrent.atomic.AtomicReference(Option.empty[(MeasuredEmbedding,EmbeddingClient)])
+  /** What the start bound; asked before that, a fault. */
+  private def started: (MeasuredEmbedding,EmbeddingClient) =
+    bound.get.getOrElse(throw new IllegalStateException("manure invariant: embedding is used before the start bound its service"))
   /** The bound service's client at each call: what [[client]] hands on before the start bound the service. */
   private object Serving extends EmbeddingClient:
-    private def serving: IO[EmbeddingClient] =
-      IO(bound.get.getOrElse(throw new IllegalStateException("manure invariant: embedding is used before the start bound its service"))._2)
+    private def serving: IO[EmbeddingClient] = IO(started._2)
     def documents(text: List[String]): IO[List[List[Double]]] = serving.flatMap(_.documents(text))
     override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = serving.flatMap(_.documents(text,admit))
     def query(text: String): IO[List[Double]] = serving.flatMap(_.query(text))
   /** The binding of the service to the manifest the index is opened under, from the end of the start on: its manifest,
     * its source and its state are what a status view reads. None before that, and for a server without an embedding
     * service. */
-  def binding: Option[BoundEmbedding] = bound.get.map(_._1)
+  def binding: Option[BoundEmbedding] = bound.get.map(_._1.binding)
+  /** The embedding as the server's measurements take it, from the end of the start on: the binding, the adoption of
+    * its manifest as the ledger gave it to the start, and the recording its one client was made with
+    * ([[MeasuredEmbedding]]). None for a server without an embedding service; for a server with one, asked before
+    * its start bound the service, a fault (`IllegalStateException`): such a server is never taken for a lexical-only
+    * one. */
+  def measured: Option[MeasuredEmbedding] = configured.map(_ => started._1)
   /** The client of queries and of the indexing worker, with the admission bounds of the block; None for a server
     * without an embedding service. Its calls are the binding's ([[ponygirls.retrieval.BoundEmbedding.client]]): they
     * give no vector of another manifest than the bound one, and fail `model-identity` while the service reports
@@ -294,15 +317,20 @@ final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[E
         opening = IndexOpening(saved,decision,embedding.source,at)
         _ <- store.opening(Some(opening))
       yield Some(opening)
-  /** Binds the service to the manifest of `decision` (that of [[decide]]'s answer) for the life of the resource:
-    * [[binding]] and the calls of [[client]] are of this binding from here on. Nothing for a server without an
-    * embedding service; a decision without a service, or a service without a decision, is a fault. */
-  def bind(decision: Option[Adoption]): Resource[IO,Unit] = (configured,decision) match
+  /** Binds the service to the manifest of `opening`'s decision ([[decide]]'s answer, once the start's unit recorded
+    * it) for the life of the resource: [[binding]], [[measured]] and the calls of [[client]] are of this binding from
+    * here on. The server's recorder and writer id are drawn here, before the one client exists, and the client is
+    * made with the recorder: it is told the marks of every call, a call the binding holds among them
+    * (`EmbeddingTelemetry`). Nothing for a server without an embedding service; an opening without a service, or a
+    * service without an opening, is a fault. */
+  def bind(opening: Option[IndexOpening]): Resource[IO,Unit] = (configured,opening) match
     case (None,None) => Resource.unit
-    case (Some((embedding,block)),Some(made)) =>
-      embedding.bind(made.manifest,made.verified)
-        .evalMap(binding => binding.client(block.maxConcurrent,block.maxQueued,EmbeddingTelemetry.noop).map(serving => (binding,serving)))
-        .flatMap(made => Resource.make(IO(bound.set(Some(made))))(_ => IO(bound.set(None))))
+    case (Some((embedding,block)),Some(opened)) =>
+      Resource.eval(ModelsRecording.draw).flatMap { recording =>
+        embedding.bind(opened.decision.manifest,opened.decision.verified)
+          .evalMap(binding => binding.client(block.maxConcurrent,block.maxQueued,recording.recorder.embedding).map(serving => (new MeasuredEmbedding(binding,opened.adopted,recording),serving)))
+          .flatMap(made => Resource.make(IO(bound.set(Some(made))))(_ => IO(bound.set(None))))
+      }
     case _ => Resource.raiseError[IO,Unit,Throwable](new IllegalStateException("manure invariant: a start's decision about the manifest and its embedding service do not go together"))
 object SearchEmbedding:
   /** How often a binding of a reported identity asks its service what it serves, and how long one such question may

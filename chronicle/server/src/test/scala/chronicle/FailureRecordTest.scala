@@ -11,7 +11,7 @@ class FailureRecordTest extends munit.FunSuite {
   private val attempts=(0 to 6).toList
   private val refused=ProviderFailure("model-http",IndexingStage.Annotation,ProviderFailureClass.Refunded,Some(1))
   private val charged=ProviderFailure("model-timeout",IndexingStage.Embedding,ProviderFailureClass.Charged,None)
-  private val codes=List("model-timeout","worker-fault",Jobs.transientCode,AnnotationAttempts.exhaustedCode,AnnotationAttempts.reservationExhaustedCode,AnnotationAttempts.inputChangedCode,IndexingBudget.exceededCode)
+  private val codes=List("model-timeout","worker-fault",Jobs.transientCode,AnnotationAttempts.exhaustedCode,AnnotationAttempts.reservationExhaustedCode,AnnotationAttempts.inputChangedCode,IndexingBudget.exceededCode,UnmatchedDecision.code)
 
   test("the limits and the back-off a record decides with are the production values") {
     assertEquals((Jobs.attemptLimit,Jobs.transientBackoff.limit,AnnotationAttempts.reservationLimit),(5,10,10))
@@ -21,8 +21,8 @@ class FailureRecordTest extends munit.FunSuite {
     assertEquals(counts.map(FailureRecord.streak(_,false)),counts.map(_+1))
     assertEquals(counts.map(FailureRecord.streak(_,true)),counts.map(_ => 1))
   }
-  test("the terminal codes are the three of an annotation ledger that allows no further call and the indexing budget's") {
-    assertEquals(codes.filter(FailureRecord.terminal),List("annotation-attempts-exhausted","annotation-reservations-exhausted","annotation-input-changed","index-budget-exceeded"))
+  test("the terminal codes are the three of an annotation ledger that allows no further call, the indexing budget's, and that of an expected window without a decision") {
+    assertEquals(codes.filter(FailureRecord.terminal),List("annotation-attempts-exhausted","annotation-reservations-exhausted","annotation-input-changed","index-budget-exceeded","annotation-decision-unmatched"))
   }
   test("a transient failure: a job of an older revision ends superseded whatever its count; otherwise it is held for the delay of its count, and exhausted at the tenth in a row") {
     for((revision,head) <- revisions; previous <- counts; progressed <- List(false,true)) {
@@ -72,7 +72,7 @@ class FailureRecordTest extends munit.FunSuite {
   test("a charged failure: Failed at the job's last attempt or with a terminal code; otherwise a job of an older revision ends superseded and any other is queued again") {
     for((revision,head) <- revisions; charge <- attempts; code <- codes) {
       // PostgresArchive.failAt: `exhausted`, the SELECT that decides the supersession and the CASE of its UPDATE.
-      val exhausted=AnnotationAttempts.terminal(code) || code==IndexingBudget.exceededCode
+      val exhausted=AnnotationAttempts.terminal(code) || code==IndexingBudget.exceededCode || code==UnmatchedDecision.code
       val superseded=head>revision && charge<Jobs.attemptLimit && !exhausted
       val expected=
         if(superseded) FailureRecord.Failure.Superseded
@@ -86,5 +86,9 @@ class FailureRecordTest extends munit.FunSuite {
     assertEquals(FailureRecord.failure(1,2,4,"model-timeout"),FailureRecord.Failure.Superseded)
     assertEquals(FailureRecord.failure(1,2,5,"model-timeout"),FailureRecord.Failure.Failed)
     assertEquals(FailureRecord.failure(1,2,1,AnnotationAttempts.exhaustedCode),FailureRecord.Failure.Failed)
+    // An expected window without a decision (the specification of a change of the embedding space, U7.R13): the
+    // code on the wire, Failed at the first attempt, at the head and below it.
+    assertEquals(UnmatchedDecision.code,"annotation-decision-unmatched")
+    assertEquals(List(FailureRecord.failure(1,1,1,UnmatchedDecision.code),FailureRecord.failure(1,2,1,UnmatchedDecision.code)),List.fill(2)(FailureRecord.Failure.Failed))
   }
 }

@@ -1,11 +1,15 @@
-# The Blabber dashboard (blabber/web): type check, the production build with the shared account module and design system
-# under the web root, and the Node cases of its logic (against the contract suite's in-memory service behind its loopback
+# The Blabber dashboard (blabber/web): type check, the production build with the shared account module, Models view and
+# design system under the web root, and the Node cases of its logic (against the contract suite's in-memory service behind its loopback
 # bridge, on manual clocks), gated through JUnit on failures, skips and empty runs.
 { lib, callPackage, buildNpmPackage, nodejs_24, python3 }:
 let
   accountWeb = lib.fileset.toSource {
     root = ../../../shared/account-web;
     fileset = lib.fileset.unions [ ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css ];
+  };
+  modelsWeb = lib.fileset.toSource {
+    root = ../../../shared/models-web;
+    fileset = lib.fileset.unions [ ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css ];
   };
   uiWeb = callPackage ../ui-web.nix { };
 in buildNpmPackage {
@@ -23,7 +27,7 @@ in buildNpmPackage {
     runHook preBuild
     cd blabber/web
     npm run typecheck
-    ACCOUNT_WEB_ROOT=${accountWeb} UI_WEB_ROOT=${uiWeb} npm run build
+    ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm run build
     cd ../..
     runHook postBuild
   '';

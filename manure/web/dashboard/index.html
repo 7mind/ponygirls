@@ -11,9 +11,12 @@
 <link rel="stylesheet" href="./styles.css">
 <link rel="stylesheet" href="./upload.css">
 <link rel="stylesheet" href="/account.css">
-<!-- app.js first: it puts its observed fetch on window, which account.js takes when it is evaluated. -->
+<link rel="stylesheet" href="/models.css">
+<!-- app.js first: it puts its observed fetch on window, which account.js and models.js take when they are evaluated. -->
 <script type="module" src="./app.js"></script>
 <script type="module" src="/account.js"></script>
+<!-- After account.js: a navigation between the two modules' pages is right only when its listener runs first. -->
+<script type="module" src="/models.js"></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -53,6 +56,8 @@
 <button type="button" class="menu-item" role="menuitem" data-account-settings><span data-icon="user"></span>Account settings</button>
 <button type="button" class="menu-item" role="menuitem" data-account-settings="tokens"><span data-icon="key"></span>Access tokens</button>
 <a id="users-menu-item" class="menu-item" role="menuitem" href="#account/users" hidden><span data-icon="users"></span>Users</a>
+<div id="models-menu-sep" class="menu-sep" role="separator" hidden></div>
+<a id="models-menu-item" class="menu-item" role="menuitem" href="#models" hidden><span data-icon="activity"></span>Models</a>
 <div class="menu-sep" role="separator"></div>
 <button type="button" id="logout-button" class="menu-item" role="menuitem" data-account-logout><span data-icon="arrow-right"></span>Sign out</button>
 </div>

@@ -34,6 +34,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     db.transaction { c =>
       Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+      PostgresAdapter.unregistered(c,config)
     }
     val incremental=new PostgresArchive(db,config)
     running=Some(db)
@@ -583,4 +584,44 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     val refused=intercept[DomainError](config.copy(indexing=capacity("metadataHorizonWindows"->Json.fromInt(0))).validate())
     assertEquals((refused.code,refused.detail),("config","indexing.metadataHorizonWindows must be 1..2147483647"))
   }
+
+  test("U7.R16: a job of another embedding space, here one of other dimensions, continues no generation of the earlier profile: over a published lineage of two versions it publishes a root that holds every piece as a row of its own, sends no annotation request, and after its switch and the retirement no search row of the session is of another generation, of another profile or of other dimensions") { database(ProblemRows.metadataHorizonWindows) { f =>
+    val annotator=new Scripted; val earlier=new Vectors
+    val incremental=ModelFixtures.worker(f.incremental,annotator,earlier,f.config,logstage.IzLogger())
+    val session=f.incremental.ingest("a",request(steady(100),None,0)).sessionId; drain(incremental)
+    f.incremental.ingest("a",request(steady(200),Some(f.incremental.headSnapshot("a",session).source),1)); drain(incremental)
+    val replaced=published(f,"a",session)
+    assertEquals((lineage(f,replaced).version,lineage(f,replaced).parent.nonEmpty),(Some(1),true),"an incremental version is published")
+    val (annotated,pieces)=(annotator.calls.get,lineage(f,replaced).pieces)
+    // The process of another embedding space, of 4 dimensions where the fixture's has 3: its start, and its worker.
+    val width=4
+    val next=f.config.copy(embedding=f.config.embedding.copy(revision="space-of-four",dimensions=width))
+    val wider=new Embedder {
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map(value => embedding(value):+0.5))
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
+    }
+    val db=new Database(next,IndexProfileCatalog.current(next))
+    try {
+      db.initialize()
+      drain(ModelFixtures.worker(new PostgresArchive(db,next),annotator,wider,next,logstage.IzLogger()))
+      val root=published(f,"a",session)
+      assert(root!=replaced)
+      assertEquals(annotator.calls.get,annotated,"no annotation request")
+      val made=lineage(f,root)
+      assertEquals((made.lineage,made.version,made.parent,made.pieces),(root,Some(0),None,pieces),"a root, a lineage of its own, with every piece of the session")
+      assertEquals(ownChunks(f,root).size.toLong,pieces,"each piece a row that this generation wrote")
+      assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT generation,profile,vector_dims(embedding) FROM ch_search_chunks WHERE session_id=?",session)(r => (uuid(r,1),r.getString(2),r.getInt(3)))),List((root,next.profile,width)))
+      assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT DISTINCT vector_dims(embedding) FROM ch_chunks WHERE generation=?",root)(_.getInt(1))),List(width))
+    } finally {
+      // What the case registered and built goes with it: the owners back on the fixture's profile, the other space and
+      // its profile unregistered, the vector index of its dimensions dropped.
+      db.transaction { c =>
+        Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE")
+        Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",f.config.profile)
+        PostgresAdapter.unregistered(c,f.config)
+        Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.index(width)}"); ()
+      }
+      db.close()
+    }
+  }}
 }

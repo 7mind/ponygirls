@@ -9,8 +9,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
   * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
   * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
-  * builds the index of the embedding parts on. `identity` is the embedding identity the process is built under, and
-  * `told` receives what the start settled about it with the ledger of adopted manifests (below).
+  * builds the index of the embedding parts on; `startupSearchIndexBytes` is the largest table of search rows a start
+  * builds the vector index of the configured dimensions on. `identity` is the embedding identity the process is built
+  * under, and `told` receives what the start settled about it with the ledger of adopted manifests (below).
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -43,8 +44,24 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * decision was made on: a start that finds another one, because another process's start adopted meanwhile, fails,
   * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
-  * profile of another embedding space says so in a second line. An earlier release ignores the table. */
-final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) extends ArchiveLifecycle {
+  * profile of another embedding space says so in a second line. An earlier release ignores the table.
+  *
+  * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
+  * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
+  * are registered and every user has a target, the owners whose target is a profile of the preferred profile's
+  * policy and descriptor on another embedding space are moved to the preferred profile, with their jobs, at every
+  * start and whatever the start decided of its manifest. It is in this transaction and in no other, so the adoption,
+  * the profile, the moved targets, the ended and the new jobs, the runs they continue and the record of the
+  * retargeting exist together or not at all: a start that fails here leaves all of them as they were, and the start
+  * made again decides anew and retargets; a start that fails in a later phase leaves the retargeting done. The
+  * owners that the second line of an adoption counts ([[EmbeddingLedger.Settled]]) are those the retargeting does
+  * not move: of another policy or descriptor, or on a profile that is not registered. `told` also receives, after the lines of the decision, one line for the
+  * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
+  * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
+  * retargeted and then failed in a later phase is told by the next start that succeeds. */
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
@@ -73,16 +90,19 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
   /** What a gate of an index that a start builds decides on: the state of the index `index` (`valid`, `invalid`,
-    * `missing`) and the bytes of the main relation of the table `table` (0 where there is none). Both are looked for in
+    * `missing`) and the bytes of the table `table` as PostgreSQL's function `size` measures a relation (0 where there
+    * is none). Both are looked for in
     * the schema where a start makes its relations (the first of the connection's search path, as `CREATE TABLE IF NOT
     * EXISTS` and `CREATE INDEX IF NOT EXISTS` look), not along the path: a relation of the name in a later schema is
     * another archive's. The schema is found by its name as `current_schema()` gives it, as [[EmbeddingLedger.saved]]
     * finds it. The read of the size locks the table for as long as it reads and keeps no lock: it waits for a
     * transaction that holds the table exclusively. */
-  private def indexAndHeap(c: Connection,index: String,table: String): (String,Long) = {
+  private def indexAndSize(c: Connection,index: String,table: String,size: String): (String,Long) = {
     val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema()"
-    Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT pg_relation_size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
+    Sql.one(c,s"SELECT coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=(SELECT r.oid $own)),'missing'),coalesce((SELECT $size(r.oid) $own),0)",index,table)(r => (r.getString(1),r.getLong(2))).get
   }
+  /** [[indexAndSize]] with the bytes of the table's main relation, its heap. */
+  private def indexAndHeap(c: Connection,index: String,table: String): (String,Long) = indexAndSize(c,index,table,"pg_relation_size")
   /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap that this gate measures
     * at most `inlineBytes`; above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse
     * the start with the operator's psql commands. The bound is of the heap as measured: on a first application of
@@ -124,6 +144,41 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
+  }
+  /** The vector index of the configured dimensions ([[StoredVector.index]]) is built inside the start's transaction
+    * only over search rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing
+    * index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql
+    * commands (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R7). The build evaluates the
+    * index's predicate for every search row, also for a number of dimensions that no row has: that reads each row's
+    * vector, which is stored out of line unless it is short, under a lock that stops every writer of search rows
+    * until the start's transaction ends. So the size measured is the table's with its out-of-line values and without
+    * its indexes (`pg_table_size`, which counts the index of the table's out-of-line store as well: a table without
+    * a row measures one page); 0 where the start's schema has no such table yet. The index and the table are looked
+    * for in the schema where the start makes its relations ([[indexAndSize]]).
+    *
+    * Asked twice, under the start lock both times, as [[requireEmbeddingPartIndex]] is. The first ask, before the
+    * start's first migration, refuses a start before it has taken a table: the start holds its advisory lock by
+    * then and nothing of the table, which the read of the size locks only while it reads. The second, immediately
+    * before the statement that builds the index, applies the rule to what is there then: an index dropped or left
+    * invalid, and a table grown across the bound, since the first ask refuse the start by it, and its transaction
+    * rolls back, with what its migrations did. It reads what is committed when it is made, since the phase runs at
+    * READ COMMITTED. No lock is taken for it. Every start holds the table from migration 002's `CREATE INDEX IF NOT
+    * EXISTS ch_search_fts` on in `SHARE` mode, and from migration 028's `ALTER TABLE` on exclusively, both to the end
+    * of its transaction (observed in `pg_locks` with the statements of the migration files in psql, on a database
+    * that had them, PostgreSQL 18.7): a drop of the index, a concurrent build of it and a write of a search row by
+    * another transaction can complete after the first ask only until migration 002 has its lock. Those locks, which
+    * are not the gate's, keep all three out between the second ask and the build: without them what remains there
+    * is two consecutive statements of one transaction. So the bound is of the table as the second ask measures it.
+    *
+    * The index is found by its name and its validity: a valid index of the name with another definition is not
+    * detected. The name is the start's own, and the command of the refusal builds the definition a start builds
+    * ([[StoredVector.indexBuild]]). */
+  private def requireSearchIndex(c: Connection,dimensions: Int,inlineBytes: Long): Unit = {
+    val name=StoredVector.index(dimensions); val build=StoredVector.indexBuild(dimensions)
+    val (index,bytes)=indexAndSize(c,name,"ch_search_chunks","pg_table_size")
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    Check(index!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_chunks has $bytes bytes, more than the $inlineBytes a start builds index $name on; before starting this release, $psql $build;")
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -179,6 +234,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     var filled=Option.empty[String]
     var settled=Option.empty[EmbeddingLedger.Settled]
+    var changed=Option.empty[EmbeddingSpaceChange.Record]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -189,6 +245,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
+    val dimensions=SearchPolicy.dimensions(config)
+    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -210,12 +268,15 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
+    migrate(c,"040_embedding_space_change.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
     AnnotationPartials.supersededAtStart(c)
-    val dimensions=SearchPolicy.dimensions(config)
-    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
+    // Again: the index can have been dropped, and the table have grown, since the first ask. Within the bound, or the
+    // index is there: the build, or nothing.
+    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
@@ -248,7 +309,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     wordLists(c)
     StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
-    // After an adoption: the owners whose target stays a profile of another embedding space, every user having a target now.
+    // Every user having a target now: the owners of the preferred profile's annotation identity on another embedding
+    // space move to it, with their jobs. Then the record that the database holds of the latest retargeting, this
+    // start's or an earlier one's, for the line told once the start succeeded.
+    EmbeddingSpaceChange.retarget(c,declaration.profiles.preferred.profile)
+    changed=EmbeddingSpaceChange.latest(c)
+    // After an adoption: the owners whose target stays a profile of another embedding space, which the retargeting
+    // did not move.
     val stranded=identity.decision match {
       case ponygirls.retrieval.Adoption.Adopted(manifest,_) => EmbeddingLedger.stranded(c,manifest)
       case _ => 0
@@ -269,6 +336,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
     filled.foreach(report)
     settled.foreach(_.lines.foreach(told))
+    changed.foreach(record => told(record.line))
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)

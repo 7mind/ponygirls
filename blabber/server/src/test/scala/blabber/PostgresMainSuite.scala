@@ -10,6 +10,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.retrieval.ManifestEvent
+import ponygirls.runtime.{JdbcDatabase, JdbcPoolSizing}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -160,6 +161,47 @@ final class PostgresMainSuite extends munit.FunSuite {
         assertEquals((second.exited(left), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
         assertEquals(service.received(ManifestServer.DocumentPrefix).unsafeRunSync(), sent)
       } finally second.close()
+    } finally release.unsafeRunSync()
+  }
+
+  /** A request for `path` as nobody's browser sends it, or with `bearer` as its token: the status and the failure's code. */
+  private def refused(port: Int, path: String, bearer: Option[String]): (Int, String) = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", "application/json")
+    val answer = client.send(bearer.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code
+  }
+  /** What the lane's database holds of the models' readings, read while no server runs on it: the writers that
+    * wrote, and for each series the sum of what the minutes hold of it. */
+  private def readings(): (Int, Map[String, Long]) = JdbcDatabase.resource(PostgresAdapter.config, JdbcPoolSizing.compatible(PostgresAdapter.config.limits)).use(_.transaction { c =>
+    def rows[A](sql: String)(read: java.sql.ResultSet => A): List[A] = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { rows =>
+      Iterator.continually(rows).takeWhile(_.next()).map(read).toList })
+    rows("SELECT count(DISTINCT writer) FROM pony_retrieval_model_minutes")(_.getInt(1)).head ->
+      rows("SELECT series, sum(value) FROM pony_retrieval_model_minutes GROUP BY series")(row => row.getString(1) -> row.getLong(2)).toMap
+  }).unsafeRunSync()
+
+  test("the Models view as Main composes it on PostgreSQL: the server says nothing of it at its start, a request without a credential is refused unauthorized at /api/models/v1 and its history and a bearer token forbidden, as every route that serves a browser session refuses them; and a server that is told to stop writes the minute in progress under one writer, with the call its worker made for the posted message and the calls its searches made") {
+    val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
+    def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
+    val dir = temp.directory("blabber-postgres-main")
+    PostgresAdapter.database(PostgresAdapter.config).use(_ => IO.unit).unsafeRunSync()
+    val port = freePort()
+    val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
+    val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
+    try {
+      service.serve(manifest).unsafeRunSync()
+      val server = MainChild.start(dir, "serve", embedding(dir, port, ManifestServer.reporting(service.operationUrl, service.manifestUrl, credential(dir))))
+      try {
+        ready(server, deadline)
+        embedded(port, deadline)
+        val paths = List("/api/models/v1", "/api/models/v1/history/1h")
+        assertEquals((paths.map(refused(port, _, None)).distinct, paths.map(refused(port, _, Some(token))).distinct), (List((401, "unauthorized")), List((403, "forbidden"))))
+        server.terminate()
+        assertEquals((server.exited(left), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
+      } finally server.close()
+      val (writers, sums) = readings()
+      // The message's body is one chunk, sent once; the searches are as many as the case asked until the message was found.
+      assertEquals((writers, sums.get("embedding/documents/completed"), sums.get("embedding/documents/texts")), (1, Some(1L), Some(1L)))
+      assert(sums.get("embedding/queries/completed").exists(_ >= 1L) && sums.get("recorder/minute").exists(_ >= 1L), sums.toString)
     } finally release.unsafeRunSync()
   }
 

@@ -13,6 +13,7 @@ import org.http4s.dsl.io.*
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.http4s.AccountPlane
+import ponygirls.retrieval.{ModelsPlane, ModelsPlaneSettings}
 import scala.concurrent.duration.*
 
 /** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule of the
@@ -22,9 +23,12 @@ import scala.concurrent.duration.*
   * credential, a message body or exception text. A pull ends when its client closes the connection ([[Connections]]).
   * The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is what the upgrade asks the account system.
   * `accounts`: every request under `/api/account/` (the shared account plane), which labels a response with its caller
-  * through [[Http.labelled]]. `page`: every other `GET` outside `/api/`, the dashboard's files. */
+  * through [[Http.labelled]]. `page`: every other `GET` outside `/api/`, the dashboard's files. `models`: the Models
+  * view of a server whose storage keeps the models' readings, answered under `/api/models/`; none where the storage
+  * keeps none, and then that path is as unknown as any other. */
 final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
-  search: SearchService, hub: LiveHub, connections: Connections, page: WebRoot, maxRequestBytes: Int, log: String => IO[Unit]) {
+  search: SearchService, hub: LiveHub, connections: Connections, page: WebRoot, models: Option[blabber.ServingModels], maxRequestBytes: Int,
+  log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -46,11 +50,14 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       // Everything else (admission, pool and database failures included) has nothing the caller may be told.
       case _ => (Unavailable, true)
     }
+    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${StoreFailures.name(error)}")).as(refused(fault))
+  }
+  /** The answer of a refusal: its `Failure` under the status of its code. */
+  private def refused(fault: Fault): Response[IO] = {
     // Every 429 and every 503 carries Retry-After (R29, R51): its own wait, or for an outage the account protocol's.
     val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
-    val response = json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
+    json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
       .putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
-    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${StoreFailures.name(error)}")).as(response)
   }
 
   /** At most one `X-Blabber-Version`, and only the version this server speaks; a request without it is admitted. */
@@ -75,7 +82,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   private def admitted(request: Request[IO], admission: Admission): IO[Admitted] = IO(version(request)) *> callers.admit(request, admission)
   /** `bound`: the largest body of the route. */
   private def body[A](request: Request[IO], codec: BaboonJsonCodec[A], bound: Int): IO[A] = IO {
-    if (request.uri.query.nonEmpty) throw Fault.invalid("query parameters are not supported")
+    if (request.uri.query.nonEmpty) throw QueryParameters
     if (!request.contentType.exists(_.mediaType == MediaType.application.json)) throw Fault.invalid("application/json required")
     if (request.contentLength.exists(_ > bound)) throw TooLarge
   } *> request.body.take(bound.toLong + 1).compile.to(Array).timeoutTo(BodyReadTimeout, IO.raiseError(Fault.invalid("request body not received in time"))).map { bytes =>
@@ -95,6 +102,34 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     admitted(request, admission).flatMap(current => handler(current.caller).map(answered(output, _, current)))
   private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Http.Label])] = IO.pure((ok(output, value), None))
   private val acknowledged = api.Ack(true)
+
+  /** The shared plane of the dashboard's Models view, with Blabber's answers. Who reads is decided by [[modelsRoute]]:
+    * the plane's own `authorized` admits whatever it is given, because it is given only what that route admitted. A
+    * refusal of the plane is answered as Blabber answers the same refusal elsewhere: a path or a method the plane
+    * does not have is an unknown operation, a query string is `invalid` in the words of every other route, and a
+    * store that failed and an answer that failed otherwise are both `unavailable` with its `Retry-After`, as every
+    * failure that is no refusal ([[failure]]); of the second the plane tells the log one fixed line. */
+  private val modelsPlane: Option[ModelsPlane] = models.map(_.plane(ModelsPlaneSettings(authorized = _ => IO.unit, respond = json,
+    refused = code => refused(code match {
+      case "not-found" => UnknownOperation
+      case "invalid" => QueryParameters
+      case "unavailable" | "internal" => Unavailable
+    }), report = line => log(s"blabber: $line"))))
+  /** Every request under `/api/models/` of a server that has the Models view; of one that has none, nothing. It is
+    * admitted as every route admits its caller (the version, the transport, one credential), for a browser session
+    * only and without the actor ([[Admission.Models]]): no credential is `unauthorized` and a bearer token
+    * `forbidden` before the plane is asked, having read nothing of the readings. Then the plane's answer, a wait,
+    * and the caller checked again when it is there, whatever it is: one who no longer authenticates is
+    * `unauthorized`, whatever was read and also where the read failed. What the view asked for is delivered as every
+    * answer is, with the session's cookie renewed and the caller in the request log; a refusal of the plane (it
+    * answers one, it does not fail) as every refusal is, with neither. */
+  private val modelsRoute: PartialFunction[Request[IO], IO[(Response[IO], Option[Http.Label])]] =
+    modelsPlane.fold(PartialFunction.empty[Request[IO], IO[(Response[IO], Option[Http.Label])]]) { plane =>
+      { case request if plane.routes.isDefinedAt(request) =>
+        admitted(request, Admission.Models).flatMap(first => plane.routes(request).flatMap(answer => callers.recheck(request, Admission.Models, first).map { current =>
+          if (answer.status.isSuccess) (callers.delivered(answer, current), Some(Http.Label(current.caller.accountId, current.caller.credentialId))) else (answer, None)
+        })) }
+    }
 
   /** The live socket (design 7.2), for a browser session only: a bearer caller is refused before the upgrade. A request
     * without a valid credential is upgraded and closed with [[LiveHub.SignedOut]], so that a browser can tell "signed
@@ -170,6 +205,8 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
         search.search(caller.caller, Wire.search(input)).map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
       "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+    // The Models view, where the storage keeps the models' readings: no operation of the contract.
+    case _ if modelsRoute.isDefinedAt(request) => "models" -> modelsRoute(request)
     // The shared account plane answers every request under /api/account/ with the account protocol's bodies.
     case _ if accounts.isDefinedAt(request) =>
       AccountPlane.label(request.method, request.uri.path.renderString).getOrElse("account") ->
@@ -177,7 +214,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     // The dashboard (design 7.1): no credential, the transport rule, the page's headers.
     case GET -> _ if !request.uri.path.renderString.startsWith("/api/") =>
       "static" -> page.serve(request).handleErrorWith(error => failure("static", error).map(page.refused)).map((_, None))
-    case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
+    case _ => "unknown" -> IO.raiseError(UnknownOperation)
   }
 
   /** `ws`: the listener's WebSocket builder, through which the live route upgrades. */
@@ -250,6 +287,8 @@ object Http {
   /** The wait an outage's `503` names: the account protocol's (`ImperativeAccountApi.UnavailableRetryAfterSeconds`). */
   val UnavailableRetryAfterSeconds: Long = ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds
   private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)
+  private val UnknownOperation = Fault.notFound("unknown operation")
+  private val QueryParameters = Fault.invalid("query parameters are not supported")
   private val TooLarge = Fault.tooLarge("request too large")
   /** Whether `response` is a switch to the live socket (the listener writes its 101). */
   def upgraded(response: Response[IO]): Boolean = response.attributes.contains(Upgrade)
