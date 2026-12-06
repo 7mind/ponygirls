@@ -27,6 +27,8 @@ import { Activity } from './activity/Activity.tsx';
 import { retainedActivityRoute } from './activity/state.ts';
 import { useMutations } from './mutations.ts';
 import { MutationNotice } from './MutationNotice.tsx';
+import { askModelsView } from './models-view.ts';
+import { MODELS_REQUEST_TIMEOUT_MS } from 'models-web/models-client.js';
 export function ErrorNotice({ children }: { children: React.ReactNode }) { return <div className="notice error" role="alert">{children}</div>; }
 export function formatDate(value: string | undefined): string { if (!value) return 'date unavailable'; const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); }
 type NavView = Exclude<View, 'session'>;
@@ -79,6 +81,22 @@ function useAccountAdmin(userId: string | null): boolean {
     return () => controller.abort();
   }, [userId]);
   return admin !== null && admin.userId === userId && admin.admin;
+}
+/**
+ * Whether Activity's section Models shows the shared Models view. The page asks the server once for a signed-in user
+ * (models-view.ts), and gives the question the view module's own deadline of a request. Until the server has said that it
+ * has no such view the section shows it: the view then says itself what it could read, also of a server that never answered.
+ */
+function useModelsView(userId: string | null): boolean {
+  const [answer, setAnswer] = useState<{ userId: string; view: boolean } | null>(null);
+  useEffect(() => {
+    if (userId === null) return;
+    let current = true;
+    const question = askModelsView(window, MODELS_REQUEST_TIMEOUT_MS);
+    void question.answer.then(view => { if (current) setAnswer({ userId, view }); });
+    return () => { current = false; question.cancel(); };
+  }, [userId]);
+  return answer === null || answer.userId !== userId || answer.view;
 }
 function UserMenu({ user, admin }: { user: UserInfo; admin: boolean }) {
   return <Anchored className="user-menu" buttonClassName="user-button" buttonState={undefined} ariaLabel={user.login} describedBy={undefined} panel="menu" panelClassName="menu" panelLabel={undefined}
@@ -231,6 +249,7 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   const attention = useResource(connection, stats, `attention:${user === null ? '' : user.id}`, '', canRead, () => read(connection, new Operation_Activity(new ActivityQuery('', ActivityCollectorSort.CollectorId, SortDirection.Asc, undefined, ATTENTION_COLLECTOR_LIMIT)), r => r instanceof Result_Activity ? r.result : null));
   const attentionText = attention.data === null ? null : activityAttention(attention.data);
   const admin = useAccountAdmin(user === null ? null : user.id);
+  const modelsView = useModelsView(user === null ? null : user.id);
   // The account module signs out and reports another owner or a teardown; the identity is then read again.
   const renewalSuspend = renewal.suspend;
   useEffect(() => {
@@ -325,7 +344,7 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
     switch (item) {
       case 'archive': return <ArchiveView connection={connection} requests={archiveRequests} stats={stats} user={user} routing={routing} withdrawn={withdrawn}/>;
       case 'search': return <SearchView connection={connection} stats={stats} user={user} routing={routing}/>;
-      case 'activity': return <Activity connection={connection} stats={stats} user={user} actions={actions} routing={routing}/>;
+      case 'activity': return <Activity connection={connection} stats={stats} user={user} actions={actions} routing={routing} modelsView={modelsView}/>;
       case 'mcp': return <McpTester tester={tester}/>;
       case 'access': return <Access connection={connection} stats={stats} user={user} actions={actions}/>;
     }

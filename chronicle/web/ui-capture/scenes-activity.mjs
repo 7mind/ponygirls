@@ -1,5 +1,7 @@
 // Activity (UX-C5, spec §3.1): the states of the mockup `chronicle-activity.html`, named like its shots
 // (`chronicle-activity-<state>[-dark]-<width>.png`, spec §8 item 10) so that each pairs with its mockup for `look`.
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { PRIMARY, SECONDARY, PHONE, withScene, nav, settle, inspect } from './lib.mjs';
 import { seededFixture, api } from './seed.mjs';
 
@@ -30,6 +32,17 @@ async function filterJobs(page, expression) {
   await page.waitForFunction(value => new URLSearchParams(location.hash.split('?')[1]).get('q') === value, expression); await idle(page, 'activity-jobs');
 }
 const blur = page => page.evaluate(() => { document.activeElement.blur(); });
+// The section Models with the shared Models view (shared/models-web): the scripted server answers its plane from the data
+// of a page of the view's mockups, and a capture is named like that page's shot (`chronicle-models[-<state>][-dark]-<width>.png`).
+const MODELS_WEB = process.env.MODELS_WEB_ROOT === undefined ? new URL('../../../shared/models-web/', import.meta.url) : pathToFileURL(`${process.env.MODELS_WEB_ROOT}/`);
+function modelsPage(name) { const page = JSON.parse(readFileSync(new URL(`dev/mock/${name}.json`, MODELS_WEB), 'utf8')); return { summary: page.summary, history: page.history }; }
+const modelsShot = (state, variant) => `chronicle-models${state === '' ? '' : `-${state}`}${variant.scheme === 'dark' ? '-dark' : ''}-${variant.viewport.tag}.png`;
+/** Opens the section Models and waits until the view has drawn its charts and the live table under it is read. */
+async function models(page) {
+  await tab(page, 'Models').click();
+  await section(page, 'Models').locator('[data-models-outlet] [data-chart="latency"] svg.chart path.series-line').first().waitFor({ state: 'attached' });
+  await section(page, 'Models').getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor();
+}
 
 export function registerActivity(scenario) {
   for (const [viewport, scheme] of [[PRIMARY, 'light'], [SECONDARY, 'light'], [PHONE, 'light'], [PRIMARY, 'dark']]) {
@@ -42,6 +55,19 @@ export function registerActivity(scenario) {
         await list(page, 'Jobs', 'activity-jobs'); await blur(page); await settle(page, 300);
         await shot('activity', '', 'Jobs: scope, query bar, counter, shortcut row and the document table', 'sub-navigation Jobs', { file: named('jobs', variant) });
         await inspect(page, ctx.recorder, `activity-jobs-${scheme}-${viewport.tag}`);
+      });
+    });
+  }
+  for (const [viewport, scheme] of [[PRIMARY, 'light'], [PHONE, 'light'], [PRIMARY, 'dark']]) {
+    const variant = variantOf(viewport, scheme);
+    scenario(`activity-models-${scheme}-${viewport.tag}`, async ctx => {
+      await withScene(ctx, variant, { fixture: seededFixture(fixture => { scripted(fixture); fixture.models = modelsPage('chronicle-models'); }) }, async ({ page, shot }) => {
+        await overview(page); await models(page); await blur(page); await settle(page, 300);
+        await shot('activity', '', 'Models: the shared view (the models in use, the index in pieces, the earlier models, 24 hours of calls) above the live table under "Right now"', 'sub-navigation Models; the server answers the mockup page of the steady state', { file: modelsShot('', variant), full: true });
+        await inspect(page, ctx.recorder, `activity-models-${scheme}-${viewport.tag}`);
+        if (viewport !== PRIMARY || scheme !== 'light') return;
+        const bar = await main(page).locator('.activity-subnav').boundingBox();
+        await shot('activity', '', 'The sub-navigation of Activity with the tab Models current', 'sub-navigation Models', { file: modelsShot('tabs', variant), clip: bar });
       });
     });
   }
@@ -75,8 +101,8 @@ export function registerActivity(scenario) {
       await shot('activity', '', 'A new snapshot reorders the list: the pill announces it, the rows stay until it is applied', 'change a job, Refresh snapshots', { file: named('jobs-updates', variant) });
       await filterJobs(page, `(${FAILED}) AND collector:"laptop-a"`); await section(page, 'Jobs').locator('[data-list-state="empty"]').waitFor(); await blur(page); await settle(page, 300);
       await shot('activity', '', 'No matching current jobs: Look in History and Clear filter', 'an unmatched expression', { file: named('empty', variant) });
-      await tab(page, 'Model usage').click(); await page.getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor(); await settle(page, 300);
-      await shot('activity', '', 'Model usage: the measures per purpose and the indexing settings', 'sub-navigation Model usage', { file: named('usage', variant) });
+      await tab(page, 'Models').click(); await section(page, 'Model usage').getByRole('table', { name: 'Completed model call usage', exact: true }).waitFor(); await settle(page, 300);
+      await shot('activity', '', 'Models on a server without the Models view: the live table\'s own section, Model usage, with the measures per purpose and the indexing settings', 'sub-navigation Models', { file: named('usage', variant) });
       await tab(page, 'Maintenance').click(); await section(page, 'Maintenance').waitFor(); await settle(page, 300);
       await shot('activity', '', 'Maintenance: retry failed jobs and rebuild the archive index as cards with scope figures', 'sub-navigation Maintenance', { file: named('maintenance', variant) });
       await section(page, 'Maintenance').getByRole('button', { name: 'Retry all current failed indexing jobs', exact: true }).click();
@@ -87,6 +113,10 @@ export function registerActivity(scenario) {
       const rebuild = page.getByRole('dialog', { name: 'Rebuild the archive index?', exact: true }); await rebuild.getByRole('checkbox').waitFor(); await settle(page, 300);
       await shot('activity', '', 'Rebuild preview dialog: captured HEADs, replacement jobs, current target and the confirmation checkbox', 'Rebuild archive index', { file: named('rebuild-confirm', variant) });
       await rebuild.getByRole('button', { name: 'Cancel', exact: true }).click();
+    });
+    await withScene(ctx, variant, { fixture: seededFixture(fixture => { scripted(fixture); fixture.models = modelsPage('chronicle-models-change'); }) }, async ({ page, shot }) => {
+      await overview(page); await models(page); await section(page, 'Models').locator('[data-notice="change"] .models-progress-line > .muted').waitFor(); await settle(page, 300);
+      await shot('activity', '', 'Models during a change of the embedding model: the notice with its progress and rate in pieces and what the change means for search, the index line, the earlier models', 'sub-navigation Models; the server answers the mockup page of a change', { file: modelsShot('change', variant), full: true });
     });
     await withScene(ctx, variant, { fixture: seededFixture(scripted) }, async ({ page, fixture, shot }) => {
       await page.evaluate(() => { location.hash = '#/activity/jobs'; }); await rows(page, 'activity-jobs').first().waitFor();

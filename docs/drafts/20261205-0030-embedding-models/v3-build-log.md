@@ -437,3 +437,65 @@ to allow, and runs with the suites at the end of slice 5.
 
 **Not changed, on purpose.** `MW/dev/mock/answers.mjs:169` quotes the mockups' page in a comment, and
 `export.mjs:106` names the mockups' charts by their own text: both are the mockups' words.
+
+## Slice 5: the page (W1 to W13), with B1 to B3
+
+**Built** (work in progress at this commit: the cases of the slice and the web's unit tests pass; the existing
+scenario scripts, the whole browser suite and the Nix checks are still to run).
+- W1 `W/index.html`: the view's module after the account module's, its style sheet after the account's.
+- W2 `W/vite.config.ts`: the three files of `MW/` among the shared assets (served by the development server, emitted
+  by the build), and the plugin loads `MW/models-client.js` under the name `models-web/models-client.js`, from
+  `MODELS_WEB_ROOT` or the checkout; `W/src/models-web.d.ts` declares the one constant the dashboard takes of it.
+- W3 `nix/pkg/chronicle/web.nix`, W4 `nix/tests/chronicle-browser.nix`: `MODELS_WEB_ROOT`, the three files; the
+  browser check's also holds the data of two mockup pages, which the cases answer the plane with.
+- W9 `W/src/models-view.ts` (new, no DOM): `askModelsView(page, deadlineMs)`, the page's one question. False, "no
+  view", for a 404 without a `Failure` body alone; true for every other outcome, a 404 with a `Failure`, a failed
+  request, a body that cannot be read and a question that nothing ended within the deadline among them, which the
+  question then ends itself. `W/src/App.tsx`: `useModelsView(userId)` asks once for a signed-in user with
+  `MODELS_REQUEST_TIMEOUT_MS` of the module (imported, rule 2) and answers true until the server has said "no
+  view"; `Activity` gets it.
+- W5 `W/src/activity/Activity.tsx`: the tab reads "Models"; the section is, with the view,
+  `section.page.page-narrow[aria-label="Models"][data-view="activity-models"]` with one `div.stack-lg` that holds
+  `div[data-models-outlet="embedded"].stack-lg` and the live table's blocks; without it, today's section
+  (`aria-label="Model usage"`, `data-view="activity-usage"`). Each form has a key, so that React never makes
+  another element of the outlet's node, into which the module puts children that React does not know.
+- W6 `W/src/ModelUsage.tsx`: `ModelUsageView` takes its place, `page` (its title "Model usage", as today) or
+  `under-models` (the heading row `div.page-head.models-now-head` with `h2.section-title` "Right now", the same
+  sub-line and button), and gives the blocks of a stack, which the caller makes.
+- W7 `W/src/router.ts`: the section `models` in the place of `usage`; `parseFragment` reads
+  `#/activity/usage[?…]` as `moved`, and the router rewrites such an address where it stands and goes on with the
+  arrival as it came (`rewrite`, taken out of `navigate`), so that a link to the earlier address arrives at the top
+  as a link to the section does.
+- W8 `W/src/activity/Overview.tsx:63`: the card's "Details" leads to the section's address (the card keeps its
+  heading "Model usage": it is the live table's summary).
+- W10 `W/src/activity.css`: `.models-now-head{margin-bottom:0}`, the mockups' rule.
+- W11 the three fixture pages that render the application (`harness.html`, `goal50.html`, `live-archive.html`) load
+  the view's module and style sheet as `index.html` does.
+- W12 `W/tests-browser/fixture.mjs`: the plane `/api/models/v1` of the scripted server, by default a server without
+  the view (404 "Not found", as the server answers a path it does not have), with `models` the two answers of a
+  server with it, and `modelsQuestion` to hold the page's question or to leave it unanswered;
+  `activity-models.mjs` (new, six cases) in `run-all.mjs` and in `test:activity`; `W/ui-capture/scenes-activity.mjs`:
+  the tab's name, and the captures of the section with the view.
+- W13 `W/README.md`: the section and its contract in the four places.
+
+**Failed first.** The unit tests, with the question as Haystack asks its own (any 404 is "no view", no deadline) and
+the router as it was (`E2/s5-unit-failfirst.log`): 5 of 8 failed: `'usage'` where `'models'` is expected in the
+sections; `#/activity/usage` read as `invalid`; "404 with a Failure" taken for "no view"; "at the deadline the page
+ends the request"; a 404 whose body does not end answered `false` at once where the question is still to be under
+way. The browser cases, with the fixture, the pages and the script in place and nothing of the dashboard changed
+(`E2/s5-browser-failfirst.log`, each case alone): the tabs `['Overview','Collectors','Jobs','Model usage',
+'Maintenance']`; no outlet at `#/activity/usage`; no Activity at `#/activity/models` (the router took it for an
+unknown fragment); "the page did not ask whether the server has the Models view" (twice: the server without the
+view, the server that never answers); "models.js is in the built dashboard".
+
+**Runs.** `npm run typecheck && npm test` in `W/`: 194 tests, 0 failed (`E2/s5-unit-pass.log`; 186 before the
+slice). `tests-browser/activity-models.mjs`: 6 cases, 0 failed (`E2/s5-models-run1.log`, load 48 at its start).
+One run was started against the rule of the load: `tsc --noEmit` at a 1-minute load of 69.4 (16:11 UTC); every run
+since goes through `E2/gated.sh`, which starts nothing at 60 or more.
+
+**Differs from the brief.** Rule 3's first clause, "the dashboard's router leaves a fragment that begins `#models`
+alone", does not apply to an embedded outlet (the coordinator's ruling of 15:5x UTC, (b)): the module's README has
+it for a routed outlet ("A host's router must ignore fragments that start with `#models`, as it ignores
+`#account`", under "Routed outlet"), and of the embedded one it says "It owns no fragment, hides nothing and
+dispatches no event". `#models` stays an unknown fragment of this dashboard, which the router rewrites to the
+default route; the second case of `activity-models.mjs` and a unit test hold it.
