@@ -13,7 +13,7 @@ export function summary(item: InboxItem, sessionId: string): string {
   return `${item.id} [${item.status}] ${title(item)}\nOrigin: ${origin(item, sessionId)}`;
 }
 
-/** The message the requesting session receives when the user resolved or reopened its item. */
+/** The message the requesting session receives when the user resolved or reopened its item, or its marker closed it. */
 export function notice(item: InboxItem, sessionId: string): string {
   const head = `${item.kind === "question" ? "Decision update" : "Operator action update"}\nProject: ${item.project}\nID: ${item.id}\nRevision: ${item.revision}\nStatus: ${item.status}\nOrigin: ${origin(item, sessionId)}`;
   if (item.kind === "question") {
@@ -27,7 +27,10 @@ export function notice(item: InboxItem, sessionId: string): string {
     ].join("\n\n");
   }
   const note = item.note === null ? [] : [`User's note:\n${item.note}`];
-  const outcome = item.status === "done"
+  const outcome = item.closedOnMarker
+    ? [`The inbox closed this request itself: its completion marker appeared (${item.marker}). The user reported nothing.`,
+      "The marker says that the action ended, not that it succeeded. Read its result before relying on it. An attempt that failed or was cancelled is over: another one needs a new request. This gives no broader authorization."]
+    : item.status === "done"
     ? ["The user reports this action as done.", ...note, "Check the result where it can be observed before relying on it. A report on this action gives no broader authorization."]
     : item.status === "dismissed"
       ? ["The user dismissed this request: the action was not performed.", ...note, "This is not approval to perform the action or to reach its effect another way."]
@@ -47,5 +50,7 @@ export const UNVERIFIED = `Inbox verification is unavailable. Historical answers
 export function created(item: InboxItem): string {
   return item.kind === "question"
     ? `${item.id} created (${item.status}). The user can answer via /inbox or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.`
-    : `${item.id} created (${item.status}). The user can report it done via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`;
+    : item.marker === null
+      ? `${item.id} created (${item.status}). The user can report it done via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`
+      : `${item.id} created (${item.status}). When ${item.marker} appears, the inbox closes it and resumes this session: arm no other watcher for it and do not close it yourself. The user can also report it via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`;
 }

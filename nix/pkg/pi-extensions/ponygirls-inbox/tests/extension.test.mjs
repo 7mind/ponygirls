@@ -17,7 +17,10 @@ function eventBus() {
   };
 }
 
-function fixture(t) {
+/** `exchangeDirectory` is where the session leaves scripts for the user; `files` are the marker files that exist. */
+function fixture(t, { exchangeDirectory = null } = {}) {
+  const files = new Set();
+  const hooks = { beforeClose: null };
   const preferences = { path: "memory:decisions", value: { enabled: true }, failure: null, inherited: false,
     readOverrides() { const value = this.read(); return this.inherited ? {} : value; },
     writeOverrides(value) { this.value = { enabled: value.enabled === undefined ? true : value.enabled }; this.inherited = value.enabled === undefined; },
@@ -80,12 +83,18 @@ function fixture(t) {
       if (unavailable) throw new Error("test storage unavailable");
       return generation();
     };
+    const closeOnMarker = store.closeOnMarker.bind(store);
+    store.closeOnMarker = (project, id) => {
+      if (hooks.beforeClose !== null) hooks.beforeClose();
+      return closeOnMarker(project, id);
+    };
     return store;
   }, projectFor: () => { if (projectFailure) throw new Error("test project resolution failed"); return "project-a"; },
-    watch: (refresh) => { tick = refresh; watching = true; return () => { watching = false; }; } });
+    watch: (refresh) => { tick = refresh; watching = true; return () => { watching = false; }; },
+    fileExists: (file) => files.has(file), exchangeDirectory });
   t.after(() => { handlers.get("session_shutdown")({}, ctx); rmSync(dir, { recursive: true, force: true }); });
   const start = () => handlers.get("session_start")({}, ctx);
-  return { path, pi, ctx, entries, messages, widgets, notifications, preferences, shortcuts, start, tick: () => tick(), watching: () => watching,
+  return { path, pi, ctx, entries, messages, widgets, notifications, preferences, shortcuts, files, hooks, start, tick: () => tick(), watching: () => watching,
     reads: () => ({ ...reads }),
     setActive: (value) => { active = value; },
     active: () => active, tool: () => tool, completions: (prefix) => commands.get("inbox").getArgumentCompletions(prefix),
@@ -955,7 +964,7 @@ test("polls with the inbox open ask for a frame when a stored item or a shown ag
   assert.equal(frames, before + 1);
   const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.request("project-a", { request: "Merge it", instructions: "", context: "", sessionId: "other", toolCallId: "other" });
+  external.request("project-a", { request: "Merge it", instructions: "", context: "", marker: null, sessionId: "other", toolCallId: "other" });
   f.tick();
   assert.equal(frames, before + 2, "another session's request appears");
   assert.match(pane.render(100).join("\n"), /OA1\s+! pending/);
@@ -1063,9 +1072,9 @@ test("another session's report on this session's action is discovered; its own a
   await f.call({ action: "request", request: "Log in to GitLab" }, "own");
   const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  const theirs = external.request("project-a", { request: "Theirs", instructions: "", context: "", sessionId: "other", toolCallId: "other" });
+  const theirs = external.request("project-a", { request: "Theirs", instructions: "", context: "", marker: null, sessionId: "other", toolCallId: "other" });
   external.resolve("project-a", theirs.id, 1, { status: "done", note: "not for origin" });
-  const foreign = external.request("project-b", { request: "Foreign", instructions: "", context: "", sessionId: "origin", toolCallId: "foreign" });
+  const foreign = external.request("project-b", { request: "Foreign", instructions: "", context: "", marker: null, sessionId: "origin", toolCallId: "foreign" });
   external.resolve("project-b", foreign.id, 1, { status: "done", note: "another project" });
   f.tick();
   assert.equal(f.messages.length, 0);
@@ -1077,6 +1086,138 @@ test("another session's report on this session's action is discovered; its own a
   assert.equal(index.customType, "inbox-index");
   assert.match(index.content, /^Inbox — same project, index only\nDone in other sessions: OA2\n/);
   assert.doesNotMatch(index.content, /OA1|Theirs|not for origin/);
+});
+
+test("an action with a marker is closed when the marker appears, and its session is told once that nobody reported it", async (t) => {
+  const f = fixture(t); f.start();
+  const marker = "/tmp/exchange/u/job-1.done";
+  const made = await f.call({ action: "request", request: "Run the exchange script job-1", instructions: 'bash "/tmp/exchange/u/job-1.sh"', marker }, "marked");
+  assert.deepEqual([made.details.id, made.details.marker, made.details.status], ["OA1", marker, "pending"]);
+  assert.match(made.content[0].text, /^OA1 created \(pending\)\. When \/tmp\/exchange\/u\/job-1\.done appears, the inbox closes it and resumes this session: arm no other watcher for it and do not close it yourself\./);
+  await f.call({ action: "request", request: "Merge the request" }, "unmarked");
+  f.tick(); f.tick();
+  assert.equal(f.messages.length, 0, "nothing is closed while the marker is not there");
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  assert.deepEqual(external.list("project-a").map((item) => `${item.id}:${item.status}`), ["OA1:pending", "OA2:pending"]);
+
+  f.files.add(marker); f.tick();
+  const closed = external.get("project-a", "OA1");
+  assert.deepEqual([closed.status, closed.note, closed.revision, closed.closedOnMarker], ["done", null, 2, true]);
+  assert.equal(external.get("project-a", "OA2").status, "pending", "an action without a marker waits for the user");
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.messages[0].options, { triggerTurn: true, deliverAs: "steer" });
+  assert.deepEqual(f.messages[0].message.details.records, [{ id: "OA1", revision: 2, status: "done" }]);
+  const text = f.messages[0].message.content;
+  assert.match(text, /^Operator action update\nProject: project-a\nID: OA1\nRevision: 2\nStatus: done\nOrigin: current session\n\nRequested action:\nRun the exchange script job-1\n\n/);
+  assert.ok(text.endsWith([
+    "The inbox closed this request itself: its completion marker appeared (/tmp/exchange/u/job-1.done). The user reported nothing.",
+    "The marker says that the action ended, not that it succeeded. Read its result before relying on it. An attempt that failed or was cancelled is over: another one needs a new request. This gives no broader authorization.",
+  ].join("\n\n")), text);
+  assert.doesNotMatch(text, /The user reports this action as done/);
+  f.tick(); f.tick();
+  assert.equal(f.messages.length, 1, "one notice for one closing");
+  assert.equal(external.get("project-a", "OA1").revision, 2);
+  const read = await f.call({ action: "get", id: "OA1" }, "read");
+  assert.deepEqual([JSON.parse(read.content[0].text).closedOnMarker, JSON.parse(read.content[0].text).marker], [true, marker]);
+});
+
+test("a marker closes no action of another session, none the user resolved or reopened, and none while automation is off", async (t) => {
+  const f = fixture(t); f.start();
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  const theirs = external.request("project-a", { request: "Theirs", instructions: "", context: "", marker: "/x/theirs.done", sessionId: "other", toolCallId: "other" });
+  f.files.add("/x/theirs.done"); f.tick();
+  assert.equal(external.get("project-a", theirs.id).status, "pending", "its own session closes it");
+
+  await f.call({ action: "request", request: "Dismissed before it ran", marker: "/x/dismissed.done" }, "dismissed");
+  await f.command("dismiss OA2 Not needed after all");
+  f.files.add("/x/dismissed.done"); f.tick();
+  assert.deepEqual([external.get("project-a", "OA2").status, external.get("project-a", "OA2").revision], ["dismissed", 2]);
+
+  await f.call({ action: "request", request: "Closed, then reopened", marker: "/x/reopened.done" }, "reopened");
+  f.files.add("/x/reopened.done"); f.tick();
+  assert.equal(external.get("project-a", "OA3").closedOnMarker, true);
+  await f.command("reopen OA3");
+  f.tick(); f.tick();
+  assert.deepEqual([external.get("project-a", "OA3").status, external.get("project-a", "OA3").revision], ["pending", 3], "the user reopened it: the marker that is still there does not close it again");
+  assert.match(f.messages.at(-1).message.content, /ID: OA3[\s\S]*The user reopened this request/);
+
+  await f.call({ action: "request", request: "Requested, then automation goes off", marker: "/x/off.done" }, "off");
+  await f.command("off");
+  f.files.add("/x/off.done"); f.tick();
+  assert.equal(external.get("project-a", "OA4").status, "pending");
+  const before = f.messages.length;
+  await f.command("on");
+  assert.deepEqual([external.get("project-a", "OA4").status, external.get("project-a", "OA4").closedOnMarker], ["done", true], "on again, what waited is reconciled");
+  assert.equal(f.messages.length, before + 1);
+});
+
+test("the user's resolution that lands while the marker is being acted on stands, and nothing is reported as a failure", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "request", request: "Run it", marker: "/x/race.done" }, "race");
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  f.hooks.beforeClose = () => { external.resolve("project-a", "OA1", 1, { status: "dismissed", note: "Cancelled it" }); f.hooks.beforeClose = null; };
+  f.files.add("/x/race.done"); f.tick();
+  const item = external.get("project-a", "OA1");
+  assert.deepEqual([item.status, item.note, item.revision, item.closedOnMarker], ["dismissed", "Cancelled it", 2, false]);
+  assert.deepEqual(f.notifications, []);
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].message.content, /The user dismissed this request: the action was not performed\.[\s\S]*Cancelled it/);
+});
+
+test("a storage fault while closing on a marker is shown like any other, and the closing is made when storage is back", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "request", request: "Run it", marker: "/x/fault.done" }, "fault");
+  f.hooks.beforeClose = () => { throw new Error("test storage unavailable"); };
+  f.files.add("/x/fault.done"); f.tick();
+  assert.deepEqual(f.notifications.map((item) => item.level), ["error"]);
+  assert.match(f.notifications[0].message, /Inbox unavailable: test storage unavailable/);
+  f.hooks.beforeClose = null; f.tick();
+  assert.equal(f.messages.length, 1);
+  assert.match(f.notifications.at(-1).message, /available again/);
+});
+
+test("a request whose marker is there already is refused, and a replayed call still gets the item it made", async (t) => {
+  const f = fixture(t); f.start();
+  f.files.add("/x/stale.done");
+  await assert.rejects(f.call({ action: "request", request: "Run it again", marker: "/x/stale.done" }, "stale"),
+    /^Error: \/x\/stale\.done exists already\. A marker is a file that the action creates when it ends: use a fresh name for the script and its files$/);
+  await assert.rejects(f.call({ action: "request", request: "Run it", marker: "relative.done" }, "relative"), /marker must be the absolute path of a file, on one line/);
+  await assert.rejects(f.call({ action: "ask", question: "A question?", marker: "/x/q.done" }, "question"), /marker belongs to request, not to ask/);
+  assert.deepEqual((await f.call({ action: "list", status: "all" }, "list")).details.items, [], "a refused request stores nothing");
+
+  const made = await f.call({ action: "request", request: "Run it", marker: "/x/fresh.done" }, "fresh");
+  f.files.add("/x/fresh.done"); f.tick();
+  const replayed = await f.call({ action: "request", request: "Run it", marker: "/x/fresh.done" }, "fresh");
+  assert.deepEqual([replayed.details.id, replayed.details.status, replayed.details.closedOnMarker], [made.details.id, "done", true]);
+});
+
+test("in a session with an exchange directory, a request that names a script of it without a marker is refused with the marker to pass", async (t) => {
+  const f = fixture(t, { exchangeDirectory: "/tmp/exchange/u" }); f.start();
+  const refusal = /^Error: This request names the exchange script \/tmp\/exchange\/u\/job-1\.sh and gives no marker\. Pass marker with the file the script creates when it ends \(\/tmp\/exchange\/u\/job-1\.done by the environment skill\): the inbox then closes the item and resumes this session when the script has ended, and no other watcher is needed$/;
+  for (const params of [
+    { request: "Run the script", instructions: 'Run `bash "/tmp/exchange/u/job-1.sh"` in a host terminal.' },
+    { request: "Run /tmp/exchange/u/job-1.sh in a host terminal" },
+    { request: "Run the script", context: "The script (/tmp/exchange/u/job-1.sh) reads one file." },
+    { request: "Run the script", instructions: "Its output goes to /tmp/exchange/u/job-1.out.\n```bash\nbash /tmp/exchange/u/job-1.sh\n```" },
+    { request: "In a host terminal, run /tmp/exchange/u/job-1.sh." },
+    { request: "Run the script", instructions: "Review /tmp/exchange/u/job-1.sh, then run it." },
+  ]) await assert.rejects(f.call({ action: "request", ...params }, "refused"), refusal, JSON.stringify(params));
+  assert.deepEqual((await f.call({ action: "list", status: "all" }, "list")).details.items, []);
+
+  const made = await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"', marker: "/tmp/exchange/u/job-1.done" }, "marked");
+  assert.equal(made.details.id, "OA1");
+  // What names no script of the directory is requested as before.
+  assert.equal((await f.call({ action: "request", request: "Merge MR !12", instructions: "The notes are in /tmp/exchange/u/notes.txt; the script /opt/tools/run.sh is not ours." }, "other")).details.id, "OA2");
+  assert.equal((await f.call({ action: "request", request: "Read /tmp/exchange/users.sh" }, "sibling")).details.id, "OA3");
+  // A call that is replayed gets its item, whatever is true of its script by then.
+  assert.equal((await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"' }, "marked")).details.id, "OA1");
+});
+
+test("without an exchange directory a request that names a script is an ordinary request", async (t) => {
+  const f = fixture(t); f.start();
+  const made = await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"' }, "plain");
+  assert.deepEqual([made.details.id, made.details.marker], ["OA1", null]);
+  assert.match(made.content[0].text, /^OA1 created \(pending\)\. The user can report it done via \/inbox or chat;/);
 });
 
 test("agents record what the user said in chat about an action, at the observed revision", async (t) => {
