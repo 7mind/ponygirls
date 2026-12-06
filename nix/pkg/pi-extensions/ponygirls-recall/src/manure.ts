@@ -3,10 +3,12 @@
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { failureReason, mcpAnswer, mcpOffered, mcpTool } from './mcp.ts';
-import { wholeFrom, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { readCall, wholeFrom, type RecallSource, type SourceQuery, type SourceRead, type SourceReading } from './source.ts';
 
 export const MANURE_SEARCH = mcpTool('manure', 'search');
 export const MANURE_GET = mcpTool('manure', 'get_artifact');
+/** A read of an artifact's record: the tool `get_artifact`, which does nothing else. */
+const READ: SourceRead = { tool: MANURE_GET, always: {} };
 /**
  * The longest search text a search of any mode takes, in UTF-16 units: the bound of the index behind the server. The
  * tool's own bound on the text of an expression, 4,096 units, is wider, and a text between the two is refused.
@@ -53,7 +55,7 @@ function read(structured: unknown, query: SourceQuery): SourceReading {
   const hits = structured.hits.map((found: Static<typeof hit>) => ({
     what: `artifact ${found.artifact.artifact_id} "${found.artifact.name}" (${found.artifact.kind}; tags ${found.artifact.tags.length === 0 ? 'none' : found.artifact.tags.join(', ')}; created ${found.artifact.created_at})`,
     excerpt: found.evidence.length === 0 ? null : `matched its ${found.evidence[0].field}: ${found.evidence[0].text}`,
-    read: { tool: MANURE_GET, args: { artifact_id: found.artifact.artifact_id } },
+    read: readCall(READ, { artifact_id: found.artifact.artifact_id }),
   }));
   // Of a ranking the server counts the candidates it ranked, not what matches.
   return { kind: 'hits', hits, mode: structured.mode, total: structured.count_scope === 'exactmatches' ? structured.total : null, partial: structured.pending_note };
@@ -68,6 +70,7 @@ export const MANURE: RecallSource = {
   offered: mcpOffered('manure'),
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: true, dates: false, longestQuery: MANURE_LONGEST_TEXT },
   ownMode: OWN_DEFAULT,
+  reads: READ,
   plan(query) {
     const { repository } = query.project;
     if (query.scope === 'project' && repository.kind === 'unknown') return { kind: 'not-applicable', reason: `the project of this session could not be resolved (${repository.reason}); scope all asks every project` };

@@ -12,6 +12,21 @@ export type JsonValue = string | number | boolean | null | readonly JsonValue[] 
 export type ToolArguments = { readonly [argument: string]: JsonValue };
 export interface ToolCall { readonly tool: string; readonly args: ToolArguments }
 
+/**
+ * What a read call of a source is: its tool, and the arguments that every read of it has, which is the action where
+ * the tool has several. A hit's read call is made of it (`readCall`), and a call that is given to `recall` to be read
+ * is held against it (`isReadOf`): the two cannot differ.
+ */
+export interface SourceRead { readonly tool: string; readonly always: ToolArguments }
+/** A read call of a source with these further arguments. */
+export function readCall(read: SourceRead, args: ToolArguments): ToolCall {
+  return { tool: read.tool, args: { ...read.always, ...args } };
+}
+/** Whether a call is a read of this kind: that tool, with each of the arguments every read has as it is there. */
+export function isReadOf(read: SourceRead, call: ToolCall): boolean {
+  return call.tool === read.tool && Object.entries(read.always).every(([name, value]) => Object.hasOwn(call.args, name) && call.args[name] === value);
+}
+
 /** What a source can apply of a query. The core asks nothing of a source that cannot apply what was chosen. */
 export interface SourceAbilities {
   /** For each mode of `recall`, the name of that mode in the source's own tool, or null where it has none. */
@@ -114,6 +129,8 @@ export interface RecallSource {
   readonly abilities: SourceAbilities;
   /** The source's own name of the mode it searches in when the caller chose none. */
   readonly ownMode: string;
+  /** What a read call of it is; null where its hits have none. */
+  readonly reads: SourceRead | null;
   /**
    * How a query becomes a call of its tool, or the reason this query cannot be put to it. `registered` are the
    * source's own `tools` as the session has them now, in their order: for a tool whose parameters change while the
