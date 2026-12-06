@@ -157,21 +157,21 @@ for (let polls = 1; ; polls++) {
     const cost = processCost(worker.pid);
     const files = index.catalogue.files();
     console.log(`\n1. the conversation indexed: ${files.length} session files; ${seconds(indexedAt - began)} s; index directory ${megabytes(indexedBytes)} MB; worker peak resident ${megabytes(cost.peakBytes)} MB, processor ${cost.cpuSeconds.toFixed(0)} s; unread then ${progress.unread.files} files; load ${load()}`);
-    state = await meaningState(root, redaction, sources);
+    state = await meaningState(root, sources);
     if (state === null || state.service !== true) throw new Error('the search settings of the agent directory name no embedding service: nothing would be embedded');
     embeddingFrom = { at: performance.now(), withVector: state.withVector ?? 0 };
   }
   const cost = processCost(worker.pid);
   if (lease !== null && lease.doing === 'embedding') resident.push(cost.residentBytes);
   if (polls % STATE_EVERY_POLLS === 0) {
-    state = await meaningState(root, redaction, sources);
+    state = await meaningState(root, sources);
     console.log(`   ${since()} s: ${state.withVector} of ${state.chunks} chunks have a vector; worker resident ${megabytes(cost.residentBytes)} MB; saved graph ${state.graph === null || state.graph.saved === null ? 'none' : `${state.graph.saved.vectors} vectors`}; the worker's last count ${state.recorded.unembedded} without a vector; load ${load()}`);
   }
   // The worker's own word, recorded under its lease: a step found nothing left to embed.
   if (index.catalogue.embedding().complete) break;
 }
 const embeddedAt = performance.now();
-state = await meaningState(root, redaction, sources);
+state = await meaningState(root, sources);
 const embedCost = processCost(worker.pid);
 const embeddedSeconds = (embeddedAt - embeddingFrom.at) / 1000;
 const embedded = state.withVector - embeddingFrom.withVector;
