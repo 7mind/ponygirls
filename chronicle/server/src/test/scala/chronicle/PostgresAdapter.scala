@@ -400,6 +400,9 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
       FROM ch_index_checkpoint_refs r JOIN ch_jobs j ON j.id=r.job_id AND j.run_id=r.run_id WHERE r.job_id=?""",job) { r =>
     (IndexingStage.valueOf(r.getString(1)),r.getInt(2),r.getInt(3)) -> (r.getObject(4,classOf[UUID]),r.getInt(5),r.getInt(6))
   }.toMap)
+  def references(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = db.transaction(c => Sql.rows(c,"SELECT stage,window_ordinal,part,source_job,source_window,source_part FROM ch_index_checkpoint_refs WHERE job_id=? AND run_id=?",job,run) { r =>
+    (IndexingStage.valueOf(r.getString(1)),r.getInt(2),r.getInt(3)) -> (r.getObject(4,classOf[UUID]),r.getInt(5),r.getInt(6))
+  }.toMap)
   def resumeHint(job: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT transient_range::text FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1))).flatten)
   def staged(job: UUID): Option[UUID] = db.transaction(c => Sql.one(c,"SELECT st.generation FROM ch_staged_generations st JOIN ch_jobs j ON j.id=st.job_id AND j.run_id=st.run_id WHERE st.job_id=?",job)(_.getObject(1,classOf[UUID])))
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
