@@ -674,9 +674,12 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
         * pairs are chosen inside a CASE, which the planner does not read as a condition on either side and so does
         * not use to make the join an inner one. Should a later PostgreSQL reduce it all the same, no answer
         * changes: the rows are those of the inner join either way, and the cases of SearchManyMatchesTest that read
-        * the join's kind in an executed plan fail. The planner hashes the side it takes for the smaller, which is
-        * the fence: about 100 bytes a row of the hash memory (60 MB for 600,000 rows; beyond `work_mem` times
-        * `hash_mem_multiplier` in batches on disk). Arguments: in hybrid the space. */
+        * the join's kind in an executed plan fail. Which side is hashed is the planner's choice. Measured on one
+        * copy of production's size (2026-12-06; that copy's plans): the corpus in 124 of 124 such joins, at most
+        * 1,174 kB in one batch, also where the fence returned 584,537 rows and where the corpus was estimated at
+        * 9 sessions. Were it the fence, a row of it takes about 100 bytes of the hash memory (a table of the
+        * author's: 60 MB for 600,000 rows; beyond `work_mem` times `hash_mem_multiplier` in batches on disk).
+        * Arguments: in hybrid the space. */
       def reached(name: String,sessions: String,ordinals: String): String =
         s"$name AS MATERIALIZED(SELECT ${of("ch")},$kept FROM (SELECT ${of("ch")} FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM $sessions x))$ordinals AND ${compatible}ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN corpus c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END)"
       ranked match {
