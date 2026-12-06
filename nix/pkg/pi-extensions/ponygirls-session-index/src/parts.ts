@@ -18,7 +18,7 @@ export interface Part { readonly place: number; readonly kind: PartKind; readonl
 
 /** What one line of a session file is to the index. */
 export interface EntryRead {
-  /** Whether the line is a JSON object. */
+  /** Whether the line is a JSON object of at most MAX_ENTRY_BYTES. */
   readonly entry: boolean;
   readonly parts: readonly Part[];
   /** Parts that the redaction could not read and that are therefore not indexed. */
@@ -49,8 +49,13 @@ export function digestOf(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** A longer line is not parsed: as a string and as a parsed value it would take several times its size of the
+ *  worker's memory. No tool result or image that Pi writes comes near it. */
+export const MAX_ENTRY_BYTES = 64 << 20;
+
 /** The parts of one line, with their texts redacted. A text that is empty is no part. */
 export function readEntry(line: Buffer, redaction: Redaction): EntryRead {
+  if (line.length > MAX_ENTRY_BYTES) return NO_ENTRY;
   let parsed: unknown;
   try { parsed = JSON.parse(line.toString('utf8')); } catch { return NO_ENTRY; }
   const entry = fields(parsed);
