@@ -189,8 +189,9 @@ An operator action:
 `request` says in one sentence what the user is asked to do, `instructions` gives
 the exact steps or commands, and `context` says why and what waits on it.
 
-An action whose end leaves a file names that file as its `marker`, an absolute
-path. The case it is made for is the exchange script of a sandboxed session, which
+An action whose end leaves a file names that file as its `marker`: an absolute
+path on one line, of a regular file (a directory of that name is not the marker).
+The case it is made for is the exchange script of a sandboxed session, which
 creates its `.done` file when it ends:
 
 ```json
@@ -217,11 +218,18 @@ no watcher is needed beside it, and neither the user nor the agent closes the it
   the user's to close, also while the marker is still there.
 - While automation is off nothing is closed; enabling it again closes what waited.
 - A request whose marker exists already is refused: a marker is a file that the
-  action creates. A replayed call still returns the item it made.
+  action creates. A replayed call still returns the item it made; its receipt
+  promises a closing only while the item still awaits its marker.
 - In a session with an exchange directory (`SMIND_EXCHANGE_DIR`), a request that
   names a script of that directory and gives no marker is refused, with the marker
   to pass. Such a request without a marker would leave the session without a
-  resumption and the item open after the script ran.
+  resumption and the item open after the script ran. A script is a path under the
+  directory that ends in `.sh`, as the request, the instructions or the context
+  write it: bare up to a space, or in quotes, where it may hold spaces. The same
+  characters inside a longer path (`/var/tmp/exchange/...`) are another directory.
+- A closing that fails (a storage fault) is reported as any storage fault is, once,
+  and tried again at every poll. The poll that failed still closes the other items
+  and delivers what the store gives.
 - `get` shows `marker` and `closedOnMarker`. The latter is true from the closing
   until the item changes again (a report with a note, a dismissal, a reopening).
 - The pane shows such an item as `✓ done` without a note; it does not show the
