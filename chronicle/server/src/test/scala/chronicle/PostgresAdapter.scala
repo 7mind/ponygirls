@@ -6,15 +6,47 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
+import scala.jdk.CollectionConverters.*
 
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
   /** The variable in which a runner names the JDBC URL of the database it owns. */
   private val runnerDatabase = "CHRONICLE_TEST_JDBC"
+  /** How a runner shows which databases are its own, in the form of the ClickHouse fixture's interlock
+    * (ponygirls.clickhouse.OwnedServer): the variable names the runner's root directory, and the file `markerFile` of
+    * that directory names every database that the runner made and serves, one line each, the word `Marker` and the
+    * JDBC URL. chronicle/scripts/test-postgres.sh writes the file beside its clusters. */
+  private val runnerRoot = "PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT"
+  private val markerFile = ".owned-test-only"
+  val Marker = "ponygirls-owned-chronicle-postgres-test-v1"
+  /** The refusal of a database that the runner's marker does not name: the message of the failure that it raises,
+    * which is no [[DomainError]], so that no case takes it for a refusal of the product that it expects. */
+  val unowned = s"refused: no database of this run's own: chronicle/scripts/test-postgres.sh names the databases that it made in the file $markerFile of its root directory ($runnerRoot), and Chronicle's PostgreSQL fixtures, which migrate and empty a database, open no other"
+  /** The safety interlock, decided in this one place for every fixture: whether a JDBC URL names a database that the
+    * runner of `environment` made. A start migrates a database, and a reset empties it and removes its registry and
+    * its users, so the fixtures open only what the marker file of the runner's root names: without a root, without
+    * the file, and for a URL that no line of the file names, nothing. A URL is taken as a configuration states it or
+    * as a driver reports it of a connection: what a fixture's wrapping driver puts before `jdbc:postgresql://`, and
+    * the parameters from `?` on, are no part of a database's name. Pure, but for reading the file. */
+  private[chronicle] def owned(environment: String => Option[String]): String => Boolean = {
+    val named=environment(runnerRoot).map(java.nio.file.Path.of(_,markerFile)).filter(java.nio.file.Files.isRegularFile(_))
+      .fold(Set.empty[String])(file => java.nio.file.Files.readAllLines(file).asScala.collect { case line if line.startsWith(s"$Marker ") => line.stripPrefix(s"$Marker ") }.toSet)
+    url => { val from=url.indexOf("jdbc:postgresql://"); from>=0 && named(url.substring(from).takeWhile(_!='?')) }
+  }
+  /** The decision for this JVM: its environment and its runner's marker, read once. */
+  private lazy val own: String => Boolean = owned(sys.env.get)
+  /** Fails the calling case unless `owns` says that the runner made the database that `url` names. */
+  private def admit(owns: String => Boolean,url: String): Unit = if(!owns(url)) throw new IllegalStateException(unowned)
+  /** The JDBC URL of the database that the runner names for this JVM, where a suite first asks for its database: the
+    * fixtures' configuration takes it from here (Fixtures.config, the one place of the test tree where the variable
+    * becomes a URL). None outside a runner. A URL that the runner's marker does not name is refused here: a failure
+    * and never a skip, before anything opens that database. */
+  def named(): Option[String] = { val url=sys.env.get(runnerDatabase); url.foreach(admit(own,_)); url }
   /** Chronicle's convention for a missing database: outside the runners a PostgreSQL case is skipped, explicitly; the
-    * runners set CHRONICLE_REQUIRE_POSTGRES, under which it fails. */
-  def required(): Unit = if(!sys.env.contains(runnerDatabase)) {
+    * runners set CHRONICLE_REQUIRE_POSTGRES, under which it fails. A database that is named and is not the runner's
+    * own fails the case ([[named]]). */
+  def required(): Unit = if(named().isEmpty) {
     Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
     munit.Assertions.assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh")
   }
@@ -49,8 +81,10 @@ object PostgresAdapter extends StoreAdapter {
     * this adapter's ([[empty]]) and that of each suite that has a fixture of its own, where the sources are emptied.
     * The runs that jobs continue (ch_run_continuations) go with their jobs, where the sources are emptied. Nothing
     * references a registry row by a foreign key: a target, a job or a generation that is left naming a removed profile
-    * names an unregistered one. */
-  def unregistered(c: java.sql.Connection,config: Config): Unit = { registry(c,config); undeclared(c,config) }
+    * names an unregistered one. Refused before its first statement on a connection of a database that the runner's
+    * marker does not name ([[owned]]): the connection's own URL decides, as its driver reports it, whatever
+    * configuration the caller built and whatever it asked before. */
+  def unregistered(c: java.sql.Connection,config: Config): Unit = { admit(own,c.getMetaData.getURL); registry(c,config); undeclared(c,config) }
   /** The registry's part of [[unregistered]]: the profiles, the embedding spaces and the records. Alone it is what
     * this adapter takes back when a case ends, for what the case's starts registered: the case's sources are still
     * there then, and no user is removed. */
@@ -92,14 +126,16 @@ object PostgresAdapter extends StoreAdapter {
     * So are the profiles and embedding spaces that the case's starts registered beyond `config`'s own, and the
     * records that they left of a retargeting ([[registry]]): the suite that follows may not reset them either,
     * and its first start would act on them. */
-  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
+  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own)(run) }
   /** The refusal of a configuration that names another database than the runner's. */
   val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
-  /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset). The safety interlock: a start
-    * migrates and the reset empties, so `config` is refused before its database is opened unless it names that URL exactly,
-    * whatever configuration a caller builds. */
-  private[chronicle] def database(config: Config,runner: Option[String])(run: PostgresStore => Unit): Unit = {
+  /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset) and whose marker
+    * decides `owned` ([[owned]]). The safety interlock: a start migrates and the reset empties, so `config` is refused
+    * before its database is opened unless it names that URL exactly, whatever configuration a caller builds, and
+    * unless the runner made that database. */
+  private[chronicle] def database(config: Config,runner: Option[String],owned: String => Boolean)(run: PostgresStore => Unit): Unit = {
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
+    admit(owned,config.jdbcUrl)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
     try {
       db.initialize(); empty(db,config)
