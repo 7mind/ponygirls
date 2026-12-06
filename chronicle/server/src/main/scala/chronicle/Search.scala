@@ -403,14 +403,15 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *
     *  - `matched` is the list rows of the reader's sessions that match the text (in hybrid of a compatible profile:
     *    the compatible profiles are selected once, not once a row), found through the lists' index and taken without
-    *    their lists, each with `own`: whether it is a row of its session's published generation, which is a piece
-    *    without a further test. It is the one read of the word index, and nothing of it is tested here.
+    *    their lists. It is the one read of the word index and the one join with the corpus, and nothing of it is
+    *    tested here. A row has `own`: whether it is a row of its session's published generation, which is a piece
+    *    without a further test; a row of another generation has its session's lineage and version beside it, which
+    *    are all that its test needs ([[GenerationRows.piece]]: a probe of the lineage's segments).
     *  - `many` decides whether the pieces number more than `rankedPieces`, exactly, by the cheapest of three ways,
     *    which a CASE takes in their order. More own rows than that: they do (`above`), and no row was tested. No
     *    more rows of both kinds than that: they do not. Between the two the pieces are counted: `whole` is every
-    *    piece of `matched`, each row of another generation tested once ([[GenerationRows.piece]]: a probe of the
-    *    lineage's segments), which is what the statement before the two steps did for every search. `tested`: the
-    *    second or the third way, so that `whole` is, or may be, made.
+    *    piece of `matched`, each row of another generation tested once, which is what the statement before the two
+    *    steps did for every search. `tested`: the second or the third way, so that `whole` is, or may be, made.
     *  - Not `above`: `picked` is `whole`, every piece.
     *  - `above`, two steps with W = `window` and K = `sessionPieces`. `win` is the pieces at an ordinal below W of
     *    every session of the corpus, `head` each session's first K of them. `unfinished` is the sessions of the
@@ -423,12 +424,22 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *    rows of another generation below W, and from W on those of the unfinished sessions; a row from W on of a
     *    session that the first step finished is never tested, sorted or numbered.
     *
-    * Which branch runs is decided as the statement runs, not as it is planned: each is gated by a scalar subquery
-    * of `many` (a one-time filter of the plan; a branch that is not taken is not executed). What a step tests does
-    * not rest on the planner's estimates either: the test stands where only the step's rows reach it (after the
-    * scan's test of the ordinal; in the join with `unfinished`, which carries the lineage for it). W is a literal
-    * of the text, K and `rankedPieces` are bound as they were; no branch and no test depends on a value being
-    * known to the planner, so a cached generic plan does the same work. */
+    * What the form keeps from the planner. The planner knows nothing of how many lists hold a word (no statistics
+    * of `words`, by design) and little of how many sessions a filter leaves, so its estimates of `matched` and of
+    * everything read from it are a few rows, whatever the millions. Nothing after `matched` is therefore left to
+    * its choice:
+    *
+    *  - No relation after `matched` joins. A step scans `matched` (or `whole`); whether a row's session is
+    *    unfinished is asked of a hashed set of their ids (`IN` inside a CASE, which is never made a join), and so
+    *    is whether a numbered row has one of the places its session has left (1 to K less what `head` has of it).
+    *    The sessions with fewer than K in `head` are found by grouping the corpus and `head` together.
+    *  - Which branch runs is decided as the statement runs: each is gated by a scalar subquery of `many` (a
+    *    one-time filter of the plan; a branch that is not taken is not executed).
+    *  - What is tested is decided by a CASE, which evaluates in its order: a row is tested only after its ordinal
+    *    and, in the second step, its session have admitted it.
+    *
+    * W is a literal of the text, K and `rankedPieces` are bound as they were; no branch and no test depends on a
+    * value being known to the planner, so a cached generic plan does the same work. */
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,pass,scope,false)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
@@ -449,20 +460,24 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       // The compatible profiles, selected once a statement: a list row is of one of them exactly when the test of
       // one row (IndexProfiles.compatibleSql of its profile) passes.
       val (compatible,space)=if(hybrid) (s"ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${IndexProfiles.compatibleSql("known.profile")})) AND ",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)) else ("",Nil)
-      def piece(session: String,of: String): String = GenerationRows.piece(s"$session.published",s"$session.lineage",s"$session.lineage_version",of)
+      // Whether the row `m` of `matched` is a piece: its published generation's own, or a row of another generation
+      // that a segment of its session's lineage holds (GenerationRows.piece of a row without a generation of its own).
+      val piece=s"(m.own OR ${GenerationRows.piece("NULL::uuid","m.lineage","m.lineage_version","m")})"
       def gate(condition: String): String = s"(SELECT $condition FROM many)"
       def numbered(relation: String): String = s"(SELECT r.*,row_number() OVER(PARTITION BY r.session_id ORDER BY ${SearchPolicy.tieBreakSql("r.")}) AS place FROM $relation r) x"
+      /** Whether the session of the row `of` is unfinished: asked of the hashed ids, inside a CASE alone. */
+      def unfinished(of: String): String = s"$of.session_id IN (SELECT u.id FROM unfinished u)"
       val (window,sessionPieces,rankedPieces)=(ranking.window,ranking.sessionPieces,ranking.rankedPieces)
       SearchStatement(s"${readable.sql},"+
-        s"matched AS MATERIALIZED(SELECT ${of("ch")},c.published=ch.generation AS own FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
-        s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m JOIN corpus c ON c.id=m.session_id WHERE ${piece("c","m")}),"+
+        s"matched AS MATERIALIZED(SELECT ${of("ch")},c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
+        s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
         s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
-        s"win AS(SELECT ${of("m")} FROM matched m JOIN corpus c ON c.id=m.session_id WHERE ${gate("above AND NOT tested")} AND m.ordinal<$window AND ${piece("c","m")} UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
+        s"win AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
         s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
-        s"unfinished AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version,coalesce(h.n,0) AS have FROM corpus c LEFT JOIN (SELECT session_id,count(*) AS n FROM head GROUP BY session_id) h ON h.session_id=c.id WHERE ${gate("above")} AND coalesce(h.n,0)<?),"+
-        s"rest AS(SELECT ${of("m")},u.have FROM matched m JOIN unfinished u ON u.id=m.session_id WHERE ${gate("above AND NOT tested")} AND m.ordinal>=$window AND ${piece("u","m")} UNION ALL SELECT ${of("w")},u.have FROM whole w JOIN unfinished u ON u.id=w.session_id WHERE ${gate("above AND tested")} AND w.ordinal>=$window),"+
-        s"picked AS MATERIALIZED(SELECT $row FROM head UNION ALL SELECT ${of("x")} FROM ${numbered("rest")} WHERE x.have+x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
-        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
+        s"unfinished AS MATERIALIZED(SELECT t.id,sum(t.n) AS have FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t WHERE ${gate("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
+        s"rest AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"+
+        s"picked AS MATERIALIZED(SELECT $row FROM head UNION ALL SELECT ${of("x")} FROM ${numbered("rest")} WHERE CASE WHEN x.place<=? THEN (x.session_id,x.place) IN (SELECT u.id,generate_series(1,?-u.have) FROM unfinished u) END UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
+        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces,sessionPieces))
     }
     if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)
