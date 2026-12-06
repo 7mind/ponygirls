@@ -56,11 +56,15 @@ of those files and in no other. A filter that names nothing gives an empty answe
 
 **`find`: one hit a session file.** First the sessions that match in the conversation index, then those that
 match in the activity index only; the two are never ranked together.
-- `words`: within each, the sessions stand in the order of their best passages as the engine ranks passages
-  (BM25, higher first; then the key by code point; then the start), which is a total order. The engine ranks
-  passages, not sessions, and a search narrowed to some sessions is the search of all with the others left out,
-  in the same order. So the tool asks for the best passages of the sessions it has not found yet, again and
-  again: each call finds at least one more session, and its first passage is that session's best.
+- `words`: one statement of the engine an index (`wordKeys`) names every part that matches; from those come
+  the sessions that match, in the conversation and in the activity only, their exact count, and how many parts
+  of each session match. Within each of the two groups the sessions stand in the order of their best passages
+  as the engine ranks passages (BM25, higher first; then the key by code point; then the start), which is a
+  total order. The engine ranks passages, not sessions, and a search narrowed to some sessions is the search of
+  all with the others left out, in the same order. So for the sessions of the page, and for no others, the tool
+  asks for the best passages of the sessions it has not placed yet, again and again: each call places at least
+  one more session, and its first passage is that session's best. An index whose sessions all stand before the
+  page is not ranked at all.
 - `literal`: the index names candidates (every document that holds the text is among them; others may be), and
   each is compared with its text read back. A session's passage is its first part in the file that holds the
   text; within each of the two groups the sessions stand newest first by their start, then by the file's id. A
@@ -68,12 +72,23 @@ match in the activity index only; the two are never ranked together.
 - A hit says the session's id, its name or the beginning of its first prompt, its start, its project, whether it
   is a subagent's and of which session, whether it is this session; the kind of the passage; an excerpt of at
   most 300 characters read back through `read(key)`, so it is the redacted text that was indexed, or the hit
-  says that its text can no longer be read; how many more passages of the session match, in each index; and the
+  says that its text can no longer be read; how many more parts of the session match, in each index; and the
   place that `read` takes.
-- Beside the hits: how many sessions match. The count is exact where the search came to its end, and "at least"
-  where the bound ended the counting: then it is the number of sessions found until then. For `literal` also how
-  many candidates were not compared, counted in sessions that are no hit so far (each could be a session that
-  the answer lacks), and how many could not be read back.
+- Beside the hits: how many sessions match. For `words` the count is exact. For `literal` it is exact where
+  every candidate that could add a session was compared, and "at least" where the bound ended the comparing:
+  then it is the number of sessions found until then, with how many candidates were not compared, counted in
+  sessions that are no hit so far (each could be a session that the answer lacks), and how many could not be
+  read back.
+- **What a `find` costs**, with M the chunks of the whole index that match the query and N the session files:
+  the filter reads the catalogue's N rows and names the files it leaves to the engine with each call. `words`:
+  two statements that each visit the M matches once, unranked; then, for a page, at most one ranked call a
+  session of the page (`offset + limit` at worst, one or two where the best passages are of different
+  sessions), each visiting the M matches and sorting those of the sessions not placed yet; then one line read
+  from a session file for each hit. So a page costs at most (`offset + limit` + 2) × M: a deep page of a query
+  of frequent words runs into the bound and says so, and nothing grows with the product of the index and the
+  sessions that match. `literal`: one statement an index for the candidates, then one line read and parsed for
+  each candidate compared, in the order of the sessions; the count needs a comparison for every session that
+  has a candidate, which is what the bound ends first.
 
 **`list`**: the sessions that the filters leave, newest first by the time of the last entry read (by the start
 where no entry had a time; then by the file's id): id, name or first prompt, start, last entry, size, project,
@@ -101,8 +116,8 @@ opens the index, asks Git for the project where the scope is `project`, answers 
 waits. After 4,000 ms (`QUESTION_BOUND_MILLISECONDS`) it ends the thread whatever that is doing, and the answer
 says that the question was ended, that nothing of its result is given, and how to narrow it. Inside the thread,
 after three quarters of the bound (`CHECKING_SHARE`), the question stops what it can leave undone and says what
-it left: it stops counting sessions ("at least"), stops comparing candidates of a literal, does not count a
-hit's further passages, or, where the page itself is not full yet, gives the hits it has as the first of the
+it left: it stops comparing candidates of a literal and so counting its sessions ("at least"), does not count a
+hit's further parts, or, where the page itself is not full yet, gives the hits it has as the first of the
 page and says that the search was ended. A part of a result is never given as the whole.
 
 ## The index
@@ -334,10 +349,8 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
   (`CatalogueFormatChanged`), not converted.
 - `read(key)` opens the file and parses one line for each key; nothing is cached between calls.
 - A question pays for its thread: it loads the modules and opens the catalogue and both indices each time.
-- `find` asks the engine once for each session it finds at worst (when one session holds the hundred best
-  passages), and each of those calls costs as much as the query matches in all sessions: a query of frequent
-  words runs into the bound. The engine's `wordKeys` (all matching documents in one statement, a later unit of
-  the engine) would give the sessions and their count at once.
+- The engine has no ranking of sessions: a page of `find` by words asks it once for each session of the page
+  at worst, and each call visits every match of the query in the index.
 - Two files of one session id are two hits and two rows of a list.
 
 ## Tests
