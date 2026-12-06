@@ -35,6 +35,13 @@ class RetrievalCoreTest extends munit.FunSuite {
     intercept[RetrievalError](CandidateSql.annDistance(3,"embedding) OR true --"))
     intercept[RetrievalError](AttributeKey.parse("name' OR true"))
   }
+  test("BA: the reranking relations of the shared index, as texts: what Haystack's and Manure's index sent before the cast of a query's vector became an argument of the function, in each mode") {
+    val ranked="ranked AS(SELECT *,CASE WHEN document @@ websearch_to_tsquery('english',?) THEN ts_rank_cd(document,websearch_to_tsquery('english',?)) ELSE 0 END AS lex,embedding <=> ?::vector AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,id) AS lr,row_number() OVER(ORDER BY distance,id) AS vr FROM ranked),scored AS(SELECT *,"
+    val sessions=" AS score FROM ranked2),sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,id)"
+    assertEquals(CandidateSql.rerankCtes(RetrievalMode.Lexical,"source_id"),ranked+"lex"+sessions)
+    assertEquals(CandidateSql.rerankCtes(RetrievalMode.Semantic,"source_id"),ranked+"1.0-distance"+sessions)
+    assertEquals(CandidateSql.rerankCtes(RetrievalMode.Hybrid,"source_id"),ranked+"(CASE WHEN lex>0 THEN 1.0/(60+lr) ELSE 0 END)+1.0/(60+vr)"+sessions)
+  }
   test("BA: the settings of a candidate scan through the HNSW index, as production sets them") {
     assertEquals(CandidateSql.configureStatements,List("SET LOCAL hnsw.iterative_scan = strict_order","SET LOCAL hnsw.ef_search = 1000",
       "SET LOCAL hnsw.max_scan_tuples = 200000","SET LOCAL hnsw.scan_mem_multiplier = 4"))
