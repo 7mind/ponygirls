@@ -314,6 +314,32 @@ test('a count that includes the session that asks says so, in find and in list, 
       assert.deepEqual(lines(null, {}, 'list'), { ownAmong: false, line: '3 sessions, newest first by the last entry.', marked: 0 });
       assert.deepEqual(lines(asker, { filter: { ...ALL, session: 'other' } }, 'list'), { ownAmong: false, line: '1 session, newest first by the last entry.', marked: 0 });
       assert.equal(lines(asker, { filter: { ...ALL, session: 'asker' } }, 'list').line, '1 session (this session), newest first by the last entry.');
+      // The later pages of a list, each asked with the view of the page before: the clause on every page, the row's mark on one.
+      const pagesOfList: Array<{ line: string; marked: number }> = [];
+      for (let offset = 0, view: string | null = null; offset < 3; offset += 1) {
+        const answer = list({ index, redaction: NO_REDACTION, own: identityOfFile(asker) }, { kind: 'list', filter: ALL, limit: 1, offset, setting: 'everything', view, ownFile: asker });
+        assert.ok(answer.kind === 'listed' && answer.ownAmong);
+        view = answer.view;
+        const shown = answerText({ kind: 'answered', answer }, offset, 4_000).split('\n');
+        pagesOfList.push({ line: shown[1]!, marked: shown.filter((line) => line.includes('; this session;')).length });
+      }
+      assert.deepEqual(pagesOfList.map((page) => page.line), Array.from({ length: 3 }, () => '3 sessions, this session among them, newest first by the last entry.'));
+      assert.deepEqual(pagesOfList.map((page) => page.marked).sort(), [0, 0, 1]);
+      // A literal whose comparing the clock ended after the asking session was found and before the other was
+      // compared: the count is "at least", and the asking session is known to be in it. `other` is the newer of
+      // the two and is compared first.
+      let asked = 0;
+      const partly = find({ index, redaction: NO_REDACTION, own: identityOfFile(other) }, { kind: 'find', query: 'brass sextant', mode: 'literal', filter: ALL, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: other }, { over: () => (asked += 1) > 1 });
+      assert.ok(partly.kind === 'found');
+      assert.deepEqual({ sessions: partly.sessions, exact: partly.exact, ownAmong: partly.ownAmong, undecided: partly.undecided, hits: partly.hits.map((hit) => [hit.session.session, hit.session.own]) },
+        { sessions: 1, exact: false, ownAmong: true, undecided: 1, hits: [['other', true]] });
+      assert.equal(answerText({ kind: 'answered', answer: partly }, 0, 4_000).split('\n')[1], 'At least 1 session matches (this session): what was not compared is said below.');
+      // The same clock, asked from the session that was not reached: it is not known to be among the matches, and is not said to be.
+      asked = 0;
+      const unreached = find({ index, redaction: NO_REDACTION, own: identityOfFile(asker) }, { kind: 'find', query: 'brass sextant', mode: 'literal', filter: ALL, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: asker }, { over: () => (asked += 1) > 1 });
+      assert.ok(unreached.kind === 'found');
+      assert.deepEqual({ sessions: unreached.sessions, exact: unreached.exact, ownAmong: unreached.ownAmong }, { sessions: 1, exact: false, ownAmong: false });
+      assert.equal(answerText({ kind: 'answered', answer: unreached }, 0, 4_000).split('\n')[1], 'At least 1 session matches: what was not compared is said below.');
       // A literal whose comparing the clock ended before the asking session was reached does not say what it does not know.
       const cut = find({ index, redaction: NO_REDACTION, own: identityOfFile(asker) }, { kind: 'find', query: 'brass sextant', mode: 'literal', filter: ALL, limit: 5, offset: 0, setting: 'everything', view: null, ownFile: asker }, { over: () => true });
       assert.ok(cut.kind === 'found');
