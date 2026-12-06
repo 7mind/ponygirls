@@ -16,9 +16,10 @@ an answer claims, the bound of a question). This unit adds it to `recall` as the
    other six. It calls `session_recall` with the action `find` and reads the outcome's `details` (the tool
    gives its answer there as data: `src/tool.ts` of the session index), never the text. It imports nothing of
    the session index; an answer of another form than it expects is `unreadable`.
-2. **Place in the lists**: the id and the label as the pane's design note names the source
-   (`docs/drafts/20261206-1300-recall-and-session-index-panes.md`, "Session index"); its place in the fixed
-   order of groups as that note's Sources table has it. Say what you took.
+2. **Place in the lists**: the label `Session index`, as the pane's design note names the source
+   (`docs/drafts/20261206-1300-recall-and-session-index-panes.md`, section 3, which the owner confirmed); its
+   place in the fixed order of groups is that note's: after the Historian and before Chronicle. The id is
+   yours to choose in the manner of the other six; say what you took.
 3. **The mapping.** No mode chosen, or `lexical`: the tool's mode `words`; the heading says which, as the
    other local sources say it. `literal`: `literal`. `semantic` and `hybrid`: not applicable, no call, with the
    reason that this source matches words and exact text only. `scope`, `after`, `before`: passed as they are
@@ -61,10 +62,10 @@ an answer claims, the bound of a question). This unit adds it to `recall` as the
 
 - Yours: `nix/pkg/pi-extensions/ponygirls-recall/` and its check's wiring in `flake.nix` if the fixture needs
   the session index laid out beside it. Not yours: the session index, any other extension.
-- The base of the unit is the main line `be2af2b57`. Another unit (X3b) changes the session index now: a tool
-  result that is under a tool's guard is no longer indexed, a count gains a clause where the asking session is
-  among the matches, and the tool's own results are no longer indexed. None of it changes the form of
-  `details` as far as the coordinator knows; read data, not prose, and the unit cannot break you.
+- The base of the unit is the main line commit that your task message names. Another unit (X3b) changes the
+  session index now: a tool result that is under a tool's guard is no longer indexed, and the line of a count
+  gains a clause where the asking session is among the matches. Neither changes the form of `details` as far
+  as the coordinator knows; read data, not prose, and that unit cannot break you.
 - A checkpoint commit at least every fifteen minutes; every run bounded; no push. No session of Pi in the
   owner's `~/.pi/agent`.
 - Checks on the committed tree, all exit 0: the bundle, `ponygirls-recall`, `ponygirls-session-index`,

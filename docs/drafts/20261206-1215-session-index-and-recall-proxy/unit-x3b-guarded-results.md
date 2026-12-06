@@ -20,9 +20,9 @@ tool results from session files into an index, and `session_recall` hands them o
 exists yet, so nothing has been exposed; the coordinator does not recommend switching the tool on before this
 unit lands.
 
-Two smaller things of the same place come with it, both seen in the canary of the tool
-(`session-recall-canary-results.md`): a later search finds the asking session through the answers of its own
-earlier searches, and a count of matching sessions includes the asking session without saying so.
+One smaller thing of the same place comes with it, written down by the canary of the tool
+(`session-recall-canary-results.md`, section 9): a count of matching sessions includes the asking session and
+says so only on the hit, not on the line of the count.
 
 ## What is fixed
 
@@ -40,23 +40,21 @@ earlier searches, and a count of matching sessions includes the asking session w
    arguments) is a part as before. Details of any other shape change nothing and never make the reader throw.
    The session index imports nothing of the other extensions: the rule is restated in its README in the
    contract's words, with the places that state it elsewhere.
-3. **The results of `session_recall` itself are not indexed** (its calls' arguments are). They are copies of
-   passages that the index holds at their origin, and indexing them makes every search findable as a hit of the
-   session that asked. `read` shows them as any other tool result. Results of other tools, `recall` among
-   them, are indexed as before.
-4. **A count that includes the asking session says so**: where the session that asks is among the sessions
+3. **A count that includes the asking session says so**: where the session that asks is among the sessions
    that match, the line of the count has the clause "this session among them" (or words as short), in `find`
    and in `list`. The hit's own mark stays.
-5. **An index built before this unit is built again.** The catalogue records the identity of what makes a
-   part's text (`setTexts`) and a worker of another identity retires every file: the rule of 2 and 3 is part
-   of that identity. Test: an index built by the base's code holds the guarded phrase; after one pass of this
+4. **An index built before this unit is built again.** The catalogue records the identity of what makes a
+   part's text (`setTexts`) and a worker of another identity retires every file: the rule of 2 is part of
+   that identity. Test: an index built by the base's code holds the guarded phrase; after one pass of this
    unit's worker the phrase is found nowhere, and no answer in between claims the index is whole.
-6. **Nothing else changes**: every answer of the landed tests that has no guarded result, no result of
-   `session_recall` and no asking session among its matches is the same bytes.
+5. **Nothing else changes**: every answer of the landed tests that has no guarded result and no asking
+   session among its matches is the same bytes. The results of `session_recall` itself and of `recall` without
+   forwarded text stay indexed as any tool result (whether search results should be indexed at all is an open
+   question, not this unit's).
 
 ## Tests
 
-Each fails without what it guards: say how you know for 2, 3 and 5.
+Each fails without what it guards: say how you know for 2, 3 and 4.
 - The reproduction of 1, now passing; with it a `recall` result with `forwarded` naming `blabber`, an
   earlier-form `blabber` search result, a `blabber` result of another action (indexed as before), another
   tool's result with `guarded: true` (left out), and details that are null, an array, a string, or have
@@ -64,13 +62,13 @@ Each fails without what it guards: say how you know for 2, 3 and 5.
   by an exact text, in both scopes; `read` at its position; the catalogue's counts.
 - The scan that the exactness tests compare the index with applies the rule by its own code, not by calling
   the function under test.
-- 3, 4 and 5 as stated. For 4 a session whose own prompt holds the words, asked from that session and from
+- 3 and 4 as stated. For 3 a session whose own prompt holds the words, asked from that session and from
   another one.
 
 ## Paths and rules
 
 - Yours: `nix/pkg/pi-extensions/ponygirls-session-index/`. Not yours: any other extension.
-- The base of the unit is the main line `be2af2b57`. Do not merge the main checkout's local `main` if it has
+- The base of the unit is the main line commit that your task message names. Do not merge the main checkout's local `main` if it has
   moved beyond what is published (`git fetch` and `origin/main` tell): your unit stands on published commits.
 - Corrections subtract; no new setting, no option. A checkpoint commit at least every fifteen minutes; every
   run bounded; no push. No session of Pi in the owner's `~/.pi/agent`.
@@ -80,7 +78,7 @@ Each fails without what it guards: say how you know for 2, 3 and 5.
 
 ## Report (at most 350 words)
 
-The head commit; the reproduction on the base; for each of 2 to 5 what changed (lines of source), its test,
+The head commit; the reproduction on the base; for each of 2 to 4 what changed (lines of source), its test,
 and how you know the test fails without the change; whether a session file keeps a tool result's `details`
 (the place that shows it); the new lines a model reads, in full (the withheld line of `read`, the count's
 clause); the checks with exit codes and the case count; what you did not verify.
