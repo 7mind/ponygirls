@@ -285,7 +285,7 @@ worktrees, worker scratch) — outside all child tool views. Setting
 writer worktrees under `<root>/<sessionId>/worktrees/...`; journal,
 manifest, checkpoints, sessions, and tmp stay home, and recorded
 allocations keep their absolute paths. The pooled directory must exist (and,
-under yolo, be an explicit `extraReadWritePaths` binding); unwritable
+under yolo, have an explicit read-write grant in `yolo.mounts`); unwritable
 destinations fail visibly. New allocations land in a single traversal-free
 leaf inside the exact session destination (verbatim for ordinary repo IDs,
 hashed otherwise). Sandbox tool views hide the pooled root except

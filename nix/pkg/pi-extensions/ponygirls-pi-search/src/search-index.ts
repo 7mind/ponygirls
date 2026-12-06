@@ -33,6 +33,8 @@ export interface SearchIndex {
    *  The text itself is not stored. */
   put(document: SearchDocument): void;
   digestOf(key: string): string | null;
+  /** The digest that the index holds under each key: every document, read in one statement. */
+  digests(): ReadonlyMap<string, string>;
   remove(key: string): boolean;
   /** Removes documents of `group` with their chunks and vectors, as `remove` does: whole documents, in the order
    *  they were put, until those removed had `REMOVE_GROUP_CHUNKS` chunks together or none is left. `more`: call
@@ -43,6 +45,10 @@ export interface SearchIndex {
   literalCandidates(literal: string, scope: Scope): Candidates;
   /** The chunks in scope that hold every run of word characters of `query`, best first. */
   words(query: string, scope: Scope, page: Page): WordPage;
+  /** The keys of the documents in scope of which some chunk holds every run of word characters of `query`: the
+   *  keys that the pages of `words` name, all pages together, without a ranking and read in one statement. The
+   *  query is refused as `words` refuses it. */
+  wordKeys(query: string, scope: Scope): ReadonlySet<string>;
   /** The chunks in scope that hold at least one of the words the query asks for, best first. */
   anyWords(query: string, scope: Scope, page: Page): WordPage;
   /** Runs `body` in one transaction: all of its calls take effect, or none. */
@@ -336,6 +342,10 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly wordPageAll: StatementSync;
   private readonly wordPageScoped: StatementSync;
   private readonly wordPageGrouped: StatementSync;
+  private readonly wordKeysAll: StatementSync;
+  private readonly wordKeysScoped: StatementSync;
+  private readonly wordKeysGrouped: StatementSync;
+  private readonly selectDigests: StatementSync;
   /** How many bodies of `read` are running, one inside the other: a call that writes is refused while any is. */
   private readers = 0;
 
@@ -376,6 +386,11 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.wordPageAll = database.prepare(`${hit} ${WORD_MATCHES} ${WORD_PAGE}`);
     this.wordPageScoped = database.prepare(`${hit} ${WORD_MATCHES} ${IN_SCOPE} ${WORD_PAGE}`);
     this.wordPageGrouped = database.prepare(`${hit} ${WORD_MATCHES} ${IN_GROUPS} ${WORD_PAGE}`);
+    // A row for each chunk that matches: a document of several such chunks is named more than once.
+    this.wordKeysAll = database.prepare(`SELECT d.key AS key ${WORD_MATCHES}`);
+    this.wordKeysScoped = database.prepare(`SELECT d.key AS key ${WORD_MATCHES} ${IN_SCOPE}`);
+    this.wordKeysGrouped = database.prepare(`SELECT d.key AS key ${WORD_MATCHES} ${IN_GROUPS}`);
+    this.selectDigests = database.prepare('SELECT key, digest FROM document');
   }
 
   put(document: SearchDocument): void {
@@ -423,6 +438,10 @@ class SqliteSearchIndex implements SearchIndex, Store {
       const held = this.selectDocument.get(key);
       return held === undefined ? null : text(held, 'digest');
     });
+  }
+
+  digests(): ReadonlyMap<string, string> {
+    return new Map(this.reading(() => this.selectDigests.all()).map((row) => [text(row, 'key'), text(row, 'digest')]));
   }
 
   remove(key: string): boolean {
@@ -486,6 +505,18 @@ class SqliteSearchIndex implements SearchIndex, Store {
 
   words(query: string, scope: Scope, page: Page): WordPage {
     return this.wordPage(wordExpression, query, scope, page);
+  }
+
+  wordKeys(query: string, scope: Scope): ReadonlySet<string> {
+    const expression = wordExpression(query);
+    const rows = this.reading(() => {
+      switch (scope.kind) {
+        case 'all': return this.wordKeysAll.all(expression);
+        case 'keys': return this.wordKeysScoped.all(expression, scopeJson(scope.keys));
+        case 'groups': return this.wordKeysGrouped.all(expression, scopeJson(scope.groups));
+      }
+    });
+    return new Set(rows.map((row) => text(row, 'key')));
   }
 
   anyWords(query: string, scope: Scope, page: Page): WordPage {

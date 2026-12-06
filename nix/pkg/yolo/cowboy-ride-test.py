@@ -120,7 +120,8 @@ class CowboyRideTests(unittest.TestCase):
             YOLO_SANDBOX_HOOKS_JSON=json.dumps(hook),
             YOLO_SECRET_VARS="UNWANTED=/does/not/exist",
             YOLO_SESSION_VARS="COWBOY_INHERITED=overwritten",
-            YOLO_EXTRA_RO_PATHS=str(self.project),
+            YOLO_MOUNTS_JSON=json.dumps([{"path": str(self.project), "access": "ro", "tags": [],
+                                         "instruction": "sandbox-only-mount-note"}]),
             YOLO_PROMPT_JSON=json.dumps([{"target": "pi", "tags": [], "prompt": "sandbox-only-prompt"}]),
         )
         if REAL:
@@ -129,6 +130,7 @@ class CowboyRideTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(marker.exists())
         self.assertNotIn("sandbox-only-prompt", result.stdout)
+        self.assertNotIn("sandbox-only-mount-note", result.stdout)
         self.assertNotIn("not readable", result.stderr)
         if not REAL:
             self.assertNotIn("--ro-bind", json.loads(result.stdout))
