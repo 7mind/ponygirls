@@ -1,0 +1,188 @@
+// What the tests of recall share: scratch directories, scripted sources with a clock a test moves, and a real Pi
+// session with the three real extensions and a scripted model.
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import * as sdk from '@earendil-works/pi-coding-agent';
+import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
+import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
+import { journalDirectory, journalIn } from '../../ponygirls-historian/tests/recall-fixtures.mjs';
+import { productionHistory, usage } from '../../ponygirls-context-archive/tests/fixtures.mjs';
+
+/** A directory under the user's runtime directory that is removed when the test ends. */
+export function scratch(t, name) {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  assert.ok(runtime !== undefined && runtime !== '', 'the tests keep their fixtures under XDG_RUNTIME_DIR');
+  const directory = mkdtempSync(join(runtime, `recall-${name}-`));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+/** A deterministic stream of numbers (mulberry32). */
+export class Random {
+  #state;
+  constructor(seed) { this.#state = seed >>> 0; }
+  /** A whole number from 0 up to, not including, `bound`. */
+  below(bound) {
+    this.#state = (this.#state + 0x6d2b79f5) >>> 0;
+    let mixed = this.#state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 0x1_0000_0000) * bound);
+  }
+  pick(items) { return items[this.below(items.length)]; }
+}
+
+/** The timers of a call on a clock that only a test moves: `advance` runs what falls due, in the order of its time. */
+export function manualTimers() {
+  const pending = [];
+  const timers = {
+    time: 0,
+    now: () => timers.time,
+    after(ms, run) {
+      const timer = { at: timers.time + ms, run };
+      pending.push(timer);
+      return () => { const index = pending.indexOf(timer); if (index >= 0) pending.splice(index, 1); };
+    },
+    /** How many timers are waiting. */
+    waiting: () => pending.length,
+    async advance(ms) {
+      const end = timers.time + ms;
+      for (;;) {
+        await settled();
+        const due = pending.filter(timer => timer.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (due === undefined) break;
+        pending.splice(pending.indexOf(due), 1);
+        timers.time = due.at;
+        due.run();
+      }
+      timers.time = end;
+      await settled();
+    },
+  };
+  return timers;
+}
+/** Lets every promise that can settle now settle. */
+export async function settled() {
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+  await new Promise(resolveNow => setImmediate(resolveNow));
+}
+
+const ALL_MODES = { lexical: 'own-lexical', semantic: 'own-semantic', hybrid: 'own-hybrid', literal: 'own-literal' };
+/**
+ * A source whose tool a test scripts. Its tool answers with JSON `{hits: [{what, excerpt}], total}`; an answer that
+ * is no such JSON is unreadable. A hit is read with the tool and the hit's `what`.
+ */
+export function scriptedSource(id, overrides = {}) {
+  const tool = `${id}_tool`;
+  return {
+    id, title: `Title of ${id}`, holds: `what ${id} holds`, place: 'local', tools: [tool], withdrawn: `${id} is switched off`,
+    abilities: { modes: ALL_MODES, project: true, dates: true, longestQuery: null }, ownMode: 'own-default',
+    plan: query => ({ kind: 'call', call: { tool, args: { ...query } }, searched: `everything of ${id} (${query.scope})` }),
+    read(outcome) {
+      if (outcome.isError) return { kind: 'failed', reason: outcome.text };
+      let answer;
+      try { answer = JSON.parse(outcome.text); } catch { return { kind: 'unreadable' }; }
+      if (!Array.isArray(answer.hits)) return { kind: 'unreadable' };
+      return { kind: 'hits', total: answer.total, partial: answer.partial === undefined ? null : answer.partial,
+        hits: answer.hits.map(hit => ({ what: hit.what, excerpt: hit.excerpt, read: { tool, args: { read: hit.what } } })) };
+    },
+    ...overrides,
+  };
+}
+/** The text of a scripted tool's answer with `count` hits named after `id`. */
+export function hitsOf(id, count, total = count) {
+  return JSON.stringify({ total, hits: Array.from({ length: count }, (_unused, index) => ({ what: `${id} hit ${index + 1}`, excerpt: `excerpt ${index + 1} of ${id}` })) });
+}
+
+/**
+ * The tools of a session as a test scripts them. `tools` maps a tool's name to `{exposure, active, answer}`, where
+ * `answer(args, signal)` gives the text of its outcome, or throws; `calls` lists every execution in order.
+ */
+export function scriptedHost(tools) {
+  const calls = [];
+  return {
+    calls,
+    registered: () => Object.entries(tools).map(([name, tool]) => ({ name, exposure: tool.exposure ?? 'direct' })),
+    active: () => Object.entries(tools).filter(([, tool]) => tool.active !== false).map(([name]) => name),
+    async execute(tool, args, signal) {
+      calls.push({ tool, args, signal });
+      const outcome = await tools[tool].answer(args, signal);
+      return typeof outcome === 'string' ? { text: outcome, isError: false } : outcome;
+    },
+  };
+}
+/** A query with nothing chosen. */
+export const plainQuery = overrides => ({ query: 'gateway restart', sources: null, scope: 'project', after: null, before: null, mode: null, limit: 3, ...overrides });
+export const NEVER = new AbortController().signal;
+
+/** Where the three extensions are loaded from: the packaged tree where a check names it, else this repository's. */
+const EXTENSIONS = process.env.PI_RECALL_EXTENSIONS ?? resolve(import.meta.dirname, '../..');
+export const EXTENSION_NAMES = ['ponygirls-historian', 'ponygirls-context-archive', 'ponygirls-recall'];
+
+/**
+ * A real Pi session in a project of its own, with the Historian, the context archive and recall loaded as pi loads
+ * them, and a model that answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session
+ * exists; `history(manager)` fills the session before pi opens it. `nested` lists every tool call a `tool_call`
+ * handler of another extension saw: its tool, its id and its parent's id.
+ */
+export async function realSession(t, { prepare = () => null, history = () => null, extensions = EXTENSION_NAMES, contextWindow = 80000 } = {}) {
+  const directory = scratch(t, 'session');
+  const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
+  mkdirSync(agentDir); mkdirSync(cwd);
+  const prepared = prepare(agentDir, cwd);
+  const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = agentDir;
+  const seen = [];
+  const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const loader = new sdk.DefaultResourceLoader({ cwd, agentDir, settingsManager: settings,
+    additionalExtensionPaths: extensions.map(name => join(EXTENSIONS, name)),
+    extensionFactories: [pi => pi.on('tool_call', event => { seen.push({ tool: event.toolName, id: event.toolCallId, parent: event.parentToolCallId, input: structuredClone(event.input) }); })],
+    noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+  await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
+  const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const replies = [], declared = [];
+  let clock = 0;
+  const scripted = { id: 'scripted', name: 'Scripted', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 1000 };
+  const answering = next => (model, context, options) => {
+    const stream = createAssistantMessageEventStream();
+    const content = next(context);
+    queueMicrotask(() => {
+      clock = Math.max(Date.now(), clock + 1);
+      const message = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id, usage,
+        stopReason: options.signal.aborted ? 'aborted' : content.some(part => part.type === 'toolCall') ? 'toolUse' : 'stop', timestamp: clock };
+      const input = context.messages.reduce((sum, each) => sum + sdk.estimateTokens(each), 0), output = sdk.estimateTokens(message);
+      message.usage = { ...usage, input, output, totalTokens: input + output };
+      stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason, message }); stream.end();
+    });
+    return stream;
+  };
+  runtime.registerProvider('main', { api: 'openai-completions', apiKey: 'fixture-only', baseUrl: 'http://fixture.invalid', models: [scripted],
+    streamSimple: answering(context => {
+      declared.push(getCurrentTools(context.messages));
+      const reply = replies.shift(); assert.notEqual(reply, undefined, 'no unexpected inference');
+      return typeof reply === 'string' ? [{ type: 'text', text: reply }] : reply;
+    }) });
+  const manager = sdk.SessionManager.create(cwd, join(directory, 'sessions'));
+  const ids = history(manager);
+  const { session } = await sdk.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('main', 'scripted'), thinkingLevel: 'off',
+    settingsManager: settings, resourceLoader: loader, sessionManager: manager });
+  const errors = []; await session.bindExtensions({ mode: 'rpc', onError: error => errors.push(error) });
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    await session.abort(); session.dispose();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+  });
+  /** The result message of the model's tool call `id`. */
+  const result = id => manager.getBranch().find(entry => entry.type === 'message' && entry.message.role === 'toolResult' && entry.message.toolCallId === id).message;
+  /** One turn in which the model makes these tool calls (`{id, name, arguments}`) and then ends. */
+  const turn = async calls => {
+    replies.push(calls.map(call => ({ type: 'toolCall', ...call })), 'Done.');
+    await session.prompt('Continue.');
+    return calls.map(call => result(call.id));
+  };
+  return { directory, agentDir, cwd, session, manager, replies, declared, errors, seen, result, turn, prepared, ids };
+}
+
+/** A journal of the project `cwd` under `agentDir`, written as a session of the project writes it. */
+export const journalOf = (t, agentDir, cwd) => journalIn(t, journalDirectory(agentDir, cwd), resolveProject(cwd));
+export { productionHistory };
