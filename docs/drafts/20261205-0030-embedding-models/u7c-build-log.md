@@ -106,3 +106,49 @@ the place of its text and its parameters), so that a text which the attempt send
 | `20261206T090000Z-s0-capture.log`, `20261206T090402Z-s0-capture2.log` | with the capture's lines | the three new cases failed, each for its missing pinned file, and the capture's files were written; every other case passed | 30.70; 26.86 |
 | `20261206T090153Z-s0-pins.log` | the two first pins, the lines removed | `EmbeddingSpaceStartPostgresTest` 28 cases, `EmbeddingSpaceJobTest` 19, none failed | 17.90, 35.52 |
 | `20261206T090525Z-s0-pins-all.log` | this slice's tree | `EmbeddingSpaceStartPostgresTest` 28, `EmbeddingSpaceJobTest` 19, `PublishedDecisionPostgresTest` 18, none failed | 19.91, 16.72 |
+
+## Slice S1: rows 1 and 2, the retargeting's statements in named parts (CC.R14; CC.R16)
+
+One file, `chronicle/server/src/main/scala/chronicle/EmbeddingSpaceChange.scala`. Nothing calls the new parts yet
+but the start's own two statements.
+
+### What was built, and where
+
+| Part | Line | What it is |
+|---|---|---|
+| `Destination` (`registered`, `values`) | `:59-73` | Row 1's part with two forms. A form is two texts of one row `n` of four columns: `relation`, for a statement that names it in its `WITH`, and `joined`, the same row as a joined relation. `registered` takes one parameter, the profile's id; `values` takes four, in the relation's order, the descriptor as JSON text |
+| `selection(n: Destination)` | `:79-81` | was the `val selection`; its text with `Destination.registered` is the pinned one |
+| `publishedAtHead` | `:90` | the last condition of `heads`: published under the destination's profile at its head, by the profile's id alone |
+| `heads(scope: String)` | `:98-104` | `heads` of the statement with a scope after its last condition: `""` for the start |
+| `carried`, `rowState`, `rowHeads` | `:113-115` | ruling D1's three parts: the condition of a carried failure, the `CASE` of the row's state, and the `FROM … WHERE` of `made` |
+| `statement` | `:140-186` | composed of them; private as before |
+| `retarget` | `:209`, `:213` | `selection(Destination.registered)`; nothing else changed |
+
+All but `statement` are `private[chronicle]` or public as `selection` was, for the count's module in the same
+package.
+
+### What differs from the plan, and from the specification's letter
+
+- Ruling D1, as taken: the row's state is three texts, not one expression. `rowHeads` holds `made`'s `FROM` with
+  its `WHERE` (`FROM heads h CROSS JOIN n WHERE NOT (…)`), because the count selects `rowState` from the same
+  relation under the same condition; the condition alone has no second user.
+- The values form binds four parameters wherever it stands. A statement of the count that names `n` in its `WITH`
+  and also uses `selection(Destination.values)` binds the four values twice. Accepted: the alternative was a third
+  form of `n`.
+
+### What failed first
+
+X17 by hand: one more space inside `carried`. `EmbeddingSpaceStartPostgresTest`: 28 cases, 1 failed, CC.N12
+(`20261206T091150Z-s1-x17.log`). Reverted.
+
+### What the next slice must know
+
+- `heads(scope)` reads `x_moved(owner,earlier)` and `n`: a statement that uses it defines both before it.
+- `rowState` and `rowHeads` read `heads h` and `n`.
+
+### Runs
+
+| Log | Result | Load before, after |
+|---|---|---|
+| `20261206T091314Z-s1-u7.log` | the plan's U7 set with `EmbeddingIdentityStartTest` and `ClaimOrderMigrationTest`: 14 suites, 184 cases, none failed. The three pins unchanged | 13.31, – |
+| `20261206T091723Z-s1-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 19.31, 20.14 |
