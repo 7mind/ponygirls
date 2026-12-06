@@ -2,7 +2,7 @@
 // exactly the session files the scan finds, one hit a file, conversation before activity, on pages that neither
 // repeat nor skip a file; and the order is that of the sessions' best passages.
 import assert from 'node:assert/strict';
-import { closeSync, openSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { find, type Budget } from '../src/asked.ts';
@@ -11,11 +11,14 @@ import type { Filter, Found, Hit, Mode } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import type { SessionIndex } from '../src/session-index.ts';
 import type { Setting } from '../src/setting.ts';
-import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, UNENDED_WORD, fixtures, jointFilters, jointFixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
-import { Corpus, NO_REDACTION, assistant, holdingBench, text, toolCall, toolResult, user, withScratch, write, type Bench } from './support.ts';
+import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, FIRST_START, UNENDED_WORD, fixtures, jointFilters, jointFixtures, keyOfPlace, scanned, type Fixture, type Prefixes } from './recall-support.ts';
+import { Corpus, NO_REDACTION, RUNNING, WHOLE_FILE, assistant, bench, countedParts, holdingBench, text, toolCall, toolResult, user, withScratch, write, type Bench } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
 const PAGE = 3;
+const DAY = 24 * 3600 * 1000;
+/** How many batches the oracle's worker reads of what was written after its first pass, before it is stopped. */
+const BATCHES_BEFORE_THE_STOP = 2;
 const WORD_QUERIES = ['alpha', 'alpha bravo', 'golf hotel echo', ACTIVITY_WORD, CONVERSATION_WORD, `${ACTIVITY_WORD} alpha`, 'nowhere', UNENDED_WORD];
 const LITERALS = ['alpha bravo', 'bravo alpha', ACTIVITY_WORD, CONVERSATION_WORD, 'golf hotel', 'nowhere', 'ha b a', UNENDED_WORD];
 /** The file that a hit is of: a session id may be that of two files. */
@@ -55,6 +58,60 @@ function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, s
   return { hits, answers };
 }
 
+/** Every question of the oracle against the scan. `prefixes`: how far the index holds each file, where it does
+ *  not hold them whole; `unread`: what every answer must say the index has not read. */
+function againstScan(files: readonly Fixture[], index: SessionIndex, setting: Setting, prefixes: Prefixes | null, unread: { files: number; bytes: number }): { nonEmpty: number; withActivityOnly: number; twoOfOneId: number; fewerThanWhole: number } {
+  const counted = { nonEmpty: 0, withActivityOnly: 0, twoOfOneId: 0, fewerThanWhole: 0 };
+  const filters = jointFilters(files);
+  /** The filters whose bound must change what is found: each must, for some question. */
+  const changed = new Map(filters.filter((each) => each.narrowed === true).map((each) => [each.name, false]));
+  for (const [mode, queries] of [['words', WORD_QUERIES], ['literal', LITERALS]] as const) {
+    for (const query of queries) {
+      for (const { name, filter, narrowed } of filters) {
+        const expected = scanned(files, NO_REDACTION, setting, mode, query, filter, prefixes);
+        const { hits, answers } = pages(index, mode, query, filter, setting);
+        const label = `${mode} "${query}", ${name}`;
+        const found = hits.map((hit) => pathOf(index, hit));
+        assert.equal(new Set(found).size, found.length, `${label}: no file twice`);
+        const conversation = hits.filter((hit) => hit.body === 'conversation').map((hit) => pathOf(index, hit));
+        assert.deepEqual(found.slice(0, conversation.length), conversation, `${label}: conversation before activity`);
+        assert.deepEqual([...conversation].sort(), expected.conversation, `${label}: the files that match in the conversation`);
+        assert.deepEqual(found.slice(conversation.length).sort(), expected.activity, `${label}: the files that match in the activity only`);
+        for (const answer of answers) {
+          assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, undecided: answer.undecided, unreadable: answer.unreadable }, { sessions: found.length, exact: true, cut: false, undecided: 0, unreadable: 0 }, label);
+          // What the index has not read is said whatever is asked: it is nothing a filter narrows.
+          assert.deepEqual(answer.state.unread, unread, `${label}: what the index has not read`);
+        }
+        for (const hit of hits) {
+          assert.ok(hit.excerpt !== null && hit.kind !== null && hit.more !== null, `${label}: the passage is read back`);
+          const asked = mode === 'literal' ? [query] : query.split(' ');
+          assert.ok(asked.some((word) => hit.excerpt!.includes(word)), `${label}: the excerpt holds what was asked`);
+          assert.equal((['user', 'assistant', 'summary'] as const).some((kind) => kind === hit.kind), hit.body === 'conversation');
+          const file = files.find((candidate) => candidate.path === pathOf(index, hit))!;
+          assert.deepEqual({ session: hit.session.session, project: hit.session.project, origin: hit.session.origin, governing: hit.session.governing, started: hit.session.started },
+            { session: file.session, project: file.project, origin: file.origin, governing: file.governing, started: new Date(file.started).toISOString() }, `${label}: the hit says whose it is`);
+        }
+        if (found.length > 0) counted.nonEmpty += 1;
+        if (expected.activity.length > 0) counted.withActivityOnly += 1;
+        if (hits.filter((hit) => hit.session.session === 'session-3').length === 2) counted.twoOfOneId += 1;
+        if (query === UNENDED_WORD) assert.equal(found.length, 0, `${label}: a line that is not ended is not found`);
+        if (narrowed === true) {
+          const unbound = scanned(files, NO_REDACTION, setting, mode, query, { ...filter, after: null, before: null }, prefixes);
+          if (unbound.conversation.length + unbound.activity.length > found.length) changed.set(name, true);
+        }
+        if (prefixes !== null) {
+          const whole = scanned(files, NO_REDACTION, setting, mode, query, filter);
+          if (whole.conversation.length + whole.activity.length > found.length) counted.fewerThanWhole += 1;
+        }
+      }
+    }
+  }
+  // Of the index that holds every file whole: each bound that must change what is found did, for some question.
+  if (prefixes === null) assert.deepEqual([...changed].filter(([, did]) => !did).map(([name]) => name), [], 'a bound that changes nothing');
+  assert.ok(changed.size >= 10);
+  return counted;
+}
+
 for (const setting of ['everything', 'conversation-and-main-activity'] as const) {
   test(`${setting}: every question, by words and by an exact text, under every filter alone and joined, finds exactly the session files that a scan of the files finds`, async () => {
     await withIndex(setting, ({ files, index, unendedBytes }) => {
@@ -62,42 +119,63 @@ for (const setting of ['everything', 'conversation-and-main-activity'] as const)
       const placed = Object.fromEntries(index.catalogue.files().map((file) => [file.path, { project: file.project, session: file.session, started: file.started }]));
       assert.deepEqual(placed, Object.fromEntries(files.map((file) => [file.path, { project: file.project, session: file.session, started: new Date(file.started).toISOString() }])));
       assert.equal(files.filter((file) => file.session === 'session-3').length, 2);
-      let nonEmpty = 0, withActivityOnly = 0, twoOfOneId = 0;
-      for (const [mode, queries] of [['words', WORD_QUERIES], ['literal', LITERALS]] as const) {
-        for (const query of queries) {
-          for (const { name, filter } of jointFilters(files)) {
-            const expected = scanned(files, NO_REDACTION, setting, mode, query, filter);
-            const { hits, answers } = pages(index, mode, query, filter, setting);
-            const label = `${mode} "${query}", ${name}`;
-            const found = hits.map((hit) => pathOf(index, hit));
-            assert.equal(new Set(found).size, found.length, `${label}: no file twice`);
-            const conversation = hits.filter((hit) => hit.body === 'conversation').map((hit) => pathOf(index, hit));
-            assert.deepEqual(found.slice(0, conversation.length), conversation, `${label}: conversation before activity`);
-            assert.deepEqual([...conversation].sort(), expected.conversation, `${label}: the files that match in the conversation`);
-            assert.deepEqual(found.slice(conversation.length).sort(), expected.activity, `${label}: the files that match in the activity only`);
-            for (const answer of answers) {
-              assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, undecided: answer.undecided, unreadable: answer.unreadable }, { sessions: found.length, exact: true, cut: false, undecided: 0, unreadable: 0 }, label);
-              // The line that is not ended is said to be unread, whatever is asked: it is nothing a filter narrows.
-              assert.deepEqual(answer.state.unread, { files: 1, bytes: unendedBytes }, `${label}: what the index has not read`);
-            }
-            for (const hit of hits) {
-              assert.ok(hit.excerpt !== null && hit.kind !== null && hit.more !== null, `${label}: the passage is read back`);
-              const asked = mode === 'literal' ? [query] : query.split(' ');
-              assert.ok(asked.some((word) => hit.excerpt!.includes(word)), `${label}: the excerpt holds what was asked`);
-              assert.equal((['user', 'assistant', 'summary'] as const).some((kind) => kind === hit.kind), hit.body === 'conversation');
-              const file = files.find((candidate) => candidate.path === pathOf(index, hit))!;
-              assert.deepEqual({ session: hit.session.session, project: hit.session.project, origin: hit.session.origin, governing: hit.session.governing, started: hit.session.started },
-                { session: file.session, project: file.project, origin: file.origin, governing: file.governing, started: new Date(file.started).toISOString() }, `${label}: the hit says whose it is`);
-            }
-            if (found.length > 0) nonEmpty += 1;
-            if (expected.activity.length > 0) withActivityOnly += 1;
-            if (hits.filter((hit) => hit.session.session === 'session-3').length === 2) twoOfOneId += 1;
-            if (query === UNENDED_WORD) assert.equal(found.length, 0, `${label}: a line that is not ended is not found`);
+      // The line that is not ended is all that the index has not read.
+      const { nonEmpty, withActivityOnly, twoOfOneId } = againstScan(files, index, setting, null, { files: 1, bytes: unendedBytes });
+      assert.ok(nonEmpty > 150 && withActivityOnly > 20 && twoOfOneId > 10, `the questions are not all empty (${nonEmpty}), many have files that match in the activity only (${withActivityOnly}), and many find both files of one id (${twoOfOneId})`);
+    }, true);
+  });
+
+  test(`${setting}: after a pass that was stopped halfway, every question finds exactly what a scan of the indexed beginning of each file finds, and says what is not read`, async () => {
+    await withScratch(async (scratch) => {
+      const corpus = new Corpus(scratch);
+      const { files } = jointFixtures(corpus, scratch, 71);
+      let batches = 0;
+      const stopped = bench({ root: join(scratch, 'index'), agentDirectory: corpus.agentDirectory, limits: { batchDocuments: 3, batchTextBytes: 400, batchFileBytes: 700 }, observe: (step) => { if (step === 'advanced') batches += 1; } });
+      try {
+        assert.equal(stopped.indexer.acquire(), true);
+        const index = stopped.index;
+        assert.equal((await stopped.indexer.pass(setting, RUNNING)).complete, true);
+        // Then the sessions go on: three files get whole lines that match, and a new long session begins. The
+        // worker is stopped after two batches, wherever it began: most of this is not indexed.
+        for (const file of [files[0]!, files[4]!, files[12]!]) {
+          appendFileSync(file.path, [user(70, `alpha bravo golf hotel echo ${CONVERSATION_WORD} appended`), toolResult(71, `${ACTIVITY_WORD} alpha bravo appended`), assistant(72, [text('bravo alpha charlie'), toolCall('bash', { command: `golf hotel ${ACTIVITY_WORD}` })])].map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+        }
+        const long: Fixture = { path: corpus.mainPath('--p1--', 'long-session'), origin: 'main', session: 'long-session', project: files[0]!.project, governing: null, started: FIRST_START + 12 * DAY, lastEntry: FIRST_START + 12 * DAY, name: null };
+        write(long.path, [{ type: 'session', version: 3, id: long.session, timestamp: new Date(long.started).toISOString(), cwd: long.project },
+          ...Array.from({ length: 60 }, (_, at) => at % 3 === 0 ? user(at + 1, `alpha bravo golf hotel echo ${CONVERSATION_WORD} line ${at}`) : at % 3 === 1 ? toolResult(at + 1, `${ACTIVITY_WORD} alpha bravo result ${at}`) : assistant(at + 1, [text(`bravo alpha charlie ${at}`), toolCall('bash', { command: `golf hotel ${ACTIVITY_WORD}` })]))]);
+        files.push(long);
+        const before = batches;
+        assert.equal((await stopped.indexer.pass(setting, { stopped: () => batches >= before + BATCHES_BEFORE_THE_STOP })).complete, false);
+        const rows = index.catalogue.files();
+        assert.equal(rows.length, files.length, 'every file has its row');
+        const sizes = new Map(files.map((file) => [file.path, statSync(file.path).size]));
+        const unreadRows = rows.filter((row) => row.offset < sizes.get(row.path)!);
+        // Whole lines are unread in at least two files beside the one whose last line is not ended.
+        assert.ok(unreadRows.filter((row) => row.session !== 'being-written').length >= 2 && rows.some((row) => row.offset === sizes.get(row.path)), 'files read whole, and files read in part');
+        const prefixes: Prefixes = new Map(rows.map((row) => [row.path, { conversation: row.offset, activity: row.activityOffset ?? 0 }]));
+        // What is not read, from the files' sizes: asserted of every answer, apart from what is found.
+        const unread = { files: unreadRows.length, bytes: unreadRows.reduce((sum, row) => sum + sizes.get(row.path)! - row.offset, 0) };
+        assert.ok(unread.files >= 2 && unread.bytes > 1_000);
+        const { nonEmpty, fewerThanWhole } = againstScan(files, index, setting, prefixes, unread);
+        assert.ok(nonEmpty > 40 && fewerThanWhole > 40, `many questions find something (${nonEmpty}), and many have a whole matching line in a file beyond what is indexed of it, which is not found (${fewerThanWhole})`);
+        // Such lines by name: each user text in a line that ends after the indexed beginning of its file is not
+        // found in that file by its exact text, unless the beginning holds the same text.
+        let named = 0;
+        for (const row of unreadRows) {
+          for (const beyond of countedParts(row.path, NO_REDACTION, WHOLE_FILE).filter((part) => part.offset >= row.offset && part.kind === 'user').slice(0, 2)) {
+            const inBeginning = countedParts(row.path, NO_REDACTION, row.offset).some((part) => part.text.includes(beyond.text));
+            const answer = find({ index, redaction: NO_REDACTION, own: null }, { kind: 'find', query: beyond.text, mode: 'literal', filter: { project: null, session: row.session, after: null, before: null }, limit: 5, offset: 0, setting, ...FIRST_PAGE }, UNBOUNDED);
+            assert.ok(answer.kind === 'found');
+            assert.equal(answer.hits.some((hit) => pathOf(index, hit) === row.path), inBeginning, 'a line beyond the indexed beginning is not found');
+            assert.deepEqual(answer.state.unread, unread, 'and the answer says what is not read');
+            if (!inBeginning) named += 1;
           }
         }
+        assert.ok(named >= 2);
+      } finally {
+        stopped.close();
       }
-      assert.ok(nonEmpty > 120 && withActivityOnly > 20 && twoOfOneId > 10, `the questions are not all empty (${nonEmpty}), many have files that match in the activity only (${withActivityOnly}), and many find both files of one id (${twoOfOneId})`);
-    }, true);
+    });
   });
 }
 
