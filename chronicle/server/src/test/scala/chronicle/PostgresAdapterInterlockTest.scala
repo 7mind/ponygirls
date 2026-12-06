@@ -106,6 +106,29 @@ final class PostgresAdapterInterlockTest extends munit.FunSuite {
     assert(!reached,"the case ran on a database the runner does not own")
   }
 
+  test("the measurement of the count before a change of the embedding space opens only a database of its run's own: every mode of it, given a database that the runner's marker does not name, is refused by this interlock before it writes a file or asks for a connection") {
+    // Nothing listens on that port: a mode that asked for a connection before the interlock would fail by the connection.
+    val another="jdbc:postgresql://127.0.0.1:1/another"
+    val out=Files.createTempDirectory("chronicle-measurement-interlock-")
+    def removed(path: Path): Unit = { if(Files.isDirectory(path)) scala.util.Using.resource(Files.list(path))(_.forEach(removed)); Files.delete(path) }
+    try marked(s"${PostgresAdapter.Marker} $url") { directory =>
+      val sessions=out.resolve("sessions.tsv"); Files.writeString(sessions,"1\tN\t0\t20\t1\n")
+      val into=out.resolve("given")
+      // A runner whose marker names another database, and no runner at all.
+      List(environment(root -> directory.toString),environment()).foreach { runner =>
+        List(List("generate",another,sessions.toString,into.toString),List("walk",another,sessions.toString,into.toString),List("jobs",another,sessions.toString,into.toString),
+          List("space",another,into.toString,"second")).foreach { arguments =>
+          val refusal=intercept[IllegalStateException](EmbeddingChangeCountMeasurement.run(arguments,runner))
+          assertEquals(refusal.getMessage,PostgresAdapter.unowned,arguments.head)
+          assert(!Files.exists(into),s"the mode ${arguments.head} wrote before it was refused")
+        }
+      }
+      // A database that the marker names is admitted: the mode that asks for no connection writes its file.
+      assert(EmbeddingChangeCountMeasurement.run(List("space",url,into.toString,"second"),environment(root -> directory.toString)))
+      assert(Files.isRegularFile(into.resolve("config-second.json")),"the configuration of the other space")
+    } finally removed(out)
+  }
+
   test("the reset that removes profiles and users refuses a connection whose URL the marker of this JVM's runner does not name, before its first statement, whatever configuration it is given") {
     // No runner made this database: not the runner of this JVM, if it has one, and no other.
     val refusal=intercept[IllegalStateException](PostgresAdapter.unregistered(connection("jdbc:postgresql://127.0.0.1:1/another?options=-c%20statement_timeout%3D10000"),Fixtures.config()))
