@@ -520,6 +520,21 @@ expected, "the view read again; the page did not ask again") holds that the answ
 shows that user; `useModelsView` keeps it and asks again only a question that was cut short. Then
 `activity-models.mjs` alone: 7 cases, 0 failed (`E2/s5-models-run3.log`).
 
+**A hold and a change in one answer** (the coordinator's narrowed ruling Q3 of 17:15 UTC: the plane reads the
+identity's state and asks `rebuilding` after it, so a summary made while a hold begins or ends can carry both). The
+eighth case of `activity-models.mjs` answers the mockup page of a change with `identity` `changed` (the service
+reporting an earlier model of that page). What the page shows then, read from `MW/models-client.js`
+(`describeSummary`, `:565`: the hold's alert for `changed`; `indexPart`, `:516-519`: the change's notice for
+`rebuilding`, and the index's phrase for `changed`) and seen in the case: above the parts the alert "The embedding
+service reports another model than this index was built with" with its two rows and two paragraphs ("… A restart
+takes the reported model into use and embeds all 5,812,443 pieces again. …"); the card of the model the index was
+built with, under the chip "Service reports another model"; in the part Index the notice "The embedding model
+changed: every piece is being embedded again" with its progress and Chronicle's sentence; and the index's line
+"1,801,857 pieces embedded with the model the index was built with", "4,010,583 waiting", "3 failed", "of 5,812,443
+pieces". No error of the page. The case passed when it was written: it holds what the shared module does in this
+page, and no line of the dashboard was written for it. `activity-models.mjs` alone: 8 cases, 0 failed
+(`E2/s5-models-run4.log`).
+
 **Screenshots** for the coordinator, by `W/ui-capture/capture.mjs <dir> '^activity-models'` (four scenarios, the
 scripted server answering the plane from the mockup pages' data), in
 `/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group2/shots/` with the run's
