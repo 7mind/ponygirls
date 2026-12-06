@@ -2157,15 +2157,19 @@ modules.
   - While the embedding service reports another manifest than the bound one (the hold of "The embedding identity"
     above), the page has the hold's alert and no notice of a change. An answer made while a hold begins or ends
     can carry both, and the page then shows both until its next answer.
-  - A process that still runs under the earlier manifest after another process's start adopted answers for
-    itself. Its index line counts as embedded the pieces that are still published under its own embedding space,
-    and as "failed" those that the change has embedded again, which are of another space for it; it has no notice
-    of a change, and its page says "Another process of this service took another model into use" (with a reported
-    identity, the hold's alert). Every process is restarted at a change (precondition 7).
-- **Earlier models.** The table has the 20 latest adoptions before the current one, each with the pieces that
-  were embedded under it at the last reading written under it, and "–" for an adoption that nothing was written
-  under, as every adoption made before this release is. A process that still runs under an adoption after the
-  ledger replaced it goes on writing its readings, so that number can be of a later time than the adoption's end.
+  - A process that still runs under the earlier manifest after another process's start adopted answers for itself. Its
+    index line counts by its own embedding space, and its page says "Another process of this service took another
+    model into use" where the ledger's current adoption is not of its manifest. Whether it also shows the hold's
+    alert, or a notice of a change, follows as for any process: from what its own embedding service reports, and from
+    the sessions that are pending under its own profile. The state is outside the preconditions: every process is
+    restarted at a change (precondition 7).
+- **Earlier models.** The table has the 20 latest adoptions before the current one, each with the pieces that were
+  embedded under it at the last reading written under it, and "–" for an adoption under which no reading of the index
+  was written, as it is for every adoption that had ended before this release first started. The adoption that is
+  current when this release first starts under an unchanged manifest is kept (a start that keeps its manifest writes
+  no adoption), gets readings from then on, and shows its count once it is replaced. A process that still runs under
+  an adoption after the ledger replaced it goes on writing its readings, so that number can be of a later time than
+  the adoption's end.
 - **Where it is kept, and for how long.** Migration 041 creates three tables, the services' shared store of
   readings under Chronicle's names: `ch_model_minutes` (a row for each minute, writing process and series),
   `ch_model_hours` (a row for each settled hour and series) and `ch_model_adoptions` (for each adoption of
@@ -2188,12 +2192,19 @@ modules.
   - No publication gate: an answer's reads run on the requests' admission, and the loop's writes and its reading
     of the index on the background admission beside the worker's short units; the gate is taken by maintenance
     and by a publication's staging alone.
-  - A connection, as every request waits for one, at most the pool's queue timeout and before the statement's
-    deadline begins. On a pool without a background lane of its own (`requestConnections` and
-    `backgroundConnections` omitted and `maxConnections` below 8) requests and background work share one
-    admission; at two connections it has one permit beside the renewal's, and a publication's staging
-    transaction can hold that permit for as long as the publication timeout allows. A read that gets no
-    connection in time is answered 503 with `Retry-After`.
+  - A permit of its admission and then a connection, as every unit of work on the pool waits for them, both before its
+    statements begin. A unit waits for a permit at most the pool's queue timeout (`databaseLimits.queueTimeoutMs`),
+    and is refused at once where the admission's queue is full. On a pool without a background lane of its own
+    (`requestConnections` and `backgroundConnections` omitted and `maxConnections` below 8) requests and background
+    work share one admission; at two connections it has one permit beside the renewal's, and a publication's staging
+    transaction can hold that permit for as long as the publication timeout allows. With its permit the unit borrows a
+    connection of the pool and resets it, which is also the pool's test that the connection lives, under a budget of
+    the pool's own for the borrows, the resets and their repetitions together: `databaseLimits.connectTimeoutMs` in
+    whole seconds, rounded up. Only then do its statements begin, each ended at the view's 5 s. So after a restart of
+    PostgreSQL, with permits free and the pool's connections stale, a read can wait longer than the queue timeout
+    before its first statement. A read for which either wait runs out fails by the store: the route answers 503
+    `unavailable` with `Retry-After: 5`, the loop's write waits for the passes that follow, and its reading of the
+    index is missing from the minute.
   - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
     archive in its one transaction and holds them against readers until it ends. Of the view, the read behind
     the notice of a change and the reading of the index read such tables. Each waits at most its statement's 5 s:
