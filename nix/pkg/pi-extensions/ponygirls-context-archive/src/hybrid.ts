@@ -12,7 +12,7 @@ import { FILL_SLICE_MILLISECONDS, documentOf, pathName, type ArchiveSearch, type
 
 /** The switch: this file in Pi's agent directory, holding `{"version":1,"enabled":true}`. */
 export const HYBRID_SWITCH_FILENAME = "context-archive-hybrid.json";
-const HYBRID_SWITCH_VERSION = 1;
+export const HYBRID_SWITCH_VERSION = 1;
 /** The switch file is two members; a file above this is not read. */
 const MAX_SWITCH_BYTES = 1024;
 /** How many stored vectors the graph takes in at one step, at most. */
@@ -95,6 +95,25 @@ export function systemHybrid(agentDirectory: string): HybridSource {
     return read.kind === "on" ? { kind: "on", ports: systemHybridPorts(agentDirectory) } : read;
   };
 }
+
+/** What the hybrid half of a session has come to, as values. `ArchiveHybrid.statusLine` says the same in a sentence. */
+export type HybridSessionStatus =
+  | { readonly kind: "failed"; readonly reason: string }
+  /** The settings were found to configure no embedding service. */
+  | { readonly kind: "unconfigured" }
+  /** Neither a boundary with archives nor a hybrid find has opened the engine's half. */
+  | { readonly kind: "not-begun" }
+  | {
+    readonly kind: "embedding";
+    /** The passages of the index; of them, those with a vector; of those, the ones the graph holds; and those that cannot be embedded in this session. */
+    readonly chunks: number; readonly withVector: number; readonly inGraph: number; readonly unavailable: number;
+    /** Whether the service has said what it serves. */
+    readonly adopted: boolean;
+    /** The kind of the failure of the last request to the service; null after a success. */
+    readonly lastFailure: string | null;
+    /** The kind of the hold that refuses the mode for the session; null while there is none. */
+    readonly hold: string | null;
+  };
 
 /** An original of the session: an archive of the branch, or one whose manifest a boundary has just planned. */
 export interface HybridOriginal { readonly record: ArchiveRecord; readonly source: SessionMessageEntry }
@@ -203,22 +222,34 @@ export class ArchiveHybrid implements HybridIndex, TextSource {
     return { chunks, ranked: page.ranked, pending: page.pending, unindexed: documents.unindexed };
   }
 
-  /** One line for the status text. */
-  statusLine(): string {
-    if (this.failure !== null) return this.failureLine(this.failure);
-    if (this.unconfigured) return "Hybrid search: on, but no embedding service is configured; mode hybrid is refused.";
-    if (this.semantic === null) return "Hybrid search: on; the embedding has not begun in this session.";
+  /** What this half has come to, for the status pane and the status text. */
+  status(): HybridSessionStatus {
+    if (this.failure !== null) return { kind: "failed", reason: this.failure };
+    if (this.unconfigured) return { kind: "unconfigured" };
+    if (this.semantic === null) return { kind: "not-begun" };
     let status;
     try {
       status = this.semantic.search.status();
     } catch (error) {
-      return this.failureLine(this.failed(error));
+      return { kind: "failed", reason: this.failed(error) };
     }
+    return {
+      kind: "embedding", chunks: status.chunks, withVector: status.withVector, inGraph: status.inGraph, unavailable: status.unavailable,
+      adopted: status.adopted !== null, lastFailure: status.lastFailure === null ? null : status.lastFailure.kind, hold: status.hold === null ? null : status.hold.kind,
+    };
+  }
+
+  /** One line for the status text. */
+  statusLine(): string {
+    const status = this.status();
+    if (status.kind === "failed") return this.failureLine(status.reason);
+    if (status.kind === "unconfigured") return "Hybrid search: on, but no embedding service is configured; mode hybrid is refused.";
+    if (status.kind === "not-begun") return "Hybrid search: on; the embedding has not begun in this session.";
     const embedded = `${status.withVector} of ${status.chunks} passages embedded, ${status.inGraph} of them ready to rank`;
     const unavailable = status.unavailable === 0 ? "" : `; ${status.unavailable} passages are not of this branch or of an original that verifies`;
-    const adopted = status.adopted === null ? "; the embedding service has not said what it serves" : "";
-    const failing = status.lastFailure === null ? "" : `; the last request to the embedding service failed (${status.lastFailure.kind})`;
-    const held = status.hold === null ? "" : `; held for this session (${status.hold.kind}): mode hybrid is refused`;
+    const adopted = status.adopted ? "" : "; the embedding service has not said what it serves";
+    const failing = status.lastFailure === null ? "" : `; the last request to the embedding service failed (${status.lastFailure})`;
+    const held = status.hold === null ? "" : `; held for this session (${status.hold}): mode hybrid is refused`;
     return `Hybrid search: on; ${embedded}${unavailable}${adopted}${failing}${held}.`;
   }
 

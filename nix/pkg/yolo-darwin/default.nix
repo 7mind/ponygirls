@@ -10,8 +10,7 @@
 , claude-code-sandbox
 , podmanSocketPath ? null
 , podmanSocketUri ? null
-, extraReadOnlyPaths ? [ ]
-, extraReadWritePaths ? [ ]
+, mountsJson ? "[]"
 , managedConfigHome ? null
 , piSharedAssets ? [ ]
 , allowTmuxWindowQuery ? false
@@ -43,12 +42,6 @@ let
   podmanExports = lib.optionalString (podmanSocketPath != null && podmanSocketUri != null) ''
     export YOLO_PODMAN_SOCKET_PATH=${lib.escapeShellArg podmanSocketPath}
     export YOLO_PODMAN_SOCKET_URI=${lib.escapeShellArg podmanSocketUri}
-  '';
-  extraRoExports = lib.optionalString (extraReadOnlyPaths != [ ]) ''
-    export YOLO_EXTRA_RO_PATHS=${lib.escapeShellArg (joinLines extraReadOnlyPaths)}
-  '';
-  extraRwExports = lib.optionalString (extraReadWritePaths != [ ]) ''
-    export YOLO_EXTRA_RW_PATHS=${lib.escapeShellArg (joinLines extraReadWritePaths)}
   '';
   secretVarLines = lib.mapAttrsToList (name: path: "${name}=${path}") secretSessionVariables;
   secretVarsExports = lib.optionalString (secretSessionVariables != { }) ''
@@ -97,6 +90,8 @@ let
     export YOLO_JQ="${jq}/bin/jq"
     export YOLO_SQLITE="${sqlite}/bin/sqlite3"
     export YOLO_CUSTOM_PROMPT="${customPromptScript}"
+    export YOLO_MOUNT_HELPERS=${../yolo/mounts.sh}
+    export YOLO_MOUNTS_JSON=${lib.escapeShellArg mountsJson}
     export YOLO_MANAGED_CONFIG_HOME=${lib.escapeShellArg (if managedConfigHome == null then "" else managedConfigHome)}
     export YOLO_CLIPBOARD_PROXY="${clipboardProxy}/bin/yolo-clipboard-proxy"
     export YOLO_CLIPBOARD_SHIM_DIR="${clipboardProxy}/tmux-shim"
@@ -104,8 +99,6 @@ let
     export YOLO_ALLOW_TMUX_WINDOW_QUERY=${if allowTmuxWindowQuery then "1" else "0"}
     export YOLO_SANDBOX_ENTRYPOINT="${sandboxEntrypoint}/bin/yolo-sandbox-entrypoint"
     ${podmanExports}
-    ${extraRoExports}
-    ${extraRwExports}
     ${piSharedAssetsExports}
     ${secretVarsExports}
     ${validatedVarsExports}

@@ -400,8 +400,8 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
 object MemorySearch {
   /** The in-memory archive index's ranking of a relevance-ordered page, as its cursors name it. */
   val ranking: ArchiveRanking = ArchiveRanking.named("chronicle-memory/operand-evidence-count/v1","[0-9]{1,9}")
-  /** A piece's document: what the lexical leg of search reads of it. */
-  def document(chunk: Chunk): String = s"${chunk.text} ${chunk.summary} ${chunk.tags.mkString(" ")}"
+  /** A piece's document: what the lexical leg of search reads of it ([[SearchWords.document]]). */
+  def document(chunk: Chunk): String = SearchWords.document(chunk)
   private def reciprocal(rank: Int): Double = 1.0/(SearchPolicy.reciprocalRankConstant+rank)
   /** The cosine distance of two vectors of one dimension. */
   private def distance(left: Seq[Double],right: Seq[Double]): Double = {
@@ -409,16 +409,11 @@ object MemorySearch {
     def norm(values: Seq[Double]): Double = math.sqrt(values.iterator.map(value => value*value).sum)
     1.0-dot/(norm(left)*norm(right))
   }
-  /** The lexical language `words` of the in-memory search. */
+  /** The lexical language `words` of the in-memory search: the rule as main sources state it once ([[SearchWords]]),
+    * which the storage on ClickHouse builds its column and its statements to. */
   object Words {
-    def of(text: String): Vector[String] = TextFold.fold(text).split("[^\\p{L}\\p{N}]+").toVector.filter(_.nonEmpty)
-    final class Query(text: String) {
-      private val wanted=of(text).toSet
-      /** The score of a document that matches, None for one that does not. */
-      def score(document: String): Option[Double] =
-        if(text.isEmpty) Some(0.0) else if(wanted.isEmpty) None else { val held=of(document); Option.when(wanted.subsetOf(held.toSet))(held.count(wanted).toDouble) }
-    }
-    def query(text: String): Query = new Query(text)
+    def of(text: String): Vector[String] = SearchWords.of(text)
+    def query(text: String): SearchWords.Query = SearchWords.query(text)
     /** Whether every word of `text`, which has one, is a word of `document`. */
     def holds(document: String,text: String): Boolean = { val wanted=of(text).toSet; wanted.nonEmpty && wanted.subsetOf(of(document).toSet) }
   }

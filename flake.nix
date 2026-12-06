@@ -412,6 +412,8 @@
             EMBEDDING_MANIFEST_CASES = "${./shared/retrieval-core/src/test/resources/embedding-manifest-cases.json}";
             # The settings files that the evaluation of programs.pi.search.embedding produced, for the engine's reader.
             PI_SEARCH_SETTINGS_FILES = "${self.checks.${system}.pi-search-hm-eval}";
+            # The package as it was before a document could name a group, built from its sources at 3ff457ff8 as the tests keep them.
+            PI_SEARCH_LANDED = "${pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/tests/landed-3ff457ff8/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; }}";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-pi-search} ponygirls-pi-search
@@ -433,6 +435,35 @@
             test "$status" -eq 0
             cd ..
             node --input-type=module -e 'import { openSearchIndex } from "@ponygirls/pi-search"; const index = openSearchIndex({ directory: null }); index.put({ key: "k", digest: "d", text: "HTTPServer" }); if (index.words("server", { kind: "all" }, { limit: 1, offset: 0 }).total !== 1) throw new Error("Compiled search import failed")'
+          '';
+          ponygirls-session-index = pkgs.runCommand "ponygirls-session-index-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 pkgs.git ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-session-index} ponygirls-session-index
+            # The project identity of the inbox and the Historian's redaction, at the places they have in the bundle.
+            mkdir -p ponygirls-inbox/src ponygirls-historian/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            for source in evidence model validation chronicle-model; do
+              cp ${./nix/pkg/pi-extensions/ponygirls-historian/src}/$source.ts ponygirls-historian/src/$source.ts
+            done
+            chmod -R u+w ponygirls-session-index
+            mkdir -p node_modules/@ponygirls ponygirls-session-index/node_modules
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-privacy node_modules/@ponygirls/chronicle-privacy
+            ln -s "$PI_SDK_ROOT/node_modules/@types" ponygirls-session-index/node_modules/@types
+            cd ponygirls-session-index
+            tsc -p tsconfig.json
+            mkdir -p "$out/node"
+            status=0
+            # NO_COLOR keeps ANSI sequences out of the JUnit XML. The gate rejects a failure, an error, a skip and a run
+            # without a test, which a bare node --test does not all do.
+            NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
+              --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-session-index.xml" \
+              tests/*.test.ts || status=$?
+            python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
+            test "$status" -eq 0
           '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
@@ -596,6 +627,60 @@
             tsc -p tsconfig.json
             node --test tests/*.test.mjs
             PI_HISTORIAN_EXTENSION=${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-historian/index.ts node --test tests/host.test.mjs
+            touch $out
+          '';
+          # The recall tool: type check, then its Node suites. They run the real historian_recall and context_recall,
+          # so the two extensions stand beside it as in the bundle, under one node_modules; the sessions of Pi load
+          # the three from the packaged tree.
+          ponygirls-recall = pkgs.runCommand "ponygirls-recall-test" {
+            # git: the Historian takes the session's project from the repository's common directory.
+            # python3: Manure's own parser of its query expressions reads what the adapter of that source writes.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git pkgs.python3 ];
+            PI_RECALL_EXTENSIONS = "${self.packages.${system}.ponygirls-pi-extensions}";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            # The suites keep their fixtures under the runtime directory, which the sandbox does not have.
+            export XDG_RUNTIME_DIR=$TMPDIR/runtime
+            mkdir -m 700 "$XDG_RUNTIME_DIR"
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            # The Blabber extension's tests reach the in-memory service of the shared client contract by its path in the
+            # repository, and recall's test of a session with both extensions uses that service: the extensions stand
+            # where they do in the repository, the suite under blabber/contract-suite as in the check ponygirls-blabber.
+            mkdir -p nix/pkg/pi-extensions blabber
+            cp -r ${./blabber/contract-suite} blabber/contract-suite
+            cp -r ${./blabber/api-shapes} blabber/api-shapes
+            chmod -R u+w blabber/contract-suite blabber/api-shapes
+            mkdir -p blabber/contract-suite/node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
+            ln -s "$sdk/node_modules/@types" blabber/contract-suite/node_modules/@types
+            cd nix/pkg/pi-extensions
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-recall} ponygirls-recall
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
+            mkdir -p ponygirls-inbox/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
+            mkdir manure-source
+            cp -r ${./manure/manure} manure-source/manure
+            export RECALL_MANURE_SOURCE=$PWD/manure-source
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-api node_modules/@ponygirls/chronicle-api
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            cd ponygirls-recall
+            tsc -p tsconfig.json
+            # A case that waits for ever fails at this bound instead of holding the build.
+            node --test --test-timeout=60000 tests/*.test.mjs
             touch $out
           '';
           ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {
@@ -806,6 +891,7 @@
             cd yolo
             export YOLO_RUNTIME_TOKEN_HELPER=${import ./nix/lib/runtime-token.nix { inherit pkgs; }}
             bash llm-sandbox-test.sh
+            bash mounts-test.sh linux
             python3 cowboy-ride-test.py -v
             bash profile-test.sh
             bash resource-limits-test.sh
@@ -837,10 +923,15 @@
             chmod -R u+w yolo yolo-darwin
             export YOLO_RUNTIME_TOKEN_HELPER=${import ./nix/lib/runtime-token.nix { inherit pkgs; }}
             bash yolo-darwin/profile-test.sh
+            bash yolo/mounts-test.sh darwin
             touch $out
           '';
           yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
             inherit pkgs nixpkgs;
+          };
+          yolo-mounts-eval = import ./nix/tests/yolo-mounts-eval.nix {
+            inherit pkgs nixpkgs;
+            yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
           };
           yolo-forge-tokens-eval = import ./nix/tests/yolo-forge-tokens-eval.nix {
             inherit pkgs nixpkgs;
@@ -855,11 +946,15 @@
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
             chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
-            blabber-clickhouse-jvm shared-jvm
+            blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
             clickhouse-runtime-jvm
             service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
+            chroniclePackage = self.packages.${system}.chronicle;
+            fixtureTools = self.packages.${system}.service-test-fixture-tools;
+          };
+          chronicle-models-e2e = pkgs.callPackage ./nix/tests/chronicle-models-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
@@ -1007,7 +1102,7 @@
             checks = self.checks.${system};
             packages = self.packages.${system};
             chronicle = {
-              inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-web chronicle-collector chronicle-protocol
+              inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-models-e2e chronicle-web chronicle-collector chronicle-protocol
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
@@ -1037,7 +1132,10 @@
             };
             manure = {
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
-                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser;
+                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser
+                # Manure's ClickHouse storage, which no configuration selects yet, and the engine it is built on
+                # (shared/clickhouse-runtime).
+                manure-clickhouse-jvm clickhouse-runtime-jvm;
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy

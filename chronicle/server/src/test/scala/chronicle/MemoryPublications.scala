@@ -288,6 +288,15 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     var cut=Option.empty[Json]
   }
   private val stagings=mutable.Map.empty[UUID,Staging]
+  /** What a purge changes of what is kept here (`purged`, `dropped`: rows that go, none that is rewritten), kept for
+    * the unit of an owner's mutations that makes it: the answer puts it back. */
+  def kept(): () => Unit = {
+    val held=(contents.toMap,references.toMap,entries.toMap,tagCounts.toMap,ownTags.toMap,revisions.toMap,versions.toMap,stagings.toMap)
+    () => {
+      contents.clear(); contents++=held._1; references.clear(); references++=held._2; entries.clear(); entries++=held._3; tagCounts.clear(); tagCounts++=held._4
+      ownTags.clear(); ownTags++=held._5; revisions.clear(); revisions++=held._6; versions.clear(); versions++=held._7; stagings.clear(); stagings++=held._8
+    }
+  }
   private def staged(job: UUID,run: UUID): Option[Staging] = stagings.values.find(staging => staging.job==job && staging.run.contains(run))
   /** The generation the job's current run has staged and not switched to (ContractStore.staged). */
   def stagedBy(job: UUID): Option[UUID] = archive.job(job).flatMap(current => staged(job,current.run)).map(_.point.generation)

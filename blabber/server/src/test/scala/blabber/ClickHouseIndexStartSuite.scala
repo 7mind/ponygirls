@@ -2,7 +2,7 @@ package blabber
 
 import blabber.IndexStartContract.{Job, Process, Store}
 import blabber.retrieval.SearchIndex
-import blabber.storage.clickhouse.ClickHouseBlabberStorage
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions}
 import blabber.support.{ClickHouseAdapter, NoAccounts}
 import blabber.support.Fixtures.Projection
 import cats.effect.{IO, Resource}
@@ -41,7 +41,7 @@ final class ClickHouseIndexStartSuite extends IndexStartContract {
         // A unit that may write waits behind every unit of the process's engine that is open: one that writes nothing
         // ends at once where none is, and not within the wait where one is.
         val idle = engine.write(_ => ()).as(true).timeoutTo(IdleWait, IO.pure(false))
-        Process(ClickHouseBlabberStorage.opening(engine, Projection, IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape), idle)
+        Process(ClickHouseBlabberStorage.opening(engine, Projection, IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape, StoreAdmissions.production(1000), StepHook.None), idle)
       }
       def history: IO[List[AdoptedManifest]] = ClickHouseAdapter.engine(database).use(_.read(ledger.history(_, ManifestLedger.MaxHistory)))
       def jobs: IO[Vector[String]] = versions(database, JobKind)

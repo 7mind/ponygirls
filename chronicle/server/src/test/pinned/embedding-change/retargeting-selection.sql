@@ -1,0 +1,2 @@
+SELECT t.owner,t.profile FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile JOIN ch_index_profiles n ON n.profile=?
+      WHERE t.profile<>n.profile AND p.policy=n.policy AND p.descriptor=n.descriptor AND p.embedding_space<>n.embedding_space ORDER BY t.owner FOR UPDATE OF t

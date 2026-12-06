@@ -1,8 +1,8 @@
 package chronicle
 
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import scala.util.Using
-import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
+import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -23,12 +23,13 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * migrations is written to be run again.
   *
   * The first phase also creates the tables of the shared account library (`ponygirls_account_*`, AccountSql.initialize)
-  * before those of the imperative accounts, as the other services' migrations do, and moves the browser sessions into
-  * them (migration 034; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 and 4.2): from then on
-  * the sessions are rows of `ponygirls_account_sessions`, the fingerprints of the declared directory rows of
-  * `ponygirls_account_users`, and the library's installation reconciles both with the declaration, with Chronicle's
-  * projection (`ch_users`) written inside it. The tokens stay in `ch_tokens` until their own move. An earlier release
-  * cannot start on a database whose sessions have moved until chronicle/scripts/down-034-shared-sessions.sql has run.
+  * before those of the imperative accounts, as the other services' migrations do, and moves the browser sessions and
+  * the tokens into them (migrations 034 and 035; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1
+  * and 4.2): from then on the sessions are rows of `ponygirls_account_sessions`, the tokens, issued and configured,
+  * rows of `ponygirls_account_tokens`, the fingerprints of the declared directory rows of `ponygirls_account_users`,
+  * and the library's installation reconciles all three with the declaration, with Chronicle's projection (`ch_users`)
+  * written inside it. An earlier release cannot start on a database whose sessions or tokens have moved until
+  * chronicle/scripts/down-035-shared-tokens.sql and then chronicle/scripts/down-034-shared-sessions.sql have run.
   *
   * The first phase also makes the objects of the word lists (migration 036; the word-search specification
   * docs/drafts/20261204-2000-chronicle-word-search-spec.md, R25 to R29) and, on an archive within `startupWordRows` and
@@ -45,6 +46,11 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
   * profile of another embedding space says so in a second line. An earlier release ignores the table.
+  *
+  * The first phase also makes the three tables of the models' readings (migration 041, [[ModelMeasurements]]): tables
+  * without a foreign key, which no start reads or writes. An earlier release ignores them. And the first phase reads
+  * the adoption of the ledger that the start is bound under ([[EmbeddingLedger.bound]]), which [[adopted]] answers
+  * once the whole start has succeeded.
   *
   * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
@@ -78,6 +84,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit) = this(db,config,identity,told,Database.startupCandidateIndexBytes)
+  private val handed=new java.util.concurrent.atomic.AtomicReference(Option.empty[ponygirls.retrieval.AdoptedManifest])
+  /** The adoption of the ledger that this process is bound under, as the last start of this object that succeeded
+    * read it in its first transaction; none before such a start, and none of a start that failed. The readings of
+    * the process's models are written and answered under its key ([[ServingModels]]). */
+  def adopted: Option[ponygirls.retrieval.AdoptedManifest] = handed.get
   private def migrate(c: Connection,name: String): Unit = {
     val stream=getClass.getResourceAsStream(s"/$name")
     Check(stream!=null,"config","missing migration resource")
@@ -277,6 +288,16 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(36) ON CONFLICT DO NOTHING")
     }
   }
+  /** Migration 035, the tokens' move to the library's table. A token row that it cannot carry refuses the start,
+    * `migration-required`, before the move writes anything: the migration raises the SQLSTATE of
+    * [[PostgresLifecycle.tokensNotCarriable]] with the number of such rows and nothing of a row, and the refusal names
+    * that number and the operator's remedy. */
+  private def moveTokens(c: Connection): Unit =
+    try migrate(c,"035_shared_tokens.sql")
+    catch { case refused: SQLException if refused.getSQLState==PostgresLifecycle.tokensNotCarriable =>
+      val rows=PostgresLifecycle.notCarriableRows.findFirstMatchIn(String.valueOf(refused.getMessage)).map(_.group(1)).getOrElse(throw refused)
+      throw DomainError("migration-required",PostgresLifecycle.tokensRefused(rows))
+    }
   /** The projection of the directory into `ch_users`, written inside the library's installation (its `installing`, at
     * every start: also at one that finds every fingerprint current, since the master switch changes the projection
     * and no fingerprint): every user the store knows is disabled, then each declared user is written with its login,
@@ -300,6 +321,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     var filled=Option.empty[String]
     var settled=Option.empty[EmbeddingLedger.Settled]
     var changed=Option.empty[EmbeddingSpaceChange.Record]
+    var bound=Option.empty[ponygirls.retrieval.AdoptedManifest]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -338,6 +360,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
     migrate(c,"040_embedding_space_change.sql")
+    migrate(c,"041_model_readings.sql")
     migrate(c,"042_text_vectors.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
@@ -351,6 +374,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
+    bound=Some(EmbeddingLedger.bound(c,identity))
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     // The configured space has a row now: in the form that the gate above was decided on.
@@ -370,24 +394,34 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       ImperativeAccountSql.initialize(c)
       // The browser sessions move to the library's table, read with the credentials as the last start left them.
       migrate(c,"034_shared_sessions.sql")
-      // The installation of the declared directory, the library's, in its order: the directory's exclusion; the shared
-      // check (a configured id or login equal to an imperative account that has been active fails closed, with the
-      // master switch on or off, before the upsert of `project` could adopt that account's row); the exclusion of the
-      // owners it writes; `installing`, in which the projection is written, user rows before any session's row; the
-      // fingerprints; the removal of every session that is not live under the directory being installed (a changed
-      // credential, a disabled or removed user, an end that passed, and every imperative account's while the master
-      // switch is off). Each removed session advances the security epoch through its trigger.
+      // The tokens move to the library's table; a row that cannot be carried refuses the start before any write.
+      moveTokens(c)
+      // The installation of the declared directory and of the configured tokens, the library's, in its order: the
+      // directory's exclusion; the shared check (a configured id or login equal to an imperative account that has been
+      // active fails closed, with the master switch on or off, before the upsert of `project` could adopt that
+      // account's row); the exclusion of the owners it writes; the refusals of the configured tokens, judged on the
+      // rows as they are then (a configured id that a token of another owner or an issued token holds, a configured
+      // secret that another token holds, an owner whose issued tokens that are not revoked and configured tokens
+      // together exceed the limit); `installing`, in which the projection is written, user rows before any session's
+      // or token's row; the fingerprints; the removal of every session that is not live under the directory being
+      // installed (a changed credential, a disabled or removed user, an end that passed, and every imperative
+      // account's while the master switch is off), each of which advances the security epoch through its trigger;
+      // then the configured tokens: one that the declaration no longer has is removed, one whose row differs is
+      // written again with its secret's hash, name and scopes and is active, its time of creation kept, and a new one
+      // is added. Issued tokens stay, whatever their owner's state.
       val directory=DeclaredUsers.directoryOf(configured)
       // The switch of the imperative accounts, as the declaration has it: with it off no imperative account is in the
       // directory being installed, and their sessions end.
       val accountsEnabled=declaration.accountsEnabled
+      // Read here, where the step that needs them begins: the installation takes them with the directory, before it
+      // writes a user. All of them, also when there is none: a configured token that is no longer declared is removed.
+      val managed=declaration.tokens.map(token => ManagedToken(token.id.toString,token.owner,token.hash,token.name,ChronicleAccounts.stored(token.scopes,token.operateJobs))).toVector
       ChronicleAccounts.installing(new AccountEffects {
         def installing(): Unit = project(c,configured,accountsEnabled)
         def sessionEnded(owner: String,sessionId: String): Unit = ()
-      }).install(c,accountsEnabled,directory,directory.users,None)
-    } catch { case failure: AccountFailure => throw DomainError(failure.code,"configured users conflict with imperative accounts or their schema") }
+      }).install(c,accountsEnabled,directory,directory.users,Some(managed))
+    } catch { case failure: AccountFailure => throw DomainError(failure.code,PostgresLifecycle.installationRefused) }
     wordLists(c)
-    StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     // Every user having a target now: the owners of the preferred profile's annotation identity on another embedding
     // space move to it, with their jobs. Then the record that the database holds of the latest retargeting, this
@@ -417,6 +451,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     filled.foreach(report)
     settled.foreach(_.lines.foreach(told))
     changed.foreach(record => told(record.line))
+    handed.set(bound)
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
@@ -424,16 +459,35 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
+    * library refused, or whose account tables are of a schema this release does not know. The library refuses with
+    * one code and names no cause, so this one text stands for each of them (owner decision Q341: the operator learns
+    * that the declaration collides and the kinds of collision, not which one): a declared id or login that an
+    * imperative account has taken; a configured token's id that a token of another owner or an issued token holds; a
+    * configured token's secret that another token holds; an owner whose issued tokens that are not revoked and
+    * configured tokens together exceed TokenPolicy.maximumPerOwner. */
+  private[chronicle] val installationRefused =
+    "configured users or tokens conflict with stored accounts or tokens (an id, a login or a token's secret already held, or more than 100 tokens of one owner) or with the account schema"
+  /** The SQLSTATE with which migration 035 refuses to move the tokens while a row of `ch_tokens` cannot be carried. */
+  private[chronicle] val tokensNotCarriable = "CH035"
+  /** The number of such rows in what the migration raises: its text is the migration's own, and only the digits are
+    * taken from it. */
+  private val notCarriableRows = "holds ([0-9]+) tokens".r
+  /** The refusal of a start whose move of the tokens found `rows` rows that it cannot carry: the count and the
+    * remedy, and nothing of a row. */
+  private[chronicle] def tokensRefused(rows: String): String =
+    s"ch_tokens holds $rows tokens that cannot be moved to the shared account tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then start again"
   /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
     * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
-    * Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration) extends AutoCloseable {
+    * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
+    * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
   }
 }

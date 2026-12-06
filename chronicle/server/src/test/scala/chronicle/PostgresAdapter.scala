@@ -96,7 +96,8 @@ object PostgresAdapter extends StoreAdapter {
   /** Empties a started database of what earlier cases and suites left, so that no suite depends on the one before it:
     * sources, epochs, uploads, ingest receipts, rebuild requests, sharing groups, sessions, tokens, mutation receipts and
     * collector reports, with every table that references one of them (CASCADE: revisions, jobs and their checkpoints and
-    * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
+    * annotation ledger, generations and what they publish, members and invitations); the stored readings of the models
+    * (migration 041's three tables); the owners' indexing choices; and
     * every owner target, set to `config`'s profile at epoch 0; and every registered profile and embedding space but
     * `config`'s own, with the records of a retargeting, and every user that `config` does not declare
     * ([[unregistered]]). What a start writes alike for every case stays: the users of `config`, its profile and its
@@ -105,7 +106,7 @@ object PostgresAdapter extends StoreAdapter {
     * [[database]] only, which has refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
-    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
+    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
@@ -207,16 +208,17 @@ object PostgresAdapter extends StoreAdapter {
     *
     * What refers to a user, and goes here in this order. By a foreign key to ch_users: the members of its rebuild
     * requests and the requests, its memberships, the invitations to it, its groups (with their members and
-    * invitations), its tokens, mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
-    * its owner target. By the owner's id without a foreign key: its browser sessions, the enrollments of its name and
-    * its imperative account, and its fingerprint in the shared directory (ponygirls_account_users). By a hash of the
+    * invitations), its mutation receipts, ingest receipts, collector reports, uploads (with their parts) and
+    * its owner target. By the owner's id without a foreign key: its browser sessions and its tokens (the shared
+    * account library's tables), the enrollments of its name and its imperative account, and its fingerprint in the
+    * shared directory (ponygirls_account_users). By a hash of the
     * owner's id: its indexing choice. Then its row of ch_users. Its sources refer to it too, with everything of
     * theirs: a reset calls this where the sources are emptied, and a source that is left refuses the removal (the
     * foreign key). */
   private def undeclared(c: java.sql.Connection,config: Config): Unit = {
     val declared=c.createArrayOf("text",config.users.map(_.id).toArray[AnyRef])
     def removed(statement: String): Unit = scala.util.Using.resource(c.prepareStatement(statement)) { delete => delete.setArray(1,declared); delete.executeUpdate(); () }
-    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ch_tokens" -> "owner","ch_mutations" -> "owner",
+    List("ch_reindex_members" -> "owner","ch_reindex_requests" -> "owner","ch_members" -> "user_id","ch_invites" -> "target","ch_groups" -> "owner","ponygirls_account_tokens" -> "owner","ch_mutations" -> "owner",
       "ch_ingest_receipts" -> "owner","ch_collector_progress" -> "owner","ch_uploads" -> "owner","ch_owner_targets" -> "owner","ponygirls_account_sessions" -> "owner",
       "ponygirls_imperative_enrollments" -> "username","ponygirls_imperative_users" -> "id","ponygirls_account_users" -> "id")
       .foreach((table,column) => removed(s"DELETE FROM $table WHERE $column<>ALL(?::text[])"))
@@ -316,20 +318,55 @@ object PostgresAdapter extends StoreAdapter {
       planting.foreach { stated => db.transaction(planted(_,config,stated)); db.initialize(); empty(db,config) }
       db.transaction(TextVectorInvariant.watch)
       val store=new PostgresStore(config,catalog,db,form)
+      // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
+      // which deletes a user the case declared whether or not the database had it before. Every other case as before.
       try {
         run(store)
         // Invariant I1T when a case ends (SV.R5), of every space of the form `text` that the case left registered.
         if(!store.broke) { val broken=db.transaction(TextVectorInvariant.broken); if(broken.nonEmpty) throw new AssertionError(s"the case ended with invariant I1T of a text space broken: ${broken.mkString("; ")}") }
       } finally {
-        store.close(); forget(db,config,store.declaredBeyond); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
+        store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
         planting.foreach { _ => empty(db,config); db.transaction(unplanted(_,config)) }
       }
     } finally db.close()
   }
+  /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
+    * rows: the projection of the directory with the owners' targets (before the users they refer to), and the shared
+    * account library's fingerprints, imperative accounts, invitations and indexing preferences. The library's
+    * sessions and tokens are emptied; the security epoch only grows. */
+  private val accountTables=List("ch_owner_targets" -> "owner","ch_users" -> "id","ponygirls_account_users" -> "id","ponygirls_imperative_enrollments" -> "id",
+    "ponygirls_imperative_users" -> "id","ponygirls_indexing_preferences" -> "service||' '||owner_key")
+  /** The rows the database held in [[accountTables]] at one moment, by their keys: a JSON array for each table. */
+  final class AccountsHeld private[PostgresAdapter] (private[PostgresAdapter] val keys: List[String])
+  /** What the database holds in [[accountTables]] now: read once for a case, before it does anything to the
+    * accounts (PostgresStore: at its first declaration to start, or its first use of the account units or of an
+    * `Auth`). */
+  private[chronicle] def accountsHeld(db: Database): AccountsHeld =
+    new AccountsHeld(db.transaction(c => accountTables.map((table,key) => Sql.one(c,s"SELECT coalesce(jsonb_agg($key),'[]'::jsonb)::text FROM $table")(_.getString(1)).get)))
+  /** Takes back what a case that asked for the account units or for an `Auth` (ContractStore.accounts, auth) may have
+    * left, so that the next case and the next suite in the database, whatever its fixture, find what a case without
+    * accounts leaves. Everything the case made through the account units is deleted, whichever `Auth` it made it
+    * through (the store's own, or one the case built over the units) and also what it made by the units' own
+    * members, and what its own starts made before it asked: every row of [[accountTables]] that was not there
+    * before the case did anything to the accounts (`held`), so an imperative account with its projection row and its
+    * target, an invitation, a projection row a unit activated, a fingerprint (of a user the case declared, too: a
+    * retained name), an indexing preference. A row that was there stays, also the row, the target and the
+    * fingerprint of a user that the case declared again: an earlier fixture's own, which [[forget]] would delete (it
+    * is not run for such a case). The store is emptied first (the sessions, the tokens and the receipts the
+    * case made, and every row that refers to a user), and its own declaration is started again afterwards (its users
+    * as its configuration has them, whatever the case wrote of them or a start of it declared), when no row of the
+    * case is left to collide with it; then emptied again, so that no configured token is left either. A case that
+    * asked for neither is sent none of these statements. */
+  private def restore(db: Database,config: Config,held: AccountsHeld): Unit = {
+    empty(db,config)
+    db.transaction(c => accountTables.zip(held.keys).foreach { case ((table,key),keys) => Sql.exec(c,s"DELETE FROM $table WHERE $key NOT IN(SELECT jsonb_array_elements_text(?::jsonb))",keys) })
+    db.initialize(); empty(db,config)
+  }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration) when the case ends:
     * the store emptied again, which removes every user that `config` does not declare ([[undeclared]]), so that a
     * suite that follows with a fixture of its own, which may not reset the users, finds those of the fixtures'
-    * configuration alone. */
+    * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
+    * back by [[restore]]. */
   private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) empty(db,config)
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
@@ -475,6 +512,8 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   /** The users that declarations of this case named and the configuration of the case's store does not. */
   def declaredBeyond: Set[String] = shared.declaredBeyond
   def declaration(declared: Config): ArchiveDeclaration = {
+    // Before the case's first start of a declaration of its own: what the accounts' tables hold now is not the case's.
+    baseline()
     shared.declared(declared)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
@@ -501,6 +540,31 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
+  /** What the database held of the accounts before the case did anything to them (PostgresAdapter.accountsHeld):
+    * read once, when the case first asks for a declaration to start ([[declaration]]), for the account units or for
+    * an `Auth`, whichever comes first. So a row that the case's own starts made before it asked for the accounts (a
+    * fingerprint of a user it declared and then no longer declared, which is a retained name) is the case's and not
+    * the database's. A case that asks for none of the three is sent nothing. */
+  private var held=Option.empty[PostgresAdapter.AccountsHeld]
+  private def baseline(): Unit = synchronized { if(held.isEmpty) held=Some(PostgresAdapter.accountsHeld(db)) }
+  /** Whether the case asked for the account units or for an `Auth`. Such a case leaves sessions and tokens and
+    * users' rows as it wrote them, may have started other declarations and may have made accounts, invitations and
+    * projection rows, through the store's `Auth`, through one it built over the units or through a unit itself: all
+    * of which the fixture then takes back (PostgresAdapter.restore), to what the database held before the case. A
+    * case that only started declarations is not taken back so: it is as it was before the accounts had a port. */
+  private var asked=false
+  def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held.filter(_ => asked))
+  private val units=new PostgresAccountUnits(db)
+  def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
+  def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
+  def auth(declared: Config,jobs: JobBudget): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared,jobs,java.time.Clock.systemUTC()) }
+  def mutations: OwnerMutations = { synchronized { baseline(); asked=true }; new PostgresOwnerMutations(units) }
+  def receipts(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner=?",owner)(_.getInt(1)).get)
+  /** The fixture's own statement: the row's end becomes the `now()` of this transaction, which no later transaction's
+    * `now()` precedes. */
+  def endInvitation(invitation: UUID): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"UPDATE ch_invites SET expires=now() WHERE id=?",invitation)==1,"test","no such invitation"); ()
+  }
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
@@ -607,6 +671,7 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   def leftover(generation: UUID)(body: => Unit): Unit = Fixtures.leftover(db,generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(postgres,reader,id)
   def raw(reader: String,id: UUID,revision: Int): RawResult = postgres.raw(reader,id,Some(revision))
+  def raws(windowBytes: Int): RawStore = new PostgresRawStore(db,postgres,config,RawStream.Policy(windowBytes,windowBytes,RawStream.maxStreams))
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = postgres.messages(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = db.transaction { c =>
     Sql.one(c,"SELECT state,attempts,error,failure_stage,transient_failures,lease_until FROM ch_jobs WHERE id=?",id) { r =>

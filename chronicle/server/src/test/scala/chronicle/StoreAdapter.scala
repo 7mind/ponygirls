@@ -211,6 +211,50 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   /** Ends what `share` gave `reader`. */
   def revokeSharing(owner: String,reader: String): Unit
   def disable(user: String): Unit
+  /** The account units of this store ([[AccountUnits]]): PostgreSQL's adapter on the store's database; in memory the
+    * archive's own, over the state every other port of the archive answers from. What a case writes through them
+    * the store takes back when the case ends, as for [[auth]]. */
+  def accounts: AccountUnits
+  /** The `Auth` of a process that declares `declared` over this store, as a server configured with `declared` has
+    * it: its declared users, its master switch of the imperative accounts with their settings, its credentials over
+    * the store's account units. It starts nothing: what the store holds is what its starts left
+    * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
+    * database. In memory: an `Auth` over the archive's units on the store's clock, which answers everything the
+    * credentials answer and the owner's mutations but the profile switch, and refuses what is PostgreSQL's own
+    * until it has its port (a credential judged on a connection). Of the profile switch the in-memory archive has
+    * no model: its plan and its apply are refused there with an UnsupportedOperationException
+    * (MemoryAccountUnits.noProfileSwitch). What a case leaves through it, the store takes back when the case ends:
+    * its sessions and tokens, the declarations it started, the imperative accounts it made, its receipts, groups and
+    * invitations. Its budget of job operations by tokens is the production one, on the store's clock in memory and
+    * on the system's on PostgreSQL. */
+  def auth(declared: Config): Auth
+  /** [[auth]] with `jobs` as its budget of job operations by tokens, in place of the production one: a case's own
+    * limits, on a clock of its own. */
+  def auth(declared: Config,jobs: JobBudget): Auth
+  /** The owner's mutations of this store ([[OwnerMutations]]): PostgreSQL's adapter over the account units of the
+    * store's database; in memory the archive's own, over the state every other port of the archive answers from.
+    * What a case writes through them the store takes back when the case ends, as for [[auth]]. */
+  def mutations: OwnerMutations
+  /** How many receipts the store keeps of the owner's requests. */
+  def receipts(owner: String): Int
+  /** Makes the end of the invitation `invitation` pass: from then on the store's clock is past the end the
+    * invitation was given, so that it is open no longer ([[OwnerMutations.groups]]). The in-memory store's clock is
+    * moved to that end, as [[advance]] moves it: everything else the store judges by its clock is that much later
+    * too, the end of every invitation made before among it. PostgreSQL's clock cannot be moved: there the end that
+    * the row of this one invitation holds is moved back to the present, by a statement of the fixture's own, and
+    * nothing else is touched; no statement of production moves an invitation's end. */
+  def endInvitation(invitation: UUID): Unit
+  /** An issued token, arranged: minted by the browser session `session` of `auth` with these scopes and without the
+    * job-operation right, by `Auth`'s mutation on every store (Auth.mutate, Operation.MintToken, under a request id
+    * of its own). The mint itself is OwnerMutationsContract's: here it is how a case comes to hold an issued
+    * token. */
+  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
+    auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
+      case Result.Token(minted) => minted
+      case other => throw DomainError("test",s"a mint was to answer its token: ${other.getClass.getSimpleName}")
+    }
+  /** A revoked issued token, arranged as [[mint]] arranges an issued one: `Auth`'s mutation (Operation.RevokeToken). */
+  def revoke(auth: Auth,session: Identity,token: UUID): Unit = { auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token))); () }
   /** The store's clock now: the one clock by which its leases and holds are judged. */
   def now: Instant
   /** Moves the store's time forward by `duration` for what the archive judges by it: afterwards every lease and every
@@ -277,8 +321,14 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = archive.pageChunks(reader,id,0,100,Some(view))
   /** The page of a view's chunks with ordinals in [offset, offset+limit). */
   def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = archive.pageChunks(reader,id,offset,limit,Some(view))
-  /** The raw files of a revision: a read both archives have outside a port. */
+  /** The raw files of a revision, whole: the raw store's `raw` ([[RawStore]]) on the stores that have the port
+    * ([[raws]]), and the ClickHouse store's own read until it has it (A6). */
   def raw(reader: String,id: UUID,revision: Int): RawResult
+  /** The raw files of this store as their port answers them ([[RawStore]]), in windows of `windowBytes`: over the
+    * state every other port of the store answers from, with pins that state that size. PostgreSQL: the port's
+    * adapter on the store's database and archive, both of its sizes `windowBytes` (PostgresRawStore; a server's
+    * archive is that adapter with the sizes of its wiring). In memory: the archive's (DummyArchive.raws). */
+  def raws(windowBytes: Int): RawStore
   /** `messages` of the archive with `pageBytes` in the place of the port's bound of a page (SessionReads.messagePageBytes). */
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult
   /** The job as the store keeps it. */
@@ -331,10 +381,36 @@ enum StorePart {
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
     * retry, rebuild and the profile switch (A5). */
   case Accounts
+  /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
+    * the maintenance's sweep of ended attempts (A6). */
+  case Uploads
   /** Find within a session: `searchSessionMessages` (A4a). */
   case Find
   /** The context of a message: `readMessageContext` (A4a). */
   case Context
+  /** The search index and what it keeps of a published generation: its tag counts and the scope row (A4b). A case
+    * that reads the tags of a published generation needs it, the hints' union of a head's and its published
+    * generation's tags among them. */
+  case Search
+  /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
+    * browser session (A6). */
+  case Raw
+  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the ranking's name
+    * (A4b-2). The search index is built before it (A4b-1), so a case that reads both names both. */
+  case Archive
+  /** The removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
+    * (IndexCheckpoints, ''What is kept''; `SessionArchive.retire`, `StorageMaintenance.retire`). A case whose
+    * expectation rests on that removal needs it; the store on ClickHouse retires the lineage alone until a slice of
+    * its own builds the removal there. */
+  case PartRetirement
+  /** A second registered embedding space of an annotation identity, and what a store does where one is
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7): the registration of a second space
+    * without a start (ContractStore.register), a process under another space (ContractStore.under), the reads of a
+    * decision and of a reference across the profiles of the identity, the runs that a run continues and the record
+    * of a retargeting. The store on ClickHouse has the reads of the state with one space, and refuses the read of a
+    * window's decision where a second space is registered, until a slice of its own builds the rule of that state
+    * there (A3-4). */
+  case SecondSpace
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -354,6 +430,27 @@ trait StoreAdapter {
     * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
     * backend give it as it is, and no backend gives a shorter one. */
   def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own
+  /** The lease, in seconds, that a contract case gives with its claims on this backend, given the case's own and the
+    * bound that the case's leg declares for it (None: the leg declares none). The lease is a value of the leg (owner
+    * decision Q387), as the bound is: the case's own, unless the backend says otherwise, and the in-memory and the
+    * PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares a bound
+    * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
+    * bound does. */
+  def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
+  /** How long a contract case waits, at most, for what its own run does on this backend (the bound of a wait that only
+    * ends a hung run), given the case's own and the bound that the case's leg declares for the case (None: the leg
+    * declares none). Such a wait is a value of the leg, as the lease of [[caseLease]] is (decided by the integrator
+    * under the owner's decision Q394, for a fixture value of a contract case that is not the case's subject and that
+    * only removes a race with real time): the case's own, unless the backend says otherwise, and the in-memory and
+    * the PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares
+    * a bound for the case, the wait is not shorter than that bound, so that a run which is only slow is failed by the
+    * case's bound and by no wait inside it. */
+  def caseWait(own: FiniteDuration,declared: Option[FiniteDuration]): FiniteDuration = own
+  /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
+    * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
+    * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
+    * resume hint) are defined for the stores that have it, and are no cases of the others. */
+  def lastPhase: Boolean = true
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit
@@ -406,7 +503,27 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
+  /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
+    * advances the security epoch, a member of a group of the owners' mutations as what [[share]] gave. This store's
+    * alone, and no member of [[ContractStore]]: for the run authority's case of a sharing that is emptied whole,
+    * which PostgreSQL's leg arranges by a statement of its own (RunAuthorizationTest). */
+  def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
+  def accounts: AccountUnits = value.accounts
+  def auth(declared: Config): Auth = auth(declared,new JobBudget(JobLimits.production,clock))
+  def auth(declared: Config,jobs: JobBudget): Auth = Auth.over(value.accounts,value.accounts,declared,jobs,clock)
+  /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
+    * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
+  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
+    * through which a case observes the reading. */
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
+  def mutations: OwnerMutations = value.accounts
+  def receipts(owner: String): Int = value.receiptsOf(owner)
+  def endInvitation(invitation: UUID): Unit = {
+    val left=java.time.Duration.between(clock.instant(),value.invitationEnd(invitation))
+    if(!left.isNegative) clock.advance(FiniteDuration(left.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS))
+  }
   def now: Instant = clock.instant()
   def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)
@@ -463,6 +580,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
+  def raws(windowBytes: Int): RawStore = value.raws(windowBytes)
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)

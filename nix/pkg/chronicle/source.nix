@@ -55,14 +55,17 @@ let
     # domain of search's time rule, SharedCredentialsCheckTest the count of what the credential store's move will find,
     # SearchWordsMigrationTest the build of the word lists and its way back, EmbeddingPartRetirementTest the count of the
     # embedding parts by what becomes of each, ClearUnservedVectorsTest the clearing of the vectors of the pieces that
-    # search no longer serves.
+    # search no longer serves, EmbeddingProfileIdsTest the operator's script of the profile ids of model identity v1
+    # and v2 (python3 is an input of both checks).
     "chronicle/scripts/check-legacy-free.sql" "chronicle/scripts/down-024-epoch-layout.sql" "chronicle/scripts/down-025-uploads.sql"
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
     "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
     "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql"
-    "chronicle/scripts/build-036-search-words.sql" "chronicle/scripts/down-036-search-words.sql"
-    "chronicle/scripts/embedding-part-counts.sql" "chronicle/scripts/clear-unserved-vectors.sql" ];
+    "chronicle/scripts/down-035-shared-tokens.sql" "chronicle/scripts/build-036-search-words.sql"
+    "chronicle/scripts/down-036-search-words.sql"
+    "chronicle/scripts/embedding-part-counts.sql" "chronicle/scripts/clear-unserved-vectors.sql"
+    "chronicle/scripts/embedding-profile-ids.py" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
@@ -139,11 +142,18 @@ in {
   blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
   # The native check's runner and its HTTP driver; the executable comes from the package.
   blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
-  manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ manureServedAssets ++ [
+  # The backend's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
+  # (sbt test->test): they compile here and run in manure-clickhouse-jvm.
+  manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
     "manure/scripts/check-legacy-free.sql" ]);
-  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
+  # The suites of Manure's ClickHouse storage: the same test sources, their runner and the fixture it starts. The
+  # served assets are named by the fixture's configuration, as in manureJvmTests.
+  manureClickhouseJvmTests = backendSource "manure-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
+    "manure/generated/scala" "manure/backend/src" "manure/server/src"
+    "manure/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
   # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
   # (sbt test->test): they compile here and run in chronicle-clickhouse-jvm.
   backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests);

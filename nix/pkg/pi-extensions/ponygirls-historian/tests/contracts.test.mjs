@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
-import { validateProposals, MAX_BATCH_CHARS, MAX_BATCH_EVENTS } from '../src/model.ts';
+import { validateProposals, MAX_BATCH_CHARS, MAX_BATCH_EVENTS, MAX_CLAIMS_PER_PROPOSAL, MAX_CLAIM_CHARS, MAX_EPISODE_ID_CHARS, MAX_PROPOSALS, MAX_TITLE_CHARS } from '../src/model.ts';
 
 const entry = (id, text) => ({ type: 'message', id, parentId: null, timestamp: '2026-11-06T13:00:00Z', message: { role: 'user', content: text, timestamp: 1 } });
 const evidence = (id, text) => evidenceFromEntry('native', 'root', entry(id, text));
@@ -118,6 +118,27 @@ test('proposal validation rejects unsupported shapes and evidence-free claims', 
   assert.deepEqual(validateProposals([], new Set()), []);
   assert.throws(() => validateProposals([{ ...proposal('e'), status: 'probably' }], new Set(['e'])), /status/);
   assert.throws(() => validateProposals([{ ...proposal('e'), claims: [{ section: 'outcome', basis: 'observed', text: 'All done', evidence: [] }] }], new Set()), /evidence/);
+});
+
+test('the journal accepts at a commit only whole proposals within its bounds, whoever made them', () => {
+  const allowed = new Set(['e']); const valid = proposal('e'); const claim = valid.claims[0];
+  const update = { ...valid, episodeId: 'episode', expectedRevision: 3 };
+  assert.deepEqual(validateProposals([valid, update], allowed), [valid, update]);
+  assert.deepEqual(validateProposals([{ ...valid, claims: [{ ...claim, evidence: ['e', 'e'] }] }], allowed)[0].claims[0].evidence, ['e']);
+  assert.equal(validateProposals(Array.from({ length: MAX_PROPOSALS }, () => valid), allowed).length, MAX_PROPOSALS);
+  const bounded = { ...valid, title: 't'.repeat(MAX_TITLE_CHARS), claims: Array.from({ length: MAX_CLAIMS_PER_PROPOSAL }, () => ({ ...claim, text: 'c'.repeat(MAX_CLAIM_CHARS) })) };
+  assert.deepEqual(validateProposals([bounded], allowed), [bounded]);
+  for (const [refused, why] of [
+    [{ proposals: [valid] }, /proposals array/], [Array.from({ length: MAX_PROPOSALS + 1 }, () => valid), /proposals array/],
+    [[{ ...valid, extra: true }], /fields/], [[{ ...valid, claims: [{ ...claim, extra: true }] }], /fields/], [[(({ status: _omitted, ...rest }) => rest)(valid)], /fields/],
+    [[{ ...valid, expectedRevision: 1 }], /revision/], [[{ ...update, expectedRevision: -1 }], /revision/], [[{ ...update, expectedRevision: 1.5 }], /revision/], [[{ ...update, expectedRevision: '3' }], /revision/],
+    [[update, { ...update, title: 'Again' }], /Duplicate episode/], [[{ ...update, episodeId: '' }], /episode ID/], [[{ ...update, episodeId: 'e'.repeat(MAX_EPISODE_ID_CHARS + 1) }], /episode ID/],
+    [[{ ...valid, title: ' ' }], /title/], [[{ ...valid, title: 't'.repeat(MAX_TITLE_CHARS + 1) }], /title/], [[{ ...valid, title: 'a\0b' }], /title/],
+    [[{ ...valid, kind: 'research' }], /kind/], [[{ ...valid, claims: [] }], /claims/], [[{ ...valid, claims: Array.from({ length: MAX_CLAIMS_PER_PROPOSAL + 1 }, () => claim) }], /claims/],
+    [[{ ...valid, claims: [{ ...claim, section: 'hypothesis' }] }], /section/], [[{ ...valid, claims: [{ ...claim, basis: 'assumed' }] }], /basis/],
+    [[{ ...valid, claims: [{ ...claim, text: 'c'.repeat(MAX_CLAIM_CHARS + 1) }] }], /claim/], [[{ ...valid, claims: [{ ...claim, text: '' }] }], /claim/],
+    [[{ ...valid, claims: [{ ...claim, evidence: ['e', 'other'] }] }], /evidence/], [[{ ...valid, claims: [{ ...claim, evidence: 'e' }] }], /evidence/],
+  ]) assert.throws(() => validateProposals(refused, allowed), why, JSON.stringify(refused).slice(0, 120));
 });
 
 test('a batch holds at most the given number of events, oldest first, and the limit is checked', t => {

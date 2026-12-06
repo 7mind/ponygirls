@@ -338,7 +338,8 @@ rebuild reset it. Every other failure is charged as before.
   older rollback run it first, then `down-028`.
 - **Migration 030** (applied by the start) adds `ch_tokens.operate_jobs` and `ch_mutations.token` (metadata-only, no
   rewrite): the OperateJobs grant of a token and the token that executed a mutation first (job operations for tokens,
-  CONTRACT.md).
+  CONTRACT.md). Since migration 035 the tokens are rows of the shared account table and the grant is the scope
+  `OperateJobs` of a token's row there; the column is added only on a database whose `ch_tokens` is still a table.
 - **Rollback past OPS.** Remove `"OperateJobs"` from configured tokens' `scopes` (the earlier release refuses a configuration
   that names it), then deploy the earlier release. No data step and no down script: the earlier release ignores both
   columns. Issued tokens with OperateJobs act with their typed scopes and regain OperateJobs if OPS returns; revoke them
@@ -479,11 +480,11 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
 
 ## The shared account tables, before the credential store moves
 
-Chronicle kept its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). The sessions
-have moved, and a later release moves the tokens, into the tables of the shared account library that Haystack, Manure
-and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the ledger
-`ponygirls_account_schema`); each move is an offline step and has its own section here (the sessions: migration 034,
-below).
+Chronicle kept its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). Both have moved,
+the sessions in one release and the tokens in the next, into the tables of the shared account library that Haystack,
+Manure and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the
+ledger `ponygirls_account_schema`); each move is an offline step and has its own section here (the sessions: migration
+034; the tokens: migration 035; both below). A deployment may take both in one start.
 
 - **The release before migration 034** makes those tables at a start, in the start's first transaction, and leaves
   them empty: no sign-in, session, token or start of it reads or writes a row of them. No migration number, and no
@@ -521,7 +522,7 @@ below).
   view under its name that says where the sessions went. From this release on a sign-in, a sign-out, a renewal and every
   check of a session read and write the shared table; the start installs the declared users there
   (`ponygirls_account_users`, one fingerprint a user) and ends every session that is not valid under the declaration it
-  installs. The tokens stay in `ch_tokens` until their own move. Three triggers of Chronicle on the shared table keep
+  installs. The tokens stayed in `ch_tokens` in that release and move with migration 035 (the next section). Three triggers of Chronicle on the shared table keep
   the security epoch: a removed session, a changed owner, digest or password identity, an end that is set, moved
   earlier or changed after it passed, and a `TRUNCATE` advance it, whoever does it.
 - **What is carried.** Every session that is valid when the migration takes its lock keeps its cookie: nobody signs in
@@ -545,14 +546,17 @@ below).
   migration takes `ch_sessions` exclusively and waits for every transaction that uses it, under the start's lock timeout
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
   every browser request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
-  session and calls none invalid) and keeps answering bearer requests until the tokens move.
+  session and calls none invalid) and keeps answering bearer requests until the tokens move (migration 035: then
+  those fail the same way).
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the trigger it
   makes on `ch_sessions`, which is a view now, and leaves nothing: `chronicle failure stage=migrate code=jdbc-42809
   error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This
   is deliberate: started there, that release would make an empty `ch_sessions` and serve, none of its revocations
   would reach the sessions in the shared table, and those would be valid again at the next start of this release.
 - **Rollback.** Stop the server and run `chronicle/scripts/down-034-shared-sessions.sql` (a preflight first, then
-  `mode=apply` with the confirmation it names) **before** starting the previous release. It puts `ch_sessions` back as
+  `mode=apply` with the confirmation it names) **before** starting the release before migration 034; on a database
+  whose tokens have moved as well, `chronicle/scripts/down-035-shared-tokens.sql` first (the next section), since that
+  release keeps its tokens in `ch_tokens`. It puts `ch_sessions` back as
   that release has it and copies back every session of an enabled user that was made under the password hash the user
   has now, each with its end as it is: a session past its end comes back with that end, the previous release refuses it
   by it and deletes it at its next start. A session of a disabled user and a session made under another password hash
@@ -560,7 +564,9 @@ below).
   triggers on it and the ledger row; the shared tables themselves and the fingerprints stay, which the previous release
   ignores. A later start of this release moves again; sessions made in between survive both ways. Its lines are
   `DOWN034.<key>|<count>` (no row, owner or digest); `DOWN034.result|absent` means that no view is under the name: the
-  sessions have not moved there. It takes back the view of migration 034 and no other: a view under the name
+  sessions have not moved there (the same answer where a dry run or an apply finds a table there only once it has
+  its lock: another transaction put it there while the script waited for that lock, and the script answers before
+  it asks for its other locks). It takes back the view of migration 034 and no other: a view under the name
   `ch_sessions` that is not that one is refused, `DOWN034.result|refused-another-view`, exit 3, in the preflight and
   again inside the transaction that would change, and nothing is changed. It knows the view from the catalog (its one
   text column `moved`, and its definition, the constant text that the migration writes) and runs the query of no view
@@ -576,11 +582,12 @@ below).
   as the start wrote it.
 - **A start beside a serving stand-by, after the first application.** A later start no longer
   takes the session table exclusively, and it ends no check of a session that is in flight. Its first transaction still
-  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005)
-  and then `ch_users` (009), which every check of a credential reads; after that the shared session and token tables in
+  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003) and then
+  `ch_users` (009), which every check of a credential reads (and, until migration 035 moved the tokens, `ch_tokens` at
+  005); after that the shared session and token tables in
   `SHARE` mode (the library initialiser's index statements) and, in a start that changes a user or ends sessions, the
   library's exclusion of those owners. So every authenticated request waits from migration 009 until that transaction
-  ends (a bearer request from 005, as before), a few tens of milliseconds in a start that changes nothing: measured on
+  ends (until migration 035 a bearer request waited from 005), a few tens of milliseconds in a start that changes nothing: measured on
   the test host, such a start took 29 to 80 ms and the longest check or renewal beside it under 40 ms, and none was
   ended. A check of a session, a renewal, a sign-in and the two HTTP sign-outs reach `ch_users` before they hold
   anything that a start needs (the renewal reads its user's row before it takes its session's row), so they only wait.
@@ -588,8 +595,9 @@ below).
   its deadlock timeout): the request is answered `503` or `500` `unavailable` and can be sent again, or the start fails,
   leaves nothing and is started again. What can still meet a start that way: a unit that has checked its session or
   token, and so holds `ch_users`, and then uses a table which the start took before 009, while the start waits at 009: a
-  token's mint or revocation and the account read's list of tokens (`ch_tokens`), a mutation, a job operation or a read
-  that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release; a unit that holds a table which the
+  mutation, a job operation or a read that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release (and,
+  until migration 035, a token's mint or revocation and the account read's list of tokens, which used `ch_tokens`); a
+  unit that holds a table which the
   start takes after 009 and then needs `ch_users`, while the start waits for that table: every mutation over the
   WebSocket, its Logout among them, reads its receipt in `ch_mutations` (which the start takes in 030) before it takes
   its user's row, as before this release; and an operation of the imperative accounts (a sign-up, a sign-in, a change of
@@ -613,6 +621,199 @@ below).
   password, where it cost two.
 - `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
   `ponygirls_account_sessions` in place of `ch_sessions`.
+
+## Tokens on the shared account tables (migration 035)
+
+- **Migration 035** (applied by the start and by `migrate`, in the start's first transaction, after migration 034) moves
+  the tokens, issued and configured, from `ch_tokens` into the shared account library's `ponygirls_account_tokens`, drops
+  `ch_tokens` and leaves a view under its name that says where the tokens went. From this release on a bearer request,
+  a mint, a revocation, the list of tokens and the check of a job operation read and write the shared table, and the
+  start installs the configured tokens there together with the declared users: a configured token is a row marked as
+  managed by configuration, the token files keep the secrets, and the table holds their SHA-256 digests, as `ch_tokens`
+  did. A token's scopes are texts of its row, the job-operation right the text `OperateJobs` after them
+  (`ch_tokens.operate_jobs` before). The move makes no trigger: no change of a token advances an epoch.
+- **What is carried.** Every token, with its secret, id, name, scopes, job-operation right and whether it is revoked:
+  nobody issues a token again because of the move, a collector keeps its token, and a receipt keeps naming the token
+  that executed it. A configured token keeps its time of creation through the move and the installation that follows
+  it. A token of a disabled user is carried, and refused while the user is disabled, as before. A time of creation is
+  kept to the microsecond: one that was stored with more decimals is cut.
+- **What a client can notice afterwards** (decided with the move). A token's name in a mint may hold no control
+  character (`400 invalid`; on the WebSocket the text is "invalid token name"); existing names stay as they are. Of a
+  user's revoked issued tokens the 100 newest are kept, and the older ones are removed from the table at two events:
+  when that user revokes a token, and, for every declared user, at a start whose declaration of the users differs from
+  the one last installed (a user added, removed, disabled, enabled, or with another login or password hash). The move
+  itself removes none: on a database of the previous release every revoked token is carried and the older ones go at
+  one of those two events; on a database of the release before migration 034, whose first start of this release
+  installs every user, they go in that start. A receipt still names such a token by its id, and
+  `tokens.most_revoked_of_one_owner` of the check script says before the upgrade whether a user has more than 100. A value presented as a bearer credential that has neither
+  the form of the secrets the server makes nor the characters and lengths of a token file's secret is refused without
+  a lookup, with the answer of an unknown secret. A start that is refused for its configured tokens (an id that
+  another user's token or an issued token holds, a secret that another token holds, more than 100 tokens of one user)
+  ends with one line for all of these, and for a configured user that an account of the imperative plane has taken:
+  `chronicle failure stage=migrate code=config error=DomainError message="configured users or tokens conflict with
+  stored accounts or tokens (an id, a login or a token's secret already held, or more than 100 tokens of one owner) or
+  with the account schema"`. (The reconciliation of before named its cause: "static token ID collision", "static token
+  value collision", "active issued and configured token owner limit".) Such a start is refused before it writes its
+  users, where it was refused after them; either way it leaves nothing.
+- **Before the upgrade, on the serving release.** Run `psql -X -q -v ON_ERROR_STOP=1 -v mode=list -f
+  chronicle/scripts/check-shared-credentials.sql` (the section "The shared account tables, before the credential store
+  moves"). `tokens.not_carriable` is to be 0. This release refuses its start while a row of `ch_tokens` cannot be
+  carried, before it writes anything: `chronicle-server migrate` and `serve` end with `chronicle failure stage=migrate
+  code=migration-required error=DomainError message="ch_tokens holds N tokens that cannot be moved to the shared account
+  tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server
+  stopped, then start again"`, and the previous generation still starts, since nothing was written. The rows that the
+  start refuses are exactly those that the script counts and `mode=list` names by id: a name that is no text or is
+  empty; scopes that are no list of 1 to 16 distinct non-empty texts without a control character (15 beside the
+  job-operation right); a time of creation that is not in the server's form or names no time; a hash that is not 64
+  lower-case hexadecimal digits; and the text `OperateJobs` among the scopes, whatever the row's `operate_jobs` says.
+  No row that the server wrote is one of them. The remedy is the removal of the listed rows by id with the server
+  stopped (`DELETE FROM ch_tokens WHERE id='<id>'`): those tokens stop working, and a receipt that names one keeps its
+  id. The script counts `ch_tokens`: it is run before this upgrade, and refuses (`refused-missing-objects`) once the
+  tokens have moved. It runs on the older layouts too: a database of a release before migration 030, or before 005,
+  which this release still upgrades, has a token table without `operate_jobs`, or without that and `static_config`,
+  and receipts without the column that names a token; the script reads a token's column that is not there as those
+  migrations give it to an existing row, false, counts no receipt as naming a token, and counts and lists as on the
+  current layout, before the upgrade and after a refused start alike (the start that adds the columns left
+  nothing). It writes nothing on any layout.
+- **An offline step.** Stop the serving release, a stand-by included, before the first start of this release: the
+  migration takes `ch_tokens` exclusively and waits for every transaction that uses it, under the start's lock timeout
+  (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
+  every bearer request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
+  token and calls none invalid, so a collector retries), as it answers every browser request since migration 034.
+  A start states no isolation level for its transactions: where `default_transaction_isolation` is repeatable read
+  or serializable for the server, the database, the role or the connection, its first transaction reads the tokens
+  (and, at migration 034, the sessions) as they were at its first statement, before it holds their table, so that
+  what an earlier server committed in between would be carried as it was before (a token revoked then, as active)
+  or lost with the table (a token issued then), and the stop of the earlier release, not the migration's lock, is
+  then what the move rests on.
+- **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
+  adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
+  code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
+  deliberate: started there, that release would make an empty `ch_tokens`, answer `401` to every issued token, which a
+  collector takes as final, and write its configured tokens again beside the rows of the shared table.
+- **Rollback.** Stop the server and run `chronicle/scripts/down-035-shared-tokens.sql` (a preflight first, then
+  `mode=apply` with the confirmation it names) **before** starting the previous release; to go back past migration 034
+  as well, run `chronicle/scripts/down-034-shared-sessions.sql` after it, in that order. It puts `ch_tokens` back as
+  the previous release has it and copies back every token, issued and configured, active and revoked, whatever its
+  user's state: the id, the hash, the name, the scopes, the job-operation right and the configured mark in their
+  columns, and the time of creation in the text the server prints, so that a token is listed with the same time
+  before and after. It empties `ponygirls_account_tokens` and removes the ledger row; the shared tables themselves stay,
+  which the previous release ignores. A later start of this release moves again; tokens issued and revoked in between
+  survive both ways. It returns the tokens that the shared table holds: a revoked token that was removed there (beyond
+  the 100 newest of its user, above) does not come back. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or
+  digest); `DOWN035.result|absent` means that nothing or a table is under the name: the tokens have not moved there
+  (the same answer, exit 0 and nothing changed, where a dry run or an apply finds a table there only once it has
+  its lock: another transaction put it there while the script waited for that lock, and the script answers before
+  it asks for its other locks).
+  It refuses, before any change and in every mode (`DOWN035.result|refused-tokens`, exit 3, with five counts), a
+  token that the previous release's table or a later move of this release cannot take: an id that is no UUID in its
+  canonical text (`tokens.refused.id_no_uuid`: that table's uuid column would give it another text), an owner without
+  a row in `ch_users` (`tokens.refused.owner_without_user`), a time of creation outside the years 0001 to 9999 of
+  UTC (`tokens.refused.created_before_year_1`, `tokens.refused.created_after_year_9999`, a time that is not finite
+  among them: migration 035 takes a year of four digits only, so a later start could not move such a row again),
+  and a row that the migration would refuse as the script writes it (`tokens.refused.row_not_carriable`: the script
+  forms the rows it is about to write and applies to them the predicate of the migration and of the check script; of
+  the shared table's columns that is a name that is empty, or scopes that, without the job-operation right, are
+  none, more than 16 or 15 beside the right, not all different, or hold an empty text, a control character or no
+  text, so that a token whose only scope is the right is one; or a time of creation whose text as the script
+  writes it the migration does not take: one at or after year 10000 or not finite, which its year's count names
+  too, and 29 February of a leap year before year 1, whose text names no time). A token is counted under every count whose condition it
+  meets. No row that this release wrote is one: the move writes an id as the text of a uuid, a mint the text of a
+  random UUID, a configured token's id is the UUID of its configuration, a time of creation is the server's clock,
+  and a mint and a configuration take a name that is not empty and Chronicle's own scopes, `Read` beside the right.
+  Such a row was written by hand (one case comes through the move: a token of the previous release's table whose
+  time was written as hour 24 or second 60 of 9999-12-31, which PostgreSQL reads as the first instant of year 10000).
+  The script's header gives the two statements that find them. With the server stopped, correct the row in
+  `ponygirls_account_tokens` (its id to the canonical text where no other row has that id, its `created_at` to a time
+  within those years, its name to one that is not empty, its scopes to 1 to 16 different texts that are not empty
+  and hold no control character, 15 beside the right) or remove the token, which then no longer works, and run the
+  script again. A relation under
+  the name that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
+  composite type, an index) is refused before a plan in every mode, `DOWN035.relation|<kind>` and
+  `DOWN035.result|refused-another-relation`, exit 3, and nothing is read from it; the same two lines, and nothing
+  changed, where another transaction put such a relation under the name while a dry run or an apply waited for its
+  lock (the kind is then the one that PostgreSQL's lock statement refused, which the script takes from the English
+  text of that error's detail and not from the name: the line is `DOWN035.relation|?` where the server words the
+  detail otherwise). Two ends of a dry run or an apply are PostgreSQL's own error and no refusal of the script's,
+  exit 3, nothing changed and no `DOWN035.result` line: a lock that is not granted within the script's 5 s (SQLSTATE
+  `55P03`: something still uses the tables; stop it and run the preflight again) and a name that holds nothing when
+  the lock is taken (`42P01`). A third such end, in every mode, where two runs of the script meet: a run whose
+  first check was already waiting for the view's definition while another run held the name ends, when that run
+  commits, with PostgreSQL's own error (`XX000`, could not open relation), exit 3, with the `DOWN035.database` line
+  only (where the other run rolls back, the waiting run goes on; a wait of more than the 5 s ends with `55P03`);
+  and a run that read the kind under the name before the other run's commit and tests the view after it can print
+  `DOWN035.result|refused-another-view`, exit 3, though a table and no view is under the name by then. Nothing is
+  changed in either case: run the preflight again. The transaction that changes states its isolation level, read
+  committed, so that a default of the caller's session, of the role or of the database
+  (`default_transaction_isolation`) does not matter, and it reads the rows from the table that its lock holds under
+  the library's name. An apply is refused (`refused-unconfirmed`) when the rows under its locks give another plan
+  than the one it was told to expect. A plan is made of each row's id and of how the row is judged (for a token
+  also of whether it is revoked and whether it is configured), of the counts and of the ledger's row, not of a
+  digest or of the rest of a row: a plan that matches does not show that the table, or a credential's digest in
+  it, is the one that the preflight read.
+  `down-034-shared-sessions.sql` answers all of this the same way under `ch_sessions` (`DOWN034.…`). It takes back
+  the view of migration 035 and no other: a view under the name `ch_tokens` that is not that one is refused,
+  `DOWN035.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
+  and nothing is changed. It knows the view from the catalog (its one text column `moved`, and its definition, the
+  constant text that the migration writes) and runs the query of no view under the name; for that comparison it makes
+  one temporary view of its own session. Like the other down scripts it addresses the schema `public`. If the view was
+  removed by hand and the previous release served without the script, the next start of this release ends no token
+  (that release could neither list nor revoke a token of the shared table), carries the tokens issued in between, and
+  keeps the shared table's row of a configured token that the previous release wrote again.
+- **A view under the name.** Migration 035 takes any view under the name `ch_tokens` for the moved state, as 034 does
+  for `ch_sessions`: a view put there by hand keeps a start from moving anything, and only the way back tells the
+  migration's view from another.
+- **A process and its declaration.** A token is refused while its user is not enabled, and works again once the user
+  is: nothing revokes a token for its user's state, and a changed password hash or login of the user leaves the
+  user's tokens working in every process. A server process judges that by its own configuration and by `ch_users` as
+  the last start wrote it, and the stricter of the two decides. So a stand-by that keeps running while a start disables
+  or removes a user refuses that user's tokens at once, as before this release. The other way round it does not follow:
+  beside a start that adds a user or enables one again, and for the accounts of the imperative plane while the
+  stand-by has `accounts.enabled` off, the stand-by answers `401` to that user's tokens until it is restarted with the
+  new configuration, where before this release it accepted them once that start had committed. A collector stops an
+  entry at a `401` until it is retried by hand: restart a stand-by with the configuration of the start.
+- **A start beside a serving stand-by, after the first application.** A later start takes no lock on `ch_tokens`: the
+  statements of migrations 005 and 030 for it run only on a table, and the reconciliation's table lock is gone. It
+  takes the shared token table in `SHARE` mode at every start (the index statement of the library's initialiser),
+  after `ch_users` and until its first transaction ends: a read passes that lock, and a write of a token row (a mint,
+  a revocation) waits for the end of that transaction, as the start's statement waits for a write in flight. A bearer
+  request therefore waits, as a browser request does, from migration 009, where the start takes `ch_users`, until the
+  start's first transaction ends, and no longer from 005; the wait ends none. The start reads the shared token table
+  once, and writes it only when its declaration changes a configured token, then under the library's exclusion of
+  that token's owner, which a mint and a revocation of the same owner take too: they take effect one after the
+  other. What can meet a start so that PostgreSQL ends one of the two (`deadlock detected`: the
+  request is answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves nothing and is
+  started again): the classes of the section above, without the token's mint, revocation and list that used
+  `ch_tokens`; and one that this release adds for a mint and a revocation, which take the library's exclusion of their
+  user before they read `ch_users` in their unit, as an operation of the imperative accounts does: a mint or a
+  revocation that has taken that exclusion when the start takes `ch_users`, while the start asks for the same user's
+  exclusion. A start asks for a user's exclusion when it ends a session of that user or writes a configured token of
+  it, and for the exclusion of every declared user when its declaration changes any declared user. (A request first
+  resolves its session in a transaction of its own, which reads `ch_users`: one that arrives after the start took
+  `ch_users` waits there and holds nothing. Read from the code; no run of this release provokes it.)
+  Another start can meet a start that way too, on any database and as before this release: the start lock orders the
+  first transactions of two starts and nothing after them. A start's backfill, which follows its first transaction,
+  begins with one read of `ch_revisions` and then of `ch_revision_info`, and every start's first transaction takes
+  `ch_revision_info` exclusively at migration 006 and `ch_revisions` exclusively at 009. Where one start's read
+  falls between the other's 006 and 009, each holds what the other waits for, and PostgreSQL ends one of the two: it
+  ends with `chronicle failure stage=migrate code=jdbc-40P01 error=JdbcFailure message="database-unavailable"`, and
+  the other start ends well. The ended start's first transaction was either committed before or leaves nothing: start
+  it again. (A case holds this schedule, made certain by barriers.)
+- **Cost.** Resolving a token is three statements where it was one (the directory of imperative accounts, the token's
+  row, the user's row in `ch_users`); a secret that no token has costs two, a value of no admitted form one. A job
+  operation's mutation checks its token again with four (the user's row shared, the directory, the token's row held,
+  the token's row read again for its right) where it was one. The directory's statement reads every imperative
+  account's row, with the master switch on or off, as for a session: a check costs more the more such accounts the
+  database holds. A mint is 15 statements in its two transactions on the account route where it was 16, and 13 over
+  the WebSocket where it was 10; a revocation 16 where it was 16, and 14 where it was 10. A mint reads its user's
+  token rows once and a revocation twice (the limit; the removal of the revoked tokens beyond the 100 newest), where a
+  count was read. A start that changes nothing sends no more statements than before (80 where it sent 94 with three
+  configured tokens, and 80 without any, as before): it reads the shared token table once, whole, where the
+  reconciliation locked `ch_tokens` and read and wrote each configured token. Measured on the test host with one caller
+  (medians of three pairs of runs): a resolution took 0.3 to 0.4 ms before and 0.4 to 0.6 ms after, and 3 ms with 1,000
+  imperative accounts stored; a mint or a revocation 1.0 to 1.6 ms before and 1.5 to 2.1 ms after; a job operation's
+  mutation 2.9 to 4.0 ms before and 3.3 to 4.2 ms after; a start that changes nothing 29 to 35 ms before and 31 to 37 ms
+  after, on a database whose token table held about 140 rows.
 
 ## Word lists (migration 036)
 
@@ -1355,7 +1556,7 @@ The decision is recorded only while the ledger still holds the adoption it was m
 
 **Upgrading and switching.** The first start of this release on an existing archive creates the table and adopts the manifest of the configured block; nothing else of the embedding identity changes, and an earlier release ignores the table. (The same start applies the release's other migrations: the index over the embedding parts, with its gate, is described under "Embedding parts of ended runs".) Switching a deployment from a declared block to a reported one whose manifest states the same seven values (the six keys and cosine normalization) changes no id: the space and profile ids are the same, and the start logs `kept`. The switch of the block's form alone retargets nobody and queues nothing; a start decides that from the owners' stored targets, and the first start of this release can retarget owners that an earlier release left behind ("A change of the embedding model" below). Check the ids before the switch: the manifest's id is the SHA-256 that `embedding manifest adopted id=…` printed for the declared block.
 
-**After a start that adopted another manifest**, as after a start with a changed `embedding` block, the owners whose profile differs from the deployment's in the embedding space alone have been retargeted by that start, which queued jobs that embed published sessions again: "A change of the embedding model" below. Only an owner of another annotation identity (a target profile of another annotation model, revision, request policy or passage algorithm than the deployment's) and an owner whose target is not a registered profile keep their earlier profile until they rebuild their archive index. For such an owner the ingest (while its indexing is on), the Activity reads and the retries are refused, **Switch without backfill** refuses the other embedding space, and the owner's **Rebuild archive index** is the way forward. Its sessions that are published under a profile of another embedding space are in no semantic or hybrid answer; no reader is refused for them where the owner's target is a registered profile, and where it is not, semantic and hybrid search are refused for the readers who can read its sessions, as before this release. The start counts these owners in a second line, which it logs only when there is one: `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N`.
+**After a start that adopted another manifest**, as after a start with a changed `embedding` block, the owners whose profile differs from the deployment's in the embedding space alone have been retargeted by that start, which queued jobs that embed published sessions again: "A change of the embedding model" below. Only an owner of another annotation identity (a target profile of another annotation model, revision, request policy or passage algorithm than the deployment's) and an owner whose target is not a registered profile keep their earlier profile until they rebuild their archive index. For such an owner the ingest (while its indexing is on), the Activity reads and the retries are refused, **Switch without backfill** refuses the other embedding space, and the owner's **Rebuild archive index** is the way forward. Its sessions that are published under a profile of another embedding space are found by no search by their meaning (what each mode finds of them by their words: the table "A waiting session, in each mode" below); no reader is refused for them where the owner's target is a registered profile, and where it is not, semantic and hybrid search are refused for the readers who can read its sessions, as before this release. The start counts these owners in a second line, which it logs only when there is one: `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N`.
 
 **While the server runs** (reported identity only), every answer of the embedding endpoint must carry the header `X-Embedding-Space` with the id of the bound manifest, for an indexing batch and for a query alike; the server also asks the manifest again every 30 seconds, and at once after an answer with another stamp. Its log has one line for each change of what it knows (while the log does not take them, at most 64 wait, and the oldest of more are dropped):
 
@@ -1386,8 +1587,9 @@ the owner rebuilt the archive index.
 
 They are the preconditions of **every start that retargets** ("What the start does" below). Two of them precede the
 installation of this release in every case: **the backup (2) and the stop of every process of an earlier release
-(7)**. The others are no preconditions of installing it. The server checks none of them, and nothing warns before
-the start: the `embedding` block is read, and the embedding server is asked, by a start alone.
+(7)**. The others are no preconditions of installing it. The server checks none of them, and a start retargets
+without a warning: what it would do is told beforehand by the count, where one is taken ("The count before a change"
+below).
 
 **The first start of this release is itself the change, with every precondition below, if the profile it resolves
 selects an owner.** That is so where an earlier release adopted another manifest, or was started with a changed
@@ -1404,21 +1606,24 @@ target is a registered profile of the deployment's annotation identity on anothe
 record in `ch_embedding_space_changes` and, once it has succeeded, logs the line `embedding space last changed`; a
 first start that did not logs no such line.
 
-1. **The count is taken.** How many sessions a change will not embed again without their owner (the jobs that will
-   fail `annotation-decision-unmatched`, below) is counted before the change, by a read-only command of the server.
-   **That command is not built.** It is specified as a unit of its own (section 15.1 of the model-change
-   specification, `docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`), and this release has no
-   command that counts. Without it the number is learnt after the start, from the jobs that fail. Performing a change
-   waits for the command; installing this release does not.
+1. **The count is taken, and its output is complete.** How many sessions a change will not embed again without
+   their owner (the jobs that will fail `annotation-decision-unmatched`, below) is counted before the change, by a
+   read-only command of the server: `chronicle-server count-embedding-change CONFIG.json [CANDIDATE …]`. It is run
+   with the executable of this release, beside a serving process and not beside a start. Only an output whose last
+   line reads `embedding change count complete: …` is a count, and a `faulty` above 0 in it is resolved before a
+   change. "The count before a change" below says when it is taken, what each line and each number says, what it
+   does not count, and how long it takes.
 2. **A backup of the whole database is taken** ("Failure recovery" below) **before this release is installed, in
    every case**, and before every later start that retargets. A start that retargets is a one-way step for the
    release: after it no process of a release before this one is started on the database, as a rollback, a stand-by
    or a second process, and there is no undo. "The one-way step" below says what happens otherwise, and gives the
    statement that tells whether the installation is itself past that step.
 3. **The dashboard shows the progress of the change, or the owner has waived that for this change** (the owner's
-   decision: "the refusal and the dashboard show the progress"). **This release shows the progress in the refusal
-   alone**: the server has the read of a reader's counts, and no operation and no view of the dashboard delivers it.
-   The view is another unit's and is not built for Chronicle.
+   decision: "the refusal and the dashboard show the progress"). **The dashboard's Models view shows it for the
+   whole archive**, to every signed-in user ("The Models view" below): the pieces embedded again of all the pieces
+   of published sessions, those still waiting and those counted apart as "failed". It shows no reader's own
+   counts: the server's read of a reader's three counts has no operation, and a reader has its two numbers in the
+   refusal.
 4. **The vectors of the pieces that search no longer serves are cleared, and `ch_chunks` is vacuumed**
    ([Vectors of pieces that search no longer serves](#vectors-of-pieces-that-search-no-longer-serves-migration-039):
    the operator's script `chronicle/scripts/clear-unserved-vectors.sql`, then the `VACUUM` of its "Afterwards"). A
@@ -1450,6 +1655,277 @@ first start that did not logs no such line.
      storing the new model's vectors under the profile of the earlier space, and its searches compare vectors of
      two models ("A declared identity" below).
 
+#### The count before a change (precondition 1)
+
+`chronicle-server count-embedding-change CONFIG.json [CANDIDATE …]` prints, for each owner that a start would
+retarget, what that start and the jobs it queues do to each of the owner's live sessions. It decides with the
+retargeting's own statement and with a job's own read of a published decision, on the stored rows.
+
+- **It is no start, and it writes nothing.** It reads the configuration file and resolves the embedding identity
+  as `migrate` and `reseed-claim-order` do ("The embedding identity" above: with a reported block it asks the
+  embedding server for its manifest, with a declared block it asks nothing). It applies no migration, takes no
+  start lock, records no adoption and registers no profile and no embedding space, and it sends no request to the
+  annotation model and no embedding request. The list of the sessions, and then each session, is read in a
+  transaction of its own, one at a time, each read-only at REPEATABLE READ and under the limits of
+  `databaseLimits` (a statement, a lock, an idle transaction). Nothing is held from one session to the next, and
+  the command keeps no state: stopped, it is run again from its beginning.
+- **The executable and the database.** The command is this release's. It needs migration 033 in the database's ledger
+  of migrations and refuses without it: `chronicle failure stage=count-embedding-change code=migration-required
+  error=DomainError message="migration 033 is not applied; start this release (or run migrate) first"`. It needs no
+  start of this release: where the first start of this release would itself retarget (the head of the preconditions),
+  the count is taken before that start, on the database as the earlier release left it.
+- **Beside a serving process, not beside a start.** A session's transaction holds its snapshot, and an `ACCESS
+  SHARE` lock on the tables that it has read, until the session is classed. An ordinary statement of the serving
+  process does not wait for that. A start does (`migrate`, the start of a server or of a stand-by), and the two can
+  end each other. A start takes its tables exclusively, in one transaction and in the order of its migrations: the
+  table of the generations before the table of the users among them
+  (`chronicle/migrations/008_problem_passages.sql:1`, `009_transient_security_epoch.sql:22`). A transaction of the
+  count reads its tables in its own order: the list's reads the users before the generations. So each can come to
+  wait for the other, and PostgreSQL then ends one of the two (`deadlock detected`). A count that is ended so ends as a
+  failed command, with no last line and with `code=jdbc-40P01` in its failure's line (below), and is run again. A
+  start that is ended so has written nothing and is started again ("What the start does" below, "Beside a serving
+  process"). Short of that, a start waits behind the count for its exclusive locks, and the ordinary statements
+  on such a table wait behind the start, each to its own timeout. No start was run beside a count: what a start
+  locks is read from its migrations, and the count's end was seen with two psql sessions that held and asked for
+  locks in a start's place. A start that retargets while a count runs also divides the count: the sessions classed
+  before its commit are classed on the rows of before, the others on the rows of after.
+- **When it is taken: two orders.**
+  1. *Before the embedding model is changed*, with the unchanged configuration: the first line says
+     `counted=new-space`. No start of this configuration retargets anybody; what is counted is a change to an
+     embedding space that the database does not hold yet, for every owner whose target is a registered profile of
+     the deployment's annotation identity.
+  2. *Where a retargeting is pending*, with the configuration that the retargeting start will have, before that
+     start: the first line says `counted=pending`, and its `profile=` is the profile that the owners will be moved
+     to. This is the order where an earlier release adopted another manifest and left the owners on their earlier
+     profile, where the first start of this release is itself the change, where the embedding server already
+     reports another manifest, and where a declared block has been edited.
+
+  **The count is taken again** when the change is then made to a profile that the database already holds and that
+  was not the one counted: a return to an earlier model ("A change during a change, and a return" below) is
+  counted in the second order, with the configuration of the return. A `new-space` count does not hold for it: a
+  session that is still published under that profile at its head gets no job (`noJobEmbedded`), and the class
+  `unregistered` depends on which profile the destination is. It is also taken again when the first line says
+  `identity=unverified`, and whenever the last line is not `complete`.
+- **The arguments.** `CONFIG.json` is a configuration file of the server, as for `migrate`. Each `CANDIDATE` is a
+  profile id of 64 lower-case hexadecimal digits ("The profile ids of model identity v1" below). One that is not, or
+  one given twice, is refused before the configuration or the database is read: `chronicle failure
+  stage=count-embedding-change code=invalid error=DomainError message="invalid"`.
+- **The lines**, on standard output, each printed when what it says is complete. A run on a test archive of three
+  owners, of which one has 22 sessions, with two candidates (the lines of the two owners without a session are
+  left out here; they have the form of the third line, with every number 0):
+
+  ```
+  embedding change count: counted=new-space profile=cec7dc2b17082a6d4abe30d6e0dc80144ad5bd6d739089385b5e2c15e252d634 identity=kept candidates=2 owners=3 sessions=22
+  embedding change count unselected atDestinationOwners=0 atDestinationPublished=0 otherIdentityOwners=0 otherIdentityPublished=0 unknownOwners=0 unknownPublished=0
+  embedding change count owner=a indexing=on sessions=22 verified=13 nothingExpected=4 unmatched=3 unmatchedChain=0 unmatchedAbsent=1 unmatchedOwn=2 unmatchedOwnKeyed=1 unmatchedOwnCandidate=0 unmatchedOwnCandidateUnfinished=0 unmatchedReference=0 faulty=1 carriedFailed=1 carriedFailedPublished=0 noJob=0 noJobEmbedded=0 noJobPublished=0 unregistered=0 notWalked=0 notWalkedTimeout=0 notWalkedLock=0
+  embedding change count total indexing=on owners=3 sessions=22 verified=13 nothingExpected=4 unmatched=3 unmatchedChain=0 unmatchedAbsent=1 unmatchedOwn=2 unmatchedOwnKeyed=1 unmatchedOwnCandidate=0 unmatchedOwnCandidateUnfinished=0 unmatchedReference=0 faulty=1 carriedFailed=1 carriedFailedPublished=0 noJob=0 noJobEmbedded=0 noJobPublished=0 unregistered=0 notWalked=0 notWalkedTimeout=0 notWalkedLock=0
+  embedding change count total indexing=off owners=0 sessions=0 verified=0 nothingExpected=0 unmatched=0 unmatchedChain=0 unmatchedAbsent=0 unmatchedOwn=0 unmatchedOwnKeyed=0 unmatchedOwnCandidate=0 unmatchedOwnCandidateUnfinished=0 unmatchedReference=0 faulty=0 carriedFailed=0 carriedFailedPublished=0 noJob=0 noJobEmbedded=0 noJobPublished=0 unregistered=0 notWalked=0 notWalkedTimeout=0 notWalkedLock=0
+  embedding change count candidate=1 sessions=0 windows=0
+  embedding change count candidate=2 sessions=0 windows=0
+  embedding change count faulty code=internal sessions=1
+  embedding change count faulty session=8452f025-f7de-39ba-8712-a80cbb16f20f owner=a code=internal
+  embedding change count complete: 22 of 22 sessions walked in 2 s
+  ```
+
+  The first line follows the list of the sessions, and the line `unselected` follows it, always. Where
+  `atDestinationPublished` is above 0, and only there, a third line follows them:
+
+  ```
+  embedding change count not classified: of the atDestinationPublished sources, those that wait today (published under another embedding space, no job of their head under the destination's profile queued or running) are in none of unmatched, carriedFailedPublished, noJobPublished and otherIdentityPublished, and are counted `waiting` by the read of a reader's progress (U7.R23)
+  ```
+
+  Then a line for each owner that the start retargets, in the order of the owners' ids, each when the owner's last
+  session is classed (an owner without a live session has one too); the two totals, `indexing=on` first; a line
+  for each candidate, in the arguments' order; a line for each code under which a session was `faulty`; a line for
+  each `faulty` session and then one for each session that was not walked, each in the order of the owners' ids
+  and then of the sessions' ids; and the last line. The end of a run on an archive of five sessions of two
+  owners, one session with a message beyond the indexing budget, while another connection held a lock on the table
+  of the decisions for longer than the lock timeout:
+
+  ```
+  embedding change count faulty code=index-budget-exceeded sessions=1
+  embedding change count faulty session=8452f025-f7de-39ba-8712-a80cbb16f20f owner="team\u000aops" code=index-budget-exceeded
+  embedding change count notWalked session=24b56d3a-72c0-3eca-aee3-ad04c4e91930 owner=a reason=lock
+  embedding change count notWalked session=67e90f8b-1d74-3208-a977-51bc96b84846 owner=a reason=lock
+  embedding change count notWalked session=89214814-a0d3-3149-86f7-aad5117cfe5c owner="team\u000aops" reason=lock
+  embedding change count incomplete: 2 of 5 sessions walked in 1 s
+  ```
+
+  A `faulty` session's line has the failure's code and nothing else of the failure; the reason of a session that
+  was not walked is `timeout` or `lock`. **An owner's id** is written as it is where each of its characters is a
+  printable ASCII character other than the space, `"` and `\`, and otherwise as a JSON string, in double quotes,
+  with every character outside printable ASCII as `\u` and four hexadecimal digits: the second owner above has
+  the id `team`, a line feed, `ops`. So every line is one line whatever an id holds, and an id is read back from
+  its line exactly. No line holds the id of any other session, a candidate's id or text of a session.
+
+  | In the first line | Is |
+  |---|---|
+  | `counted` | `pending`: a start of this configuration retargets at least one owner, and `profile` is its destination. `new-space`: it retargets nobody (the first order above), and `profile` is the profile that the configuration resolves to |
+  | `identity` | what the command made of the embedding identity, as a start decides it: `kept` (the manifest is the one that the database saved last), `adopted` (it is another one, or none is saved: a start of this configuration adopts it; the count adopts nothing), `unverified` (a reported identity whose embedding server could not be asked: the saved manifest was counted, which is no evidence of what the next start that reaches the server resolves) |
+  | `candidates` | the number of `CANDIDATE` arguments |
+  | `owners`, `sessions` | the owners that the counted change retargets, and their live sessions (not purged) when the list was read. A session that arrives afterwards is not counted |
+
+  | In the line `unselected` | Is |
+  |---|---|
+  | `atDestinationOwners`, `atDestinationPublished` | the owners of live sessions that target a profile of the destination's annotation identity and are not retargeted (they are at the destination), and their published sessions. The start changes nothing for them, and **the count does not classify their sessions** (the line `not classified`) |
+  | `otherIdentityOwners`, `otherIdentityPublished` | the owners of live sessions whose target is a registered profile of another annotation identity: they keep their target. `otherIdentityPublished` counts, for those of them that are enabled and have indexing on, the sessions published under another embedding space than the destination's: they wait for their owner once the deployment's embedding space has changed |
+  | `unknownOwners`, `unknownPublished` | the owners of live sessions without a target, or with a target that is no registered profile of a policy that this release executes, and their published sessions; their readers are refused semantic and hybrid search as before this release |
+
+  Every number of an owner's line and of a total is a count of sessions. `sessions` is the sum of the eight
+  classes `verified`, `nothingExpected`, `unmatched`, `faulty`, `carriedFailed`, `noJob`, `unregistered` and
+  `notWalked`; `unmatched` is the sum of its four reasons, and `notWalked` of its two. `indexing=on` says that
+  the owner is enabled and has indexing on, so that a worker claims its jobs; an owner with `indexing=off` is
+  retargeted like any other, its jobs wait, and the search shows none of its sessions. The total with
+  `indexing=on` sums the owners that have it, the other total the others.
+
+  The third column says what follows for a session of the class. For the three classes of a queued job
+  (`verified`, `nothingExpected`, `unmatched`) it holds **unless the job fails `index-budget-exceeded` before its
+  first window**, for a message that the count did not read: "Only an output whose last line reads `complete` is
+  a count" below says where that is.
+
+  | Number | The session | After the start |
+  |---|---|---|
+  | `verified` | gets a queued job, and every window of its published content takes its stored decision | it is embedded again with no annotation request for that content (but for the indexing budget, above). A head ahead of its publication then goes on with its pending content as it would without the change |
+  | `nothingExpected` | gets a queued job that has no window of published content to take a decision for: it is not published under its owner's annotation identity; or its head does not continue what is published; or it is published under the destination's embedding space already; or its first window holds a message beyond its publication | pending work, as without the change (and a job that fails for the indexing budget fails so without the change too) |
+  | `unmatched` | gets a queued job, and a window of its published content takes no decision | the job fails `annotation-decision-unmatched` at that window, with no annotation request, and the session waits until its owner rebuilds ("The two job errors of a change" below); where the indexing budget fails it first, above, it fails `index-budget-exceeded` instead, and the session waits all the same |
+  | `unmatchedChain`, `unmatchedAbsent`, `unmatchedOwn`, `unmatchedReference` | the reason at the first such window: the lineage of the published generation is not whole, so that no version of it governs the window; the governing run holds nothing for the window; it holds a decision of its own that is not verified for the window's input; it holds a reference to another run's decision | what the worker's line `window decision unmatched` then says of the same window |
+  | `unmatchedOwnKeyed` | of `unmatchedOwn`: the compared decision has a content key. A decision accepted under a profile id of model identity v1 has none, so a keyed one is of another cause. Expected 0 | |
+  | `unmatchedOwnCandidate`, `unmatchedOwnCandidateUnfinished` | of `unmatchedOwn`, with candidates: every window of published content to the end takes a decision once a candidate may stand in the place of the decision's job's profile; and those for which a statement that ran or waited too long, or a failure, ended that second walk, so that the candidates' numbers are lower bounds unless this is 0 | nothing: a job tries no candidate, and the session is `unmatched` |
+  | `faulty` | its walk ended by a failure that its job meets too, under the code of a line `faulty code=`: `internal` for a stored decision that does not hash to its output hash, does not decode or cannot be applied; the code of the failure for the reading or the cutting of its messages (`index-budget-exceeded` among them) | a job that fails `internal` ends the worker, and with it the server; one that fails `index-budget-exceeded` fails for good. **Resolved before a change**: each such session has its line `faulty session=<id> owner=<id> code=<code>` |
+  | `carriedFailed` | its head's job under the earlier target is `Failed`, and the head is not published under the destination's annotation identity | the failure is carried under the new profile, and nothing runs until its owner retries |
+  | `carriedFailedPublished` | of `carriedFailed`: published under another embedding space than the destination's | it waits until its owner's retry has succeeded |
+  | `noJob` | gets no job under the destination's profile: it was purged, or its owner is no longer selected, by the time it is read; or its head has no job under the earlier target; or it is published under the destination's profile at its head; or its head's job is `Complete` and the head is not published under the destination's annotation identity | no job is made or rewritten for it under the destination's profile. Where it is still a live session of an owner that the start retargets (the last three cases), the start does to its jobs under other profiles what it does to those of every such session ("The jobs of their sessions" below): an unfinished one ends `embedding-space-superseded`, and a failed one at its head gets another run. Of a session that was purged, or whose owner is no longer selected, the start changes no job |
+  | `noJobEmbedded` | of `noJob`: published under the destination's profile at its head (`counted=pending` only) | it is published under the deployment's embedding space from the start's commit: a return |
+  | `noJobPublished` | of `noJob`: published under another embedding space than the destination's | it waits, with no job to retry, unless a job of its head was under way before the start, which the count does not read |
+  | `unregistered` | with `counted=new-space` only: published at its head by a generation whose profile no registry row names, its head's job under the earlier target `Queued`, `Running` or `Failed` | it depends on the destination: no job where the destination is that profile, else a carried failure or a queued job without published content to take decisions for. Counted again when the destination is known |
+  | `notWalked`, `notWalkedTimeout`, `notWalkedLock` | not classed: a statement of its transaction ran longer than the statement timeout, or waited longer than the lock timeout. Nothing is tried again | the count is taken again; each such session has its line `notWalked session=<id> owner=<id> reason=<timeout\|lock>`, and one that no run walks is reported before a change is decided |
+
+  A line `candidate=<its place among the arguments, from 1> sessions=<n> windows=<n>` counts the sessions of
+  `unmatchedOwnCandidate` in which that candidate verified a decision, and the windows whose decision it verified.
+- **What is counted apart.** The owner decided that the published sessions which a change leaves waiting are
+  counted apart from the others. They are four numbers: `unmatched`, `carriedFailedPublished` and
+  `noJobPublished` of the line `total indexing=on`, and `otherIdentityPublished` of the line `unselected`. Their
+  sum is of the owners that the start retargets and of the owners of another annotation identity. It does not hold
+  the sessions of an owner that is at the destination already: of the `atDestinationPublished` sessions, those that
+  wait today are in none of the four, as the line `not classified` says; the server's read of a reader's progress
+  counts them `waiting`, and no view shows that read (precondition 3). "While the archive is embedded again" below
+  says in which search modes a waiting session is still found.
+- **Only an output whose last line reads `complete` is a count.** `embedding change count complete: <n> of <n>
+  sessions walked in <seconds> s`, with status 0, says that every listed session was classed, each on one snapshot
+  taken during the run. A session's class is what a start of the counted configuration makes of its rows, and
+  what the first attempt of its job takes for the windows that the count read.
+  - **It is not what the job does about the indexing budget outside those windows.** A job reads once, before it
+    takes or asks for a decision, every window that it will index, and fails `index-budget-exceeded` there for a
+    message over the budget (`maxIndexingBudgetBytes`). A job that continues its session's publication reads the
+    windows from that publication's cut on ("Incremental publication" above); the job of a change continues no
+    publication of another embedding space, and so reads every window of its head. The count reads the windows
+    of published content alone, and stops where the session's class is decided. So a session with a message over
+    the budget outside what the count read is counted `nothingExpected`, `verified` or `unmatched`, and its job
+    fails `index-budget-exceeded` before any window. Where the session was never published under its owner's
+    annotation identity, and where the message is in content beyond its publication, a job of the session reads
+    that message without a change too: the job fails whether or not a change is performed. Where the message is
+    in content that is published already, behind the window at which the count stopped (an `unmatched`
+    session), it is over the budget only because the budget was lowered since it was indexed, and **the change
+    is what makes the job fail**: without a change that message is not read again, unless the session has an
+    unfinished job that reads its window too (one that continues the publication reads from the cut on, and one
+    that cannot continue it reads every window). **A budget that was lowered since sessions were indexed is
+    therefore looked at before a change**: the count finds a published message over it where its walk reaches
+    the message, and the session is then `faulty` under `index-budget-exceeded`; it does not find one behind an
+    unmatched window.
+  - It says nothing of a session that arrived after the list, of a row that changed after its session was read, of
+    a job that fails for another reason, or of how long the change takes.
+  - With `notWalked` above 0 the last line reads `incomplete`, as in the run above, and the status is 1.
+  - A command that fails prints no last line, and neither does one that is stopped before the writing of its
+    last line has begun ("A stop" below). A failed command's status is 1, and **the failure's line is the last
+    line of its standard error**, not always the only one. Once the native executable has reached the database
+    it writes three lines of its logging library there, in a complete count too; a command that fails before
+    that (a refused candidate, a configuration that cannot be read) writes the failure's line alone, and one
+    that waits for a database that does not answer writes a line of that wait before it. Standard error of a
+    run whose list waited for a lock longer than the lock timeout:
+
+    ```
+    SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder".
+    SLF4J: Defaulting to no-operation (NOP) logger implementation
+    SLF4J: See http://www.slf4j.org/codes.html#StaticLoggerBinder for further details.
+    chronicle failure stage=count-embedding-change code=jdbc-55P03 error=JdbcFailure message="database-unavailable"
+    ```
+
+    A list that ran longer than the statement timeout ended with the same four lines but for `code=jdbc-57014`,
+    and one that PostgreSQL ended as the victim of a deadlock but for `code=jdbc-40P01`.
+  - An output that is `incomplete` or has no last line decides nothing.
+- **A stop** (SIGINT, SIGTERM) takes effect when the step in hand has ended: the reading of the list, a session's
+  transaction, or the writing of the lines that are written together. Nothing is printed after that step, and the
+  process ends with the status of its signal, 130 or 143. The last line is a step of its own, after the totals
+  and the lines that follow them: a count that is stopped while those are being written writes them and no last
+  line. A stop that arrives while the last line itself is being written does not take that line back: the line is
+  written, what it says holds, and the status is still the signal's. In runs of the native executable: stopped
+  while a statement of the list waited for a lock, the command printed nothing and ended when the wait ended;
+  stopped while a session's transaction waited, it printed no owner's line; stopped while its second total was
+  blocked on a pipe that nobody read, it wrote the rest of that step once the pipe was read (that total and the
+  lines of the `faulty` sessions) and no last line; stopped while its last line was blocked on such a pipe, it
+  wrote that line once the pipe was read, and ended with status 143 (SIGTERM) and 130 (SIGINT).
+- **The profile ids of model identity v1.** One class of `unmatched` sessions is known before any count ("The two
+  job errors of a change" below): the decisions that were accepted while their job had a profile id of model
+  identity v1. By the code such a session is counted in `unmatchedOwn` and not in `unmatchedOwnKeyed`; no database
+  was counted with one. Given that profile id as a `CANDIDATE`, the count also says how many of them the id
+  accounts for (`unmatchedOwnCandidate`, and the candidate's line): the stored hash of a decision may then equal
+  the hash computed with the candidate in the place of the job's profile, every other member as it is. A hash
+  that equals the stored one proves the input, so a wrong candidate matches nothing; and a candidate changes no
+  class and nothing that a change does. The server does not compute a v1 id.
+  `chronicle/scripts/embedding-profile-ids.py` does, from the members of the registry rows of the owners' target
+  and of its embedding space, read in psql (`SELECT DISTINCT p.profile, p.descriptor, s.id AS
+  embedding_space, s.descriptor AS space_descriptor FROM ch_owner_targets t JOIN ch_index_profiles p ON
+  p.profile=t.profile JOIN ch_embedding_spaces s ON s.id=p.embedding_space;`: a profile's descriptor holds the
+  annotation model, its revision, the request policy and the response bound, then the passage identity; a
+  space's holds the embedding model, its revision, the dimensions, whether they are sent and the two prefixes),
+  and from the two addresses `embedding.endpoint` and `annotation.endpoint` of the configuration of that time,
+  each as the address or as the SHA-256 of its bytes. No stored row holds the embedding address; a registered
+  profile of a retired policy whose descriptor still has the v1 form holds the hash of the annotation address as
+  the first member of its annotation part. With invented values:
+
+  ```
+  $ python3 chronicle/scripts/embedding-profile-ids.py --embedding-model=embed --embedding-revision=v1 --dimensions=3 \
+      --send-dimensions=false '--query-prefix=query: ' '--document-prefix=passage: ' --annotation-model=model \
+      --annotation-revision=v1 --request-policy=strict-json-schema:responseTokens2048 --response-bound=65536 \
+      --passage-identity=problem-context-coverage-v1:0a46f04578a75c153f290e56ed4dcec562505299c5eb6d3786299f86ed8d37d3 \
+      --embedding-endpoint=http://embedding.invalid:8001/v1/embeddings \
+      --annotation-endpoint=http://annotation.invalid:8000/v1/chat/completions
+  v1-space ba4557f203cde383477e5be0623e356fe0b4c66e88c39e1f7b3841a50d5b825c
+  v1-profile 291decfccbb29fc9c8e96a874695af9157e06a2300fab66b7559b784b90aa4ac
+  v2-space a5cfdfe5bdc534d0f32207e2980b705901e19a0309a130491a16a1f1f61e7f9c
+  v2-profile cec7dc2b17082a6d4abe30d6e0dc80144ad5bd6d739089385b5e2c15e252d634
+  ```
+
+  **What the operator compares:** the lines `v2-profile` and `v2-space` are the `profile` and the
+  `embedding_space` that the statement above returned for the owners' target. Another id there means that a
+  member was mistyped, and the v1 ids of that run are then wrong too. Nothing checks the two addresses: an address
+  of another time gives a v1 id that matches nothing. The id of the line `v1-profile` is the `CANDIDATE`. The
+  script reads no database and no file. It refuses with status 2, nothing on standard output and one line
+  `embedding-profile-ids: refused: …` on standard error: a member with a quote, a backslash or a character outside
+  U+0020 to U+007E, an address that is empty or has a character outside U+0021 to U+007E (give its hash, with
+  `--embedding-endpoint-hash` or `--annotation-endpoint-hash`), dimensions that are no integer, a
+  `--send-dimensions` that is neither `true` nor `false`, a hash that is not 64 lower-case hexadecimal digits, an
+  argument that is no option of the script, an option without a value or given twice, and a missing member. The
+  line names an option of the script and never a value: an address that the script is given is in no line that
+  it writes. An argument that is no option of the script is named by its place among the arguments, from 1, and by
+  none of its own characters, since what begins it can be the beginning of an address. The command above with
+  `--annotation-endpoin` for its last option, the thirteenth argument, printed
+  `embedding-profile-ids: refused: argument 13: no option of this script`. `--help` alone prints the options.
+- **How long a count takes.** Measured, each run once, on generated rows at the counts of an archive of 13,067
+  sessions (106,709 windows of published content, 3.4 million messages with about 10 GB of text, lineages of up
+  to 1,041 versions), all of them held in memory on a development host
+  (`docs/drafts/20261205-0030-embedding-models/u7c-build-log.md`, slice S9). The command of the native executable
+  took 26 minutes (1,543 s, 508 sessions a minute), on one connection at a time, with at most 93 MiB of memory.
+  The same walk on the JVM, with each session's time taken, took 13 minutes (797 s): most sessions took tens of
+  milliseconds, 55 took more than a second and none more than ten, and the longest, and so the longest time for
+  which that run held one snapshot and its locks, took 8.9 s (a head of 1,419 windows whose lineage has 1,041
+  versions; then 7.9 s for a head of 911 windows on a revision without an epoch, whose stored snapshot is 96 MB).
+  **The longest session of the native command was not measured.** The time is the command's own work more than
+  the database's, the cutting of the windows and the hashing and decoding of each decision: the native process
+  used 87 % of one processor core throughout. A cold cache, the deployment's processor and its load are in none
+  of these figures, and no bound of a session's transaction is derived from them: one that runs into the
+  statement timeout or the lock timeout is `notWalked`.
+
 #### The order of a change
 
 1. The backup (precondition 2), before this release is installed. The statement of "The one-way step", taken on the
@@ -1457,8 +1933,9 @@ first start that did not logs no such line.
 2. This release is installed, every process of an earlier release stopped first (precondition 7). Whether its first
    start retargeted is read in its lines (the head of the preconditions). Where the statement of step 1 returned no
    row, the installation is rolled back like any release for as long as it returns none ("The one-way step"). Then
-   the count is taken (precondition 1; not built).
-3. The dashboard's progress, or the owner's waiver (precondition 3; the view is not built).
+   the count is taken (precondition 1; where the first start of this release would itself retarget, before that
+   start: "The count before a change" above).
+3. The dashboard's progress (precondition 3: the Models view), or the owner's waiver.
 4. The word lists of migration 036 are built ([Word lists](#word-lists-migration-036)): a start of a large archive
    refuses until they are. During a change every new search row gets its list from the trigger, as any search row
    does.
@@ -1488,8 +1965,9 @@ first start that did not logs no such line.
 11. After the change, when no return to the earlier model is intended: the index of the earlier dimensions is
     dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
     dimensions, the index is built again ("Two spaces of the same dimensions"). Nothing tells an operator that a
-    change has ended: the server logs no line for it and has no view of it (precondition 3). It is read in the
-    database, as "How far the change is" below says.
+    change has ended: the server logs no line for it, and the notice of the dashboard's Models view goes when no
+    session of the archive is pending, which can be before the end ("The Models view" below). The end is read in
+    the database, as "How far the change is" below says.
 
 #### What the start does
 
@@ -1730,17 +2208,22 @@ first start that did not logs no such line.
 
   So a negated text operand of an archive expression holds for every waiting session in the Semantic mode, and in
   the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. Nothing in
-  a search result says that waiting sessions are missing from it, and this release has no view that counts or lists
-  them (precondition 3). An owner's failed jobs in **Activity** explain those of its own sessions that wait for a
+  a search result says that waiting sessions are missing from it. The dashboard's Models view counts them for the
+  whole archive, in pieces and under the label "failed" ("The Models view" below); no view lists them, and none
+  counts a reader's own. An owner's failed jobs in **Activity** explain those of its own sessions that wait for a
   failure, and no others: a session that waits without a job under the deployment's profile has none to show, and a
   reader does not see another owner's jobs.
 - **How far the change is.** A reader reads it in the refusal's two numbers. An operator has the start's line (the
   sessions queued at the retargeting), each owner's jobs in **Activity**, and the workers' lines `windows accepted
   jobId=claim=… fence=claim.1=… totalWindows=total=… reusedDecisions=decisions=N`, with the decisions that an
   attempt took from another run (the log names each value by the expression that it is of, so a value stands after
-  two names). The server's read of a reader's three counts (embedded, pending, waiting) has no operation and no view
-  in this release, and nothing says that a change has ended. An operator reads that in the database, with the
-  `profile` of the start's line `embedding space last changed`:
+  two names). The server's read of a reader's three counts (embedded, pending, waiting) has no operation. The
+  dashboard's Models view shows the three classes for the whole archive, in pieces ("The Models view" below). Its
+  notice of the change goes when no session of the archive is pending, which can be before the read below shows
+  the end, and it returns when an owner retries a failed job of a session that is still published under another
+  embedding space. So the notice's going is not the end of a change, and nothing else says that a change has
+  ended: an operator reads that in the database, with the `profile` of the start's line
+  `embedding space last changed`:
 
   ```sql
   SELECT state,count(*) FROM ch_jobs WHERE profile='<profile>' GROUP BY state;
@@ -1862,7 +2345,8 @@ first start that did not logs no such line.
     was counted on no database (the model-change specification, section 4.9): a session whose published decisions
     were accepted while its job had a profile id of model identity v1, before the legacy retirement of November
     2026. The hash stored with such a decision holds the v1 profile id, which no stored row names any more. How
-    many sessions of an archive these are is what precondition 1 counts.
+    many sessions of an archive these are is what precondition 1 counts: `unmatchedOwn`, and of it
+    `unmatchedOwnCandidate` when the v1 profile id is given to the count ("The count before a change" above).
 - **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
   or of a session never published, is written under the new profile with the error, the failure stage and the
   attempts it had. Nothing runs until its owner retries it (**Retry indexing job**, **Retry failed**). What the
@@ -1884,9 +2368,12 @@ first start that did not logs no such line.
 Six values of a declared `embedding` block are the identity: `model`, `revision`, `dimensions`, `sendDimensions`,
 `queryPrefix` and `documentPrefix`. An edit of any of them, a new revision text for the same weights included, is
 another embedding space: the next start adopts it, retargets the owners of the deployment's annotation identity and
-queues jobs that embed published sessions again, with every precondition above. Nothing warns before the start:
-the edit is in a file that only a start reads. Restoring the value before any session was replaced costs nothing ("A
-change during a change, and a return" below). The block's other values (`endpoint`, `credentialFile`,
+queues jobs that embed published sessions again, with every precondition above. That start gives no warning. The
+count, taken with the edited file before it, says in its first line whether that start retargets anybody ("The count
+before a change" above): `counted=pending`, and what follows is what that start and its jobs do; `counted=new-space`,
+and that start retargets nobody, what follows being counted for a space that the database does not hold yet.
+Restoring the value before any session was replaced costs nothing ("A change during a change, and a return" below).
+The block's other values (`endpoint`, `credentialFile`,
 `timeoutSeconds`, `maxResponseBytes`) are no part of the identity: a change of the endpoint alone changes no
 embedding space and embeds nothing again, whatever model answers there.
 
@@ -2042,8 +2529,223 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   than this one has no such check, and no release registers such a space yet: the unit that gives a new space's
   vectors their stored form (precondition 5) is not built.
 
-Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
-another embedding space as it is.
+Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
+is. It has no Models view either ("The Models view" below).
+
+### The Models view (migration 041)
+
+The dashboard's Activity section **Models** (`#/activity/models`; a link to its earlier address `#/activity/usage`
+leads there) shows every signed-in user the embedding model that the answering process is bound to and the
+annotation model of its configuration, what the archive's index holds of the embedding model, the embedding models
+before it, and how the calls of both models went over the last hour, 24 hours, 7 and 30 days, in UTC. Under it,
+headed "Right now", stands the live table of model calls that was the whole section before. The view is the
+dashboards' shared one (`shared/models-web`). It reads two resources outside the WebSocket protocol, which is
+unchanged: `GET /api/models/v1` and `GET /api/models/v1/history/<range>` (`CONTRACT.md`, "The Models view"). Its
+figures are of the whole deployment: no owner, session, text, address or credential is in a reading, in a stored
+row, in an answer or in a line that the view logs. Nothing of it is configured, in the server's file or in the Nix
+modules.
+
+- **Who is answered.** A browser session, by its cookie, with no scope asked. A request with a query is refused
+  400, a token 403 whether or not a cookie comes with it, a request without a live session 401, in that order (a
+  token with a query is 400), and nothing of the readings, of the ledger of adopted manifests or of the archive is
+  read before these checks. `CONTRACT.md` has every answer.
+- **What is recorded, and by which process.** Each serving process (`serve` and `serve-standby`) records its own
+  calls. Its three model clients (the embedder, the annotator and the MCP test's model) tell one recorder of the
+  process, and a loop writes at each minute boundary of the system's clock what the recorder held of the minute
+  that ended, with one reading of the index. The loop begins when the archive's start of the process has
+  succeeded, before the server listens, and writes under an id that it draws then (22 characters that name no host
+  and no account; a restart writes under another). So the rows of two processes never meet: what they counted of
+  their calls in one minute is added, and of their readings of the index in one minute one is shown. `migrate`,
+  `reseed-claim-order` and `password-hash` record nothing.
+- **What a call is.** One request that a model client hands on, with the client's own acceptance of the answer,
+  under one of four pairs of role and purpose: `embedding/documents` (a batch of an indexing job's pieces),
+  `embedding/queries` (a text of a search), `annotation/annotation` (a window of an indexing job) and
+  `annotation/mcp-test` (a request of an MCP test run). What a client refuses of its input before it has a request
+  is no call. Of each pair the view has the calls that completed, were cancelled and failed, a failed one under
+  one of eleven names (a code of Chronicle's that refines another is counted under the code it refines, as
+  `model-output/truncated` under `model-output`, and a code that is none of the ten names under `other`); the texts
+  and bytes of the embedding requests; the tokens that answers reported (of an annotation answer only where it
+  reported both the prompt's and the completion's); the greatest number of calls in flight, which is of one
+  process at most the pair's slots (`indexing.embeddingRequests`; `indexing.annotationSessions` for the two
+  annotation purposes together) and of two processes their two figures added; and the times a call waited for its
+  slot, its request took and it took in all, measured at Chronicle's own client, the network included.
+- **Which calls carry tokens.** What a call is counted as follows what the model's client made of its answer.
+  *Failed under `model-output`, with no tokens*: an answer that the client's decoder refuses (the embedder's
+  vectors, the annotator's decision, the MCP test's reply); a response beyond its byte bound and an answer that is
+  no JSON, which the request itself refuses; and a reply of the MCP test's model that the run refuses for a tool
+  call's id of an earlier round. *Completed, with the tokens that its answer reported*: every answer that its
+  client read and returned, an annotation answer among them that the indexing job then rejects in its own
+  bookkeeping. That last class exists only with `indexing.annotationContinuations` on, when an answer that stops
+  at a fragment boundary is returned to the job: the job does not keep it where the request for the rest of the
+  window would exceed the request's bounds, or where it is the window's fifth answer that is not final. After
+  such a rejection the job asks again, which is another call, or, where the rejection is the window's fifth (the
+  fifth answer that is not final always is), gives the window up and fails its attempt. The rejection is in the
+  job's log line `annotation attempt failed`, with `model-output` as its code, and not among the view's failures.
+  A request that the hold of the embedding identity refuses before it is sent is a failed call under
+  `model-identity`.
+- **"Right now" is another count.** The live table under the view is of the signed-in user's own calls (the
+  indexing of that user's sessions, that user's searches and MCP test runs) in the process that answers the page,
+  over about its last ten seconds. It adds the tokens that an answer reported whatever became of the answer, so
+  the two parts of one page need not agree: an embedding answer whose vectors the embedder refuses is a failed
+  call without tokens above and a completed call with its tokens in the table.
+- **What the index's numbers count.** Pieces: what Chronicle embeds, the pieces of a session's published
+  generation (the count that its publication recorded, or its stored pieces where it recorded none). They are of
+  the sessions that the index shows some reader (not purged, of an enabled owner whose indexing is on) and that
+  are published under a registered profile, in the three classes of "While the archive is embedded again" above
+  ("What a reader is answered"), for the whole archive and not for a reader:
+  - "embedded with this model": the pieces of the sessions that are published under the embedding space of the
+    answering process;
+  - "waiting": those of the *pending* sessions, which are published under another space while their owner
+    targets the deployment's profile and the job of their head under it is `Queued` or `Running`;
+  - "failed": those of the *waiting* sessions of that section, which are all the others that are published under
+    another space: a session whose job failed, and equally a session that waits without a failed job (its head has
+    no job under the deployment's profile, or its owner targets another profile). The label is the shared view's. No
+    reader is refused `embedding-change` for this class. A reader whose view holds a session of an owner whose
+    target is not a registered profile is refused `unavailable`, as before a change, and such a session, where it is
+    published under another space, is counted in this class. What a search finds of a session of this class is in
+    that section's table: nothing by its meaning, and by its words what the lexical modes and the archive's Hybrid
+    mode find. An owner's failed jobs in **Activity** explain only a part of the class;
+  - "of N pieces": the three together.
+
+  A session that was never published is in no number, whatever its job does: new sessions and sessions whose
+  first indexing failed are seen in **Activity**, not here. Where no session is published under another embedding
+  space, which is the state outside a change of the embedding model, the embedded pieces are all N and "waiting"
+  and "failed" are zero.
+- **How the index is read.** Each serving process reads the index once a minute, by one statement in a transaction
+  of its own, which PostgreSQL ends when it has run for 5 s; the loop itself waits 5 s for the reading and goes on
+  without it. A minute whose reading failed or was late is written without one: the chart "Waiting to be embedded"
+  has no point for it, never a zero, and the log has a warning (below). On production on 2026-12-06 (13,299
+  published sessions; 5.2 million pieces in recorded counts, and 3,349 published generations without a recorded
+  count) the statement took 19.3 s when it was run first, eleven minutes after PostgreSQL had started, nearly all of
+  it reading from disk the pieces of the generations without a recorded count, and 0.32 s when it was run again.
+  These are two readings of one database on one day and promise nothing of another. What they say with the 5 s:
+  after a restart of PostgreSQL the view can be without a reading of the index for some minutes, and afterwards a
+  reading costs each serving process a fraction of a second a minute.
+- **The index line and the first minute.** The line under "Index" is the last reading that was written under the
+  adoption that the answering process is bound under (an adoption of `ch_embedding_manifests`: a manifest and the
+  time it was adopted), where that reading is at most an hour old. It is missing, and the page says "The index
+  has not been read yet.", only for an adoption without such a reading: after a start that adopted another
+  manifest, until a process under that adoption has written its first minute, and where the last reading under
+  the adoption is more than an hour old. A restart under the same adoption, and a second process under it, show
+  the last reading written under it before they have written a minute of their own.
+- **A change of the embedding model in the view.** While a session of the archive is *pending* under the
+  answering process's profile, and that process's embedding identity is not held, the part "Index" has the notice
+  "The embedding model changed: every piece is being embedded again": the pieces embedded again of all N with
+  their share, the pieces embedded a minute over the recorded minutes of the last hour, and the time left at that
+  pace.
+  - The share and the time left are of all N pieces, the pieces counted as "failed" among them, which no job
+    embeds until a person acts ("The two job errors of a change" above). While a session waits so, the share does
+    not reach 100 % and the time left counts work that the change will not do.
+  - The title, and the hold's sentence "A restart takes the reported model into use and embeds all N pieces again",
+    say more than the server does: a change embeds again the sessions whose jobs succeed and leaves the others
+    counted as "failed" (the owner's decision that the change's refusal waits for none of them). The sentence under
+    the progress says for which sessions the change refuses a reader and for which it does not, as "While the
+    archive is embedded again" has it.
+  - The notice is decided at each answer of the summary, which an open page asks every 30 s. It goes when no
+    session of the archive is pending. That can be before the read of "How far the change is" above shows the end
+    of the change: that read counts every unfinished job of the deployment's profile, of sessions that were never
+    published too. And the notice returns when an owner retries a failed job of a session that is still published
+    under another embedding space.
+  - In the first minute after the start that adopted, the notice has no progress and the page says "The index
+    has not been read yet.".
+  - While the embedding service reports another manifest than the bound one (the hold of "The embedding identity"
+    above), the page has the hold's alert and no notice of a change. An answer made while a hold begins or ends
+    can carry both, and the page then shows both until its next answer.
+  - A process that still runs under the earlier manifest after another process's start adopted answers for itself. Its
+    index line counts by its own embedding space, and its page says "Another process of this service took another
+    model into use" where the ledger's current adoption is not of its manifest. Whether it also shows the hold's
+    alert, or a notice of a change, follows as for any process: from what its own embedding service reports, and from
+    the sessions that are pending under its own profile. The state is outside the preconditions: every process is
+    restarted at a change (precondition 7).
+- **Earlier models.** The table has the 20 latest adoptions before the current one, each with the pieces that were
+  embedded under it at the last reading of the index that was written under it, and "–" for an adoption under which no
+  such reading was written, as it is for every adoption that had ended before this release first started. The adoption
+  that is current when this release first starts under an unchanged manifest is kept (a start that keeps its manifest
+  writes no adoption), and a reading of the index can be written under it from then on. Once it is replaced it shows
+  the count of the last such reading, and keeps "–" where none was written, as under a process that was stopped before
+  its first minute boundary (a stop reads no index) or one whose readings of the index all failed or ran out. A
+  process that still runs under an adoption after the ledger replaced it goes on writing its readings, so that number
+  can be of a later time than the adoption's end.
+- **Where it is kept, and for how long.** Migration 041 creates three tables, the services' shared store of
+  readings under Chronicle's names: `ch_model_minutes` (a row for each minute, writing process and series),
+  `ch_model_hours` (a row for each settled hour and series) and `ch_model_adoptions` (for each adoption of
+  `ch_embedding_manifests` that a process wrote a reading under, the last reading of the index under it). The
+  loop keeps the retention itself, when it starts and when the UTC day has changed: minutes from the start of the
+  UTC day two days back, hours from the start of the UTC day thirty days back; a row of `ch_model_adoptions` is
+  kept. The ranges of an hour and of 24 hours are read from the minutes, those of 7 and 30 days from the hours;
+  an hour is settled eleven minutes after its end, and the two long ranges show it only then. Every start runs
+  the migration: it is DDL only and idempotent, reads and locks no table of the archive, and has no rollback
+  script, because a release before this one neither reads nor writes the three tables (so the migration says; no
+  such release was run beside them).
+- **What is not written is a gap, never a zero.** A minute that no process recorded, as every minute is while no
+  process runs, is a gap of the charts ("not recorded"), and a minute that was recorded without a reading of the
+  index has no point in the index's chart. While the database does not take a minute's rows they wait in the
+  process's memory, the ten latest minutes at the most; an older one is dropped, and what waits is written, the
+  oldest first, when the database takes it again. A process that is told to stop ends the unit of work that it has
+  in hand, then writes what waits and the minute in progress, and waits at most 5 s for that; what is not written by
+  then is lost, as is everything that a killed process held in memory.
+- **What the view's reads and writes wait for.**
+  - No publication gate: an answer's reads run on the requests' admission, and the loop's writes and its reading
+    of the index on the background admission beside the worker's short units; the gate is taken by maintenance
+    and by a publication's staging alone.
+  - A permit of its admission and then a connection, as every unit of work on the pool waits for them, both before its
+    statements begin. A unit waits for a permit at most the pool's queue timeout (`databaseLimits.queueTimeoutMs`),
+    and is refused at once where the admission's queue is full. On a pool without a background lane of its own
+    (`requestConnections` and `backgroundConnections` omitted and `maxConnections` below 8) requests and background
+    work share one admission; at two connections it has one permit beside the renewal's, and a publication's staging
+    transaction can hold that permit for as long as the publication timeout allows. With its permit the unit borrows a
+    connection of the pool and resets it, which is also the pool's test that the connection lives, under a budget of
+    the pool's own for the borrows, the resets and their repetitions together: `databaseLimits.connectTimeoutMs` in
+    whole seconds, rounded up. Only then do its statements begin. So after a restart of PostgreSQL, with permits free
+    and the pool's connections stale, a unit can wait longer than the queue timeout before its first statement. A unit
+    for which either wait runs out fails by the store: for a read the route answers 503 `unavailable` with
+    `Retry-After: 5`, the loop's write waits for the passes that follow, and its reading of the index is missing from
+    the minute.
+  - Its own statements, each under a bound. The 5 s are of the view's reads (the readings, the ledger's adoptions, the
+    read behind the notice of a change) and of the reading of the index: each shortens the statement timeout of its
+    transaction to that deadline (one that is shorter already stays), and PostgreSQL ends a statement that runs
+    longer. A write of the loop (a minute's rows, the settling of an hour, the expiry) does not: it runs in an
+    ordinary transaction of the pool, under the timeouts that every unit of work has, at most
+    `databaseLimits.statementTimeoutMs` for a statement and `databaseLimits.lockTimeoutMs` for the wait for a lock,
+    both required keys of the configuration (the pool shortens a session's timeouts to them and lengthens none, so a
+    shorter one that the role has in the database stays). The second run below shows it: with `databaseLimits` of 30 s
+    for a statement and 35 s for a lock, which the fixture's database also gives the role, each write that waited for
+    the held tables failed thirty seconds after its minute boundary, where a read of the same tables was answered
+    after five.
+  - A start of another process, as every read of the archive's tables waits for it: a start alters tables of the
+    archive in its one transaction and holds them against readers until it ends. Of the view, the read behind
+    the notice of a change and the reading of the index read such tables. Each waits at most its statement's 5 s:
+    the summary is then answered 503 with `Retry-After`, and the minute is written without a reading of the
+    index. And a start waits for a running reading of the index at most that reading's 5 s.
+- **The lines of the log.** The view logs nothing while all is well. The loop's lines are warnings that begin
+  `model readings:`, each a fixed text with numbers and a code and never a text of a failure; the routes' are
+  errors that begin `models plane:`. Those quoted here were seen in three runs of the server on the JVM against an
+  owned PostgreSQL (2026-12-06; `databaseLimits` of 30 s for a statement and 5 s in the queue for a connection).
+  - Another session held `ch_sources` for 20 s across a minute boundary, as a start of another process holds the
+    archive's tables. Five seconds after the boundary: `model readings: index probe late`. Five seconds after
+    that, the write having waited its 5 s for a connection (the worker's claims, which use the same table,
+    failed in the same seconds): `model readings: write failed code=admission-timeout waiting=1`. The minute was
+    written at the next boundary, without a reading of the index, and the minute after it had its reading.
+  - Another session held the three tables of the readings for 10 min 45 s. Thirty seconds after each boundary:
+    `model readings: write failed code=database-unavailable waiting=1`, and so on to `waiting=10`; at the
+    eleventh boundary: `model readings: minute dropped waiting=10 dropped=1`. Fifteen seconds later the tables
+    were free and the ten minutes that waited were written: the hour's history had every minute of the hold but
+    the one that was dropped, which was a gap. While the tables were held, both resources answered 503 after 5 s,
+    with `Retry-After: 5` and `{"code":"unavailable","message":"database unavailable"}`; the page then says "The
+    models’ state is unavailable right now." and offers to ask again.
+  - A stored reading was given a number below zero by hand, in `ch_model_adoptions` and then in
+    `ch_model_minutes`. The resource that reads the row answered 500 with
+    `{"code":"unavailable","message":"request failed"}`, and the server logged `models plane: a stored row failed
+    its read`; the other resource answered as before, and both did once the number was put back.
+
+  The loop has further lines of the same beginning that no run of this unit produced: for a reading of the index
+  that failed before its 5 s were over, for an hour that could not be settled and for an expiry that failed, each
+  with the failure's code.
+- **Storage on ClickHouse has no Models view.** The store of the readings and the ledger of adopted manifests are
+  not built for that storage, and a wiring of it has to bind the view absent: no route (a request under
+  `/api/models/` is answered 404 as any path that the server does not have), no loop, and the dashboard's section
+  is the live table's own, titled "Model usage". No configuration selects that storage, so no deployment has such
+  a server.
 
 ### Optional managed GPU model serving
 
@@ -2134,4 +2836,4 @@ A direct `pi` launch needs no wrapper: Pi's MCP entry resolves its Authorization
 
 ## Verification
 
-Before release, run `scripts/verify chronicle` from the repository root: it builds the package and the complete backend, dashboard, browser, collector, CLI, protocol and evaluation suites as cacheable Nix checks (see `README.md`, "Verification"). None of them executes the native server. `tests/workflow.test.ts` is an on-demand real-process acceptance test with an actual PostgreSQL/pgvector instance, HTTPS model simulator, generated TypeScript↔Scala codecs, collector CLI and official MCP client. It requires `PG_BIN`, `JAVA_HOME`, `PLAYWRIGHT_BROWSERS_PATH` and `CHRONICLE_SERVER_COMMAND` (a JSON command array). It uses the built dashboard and collector (`npm run build` in each), exercises all eight tools through the official MCP client, pins source views across a model outage and new publication, drives the actual dashboard, and writes ignored desktop/mobile screenshots under `tests/artifacts/`. Run it once for the JVM jar and once for the native executable. See the delivery progress/evidence notes for observed results, not this runbook's intended checks.
+Before release, run `scripts/verify chronicle` from the repository root: it builds the package and the complete backend, dashboard, browser, collector, CLI, protocol and evaluation suites as cacheable Nix checks (see `README.md`, "Verification"). None of those suites executes the native server; two further members of the set run the packaged native server with the packaged dashboard on an owned PostgreSQL: the accounts' scenario (`chronicle-account-e2e`) and the Models view's (`chronicle-models-e2e`: the answers and refusals of `/api/models/v1`; the shared view's scenario in Chromium; and, in real time, after a baseline reading of the view and one search by meaning of the check's own, a later reading of the view that lists a recorded point with a call that the baseline reading did not list). That last check does not show which call the new point counts, nor at which minute boundary it was written. Its one bound of 90 s is around its own readings of the page and its own search too, so on a heavily loaded host it can fail for the harness's slowness; its message then names the part that was over its allowance, in the script's words `Over its allowance: <the parts>. A part of the check's own that is over its allowance says nothing of the view.` `tests/workflow.test.ts` is an on-demand real-process acceptance test with an actual PostgreSQL/pgvector instance, HTTPS model simulator, generated TypeScript↔Scala codecs, collector CLI and official MCP client. It requires `PG_BIN`, `JAVA_HOME`, `PLAYWRIGHT_BROWSERS_PATH` and `CHRONICLE_SERVER_COMMAND` (a JSON command array). It uses the built dashboard and collector (`npm run build` in each), exercises all eight tools through the official MCP client, pins source views across a model outage and new publication, drives the actual dashboard, and writes ignored desktop/mobile screenshots under `tests/artifacts/`. Run it once for the JVM jar and once for the native executable. See the delivery progress/evidence notes for observed results, not this runbook's intended checks.

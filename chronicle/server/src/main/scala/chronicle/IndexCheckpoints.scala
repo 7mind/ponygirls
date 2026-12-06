@@ -144,8 +144,13 @@ trait IndexCheckpoints {
     * ([[PublishedDecisions]]). A reference recorded for another input is a [[CheckpointInputMismatch]]; one that
     * fails either of the other two checks is an `internal` fault. Where no second embedding space is registered the
     * content hash's check is the only one, and a key without a content hash reads whatever its reference names. So it
-    * is throughout in the store on ClickHouse, which has no publications and records a reference by a content hash
-    * alone. */
+    * is in the store on ClickHouse in either state. That store records a reference by the key's content hash alone,
+    * to work of a job of the claim's own profile ([[windowWork]]), and it has not built the reads of the state with
+    * a second embedding space (slice A3-4 of its design): there its read of a window's decision is refused
+    * ([[windowDecision]]), so no job's run comes to record a reference to a decision in that state. A reference
+    * that a run recorded before the second space was registered, or that [[windowWork]] records there for a caller
+    * of its own, is read by its content hash as before, and by a key without a content hash whatever it names,
+    * where the two other stores verify the named decision. */
   def checkpoint(claim: Claim,key: CheckpointKey): Option[Json]
   /** Stores accepted work; an annotation window's (continuations off) also deletes the job's partials and chain markers of
     * that window, which a run with continuations on may have left. Committed, it is progress of the attempt. */
@@ -223,7 +228,13 @@ trait IndexCheckpoints {
     *
     * So published content keeps its published decisions: for an expected window nothing but the run's own accepted
     * work and the published decision is taken, and a run that the job continues and the content hash give a decision
-    * only where the publication has none to give. */
+    * only where the publication has none to give.
+    *
+    * The store on ClickHouse has the read of the state with one embedding space and nothing of the rule for a second
+    * one: where a profile of the claim's annotation identity is registered on another embedding space than the
+    * claim's it refuses the read (`chronicle.storage.clickhouse.NotBuilt`, slice A3-4 of its design), in the unit
+    * that would record a reference too, and writes nothing. It never answers there as with one space. A claim that
+    * is not current, and then a key that is no decision's, are refused first, as in every store. */
   def windowDecision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision
   /** What a job reads of its source's publication at the beginning of phase W (the same specification, U7.R13): the
     * published generation of the claim's source, when it is of a registered profile of the claim's annotation
@@ -231,7 +242,9 @@ trait IndexCheckpoints {
     * epoch of which the published one holds no more messages. None otherwise, and for a confirmed owner rebuild's
     * run, which takes nothing of a publication. A generation of the claim's own profile is answered like one of
     * another embedding space: whether the claim's job is of another space is the store's to tell
-    * ([[windowDecision]]). One unit of work under the claim's authority; it writes nothing. */
+    * ([[windowDecision]]). One unit of work under the claim's authority; it writes nothing. Every store answers it
+    * whatever spaces are registered: the one on ClickHouse too, where no run is a confirmed owner rebuild's yet
+    * (slice A5 of its design). */
   def publishedContent(claim: Claim): Option[PublishedContent]
   /** Removes the accepted work (own checkpoints and references) of one window and stage of the claimed run while the claim is current; a corrupt part is an internal fault and keeps all. Returns the number of parts removed. */
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int
@@ -285,7 +298,8 @@ object IndexCheckpoints {
       def named: Option[PublishedDecisions.Stored] = PublishedDecisions.decision(row.getObject("source_job",classOf[UUID]),row.getObject("source_run",classOf[UUID]),row.getString("source_stage"),
         row.getInt("source_window"),row.getInt("source_part"),row.getString("named_input"))
       Check(Option(row.getString("output_hash")).contains(row.getString("accepted")) &&
-        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),named.exists(PublishedDecisions.verified(c,claim,_,key.input))),
+        PublishedDecisions.names(key,Option(row.getString("content_hash")),PublishedDecisions.secondSpace(c,claim.profile),
+          named.exists(PublishedDecisions.verified(PublishedDecisions.asking(c),claim.sessionId,claim.profile,PublishedDecisions.noCandidates,_,key.input))),
         "internal","checkpoint reference does not name its accepted output")
       verified(row)
     }
@@ -353,7 +367,7 @@ object IndexCheckpoints {
     * `windowWork` would not write in the same state. Where one is registered the read is that module's. */
   private[chronicle] def decision(c: Connection,claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = {
     Check(key.stage==IndexingStage.Annotation && key.part==0,"internal","a window's decision is read by a decision's key")
-    if(PublishedDecisions.secondSpace(c,claim.profile)) PublishedDecisions.read(c,claim,key,published)
+    if(PublishedDecisions.secondSpace(c,claim.profile)) PublishedDecisions.read(c,claim,key,published,PublishedDecisions.noCandidates)
     else read(c,claim,key).map(WindowDecision.Accepted(_)).orElse(reuse(c,claim,key).map(WindowDecision.Reused(_))).getOrElse(WindowDecision.Undecided)
   }
   /** A corrupt part is a fault, never discarded with the rest. */

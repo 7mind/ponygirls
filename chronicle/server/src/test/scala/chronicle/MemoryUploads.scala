@@ -218,6 +218,12 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
   def purged(owner: String,key: String): Unit = of(owner,key).filter(_.phase==UploadPhase.Open).toList.foreach { a =>
     a.phase=UploadPhase.Aborted; a.failure=Some(Uploads.purged); a.terminal=Some(archive.now)
   }
+  /** What a purge changes of the attempts (`purged`: how an Open one ended), kept for the unit of an owner's
+    * mutations that makes it: the answer puts it back. */
+  def kept(): () => Unit = {
+    val held=attempts.valuesIterator.map(a => (a,a.phase,a.failure,a.terminal)).toList
+    () => held.foreach { (a,phase,failure,terminal) => a.phase=phase; a.failure=failure; a.terminal=terminal }
+  }
   /** The maintenance's step (PostgresMaintenance.sweepUploads): an Open attempt whose lease has ended is recorded
     * Expired; what an ended attempt received goes while the attempt still owns it, and the attempt is cleaned; then an
     * ended attempt that did not commit, is cleaned and ended longer ago than the retention is forgotten, with the

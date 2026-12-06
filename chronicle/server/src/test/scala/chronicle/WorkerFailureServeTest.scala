@@ -32,7 +32,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
         }
         production: Module=_root_.chronicle.plugins.ChroniclePlugin
         module=production.overriddenBy(new ModuleDef {
-          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
+          make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[ProblemPassageAnnotator].fromValue(annotator)
           make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)
@@ -54,6 +54,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
             client.expect[String](Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).timed.timeout(answerBound).map(_._1).replicateA(5)
           }
           for {
+            _ <- Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production)
             server <- Main.serve(config,services,true).guaranteeCase(outcome => terminated.complete(outcome).void).start
             receipt <- IO.blocking(archive.ingest("a",Fixtures.snapshot()))
             _ <- annotating.get.timeout(10.seconds)

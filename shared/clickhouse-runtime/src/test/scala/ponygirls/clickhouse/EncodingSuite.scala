@@ -83,6 +83,7 @@ final class EncodingSuite extends munit.FunSuite {
         s1 String, s2 String, n1 Int64, n2 Int64, t1 DateTime64(6), a1 Array(String), a2 Array(String),
         commit_id String, prev UInt64, void UInt8, writer String, issued_at DateTime64(3), valid_until DateTime64(3),
         CONSTRAINT registered CHECK joinGet('service.incarnation', 'ok', writer) = 1,
+        CONSTRAINT follows_head CHECK kind != 'commit' OR prev IN (SELECT max(seq) FROM (SELECT seq FROM service.control WHERE kind = 'commit' ORDER BY key DESC LIMIT 1)),
         CONSTRAINT not_stale CHECK issued_at >= now64(3) - INTERVAL 60 SECOND,
         CONSTRAINT lease CHECK valid_until >= now64(3))
       ENGINE = MergeTree ORDER BY (kind, key, seq)

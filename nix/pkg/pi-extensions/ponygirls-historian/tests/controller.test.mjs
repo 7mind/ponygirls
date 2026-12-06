@@ -101,7 +101,7 @@ test('changing journal root cannot bypass an undrained provider session lease', 
   writeFileSync(join(dir, 'historian-defaults.json'), JSON.stringify({ version: 1, journalRoot: join(dir, 'new-root'), model: null }));
   const second = make(); t.after(() => second.dispose()); await second.reconcile();
   const blocked = second.status();
-  const message = { role: 'assistant', content: [{ type: 'text', text: '{"proposals":[]}' }], api: selected.api, provider: selected.provider, model: selected.id,
+  const message = { role: 'assistant', content: [{ type: 'text', text: 'NOTHING' }], api: selected.api, provider: selected.provider, model: selected.id,
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop', timestamp: Date.now() };
   stream.push({ type: 'done', reason: 'stop', message }); stream.end();
   await new Promise(resolve => setImmediate(resolve));
@@ -261,7 +261,7 @@ test('observing global OFF cancels an admitted request before provider submissio
       calls.push(context); assert.equal(preferences.read().enabled, false);
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {
-        const message = { role: 'assistant', content: [{ type: 'text', text: '{"proposals":[]}' }], api: model.api, provider: model.provider, model: model.id,
+        const message = { role: 'assistant', content: [{ type: 'text', text: 'NOTHING' }], api: model.api, provider: model.provider, model: model.id,
           usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop', timestamp: Date.now() };
         stream.push({ type: 'done', reason: 'stop', message }); stream.end();
       });
@@ -414,9 +414,10 @@ test('real scripted provider drains the full 10000-event capacity and captures o
   const seen = new Set(); let calls = 0;
   tuiProvider({ registerProvider(provider, definition) {
     runtime.registerProvider(provider, { ...definition, streamSimple(model, context, options) {
-      const payload = JSON.parse(context.messages.find(message => message.role === 'user').content);
-      assert.ok(payload.evidence.length > 0 && payload.evidence.length <= MAX_BATCH_EVENTS);
-      for (const evidence of payload.evidence) { assert.equal(seen.has(evidence.ref), false); seen.add(evidence.ref); }
+      const lines = context.messages.find(message => message.role === 'user').content.split('\n');
+      const sent = lines.filter(line => line.startsWith('  content: Synthetic '));
+      assert.ok(sent.length > 0 && sent.length <= MAX_BATCH_EVENTS); assert.equal(lines.filter(line => /^e\d+ \| /u.test(line)).length, sent.length);
+      for (const content of sent) { assert.equal(seen.has(content), false); seen.add(content); }
       calls++; return definition.streamSimple(model, context, options);
     } });
   } });
@@ -425,7 +426,7 @@ test('real scripted provider drains the full 10000-event capacity and captures o
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   const store = new JournalStore(join(controller.directory, 'journal.sqlite'), dir); t.after(() => store.close());
   const retained = Array.from({ length: MAX_PENDING_EVENTS }, (_, n) => evidenceFromEntry('root', 'root', { type: 'message', id: `stress-${n}`, parentId: null,
-    timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic mechanical evidence', timestamp: 1 } }));
+    timestamp: new Date().toISOString(), message: { role: 'user', content: `Synthetic mechanical evidence ${n}`, timestamp: 1 } }));
   store.capture('root', true, store.state('root').cursors, retained, []);
   entries.push({ type: 'message', id: 'stress-overflow', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic overflow', timestamp: 1 } });
   const deadline = performance.now() + 120000;
@@ -617,20 +618,20 @@ test('the status shows the failures in a row and when the next attempt is due; a
 });
 
 test('a failure is notified when it starts a streak or differs from the one before it, not when it repeats', async t => {
-  const codes = ['provider-error', 'provider-error', 'invalid-json', 'invalid-json'];
+  const codes = ['provider-error', 'provider-error', 'invalid-proposals', 'invalid-proposals'];
   const { entries, notices, pass } = paced(t, async () => { const code = codes.shift(); if (code === undefined) return scripted; throw new WorkerFailure(code, NO_METRICS); });
   await pass(0); entries.push(userEntry('first-streak'));
   await pass(0); assert.deepEqual(notices, ['Historian: Historian provider returned an error; response body not retained']);
   await pass(10000); assert.equal(notices.length, 1, 'the same failure again');
-  await pass(20000); assert.deepEqual(notices.slice(1), ['Historian: Historian response is not valid JSON; response body not retained']);
+  await pass(20000); assert.deepEqual(notices.slice(1), ['Historian: Historian response failed proposal validation; response body not retained']);
   await pass(TEN_MINUTES_MS); assert.equal(notices.length, 2, 'the same failure again');
   await pass(TEN_MINUTES_MS); assert.equal(notices.length, 2, 'a validated attempt is not notified');
-  codes.push('invalid-json'); entries.push(userEntry('second-streak'));
+  codes.push('invalid-proposals'); entries.push(userEntry('second-streak'));
   await pass(0); assert.equal(notices.length, 3, 'the failure that starts a new streak');
 });
 
 test('details show the validation rule with its receipt after the same batch recovers', async t => {
-  const validation = { rule: 'invalid-evidence-reference', path: '$.proposals[0].claims[0].evidence[0]' };
+  const validation = { rule: 'invalid-evidence-reference', path: 'line 4' };
   let calls = 0;
   const { controller, entries, pass } = paced(t, async () => {
     if (++calls === 1) throw new WorkerFailure('invalid-proposals', NO_METRICS, { ...validation, received: 'PRIVATE_RESPONSE' });

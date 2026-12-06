@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{AnnotationAttempts, AnnotationPartial, AnnotationPartials, AnnotationReservation, Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints,
-  IndexingStage, PartialLoad, StoredPartial, WindowWork, Wire}
+  IndexingStage, PartialLoad, PublishedContent, StoredPartial, WindowDecision, WindowWork, Wire}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{KeyRange, ReadView, Row, Stage, WriteView}
@@ -196,13 +196,27 @@ private[clickhouse] object Checkpoints {
     }
   }
   /** The checkpoint that another run of the claim's source and profile accepted for the key's content hash, of the
-    * rows of [[ChronicleKinds.CkHash]] under it (`IndexCheckpoints.reusable`): the newest revision's, then in the
-    * order of job, run, window and part; never the run's own. The published lineage's comes first once this storage
-    * publishes (slice A3: no generation exists before); a confirmed owner rebuild's run takes no other run's work
-    * once rebuilds exist (slice A5). */
-  def reusable(claim: Claim, key: CheckpointKey, rows: Vector[Row]): Option[StoredContent] = {
-    rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
-      .sortBy(candidate => (-candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
+    * rows of [[ChronicleKinds.CkHash]] under it (`IndexCheckpoints.reusable`): the published lineage's first, the
+    * work of a run that published a version of it up to the published one (`lineage`, [[published]]); then the
+    * newest revision's; then in the order of job, run, window and part; never the run's own. A checkpoint that the
+    * published lineage's root took by reference is not preferred here as PostgreSQL prefers it: this store keeps no
+    * row by which a reference is found from the checkpoint it names. A confirmed owner rebuild's run takes no other
+    * run's work once rebuilds exist (slice A5). */
+  def reusable(claim: Claim, key: CheckpointKey, rows: Vector[Row], lineage: Vector[StoredContent] => Set[UUID]): Option[StoredContent] = {
+    val candidates = rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
+    val accepted = lineage(candidates)
+    candidates.sortBy(candidate => (!accepted(candidate.run), -candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
+  }
+  /** Of the runs of `candidates`, those that published a version of the source's published lineage, up to the
+    * published one, in the unit's state: one statement over the lineage's versions, and none where the source has
+    * published nothing or the candidates are of one run, between which the lineage decides nothing. */
+  def published(view: ReadView, source: Option[StoredSource])(candidates: Vector[StoredContent]): Set[UUID] = {
+    val runs = candidates.map(_.run).distinct
+    source.flatMap(_.published).filter(_ => runs.size > 1).fold(Set.empty[UUID]) { of =>
+      view.select(ponygirls.clickhouse.SnapshotQuery("SELECT s1 AS run FROM vers WHERE n1 <= {version:Int64} AND position({runs:String}, s1) > 0 LIMIT {most:UInt64}",
+        List(ponygirls.clickhouse.SnapshotTable("vers", LVer.name, LVer.prefix(of.lineage))), List("version" -> ponygirls.clickhouse.Parameter.Whole(of.version.toLong),
+          "runs" -> ponygirls.clickhouse.Parameter.Text(runs.mkString(" ")), "most" -> ponygirls.clickhouse.Parameter.Whole(runs.size.toLong + 1L))))(record => Stored.id(LVer, record.text("run"))).toSet
+    }
   }
   /** The rows of [[ChronicleKinds.CkHash]] that a reuse reads for a content hash: the checkpoints that the source's
     * runs accepted for it, one for each run that annotated or embedded that content itself. */
@@ -316,20 +330,42 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     })
     ClickHouseAttempt.of(claim).advance()
   }
-  /** A read first: the run's own work, or a miss, is answered from one head and writes nothing. Where the read finds
+  /** What a unit of [[taken]] reads of a window, in its one statement: the claim's authority, the run's checkpoint
+    * and its reference at the key's coordinates (the rows answered), the candidates of the key's content hash (None
+    * for a key without one) and, for a decision, the first page of the registry. A claim that is not current is
+    * refused before anything else is judged. Then, for a decision: a key that is no decision's is an `internal`
+    * fault, and where a profile of the claim's annotation identity is registered on another embedding space than
+    * the claim's ([[Registry.secondSpace]]) the read is refused, [[NotBuilt]]: the rule of that state is slice A3-4's,
+    * and the answer of the state with one space would be a wrong answer there. The unit that refuses has put
+    * nothing, so nothing of it exists. */
+  private def window(view: ReadView, claim: Claim, key: CheckpointKey, decision: Boolean): (Standing, StoredJob, Vector[Option[Row]], Option[Vector[Row]]) = {
+    val registry = if (decision) Vector(Registry.page) else Vector.empty
+    val candidates = key.contentHash.map(content => Checkpoints.candidates(claim, content)).toVector
+    val (found, rows, ranges) = standing(view, claim, coordinates(claim, key), registry ++ candidates)
+    val job = authorized(found, prefix = false)
+    if (decision) {
+      Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
+      if (Registry.read(view, ranges(0)).secondSpace(claim.profile))
+        throw new NotBuilt("IndexCheckpoints.windowDecision where a second embedding space of the claim's annotation identity is registered", "A3-4")
+    }
+    (found, job, rows, ranges.drop(registry.size).headOption)
+  }
+  /** The two reads of a window's work, `windowWork` and, with `decision`, `windowDecision`, which differ in what
+    * [[window]] reads and refuses and in the name of the unit, and in nothing else.
+    *
+    * A read first: the run's own work, or a miss, is answered from one head and writes nothing. Where the read finds
     * another run's work for the key's content hash, one unit decides again at its own head and records the run's
     * reference to it; the value it answers was read before the unit when the checkpoint the unit names is the one
-    * the read found (a checkpoint's value never changes), and inside it otherwise. */
-  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = {
-    val candidates = key.contentHash.map(content => Checkpoints.candidates(claim, content)).toVector
+    * the read found (a checkpoint's value never changes), and inside it otherwise. So every answer is of one unit's
+    * state: the read's, where nothing is written, and else the unit's, with what it wrote. */
+  private def taken(claim: Claim, key: CheckpointKey, decision: Boolean): Option[WindowWork] = {
     def named(view: ReadView, candidate: StoredContent): StoredCheckpoint =
       view.get(ChronicleKinds.Ckpt.name, CkptRow.key(candidate.job, candidate.run, candidate.stage, candidate.window, candidate.part)).map(CkptRow.value).getOrElse(Stored.broken(ChronicleKinds.CkHash))
     val first: Either[Option[WindowWork], (StoredCheckpoint, Json)] = reading { view =>
-      val (found, rows, ranges) = standing(view, claim, coordinates(claim, key), candidates)
-      authorized(found, prefix = false)
+      val (found, _, rows, candidates) = window(view, claim, key, decision)
       accepted(view, claim, key, rows(0), rows(1)) match {
         case Some(value) => Left(Some(WindowWork.Accepted(value)))
-        case None => ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _)) match {
+        case None => candidates.flatMap(Checkpoints.reusable(claim, key, _, Checkpoints.published(view, found.source))) match {
           case None => Left(None)
           case Some(candidate) => val checkpoint = named(view, candidate); Right(checkpoint -> Checkpoints.verified(view, claim.owner, claim.sessionId, checkpoint))
         }
@@ -337,10 +373,9 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }
     first match {
       case Left(answer) => answer
-      case Right((read, value)) => leased(Authority.stale)(unit(Units.WindowWork) { view =>
-        val (found, rows, ranges) = standing(view, claim, coordinates(claim, key), candidates)
-        val job = authorized(found, prefix = false)
-        accepted(view, claim, key, rows(0), rows(1)).map(WindowWork.Accepted(_)).orElse(ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _)).map { candidate =>
+      case Right((read, value)) => leased(Authority.stale)(unit(if (decision) Units.WindowDecision else Units.WindowWork) { view =>
+        val (found, job, rows, candidates) = window(view, claim, key, decision)
+        accepted(view, claim, key, rows(0), rows(1)).map(WindowWork.Accepted(_)).orElse(candidates.flatMap(Checkpoints.reusable(claim, key, _, Checkpoints.published(view, found.source))).map { candidate =>
           val checkpoint = named(view, candidate)
           val reused = if (checkpoint == read) value else Checkpoints.verified(view, claim.owner, claim.sessionId, checkpoint)
           Authority.rely(view, job)
@@ -351,9 +386,70 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
       })
     }
   }
+  /** A read, and a unit where the read finds another run's work ([[taken]]). */
+  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = taken(claim, key, decision = false)
+  /** The port's read of a window's decision, as far as this storage has it (slice A3-3): the state in which no
+    * profile of the claim's annotation identity is registered on another embedding space than the claim's. There it
+    * is `windowWork` and nothing else, whatever `published` says, which is not read: the same rows read and the same
+    * row put, the reference of a decision that another run of the claim's source and profile accepted for the key's
+    * content hash ([[taken]]), in a unit of its own name ([[Units.WindowDecision]]). Beside them one question is
+    * asked, whether a second space is registered, of the registry's rows: nothing of a publication, of a run or of
+    * another profile's work is read for it. The question is over the whole registry, which this layout keys by the
+    * profile's name. Its first page travels in the statement that reads the claim's authority, so the question
+    * costs no statement while the registry fits one page, fewer than [[Users.PageRows]] (1,000) profiles; a larger
+    * registry costs one statement more for each further page, and a full last page the probe of the empty next
+    * one ([[Registry.read]]), in the read and again in the unit that records a reference. The registry gains a row
+    * only when a start declares a profile that was never declared before: it grows with a deployment's changes of
+    * configuration, and not with the archive or the load.
+    *
+    * '''Where a second space is registered the read is refused''', [[NotBuilt]] (slice A3-4): by the read, and by
+    * the unit at its own head when a start registered the space between the two; nothing is written, and no caller
+    * of this storage catches it. A start under another embedding space registers its profile for good
+    * (`ClickHouseStorage.firstPhase`; a registered profile is immutable), so from then on every read of a decision
+    * under a profile of that annotation identity is refused until that slice is built. A key that is no decision's is
+    * an `internal` fault in either state, and a claim that is not current is refused before both. */
+  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = taken(claim, key, decision = true) match {
+    case Some(WindowWork.Accepted(value)) => WindowDecision.Accepted(value)
+    case Some(WindowWork.Reused(value)) => WindowDecision.Reused(value)
+    case None => WindowDecision.Undecided
+  }
+  /** A read of one unit, under the claim's authority; it writes nothing. The statement that reads the claim's
+    * authority gives the source's row, which names the published generation and its revision, and the row of the
+    * claim's profile, by its key. None where the source has published nothing, or the claim's profile is not
+    * registered. Else the generation's row, by its key, gives its profile: None unless that profile and the claim's
+    * are registered profiles of one annotation identity ([[StoredProfile.identifies]]). The two profiles that the
+    * rule names are compared and no other is read: the generation's own, by its key, where it is another than the
+    * claim's (a statement more, which no job of this store meets before a retargeting exists), and no page of the
+    * registry, so what the read costs is the same for a registry of any size. A generation of the claim's revision
+    * is answered with the claim's count of messages. For one of another revision the extents of the two revisions are
+    * read by one statement over the typed columns of their rows, which fetches no envelope ([[Reads.extents]]): the
+    * generation is answered with its revision's count of messages when the two revisions are of one epoch and the
+    * published one holds no more messages than the claim's, and not otherwise. PostgreSQL's reading of the port's
+    * sentence is the reference (`PublishedDecisions.published`); a revision of this store always has an epoch.
+    *
+    * It answers the same where a second embedding space of the claim's annotation identity is registered: every
+    * row of the rule is kept in that state too, and the rule does not ask on which space the generation's profile
+    * is. No run of this store is a rebuild's yet (slice A5), so the port's None for such a run has nothing to read. */
+  def publishedContent(claim: Claim): Option[PublishedContent] = reading { view =>
+    // No key of this store holds a profile's name beyond its bound: such a claim is of no registered profile.
+    val (found, rows, _) = standing(view, claim, if (Keys.fits(claim.profile)) Vector(ChronicleKinds.Profile.name -> ProfileRow.kind.key(claim.profile)) else Vector.empty)
+    authorized(found, prefix = false)
+    for {
+      published <- found.source.flatMap(_.published)
+      claimed <- rows.headOption.flatten.map(ProfileRow.value)
+      generation <- view.get(ChronicleKinds.Gen.name, GenRow.key(claim.sessionId, published.generation)).map(GenRow.value)
+      held <- if (generation.profile == claim.profile) Some(claimed) else view.get(ChronicleKinds.Profile.name, ProfileRow.kind.key(generation.profile)).map(ProfileRow.value)
+      if claimed.identifies(held)
+      messages <- if (published.revision == claim.revision) Some(claim.messages.count) else {
+        val extents = Reads.extents(view, claim.sessionId, List(published.revision, claim.revision))
+        for { of <- extents.get(published.revision); claimed <- extents.get(claim.revision) if of.epoch == claimed.epoch && of.messages <= claimed.messages } yield of.messages
+      }
+    } yield PublishedContent(published.generation, published.revision, messages)
+  }
   /** A read first holds every part's value to its hash, outside the writers' queue; one unit then removes the parts
-    * of its own head, having read the value of any part that the read did not hold. What a publication of the run
-    * staged from discarded embedding parts is written again once publications are built (slice A3). */
+    * of its own head, having read the value of any part that the read did not hold. Discarded embedding parts may be
+    * what the run's staged pieces were written from: the same unit reads the run's staged generation and, where its
+    * pieces are being staged, has them written again from the first step ([[Publication.invalidate]]). */
   def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = {
     if (stage == IndexingStage.Publication || window < 0) {
       reading { view => authorized(standing(view, claim)._1, prefix = false); () }
@@ -361,11 +457,12 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }
     val parts = Vector(KeyRange(ChronicleKinds.Ckpt.name, CkptRow.window(claim.jobId, claim.runId, stage, window), None, Checkpoints.WindowParts + 1, reverse = false),
       KeyRange(ChronicleKinds.CkRef.name, CkRefRow.window(claim.jobId, claim.runId, stage, window), None, Checkpoints.WindowParts + 1, reverse = false))
-    def read(view: ReadView): (StoredJob, Vector[Row], Vector[Row]) = {
-      val (found, _, ranges) = standing(view, claim, Vector.empty, parts)
+    val staged = if (stage == IndexingStage.Embedding) Vector(ChronicleKinds.SGen.name -> SGenRow.key(claim.jobId, claim.runId)) else Vector.empty
+    def read(view: ReadView): (StoredJob, Vector[Row], Vector[Row], Option[Row]) = {
+      val (found, rows, ranges) = standing(view, claim, staged, parts)
       val job = authorized(found, prefix = false)
       Check(ranges.forall(_.size <= Checkpoints.WindowParts), "internal", s"a window holds more than ${Checkpoints.WindowParts} parts of a stage")
-      (job, ranges(0), ranges(1))
+      (job, ranges(0), ranges(1), rows.headOption.flatten)
     }
     def verify(view: ReadView, rows: Vector[Row], held: Set[String]): Set[String] = rows.map(CkptRow.value).filterNot(stored => held(stored.value)).map { stored =>
       Checkpoints.verified(view, claim.owner, claim.sessionId, stored)
@@ -373,9 +470,10 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }.toSet
     val held = reading { view => verify(view, read(view)._2, Set.empty) }
     leased(Authority.stale)(unit(Units.DiscardCheckpoints) { view =>
-      val (job, own, references) = read(view)
+      val (job, own, references, staging) = read(view)
       verify(view, own, held)
-      if (own.nonEmpty || references.nonEmpty) Authority.rely(view, job)
+      Authority.rely(view, job)
+      Publication.invalidate(view, staging)
       Checkpoints.discard(view, claim, own, references)
     })
   }

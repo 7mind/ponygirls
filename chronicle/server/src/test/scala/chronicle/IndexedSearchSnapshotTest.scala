@@ -59,7 +59,7 @@ abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuit
     val original=Fixtures.config(); val config=original.copy(embedding=original.embedding.copy(dimensions=dimensions))
     val db=Fixtures.database(config,IndexProfileCatalog.current(config)); db.initialize()
     db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")
+      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
@@ -115,7 +115,7 @@ abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuit
         val empty=index.search("a",query.copy(offset=SearchPolicy.candidatesPerLeg-1),vector)
         assertEquals(empty.hits,Nil); assert(empty.total>0,"an empty offset page must retain its nonzero candidate count")
       } finally DriverManager.deregisterDriver(driver)
-    } finally { db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")); PostgresAdapter.unformed(db,config,form) }
+    } finally { db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE")); PostgresAdapter.unformed(db,config,form) }
   }
 }
 class IndexedSearchSnapshotTest extends IndexedSearchSnapshotCases(SpaceForm.Text)

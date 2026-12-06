@@ -108,7 +108,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
   // both stores reach the states. A reference to a decision of another profile is the PostgreSQL leg's, written by SQL.
   // A case of the stores with publications: the others register no second space that acts.
   for(second <- List(false,true))
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a reference read with a key that carries no content hash: ${if(second) "where a second embedding space of the claim's annotation identity is registered, it answers the named decision only when that was accepted for the key's input, and is an internal fault otherwise" else "where no second embedding space is registered, it answers the named decision whatever input that was accepted for, as before"}") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,if(second) StorePart.SecondSpace else StorePart.Publications)(s"a reference read with a key that carries no content hash: ${if(second) "where a second embedding space of the claim's annotation identity is registered, it answers the named decision only when that was accepted for the key's input, and is an internal fault otherwise" else "where no second embedding space is registered, it answers the named decision whatever input that was accepted for, as before"}") { withFixture { f =>
     // A second embedding space of the store's annotation identity is registered, and no owner's target moves: a start
     // under that space would retarget every owner (U7.R1), and the case is of the read alone.
     if(second) f.register(f.config.copy(embedding=f.config.embedding.copy(revision="another-space")))
@@ -136,7 +136,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
   // accepted work holds neither its stage nor its part, so a checkpoint of the stage at another part, stored for the
   // window's input, has the hash that a decision for that input would have. The lookup by content hash can record a
   // reference to it; the verification names it no decision.
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("where a second embedding space of the claim's annotation identity is registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at another part than 0 is read by its content hash as before and is not verified: with a key that carries no content hash it is an internal fault, although that work was accepted for the window's input") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.SecondSpace)("where a second embedding space of the claim's annotation identity is registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at another part than 0 is read by its content hash as before and is not verified: with a key that carries no content hash it is an internal fault, although that work was accepted for the window's input") { withFixture { f =>
     f.register(f.config.copy(embedding=f.config.embedding.copy(revision="another-space")))
     val input=Json.fromString("the window's input")
     def decision(of: Claim): CheckpointKey = IndexCheckpoints.key(of,IndexingStage.Annotation,0,0,ProblemPassages.identity,input)
@@ -336,7 +336,7 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     val stored=store.db.transaction(c => Sql.one(c,"SELECT input_hash FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Annotation' AND window_ordinal=2 AND part=0",claim.jobId,claim.runId)(_.getString(1))).get
     assertEquals(stored,own.inputHash)
     val decision=PublishedDecisions.Stored(claim.jobId,claim.runId,2,stored)
-    def verified(of: Claim,named: PublishedDecisions.Stored,input: Json): Boolean = store.db.transaction(PublishedDecisions.verified(_,of,named,input))
+    def verified(of: Claim,named: PublishedDecisions.Stored,input: Json): Boolean = store.db.transaction(c => PublishedDecisions.verified(PublishedDecisions.asking(c),of.sessionId,of.profile,PublishedDecisions.noCandidates,named,input))
     val space=IndexProfileCatalog.current(fixture.copy(embedding=fixture.embedding.copy(revision="another-space")))
     val identity=IndexProfileCatalog.current(fixture.copy(annotation=fixture.annotation.copy(model="another-annotation-model")))
     store.db.transaction { c => PostgresAdapter.registered(c,space,SpaceForm.Text); PostgresAdapter.registered(c,identity,SpaceForm.Text) }

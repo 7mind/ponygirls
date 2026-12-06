@@ -431,6 +431,19 @@ abstract class EmbeddingSpaceStartPostgresCases(adapter: StoreAdapter,form: Spac
     assertEquals(changed.continuations.values.map(_._1).toSet,Set(live.jobId))
   }}
 
+  test("CC.N12 (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R16): the two statements that a start sends for the retargeting, the selection with its lock and the one statement that retargets, are character for character their pinned texts, which were written once from the tree before the count's unit changed EmbeddingSpaceChange") { database { store =>
+    val next=EmbeddingSpaceCases.space(store.config,"space-2")
+    def pinned(name: String): String = java.nio.file.Files.readString(java.nio.file.Path.of("server/src/test/pinned/embedding-change",name))
+    // The fixture's three owners target the profile of another space of the same annotation identity: the start selects
+    // them, so it sends both statements, on a pool that keeps what it sends.
+    val recorder=new SentStatements
+    Using.resource(Database.withFactory(next,IndexProfileCatalog.current(next),recorder))(started(_,next,Database.startupSearchIndexBytes))
+    assertEquals(store.spaceChanges.map(_.owners),List(3),"the start retargeted")
+    val sent=recorder.taken().map(_.sql)
+    assertEquals(sent.filter(_.contains("FOR UPDATE OF t")),List(pinned("retargeting-selection.sql")))
+    assertEquals(sent.filter(_.contains("INSERT INTO ch_embedding_space_changes(")),List(pinned("retargeting-statement.sql")))
+  }}
+
   test("the retargeting is refused on a connection of another isolation level than READ COMMITTED, before anything is read or locked: its last statement must read what the units that held its rows committed") { database { store =>
     val next=EmbeddingSpaceCases.space(store.config,"space-2")
     store.register(next)

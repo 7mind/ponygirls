@@ -61,7 +61,7 @@ object OwnerTargets {
 }
 object IndexProfiles {
   /** Registry rows of retired policies stay in the database as inert labels of tombstones and old jobs; nothing reads them. */
-  private val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
+  private[chronicle] val executablePolicies: String = IndexPolicy.values.map(value=>s"'$value'").mkString(",")
   /** The form in which [[register]] records an embedding space that has no row
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): `text`, which its statement names. A
     * space that has a row keeps the form of its row, whatever this answers: one that a release before the unit
@@ -108,6 +108,58 @@ object IndexProfiles {
         AND j.session_id=s.id AND j.revision=s.revision AND j.profile=t.profile AND j.state IN('Queued','Running')) underway ON true
       WHERE ${archive.indexVisible}""",space,space,space,space,deployment.profile,reader,reader,reader)(r => Visible(r.getBoolean(1),EmbeddingProgress(r.getLong(2),r.getLong(3),r.getLong(4)))).get
   }
+  /** What the archive's index holds under the deployment's profile, of the sessions that it shows some reader, in
+    * the three classes of [[Visible]]'s counts (U7.R19). `sessions`: the sessions of each class, which for a reader
+    * of every session are the three counts of [[SearchIndex.embeddingProgress]]. `pieces`: the pieces of their
+    * published generations, which is what Chronicle embeds and what the index's readings of the dashboard's Models
+    * view count (the owner's decision Q487). */
+  final case class Archive(sessions: EmbeddingProgress,pieces: EmbeddingProgress) {
+    /** The index's four numbers of a minute, in pieces: `sources` the pieces of the three classes together,
+      * `embedded` and `pending` their classes', and `failed` the class `waiting`, which the view shows apart: the
+      * pieces of the sessions that are published under another embedding space and not pending, a session whose job
+      * failed and one that waits without a failed job (an owner whose target is another profile) alike. */
+    def index: ponygirls.retrieval.IndexState = ponygirls.retrieval.IndexState(pieces.embedded+pieces.pending+pieces.waiting,pieces.embedded,pieces.pending,pieces.waiting)
+  }
+  private val (classEmbedded,classPending,classWaiting) = ("embedded","pending","waiting")
+  /** [[Archive]] under the deployment's profile `deployment`: one statement over the sessions that the index shows
+    * some reader (not purged, of an enabled owner whose indexing is on: `archive.indexVisible` without its reader)
+    * and that are published under a registered profile of an executable policy. Such a session is `embedded` where
+    * that profile is of the deployment's embedding space; `pending` where it is of another one, the owner targets the
+    * deployment's profile and the job of the head revision under it is Queued or Running, as in [[visible]];
+    * `waiting` otherwise. A session that was never published is in no class, and neither is one published under a
+    * profile that is not registered. A generation's pieces are the count that its publication recorded, or its own
+    * chunks where it recorded none ([[GenerationRows.pieceCount]]). `indexingDefaultEnabled`: the deployment's
+    * default of an owner's indexing choice. */
+  def archive(c: Connection,indexingDefaultEnabled: Boolean,deployment: IndexProfile): Archive = {
+    val space=deployment.embedding.id
+    val classes=Sql.rows(c,s"""WITH o AS MATERIALIZED (SELECT u.id,t.profile AS target FROM ch_users u LEFT JOIN ch_owner_targets t ON t.owner=u.id
+        WHERE u.enabled AND ${ChronicleIndexing.allowsOwnerSql(indexingDefaultEnabled,"u.id")})
+      SELECT x.standing,count(*),coalesce(sum(x.pieces),0)
+      FROM (SELECT CASE WHEN gp.embedding_space=? THEN '$classEmbedded' WHEN underway.job IS NOT NULL THEN '$classPending' ELSE '$classWaiting' END AS standing,
+          coalesce(l.pieces,(SELECT count(*) FROM ch_chunks ch WHERE ch.generation=g.id)) AS pieces
+        FROM ch_sources s JOIN o ON o.id=s.owner JOIN ch_generations g ON g.id=s.published
+        JOIN ch_index_profiles gp ON gp.profile=g.profile AND gp.policy IN($executablePolicies)
+        LEFT JOIN ch_generation_lineage l ON l.generation=g.id
+        LEFT JOIN LATERAL (SELECT j.id AS job FROM ch_jobs j WHERE gp.embedding_space<>? AND o.target=?
+          AND j.session_id=s.id AND j.revision=s.revision AND j.profile=o.target AND j.state IN('Queued','Running')) underway ON true
+        WHERE NOT s.tombstone) x GROUP BY x.standing""",space,space,deployment.profile)(r => r.getString(1) -> (r.getLong(2),r.getLong(3))).toMap
+    def counted(of: ((Long,Long)) => Long): EmbeddingProgress = {
+      def in(name: String): Long = classes.get(name).fold(0L)(of)
+      EmbeddingProgress(in(classEmbedded),in(classPending),in(classWaiting))
+    }
+    Archive(counted(_._1),counted(_._2))
+  }
+  /** Whether a session of the archive is pending under `deployment` ([[archive]]'s class, U7.R19): the state in which
+    * a reader of every session is refused a search by meaning ([[semantic]]), and in which the Models view of a
+    * process whose identity is not held says that the archive is being embedded again ([[ServingModels]]). One
+    * statement from the unfinished jobs of the deployment's profile, which ends at the first pending session. It is
+    * true again when an owner retries a failed job of a session that is published under another embedding space. */
+  def rebuilding(c: Connection,indexingDefaultEnabled: Boolean,deployment: IndexProfile): Boolean =
+    Sql.one(c,s"""SELECT EXISTS(SELECT 1 FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id AND s.revision=j.revision AND NOT s.tombstone
+      JOIN ch_users u ON u.id=s.owner AND u.enabled JOIN ch_owner_targets t ON t.owner=s.owner AND t.profile=j.profile
+      JOIN ch_generations g ON g.id=s.published JOIN ch_index_profiles gp ON gp.profile=g.profile AND gp.policy IN($executablePolicies)
+      WHERE j.state IN('Queued','Running') AND j.profile=? AND gp.embedding_space<>? AND ${ChronicleIndexing.allowsOwnerSql(indexingDefaultEnabled,"s.owner")})""",
+      deployment.profile,deployment.embedding.id)(_.getBoolean(1)).get
   /** What a semantic leg needs of the reader and of what the index shows it, checked; and the stored form of the
     * vectors of the configured embedding space, read from the space's row by the statement that verifies its
     * descriptor (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A1): the leg's statements

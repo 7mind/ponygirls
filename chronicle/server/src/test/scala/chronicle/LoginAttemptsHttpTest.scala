@@ -166,7 +166,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     } catch { case failure: Throwable => java.nio.file.Files.deleteIfExists(key); throw failure }
   })(key => IO.blocking(java.nio.file.Files.deleteIfExists(key)).void)
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -197,7 +197,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(settings.accounts) Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database))) else Resource.unit[IO]

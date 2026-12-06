@@ -85,6 +85,22 @@ resets isolation, read-only, auto-commit and network timeout on return. A pooled
 least 3 min); failed logins are retried in the background with a back-off up to 5 s. The pool logs through SLF4J without
 a provider: nothing (a provider added later must silence `com.zaxxer.hikari`).
 
+**Isolation level.** The pool is told its isolation level, `TRANSACTION_READ_COMMITTED` (PostgreSQL's default), so that
+it does not depend on reading it. HikariCP 7.1.0 looks at each new connection in its set-up, under the validation bound
+V, until one look has completed: an empty statement, whose result it ignores, then `SHOW TRANSACTION ISOLATION LEVEL`. A
+read of the level that fails with a connection error (SQLSTATE class 08, or none) completes the look too, without a
+level; any other failure of the read fails that connection's set-up, and the next connection is looked at. Untold, a
+pool whose look completed without a level (the read cut by V) set up no connection again: every borrower failed
+`connection-unavailable` as long as the pool lived (Haystack's `serve` and `migrate`, run that way, ended at their
+start). Told, such a pool drops that connection and sets up the next ones, sending each `SET SESSION CHARACTERISTICS AS
+TRANSACTION ISOLATION LEVEL READ COMMITTED` once, in its set-up; the borrower that was waiting is served when one of
+them is ready within its unchanged budget A, and fails `connection-unavailable` otherwise. A pool that reads READ
+COMMITTED sends what it sent before. Where `default_transaction_isolation` is another level (in the cluster's
+configuration or as the role's setting) every connection is sent that statement in its set-up, and the level the pool
+returns a connection to is READ COMMITTED, not the level read (it sends a SET on return only after a callback set a
+level other than that one). Transactions run at that other default as before, because the reset's `DISCARD ALL` undoes
+these statements at each borrow.
+
 **Tightened timeouts.** `ServerTimeout.tightenSession(timeouts*)` and `ServerTimeout.tightenTransaction(timeouts*)` are
 the one SQL statement that bounds PostgreSQL's `statement_timeout`, `lock_timeout` and
 `idle_in_transaction_session_timeout` (`ServerTimeout.Statement`, `Lock`, `IdleInTransaction`) without loosening them:
@@ -115,6 +131,29 @@ Application exceptions pass through for service-specific safe handling. Rollback
 close failures are retained only as sanitized suppressed `JdbcFailure` values with
 codes `database-rollback-failed` / `database-close-failed` (no raw cause). A failure
 during commit is an uncertain outcome, not proof of rollback or a retry invitation.
+
+**A unit that PostgreSQL has marked failed.** When a statement of a unit fails, PostgreSQL marks its transaction
+failed: it refuses every further ordinary statement of it (SQLSTATE 25P02), but not the commands that end the
+transaction or take it back to a savepoint. `ROLLBACK` and `ROLLBACK TO SAVEPOINT` do what they say; `COMMIT` is
+answered with `ROLLBACK` and no error. A callback that caught the statement's error and returned was therefore told
+nothing by the commit: before owner decision Q397 the call returned the callback's value although nothing the unit had
+written existed. Now the blocking facade's `transaction`, `extendedTransaction` and `transactionWithin` and the IO
+facade's `transaction` fail such a unit with `JdbcFailure("database-unavailable", Some("25P02"))`: the engine does not
+send its `COMMIT`, and nothing of the unit is kept. It learns the state from the driver's own record of the
+transaction, read after the callback returned, without a statement: a unit none of whose statements failed sends the
+statements it sent before. The refusal adds no cleanup of its own: the unit then ends on the paths every SQL error of
+a unit ends on, the engine's rollback, the deadline's rule of `transactionWithin` and the pool's return or eviction, as
+this file describes them (a `ROLLBACK` that fails is kept as the suppressed `database-rollback-failed`; past the
+deadline none is sent and the connection is evicted). In the ordinary case, the connection alive and the deadline not
+reached, `ROLLBACK` is sent where `COMMIT` was, the failure has no suppressed failure, and the connection goes back to
+the pool and serves the next unit. A callback that is to go on after a statement that may fail sets a savepoint before
+it and rolls back to it (`setSavepoint`, `rollback(savepoint)`, also on the connection of `transactionWithin`): the
+transaction is then not failed and the engine does not refuse it. Its `COMMIT` is sent as any other unit's: when it
+succeeds, the unit keeps what it wrote before the savepoint and after the rollback; it can still fail for a reason of
+its own (a deferred constraint on a write made before the savepoint) and raises then as a failed commit did before. A
+callback that throws ends as it did, with its own exception or with the failed statement's SQLSTATE, and nothing of
+its unit is kept. A `transactionWithin` whose deadline has passed when its callback returns fails `deadline-expired`
+as it did, whether a statement of it had failed or not: the deadline is asked before the transaction's state.
 
 `StartFailure.classify(error, known)` reduces a start or run failure to a code, the simple class name of the chosen
 cause and a fixed message: breadth-first over causes and suppressed exceptions (distage wrappers; each queued once, at
@@ -172,6 +211,23 @@ step that uses the database (operator commands such as `check-config` do not wai
 (`DatabaseWait.startWait`), anything else is a configuration error. The optional `requestConnections` and
 `backgroundConnections` beside them size the service's pool (`JdbcPoolSizing.partitioned`; Chronicle's background at
 least 3); an invalid pair is a configuration error.
+
+`DatabaseWait.connection(config, bound, report)` is the same wait for a start that reads the database before it has its
+pool: the connection whose probe was answered is not closed but returned, and the start reads on it, so that it logs in
+once where a connection of its own for the read would be a second session before the pool. The connection is the
+production login's, open and in autocommit, and has run `SELECT 1` alone; its socket timeout is the configured one, as a
+pooled connection's (its login's was at most the time the wait had left). From the return on it is the caller's, to use
+and to close. A wait that returns no connection leaves none open: the bound, a refusal and an interrupt end it as they
+end `await`, and a connection whose probe was answered after the deadline, or in time while `report` throws, is closed
+by the wait. What the caller reads on it is no part of the wait and outside the pool: the wait does not repeat it, and
+the caller reports its failure. `DatabaseWait.reset(connection, limits)` bounds the session first, as the pool's reset
+bounds the session of a connection it hands a unit: the reset's statement (`ServerTimeout.tightenSession`) tightens
+the statement, lock and idle-in-transaction timeouts to those of `limits` and loosens none, under the reset's own cap
+(a quarter of the acquisition budget, at least 250 ms), at which the pool's watchdog aborts the connection whatever it
+waits for; then reads have the connection's socket timeout again. It runs once, on that connection, and a statement
+that fails, is aborted or ends late throws the acquisition's failure, `JdbcFailure("connection-unavailable", SQLSTATE)`.
+Chronicle's stage `identity` reads its saved embedding manifest so: `reset`, then one transaction. Haystack, Manure and
+Blabber call `await`.
 
 Migrations are append-only, namespace-scoped, ordered positive versions. The
 per-database ledger `ponygirls_runtime_migrations` records name and SHA256 of exact

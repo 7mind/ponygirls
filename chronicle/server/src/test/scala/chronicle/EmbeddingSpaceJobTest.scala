@@ -755,6 +755,81 @@ abstract class EmbeddingSpaceJobPostgresCases(adapter: StoreAdapter,form: SpaceF
     failedUnmatched(changed,lane,job(changed,receipt.sessionId),0,1,s"publishedGeneration=$generation governingVersion=0 stored=reference verified=input contentKey=true","N20")
   }}
 
+  test("CC.N13 (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R17): the statements that one attempt of a job of another space sends, each with its bound parameters, are the pinned list in its order, which was written once from the tree before the count's unit changed the read of a published decision: an attempt that reads its run's own reference at one window, takes a published decision that the published run holds as its own and one that it holds by a reference, and fails at a window whose published decision is not verified") { database { s =>
+    import ProblemPassages.{Decision,Part,Point}
+    import WindowReuseFixtures.{messages,request}
+    val values=messages(0,202)
+    val source=ProblemPassages.Source(values)
+    val windows=Iterator.unfold(ProblemPassages.SourceCursor.start)(cursor => source.next(cursor).map(window => window -> window.next)).toVector
+    assertEquals(windows.map(_.fragments.size),Vector(64,64,64,10))
+    // Every decision of the fixture is Context alone: no passage is open after a window, so a window's input is its
+    // source with nothing carried, and no window has a piece to embed. The attempt is its reads of decisions.
+    def context(window: ProblemPassages.Window): Json = CheckpointJson.decision(Decision(Vector(Part.context(Point(0,0),window.terminal))))
+    val inputOf=windows.map(window => Json.arr(window.sourceJson,Json.Null))
+    // The earlier revision's job decided window 1.
+    val first=s.archive.ingest("a",request(values))
+    val earlier=claim(s,"a",lease)
+    s.archive.checkpoint(earlier,annotation(earlier,1,inputOf(1)),context(windows(1)))
+    // The published revision holds the same content. Its run holds windows 0 and 2 as decisions of its own, window 1
+    // by a reference to the earlier job's decision, and at window 3 a decision of its own for another input.
+    s.advance((lease+1).seconds)
+    val second=s.archive.ingest("a",request(values,Some(s.headSnapshot("a",first.sessionId).source),1))
+    val q=claim(s,"a",lease)
+    assertEquals((q.jobId,q.revision),(second.jobId,2))
+    List(0,2).foreach(index => s.archive.checkpoint(q,annotation(q,index,inputOf(index)),context(windows(index))))
+    assertEquals(s.archive.windowWork(q,annotation(q,1,inputOf(1))),Some(WindowWork.Reused(context(windows(1)))))
+    s.archive.checkpoint(q,annotation(q,3,Json.arr(windows(3).sourceJson,Json.fromString("another carried passage"))),context(windows(3)))
+    s.storePublication(q,Nil)
+    assertEquals(s.references(q.jobId),Map((IndexingStage.Annotation,1,0)->(earlier.jobId,1,0)))
+    val generation=published(s,first.sessionId)
+    val changed=s.under(space(s.config,"space-2"))
+    val embedding=job(changed,first.sessionId)
+    // An attempt that stopped after it had read the decision of window 0: the run holds its reference to it.
+    val stopped=claim(changed,"a",lease)
+    assertEquals(stopped.jobId,embedding)
+    assertEquals(changed.archive.publishedContent(stopped),Some(PublishedContent(generation,2,202)))
+    changed.archive.windowDecision(stopped,annotation(stopped,0,inputOf(0)),true) match {
+      case WindowDecision.Reused(_) => ()
+      case other => fail(s"the published decision of window 0 was to be taken: $other")
+    }
+    changed.advance((lease+1).seconds)
+    // The attempt, by a worker whose archive is on a pool that keeps what it sends. The archive is the worker's one
+    // port of the store, and every unit of it, the reads of the claimed messages among them, is on that pool.
+    val recorder=new SentStatements
+    val log=new WorkerLog
+    val unasked=new ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[Decision] = IO.raiseError(new AssertionError("the annotation model was asked"))
+    }
+    val unembedded=new Embedder {
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("the embedder was asked"))
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("the embedder was asked"))
+    }
+    val pool=Database.withFactory(changed.config,changed.catalog,recorder)
+    val sent=try {
+      val worker=ModelFixtures.worker(new PostgresArchive(pool,changed.config),unasked,unembedded,changed.config,log.logger)
+      recorder.taken()
+      assert(worker.once.unsafeRunSync(),"no job to claim")
+      recorder.taken()
+    } finally pool.close()
+    // The attempt was the one that the list is of: windows 0 to 2 took their decisions and window 3 failed the job.
+    assertEquals(changed.job(embedding),JobRecord(JobState.Failed,2,Some(unmatchedCode),Some(IndexingStage.Annotation),0,None))
+    assertEquals(changed.references(embedding),Map((IndexingStage.Annotation,0,0)->(q.jobId,0,0),(IndexingStage.Annotation,1,0)->(earlier.jobId,1,0),(IndexingStage.Annotation,2,0)->(q.jobId,2,0)))
+    val unmatched=log.lines.filter(_.startsWith("window decision unmatched"))
+    assertEquals(unmatched.map(_.replaceFirst(" fence=\\d+ "," ")),List(s"window decision unmatched jobId=$embedding windowOrdinal=3 totalWindows=4 publishedGeneration=$generation governingVersion=0 stored=own verified=none contentKey=true"))
+    // Each value that a run of this fixture makes anew, by its role.
+    val epoch=changed.db.transaction(c => Sql.one(c,"SELECT epoch FROM ch_revisions WHERE session_id=? AND revision=2",first.sessionId)(_.getObject(1,classOf[UUID])).get)
+    val roles=Map(
+      first.sessionId.toString->"session",epoch.toString->"epoch of the session",generation.toString->"published generation",
+      s.config.profile->"earlier profile",changed.config.profile->"destination's profile",
+      earlier.jobId.toString->"job of the earlier revision",earlier.runId.toString->"run of the earlier revision's job",
+      q.jobId.toString->"job that published",q.runId.toString->"run that published",
+      embedding.toString->"job of another space",stopped.runId.toString->"run of the job of another space",
+      stopped.revisionBinding.id.toString->"binding of the head revision",
+      IndexCheckpoints.hash(context(windows(0)))->"output hash of a decision of a window of 64 fragments")++
+      inputOf.indices.map(index => annotation(stopped,index,inputOf(index)).inputHash->s"input hash of window $index for the job of another space")
+    SentStatements.same(SentStatements.byRole(sent,roles),SentStatements.pinned(java.nio.file.Path.of("server/src/test/pinned/embedding-change/job-attempt.json")))
+  }}
+
   for((name,damage) <- List[(String,(Database,Lineage) => Unit)](
     "a version without its lineage row" -> ((db,made) => db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_generation_lineage l USING ch_generations g,ch_jobs j WHERE g.id=l.generation AND j.session_id=g.session_id AND j.revision=g.revision AND j.profile=g.profile AND j.id=?",made.jobs(1)),1))),
     "a version without its job" -> ((db,made) => db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_jobs WHERE id=?",made.jobs(1)),1))),

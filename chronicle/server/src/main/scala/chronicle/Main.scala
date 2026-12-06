@@ -6,14 +6,18 @@ import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
 import izumi.distage.model.definition.Lifecycle
+import java.sql.Connection
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent}
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
-  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. */
-final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration)
+  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. `models`: the
+  * dashboard's Models view as the graph's storage has it, whose loop `Main` holds from the start to the listener's end. */
+final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
 object Main extends IOApp {
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
@@ -36,12 +40,21 @@ object Main extends IOApp {
           command(found.config,found.resolution,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
         }
       }.as(ExitCode.Success)
+    case "count-embedding-change"::path::candidates =>
+      // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
+      // nothing. Its candidates are judged before its configuration or the database is read.
+      stage("count-embedding-change",IO(EmbeddingChangeCount.candidates(candidates))) *>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
+          command(found.config,found.resolution,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates).run(_ => (),line => System.out.println(line))))
+        }
+      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         // Explicit graph registration: no classpath scanning in native images.
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,_root_.chronicle.plugins.ChroniclePlugin)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | password-hash (stdin)").as(ExitCode.Error)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
@@ -84,9 +97,18 @@ object Main extends IOApp {
     * command: the wiring of a process without the graph. */
   private def command(config: Config,resolution: EmbeddingResolution,told: String => Unit): Resource[IO,PostgresLifecycle.Command] =
     Resource.make(stage("database",IO.blocking(PostgresLifecycle.command(config,resolution,told))))(archive => IO.blocking(archive.close()))
-  /** Before the database runtime and the graph's background work exist. */
-  private def awaitDatabase(jdbc: JdbcConfig,bound: FiniteDuration): IO[Unit] =
-    stage("database-wait",IO.interruptibleMany(DatabaseWait.await(jdbc,bound,line => System.err.println("chronicle " + line))))
+  /** The stage `database-wait`, before the database runtime and the graph's background work exist, and the connection
+    * on which the wait was answered (`DatabaseWait.connection`): the one session of the database that a start has
+    * before its pool. Acquiring the resource is the wait, which a cancelled start interrupts as before; releasing it
+    * closes the connection, whatever ended its use. The wait leaves the connection where the release finds it before
+    * it returns, so a start that is cancelled while the wait returns closes it too. */
+  private def awaitDatabase(jdbc: JdbcConfig,bound: FiniteDuration): Resource[IO,Connection] =
+    Resource.make(IO(new AtomicReference[Option[Connection]](None)))(answered => IO.blocking(answered.get.foreach(connection => try connection.close() catch { case NonFatal(_) => () })))
+      .evalMap(answered => stage("database-wait",IO.interruptibleMany {
+        val connection=DatabaseWait.connection(jdbc,bound,line => System.err.println("chronicle " + line))
+        answered.set(Some(connection))
+        connection
+      }))
   /** The listen address; the config stage validates it before anything starts. */
   private def listener(host: String,port: Int): (Host,Port) =
     (Host.fromString(host).getOrElse(throw DomainError("config","invalid listenHost")),Port.fromInt(port).getOrElse(throw DomainError("config","invalid port")))
@@ -101,18 +123,24 @@ object Main extends IOApp {
     * wait for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
     * transaction open, decides and gives the configuration under the decided manifest ([[EmbeddingIdentity.resolve]]).
     * With nothing saved and no answer it fails, `model-identity-unknown`, before anything is built or written.
-    * `events` is told the transitions of a binding. */
+    * `events` is told the transitions of a binding.
+    *
+    * These stages log in to the database once: the adoption saved last is read on the connection on which the wait
+    * was answered ([[awaitDatabase]], [[EmbeddingLedger.saved]]), in one transaction of its own, and the connection is
+    * closed when the read has ended, before a reported block's service is asked and before anything is built. The
+    * wait is over when the read begins: a read that fails ends the start in the stage `identity` and is not made
+    * again, and a wait that fails ends it in the stage `database-wait`. */
   private def identified(file: ConfigFile,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
     val waited=awaitDatabase(file.jdbcConfig,file.databaseStartWait)
     file.embedding match {
-      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited *> stage("identity",IO.blocking {
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited.use(connection => stage("identity",IO.blocking {
         val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
-        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(file.jdbcConfig,file.databaseLimits))
+        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(connection,file.databaseLimits))
         new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
-      }))
+      })))
       case reported: EmbeddingBlock.Reported =>
         EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-          waited *> stage("identity",EmbeddingIdentity.resolve(file,service)).map { resolved =>
+          stage("identity",EmbeddingIdentity.resolve(file,waited,service)).map { resolved =>
             new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
           }
         }
@@ -174,14 +202,16 @@ object Main extends IOApp {
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
-    _ <- stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
+    // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the
+    // worker and the listener, and writes its last minute while the pool is open.
+    _ <- stage("models",s.models.recording(line => IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(s"chronicle $line")))).surround(stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
       IO(unobserved.settle(None)) *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
         IO(startLines.foreach(line => s.logger.info(s"chronicle start $line"))) *>
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.
         IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimOrder.startLine(config)))) *>
         IO(ProviderBackoff.startLine(config).foreach(line => s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(line)))) *>
         stage("serve",background(workersEnabled,s.worker.run))
-    },Some(config.listenPort))
+    },Some(config.listenPort))))
     never <- IO.never[Nothing]
   } yield never })
 }

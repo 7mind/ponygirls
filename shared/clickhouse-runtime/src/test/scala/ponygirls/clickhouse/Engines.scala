@@ -19,9 +19,21 @@ object Engines {
   /** The same over a given wire and time. */
   def over(db: TestDatabase, units: UnitLimits, wire: Wire, pace: Pace): Resource[IO, ClickHouseEngine] =
     ClickHouseEngine.over(wire, config(db, units), pace).evalTap(_.createTables(Nil))
+  /** An engine whose `control` has a deduplication window of `window` entries, over a given wire: for the cases in
+    * which a slot's token leaves the window (`ClickHouseEngine.over`; production's window is no configuration). */
+  def narrow(db: TestDatabase, units: UnitLimits, wire: Wire, window: Int): Resource[IO, ClickHouseEngine] =
+    ClickHouseEngine.over(wire, config(db, units), Pace.system, window).evalTap(_.createTables(Nil))
   /** The same over a given wire on the system's time: what the suites of another module build over a wire of their own
     * (one that counts what the engine sends, or fails a statement), since the time of an engine is this package's. */
   def over(db: TestDatabase, units: UnitLimits, wire: Wire): Resource[IO, ClickHouseEngine] = over(db, units, wire, Pace.system)
+
+  /** Engines whose units last `duration` at the most over a store that is collected `horizon` behind the server's
+    * clock, with stages recorded within `staging`: the short intervals of the suites that wait for a floor in real
+    * time. `CollectionSuite` holds the production values. */
+  def collecting(db: TestDatabase, duration: FiniteDuration, horizon: FiniteDuration, staging: FiniteDuration): EngineConfig = {
+    val base = config(db, Units.copy(duration = duration))
+    base.copy(collection = base.collection.copy(horizon = horizon, stagingHorizon = staging, pollPause = 20.millis))
+  }
 
   def row(kind: String, key: String, body: String): Row = Row(kind, key, body, Columns.empty)
   /** Breaks the chain of the test's log below the engines that use it: a header in the slot after the head that names
@@ -33,7 +45,8 @@ object Engines {
     val read = db.rows("SELECT ifNull(max(seq), 0) AS head, toUnixTimestamp64Milli(now64(3)) AS stamp FROM control WHERE kind = 'commit'").head
     val (head, now) = (read.whole("head"), read.whole("stamp"))
     require(head >= 1, "the log holds no unit")
-    ServerSuite.done(db.direct.execute(Statements.commit(head + 1, Rows.block(Header(head + 1, head - 1, "intruding", void = false, writer, now, Rows.Forever), Nil))))
+    // No such header passes the server's check of the head: it is put there while the table is without the check.
+    Planted.unfenced(db)(ServerSuite.done(db.direct.execute(Statements.commit(head + 1, Rows.block(Header(head + 1, head - 1, "intruding", void = false, writer, now, Rows.Forever), Nil)))))
     ()
   }
   /** Starts a writing unit and ends when it has arrived in the queue (or failed to); the inner effect is its answer.
@@ -67,6 +80,8 @@ object Engines {
 final class RecordingWire(inner: Wire) extends Wire {
   private val sent = new CopyOnWriteArrayList[WireRequest]
   def requests: List[WireRequest] = sent.asScala.toList
+  /** The last statement sent, the floor's statement after a staged read or an adapter's statement apart: the read itself. */
+  def read: WireRequest = requests.filterNot(request => Sent.of(request).isInstanceOf[Sent.Kept]).last
   /** The statements sent as `INSERT INTO control`: commit attempts and void headers. */
   def commits: List[WireRequest] = requests.filter(_.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow"))
   def send(request: WireRequest): WireAnswer = {
@@ -78,7 +93,20 @@ final class RecordingWire(inner: Wire) extends Wire {
 /** A clock the test moves. A pause moves it by its own length and returns at once. */
 final class ManualPace extends Pace {
   private val now = new AtomicLong(0)
-  def nanos(): Long = now.get
-  def pause(duration: FiniteDuration): Unit = advance(duration)
+  private val stall = new AtomicLong(0)
+  /** The reading; and then the stall a test asked for: the thread has read the clock and is held up before its next step. */
+  def nanos(): Long = { val read = now.get; now.addAndGet(stall.getAndSet(0)); read }
+  /** As the system's pause, which sleeps no negative time (`Thread.sleep` throws). */
+  def pause(duration: FiniteDuration): Unit = {
+    if (duration < Duration.Zero) throw new IllegalArgumentException("timeout value is negative")
+    val entered = inside.getAndSet(None)
+    entered.foreach(_.apply())
+    advance(duration)
+  }
+  private val inside = new java.util.concurrent.atomic.AtomicReference(Option.empty[() => Unit])
+  /** `action` runs when the next pause has begun, before any of it has passed: what happens while a thread sleeps. */
+  def duringNextPause(action: () => Unit): Unit = inside.set(Some(action))
   def advance(duration: FiniteDuration): Unit = { now.addAndGet(duration.toNanos); () }
+  /** The thread that reads the clock next is held up for `by` right after its reading. */
+  def stallAfterNextReading(by: FiniteDuration): Unit = stall.set(by.toNanos)
 }

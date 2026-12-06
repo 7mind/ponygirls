@@ -103,9 +103,9 @@ for (const place of places()) {
     for (const query of ['gateway restart', 'HTTPServer deploy', 'archive_index сервер', 'the of x', 'k8s 東京 timeout absentword', 'ArchiveIndex']) {
       const asked = askedBy(query);
       for (const scope of scopes) {
-        const expected = chunks.filter((chunk) => (scope.kind === 'all' || scope.keys.has(chunk.key)) && [...asked].some((word) => chunk.held.has(word)));
+        const expected = chunks.filter((chunk) => (scope.kind === 'all' || (scope.kind === 'keys' && scope.keys.has(chunk.key))) && [...asked].some((word) => chunk.held.has(word)));
         const hits = allHits(index, query, scope);
-        const name = `${query} in ${scope.kind === 'all' ? 'all' : `${scope.keys.size} keys`}`;
+        const name = `${query} in ${scope.kind === 'keys' ? `${scope.keys.size} keys` : 'all'}`;
         assert.equal(index.anyWords(query, scope, { limit: 1, offset: 0 }).total, expected.length, name);
         assert.deepEqual(hits.map((hit) => `${hit.key} ${hit.start}`).toSorted(), expected.map((chunk) => `${chunk.key} ${chunk.start}`).toSorted(), name);
         // Higher score first, then the key by code point, then the start.

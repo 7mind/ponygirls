@@ -305,7 +305,8 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
       assert((System.nanoTime()-start)/1000000<3000,"stricter inherited deadline was enlarged")
     } finally { release.complete(true); lock.get(5,TimeUnit.SECONDS) }
   }}
-  // PostgreSQL-only: through Application with a browser session; Application takes Database and Auth until slice F5.
+  // PostgreSQL-only: through Application with a browser session; Application takes an Auth, which is built on Database
+  // until the owner's mutations have their port (slice C3c).
   test("ordinary browser dispatch uses shared planning, explicit fresh authority, no MCP tool exposure, and no per-card embeddings") { database { f =>
     var queries=0
     val embedder=new Embedder {
@@ -313,7 +314,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
       def documents(owner: String,texts: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no source embedding"))
     }
     val auth=new Auth(f.db,f.config)
-    val app=new Application(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,f.db,new PostgresEpochs(f.db),new CollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
+    val app=new Application(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,new PostgresEpochs(f.db),new CollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
     publish(f,"a",snapshot(List("needle")))
     val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     def call(q: ArchiveQuery): Result = app.operation(identity,ClientEnvelope(UUID.randomUUID(),Operation.ArchiveSearch(q))).unsafeRunSync()

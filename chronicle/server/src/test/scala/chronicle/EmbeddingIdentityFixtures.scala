@@ -135,12 +135,15 @@ object IdentityCases extends munit.Assertions {
     * the server's own with the lanes' questions counted; and the lanes' pause after a failed job, the fixtures' short
     * one. `use` runs once the server listens and has logged its start; the server is stopped afterwards, and a server
     * that ends before it listens fails the case with what ended it. */
-  def serving[A](file: ConfigFile)(use: Running => A): A = served(file,watch,true)(use)
+  def serving[A](file: ConfigFile)(use: Running => A): A = served(file,watch,true,ModelsTiming.production)(use)
   /** [[serving]] under another watch than the cases'. */
-  def serving[A](file: ConfigFile,watched: EmbeddingIdentity.Watch)(use: Running => A): A = served(file,watched,true)(use)
+  def serving[A](file: ConfigFile,watched: EmbeddingIdentity.Watch)(use: Running => A): A = served(file,watched,true,ModelsTiming.production)(use)
   /** [[serving]] without workers, as `serve-standby` serves. */
-  def standby[A](file: ConfigFile)(use: Running => A): A = served(file,watch,false)(use)
-  private def served[A](file: ConfigFile,watched: EmbeddingIdentity.Watch,workersEnabled: Boolean)(use: Running => A): A = {
+  def standby[A](file: ConfigFile)(use: Running => A): A = served(file,watch,false,ModelsTiming.production)(use)
+  /** [[serving]], with its workers or as `serve-standby`, whose Models view has the time `timing` in the place of the
+    * production one (ModelsTiming.production): the minutes of a case's own clock. */
+  def timed[A](file: ConfigFile,workersEnabled: Boolean,timing: ModelsTiming)(use: Running => A): A = served(file,watch,workersEnabled,timing)(use)
+  private def served[A](file: ConfigFile,watched: EmbeddingIdentity.Watch,workersEnabled: Boolean,timing: ModelsTiming)(use: Running => A): A = {
     val logged=new ConcurrentLinkedQueue[String](); val claims=new AtomicInteger(0); val port=new AtomicInteger(0); val heldAnswers=new AtomicInteger(0)
     (for {
       listening <- Deferred[IO,Int]
@@ -155,6 +158,7 @@ object IdentityCases extends munit.Assertions {
       }))
       module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
         make[logstage.IzLogger].fromValue(logger)
+        make[ModelsTiming].fromValue(timing)
         make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)
         make[Embedder].from { (http: ModelHttp,config: Config,identity: EmbeddingIdentity) => new AskedEmbedder(new OpenAIEmbedder(http,config,identity),heldAnswers): Embedder }
         make[WorkerArchive].from { (db: Database,config: Config,layout: RevisionLayoutPolicy) => WorkerArchive(new ForwardingArchive(new PostgresArchive(db.background,config,layout)) {

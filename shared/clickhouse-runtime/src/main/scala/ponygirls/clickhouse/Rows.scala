@@ -36,6 +36,10 @@ private[clickhouse] final case class Header(slot: Long, prev: Long, commitId: St
 private[clickhouse] object Rows {
   /** The kind of a header row; no logical row may use it. */
   val HeaderKind = "commit"
+  /** The kind and the key of the engine's own row, the floor of a collected store ([[Floor]]); no logical row of an
+    * adapter may use the kind, to read it or to write it. */
+  val FloorKind = "engine.floor"
+  val FloorKey = "floor"
   /** `valid_until` of a unit that relied on no lease: the last instant the server reads from epoch seconds (ten
     * digits, observed on 26.10.4.207), 2286-11-20. */
   val Forever: Long = 9999999999999L
@@ -49,7 +53,7 @@ private[clickhouse] object Rows {
   val MaxId = 128
 
   def requireName(kind: String): Unit = {
-    require(kind.nonEmpty && kind != HeaderKind, "invalid kind")
+    require(kind.nonEmpty && kind != HeaderKind && kind != FloorKind, "invalid kind")
     requireText(kind)
   }
   /** A lone surrogate has no UTF-8 form: it would reach the server as another character. */

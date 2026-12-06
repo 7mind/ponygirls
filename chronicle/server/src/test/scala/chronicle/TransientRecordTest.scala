@@ -25,6 +25,10 @@ final class StoreOutage(what: String) extends RuntimeException(what)
   * PostgreSQL makes such failures and what a publication keeps of them is TransientPublicationTest's. */
 abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   private final class Annotator extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
     def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
@@ -69,7 +73,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
   }
 
   // The answer's write: the checkpoint with annotation continuations off, acceptAnnotation with them on (ANNOT2).
-  List(false,true).foreach { on => test(s"record: refused while the store is unavailable, tried again until it is taken before the lease end: held once, attempts unchanged, no model call repeated (annotationContinuations=$on)") { withStore { f =>
+  List(false,true).foreach { on => this.on(worked*)(s"record: refused while the store is unavailable, tried again until it is taken before the lease end: held once, attempts unchanged, no model call repeated (annotationContinuations=$on)") { withStore { f =>
     val config=ModelFixtures.continuations(f.config,on)
     val log=new WorkerLog; val annotator=new Annotator
     val tries=new AtomicInteger(0); val answerLost=new AtomicBoolean(true)
@@ -94,7 +98,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(jobLines(log),List(s"job held jobId=${receipt.jobId} code=database-transient ${named(connectionLost)} stage=none consecutive=1 nextAttemptAt=${held.until.get}"))
   }}}
 
-  test("record: a claim taken over between tries writes nothing") { withStore { f =>
+  on(worked*)("record: a claim taken over between tries writes nothing") { withStore { f =>
     val log=new WorkerLog; val tries=new AtomicInteger(0)
     val wrapper=new ForwardingArchive(f.archive) {
       override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
@@ -120,7 +124,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(jobLines(log),List(s"job not held jobId=${receipt.jobId} code=database-transient ${named(unavailable)} stage=none: the claim ended"))
   }}
 
-  test("record: a store back at least the skew margin plus a try's bound before the lease end is held; one back inside the last margin is charged as today, through reclaim") {
+  on(worked*)("record: a store back at least the skew margin plus a try's bound before the lease end is held; one back inside the last margin is charged as today, through reclaim") {
     withStore { f =>
       // A lease of 3 s tracked less 1 s, tries bounded at 1 s: the store must be back 2 s before the lease end.
       val leases=Worker.Leases(3.seconds,30.seconds,1.second,1.second,Worker.Leases.production.minimumTry)
@@ -161,7 +165,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals((Worker.Leases.production,Worker.FailureBackoff.production.delay),(Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis),2.seconds))
   }
 
-  test("a transient failure of the publication holds the job with back-off, visibly in the worker's line; each further one of an attempt that commits nothing new counts on, until the consecutive limit fails the job; the owner's retry starts again and the job completes") { withStore { f =>
+  on(worked++List(StorePart.Accounts)*)("a transient failure of the publication holds the job with back-off, visibly in the worker's line; each further one of an attempt that commits nothing new counts on, until the consecutive limit fails the job; the owner's retry starts again and the job completes") { withStore { f =>
     val timedOut=outage(StorageFailureClass.DeadlineExceeded,Some("time-limit"))
     val log=new WorkerLog; val annotator=new Annotator; val refusing=new AtomicBoolean(true)
     val wrapper=new ForwardingArchive(f.archive) {
@@ -193,7 +197,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals((f.job(id).state,annotator.calls.get),(JobState.Complete,1))
   }}
 
-  test("the count of consecutive failures is 1 again, not 2, when the attempt committed its model answers before the publication failed; the next attempt, which commits nothing new, counts 2") { withStore { f =>
+  on(worked*)("the count of consecutive failures is 1 again, not 2, when the attempt committed its model answers before the publication failed; the next attempt, which commits nothing new, counts 2") { withStore { f =>
     val leftover=outage(StorageFailureClass.LeftoverStaging,Some("leftover"))
     val log=new WorkerLog; val annotator=new Annotator
     val wrapper=new ForwardingArchive(f.archive) {
@@ -212,7 +216,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(annotator.calls.get,1)
   }}
 
-  test("a failure of the publication that is not transient (a fault of the store, a lock wait that ran out) is charged and recorded as any failure, and ends a run of transient failures") { withStore { f =>
+  on(worked*)("a failure of the publication that is not transient (a fault of the store, a lock wait that ran out) is charged and recorded as any failure, and ends a run of transient failures") { withStore { f =>
     val charged=List(outage(StorageFailureClass.Fault,Some("refused")),outage(StorageFailureClass.LockTimeout,Some("lock-wait")))
     val log=new WorkerLog; val failures=new ConcurrentLinkedQueue[StorageFailure](charged.asJava)
     val wrapper=new ForwardingArchive(f.archive) {
@@ -231,7 +235,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(f.job(id).state,JobState.Complete)
   }}
 
-  test("a storage failure without a backend state is transient by its class: the failure and a refused record try, then a hold and one refund; its line says sqlState=none") { withStore { f =>
+  on(worked*)("a storage failure without a backend state is transient by its class: the failure and a refused record try, then a hold and one refund; its line says sqlState=none") { withStore { f =>
     val stateless=outage(StorageFailureClass.Unavailable,None)
     val log=new WorkerLog; val tries=new AtomicInteger(0)
     val wrapper=new ForwardingArchive(f.archive) {
@@ -270,20 +274,20 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(tries.get,2)
     (claimed.get,left.get,jobLines(log))
   }
-  test("record: a try that took effect although its caller was told that it failed is read again under the fence: the hold is reported once and written once") { withStore { f =>
+  on(worked*)("record: a try that took effect although its caller was told that it failed is read again under the fence: the hold is reported once and written once") { withStore { f =>
     // Store time passes between the tries: a record written again would end later.
     val (claim,left,lines)=lostReply(f,0,_ => f.advance(1.second))
     assertEquals(left.copy(until=None),JobRecord(JobState.Queued,0,Some(Jobs.transientCode),None,1,None))
     assertEquals(f.job(claim.jobId),left)
     assertEquals(lines,List(s"job held jobId=${claim.jobId} code=database-transient ${named(unavailable)} stage=none consecutive=1 nextAttemptAt=${left.until.get}"))
   }}
-  test("record: the terminal record that took effect although its caller was told that it failed is read again under the fence: the job is reported failed at the limit once and written once") { withStore { f =>
+  on(worked*)("record: the terminal record that took effect although its caller was told that it failed is read again under the fence: the job is reported failed at the limit once and written once") { withStore { f =>
     val (claim,left,lines)=lostReply(f,limit-1,_ => ())
     assertEquals(left,JobRecord(JobState.Failed,0,Some(Jobs.transientCode),None,limit,None))
     assertEquals(f.job(claim.jobId),left)
     assertEquals(lines,List(s"job failed jobId=${claim.jobId} code=database-transient ${named(unavailable)} stage=none consecutive=$limit nextAttemptAt=none"))
   }}
-  test("record: a try that took effect although its caller was told that it failed, whose hold ended and whose job another claim took before the next try, is reported ended, and that claim's job is untouched") { withStore { f =>
+  on(worked*)("record: a try that took effect although its caller was told that it failed, whose hold ended and whose job another claim took before the next try, is reported ended, and that claim's job is untouched") { withStore { f =>
     val other=new AtomicReference[Option[Claim]](None)
     // Before the second try the hold becomes claimable and another claim takes the job.
     val (claim,left,lines)=lostReply(f,0,_ => { f.advance(delay(1)); other.set(f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300)) })
@@ -292,7 +296,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(f.job(claim.jobId),left)
     assertEquals(lines,List(s"job not held jobId=${claim.jobId} code=database-transient ${named(unavailable)} stage=none: the claim ended"))
   }}
-  test("record: a try cut at its deadline may have taken effect, its outcome unknown: it is tried again, and the record it left is reported once and not written again") { withStore { f =>
+  on(worked*)("record: a try cut at its deadline may have taken effect, its outcome unknown: it is tried again, and the record it left is reported once and not written again") { withStore { f =>
     val cut=outage(StorageFailureClass.OutcomeUnknown,None)
     val log=new WorkerLog; val tries=new AtomicInteger(0); val left=new AtomicReference[JobRecord]
     val wrapper=new ForwardingArchive(f.archive) {
@@ -312,7 +316,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(jobLines(log),List(s"job held jobId=$id code=database-transient ${named(unavailable)} stage=none consecutive=1 nextAttemptAt=${left.get.until.get}"))
   }}
 
-  test("record: each try's deadline is min(its start + recordTry, the tracked lease end), no try starts with less than minimumTry left, then the failure is not recorded and the job keeps its lease") { withStore { f =>
+  on(worked*)("record: each try's deadline is min(its start + recordTry, the tracked lease end), no try starts with less than minimumTry left, then the failure is not recorded and the job keeps its lease") { withStore { f =>
     val leases=Worker.Leases(2.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
     // Tries this far apart: after five of them a sixth would start with a little less than minimumTry of the lease left.
     val pause=Worker.FailureBackoff((leases.lease-leases.minimumTry+5.millis)/5)
@@ -346,7 +350,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
 
   // A cancelled lane: while a try of its record is in flight, and in the back-off after a refused one.
   List(true,false).foreach { inFlight =>
-    test(s"record: a lane cancelled ${if(inFlight) "while a try is in flight" else "between two tries"} starts no other try and refunds nothing: the job keeps its lease") { withStore { f =>
+    on(worked*)(s"record: a lane cancelled ${if(inFlight) "while a try is in flight" else "between two tries"} starts no other try and refunds nothing: the job keeps its lease") { withStore { f =>
       // The production back-off between tries, in which the cancellation reaches the lane; a lease that leaves time for a second try.
       val leases=Worker.Leases(3.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
       val log=new WorkerLog; val entered=new CountDownLatch(1); val release=new CountDownLatch(1); val tries=new AtomicInteger(0)
@@ -372,7 +376,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
   }
 
   List(0,limit-1).foreach { previous =>
-    test(s"record: after the lease's end on the store's clock the record changes nothing, where it would have ${if(previous==0) "held the job" else "failed it at the limit"} (count $previous), and the worker reports that the claim ended") { withStore { f =>
+    on(worked*)(s"record: after the lease's end on the store's clock the record changes nothing, where it would have ${if(previous==0) "held the job" else "failed it at the limit"} (count $previous), and the worker reports that the claim ended") { withStore { f =>
       val id=f.archive.ingest("a",Fixtures.snapshot()).jobId; failTransiently(f,previous)
       val log=new WorkerLog; val tries=new AtomicInteger(0); val ended=new AtomicReference[JobRecord]
       val wrapper=new ForwardingArchive(f.archive) {
@@ -396,7 +400,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
 
   // The classes with which a store ends a record's statement and after which the worker tries the record again.
   List(StorageFailureClass.Unavailable,StorageFailureClass.Overloaded,StorageFailureClass.DeadlineExceeded,StorageFailureClass.LockTimeout).foreach { failureClass =>
-    test(s"record: a try the store refuses with $failureClass is tried again, and the next is taken: held once, one refund") { withStore { f =>
+    on(worked*)(s"record: a try the store refuses with $failureClass is tried again, and the next is taken: held once, one refund") { withStore { f =>
       val id=f.archive.ingest("a",Fixtures.snapshot()).jobId
       f.failing(StoreFault(StoreOperation.HoldTransient,failureClass,FaultEffect.Refused,1))
       val log=new WorkerLog; val refusals=new ConcurrentLinkedQueue[Option[StorageFailureClass]]
@@ -414,7 +418,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
       assertEquals(jobLines(log),List(s"job held jobId=$id code=database-transient ${named(unavailable)} stage=none consecutive=1 nextAttemptAt=${held.until.get}"))
     }}
   }
-  test("record: an error of a class that is not tried again, the store's own fault, ends the record at once: one try, one line, and the job keeps its lease") { withStore { f =>
+  on(worked*)("record: an error of a class that is not tried again, the store's own fault, ends the record at once: one try, one line, and the job keeps its lease") { withStore { f =>
     val id=f.archive.ingest("a",Fixtures.snapshot()).jobId
     val refused=f.failing(StoreFault(StoreOperation.HoldTransient,StorageFailureClass.Fault,FaultEffect.Refused,1))
     val log=new WorkerLog; val tries=new AtomicInteger(0)
@@ -435,7 +439,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
 
   // The transient classes with which a store ends a statement of an attempt (the others charge it: ContextWorkerRecoveryContract).
   List(StorageFailureClass.Unavailable,StorageFailureClass.Overloaded,StorageFailureClass.DeadlineExceeded).foreach { failureClass =>
-    test(s"an attempt that the store itself fails with $failureClass, its reservation refused, is held and not charged: the line names the store's failure, and the next attempt completes") { withStore { f =>
+    on(worked*)(s"an attempt that the store itself fails with $failureClass, its reservation refused, is held and not charged: the line names the store's failure, and the next attempt completes") { withStore { f =>
       val id=f.archive.ingest("a",Fixtures.snapshot()).jobId
       val refused=f.failing(StoreFault(StoreOperation.ReserveAnnotation,failureClass,FaultEffect.Refused,1))
       val log=new WorkerLog; val annotator=new Annotator
@@ -459,3 +463,4 @@ final class TransientRecordPostgresTest extends TransientRecordContract(Postgres
     assertEquals(store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_jobs WHERE transient_range IS NOT NULL")(_.getInt(1))),Some(0),"a job names a search-row range")
   }
 }
+final class TransientRecordClickHouseTest extends TransientRecordContract(chronicle.storage.clickhouse.ClickHouseAdapter)

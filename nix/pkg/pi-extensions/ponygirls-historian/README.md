@@ -390,7 +390,24 @@ with this mode.
   `mode: "hybrid"` is refused with the reason that no embedding service is
   configured. A faulty file is no service: the refusal is the same, and the status
   line of the index ends with `Search by meaning: no embedding service (…)` and the
-  reader's reason. There is no setting, command or pane for the mode.
+  reader's reason. There is no setting, switch or command for the mode. The status
+  pane says how it stands in the session (the fact `Hybrid`, below).
+- **The fact `Hybrid` of the status pane.** `/historian` shows it last, after
+  `Attempts`, once the session has read the host's settings. It is display only: it
+  shows what the session already holds, and opening the pane reads no file, asks no
+  service and changes nothing. It reads `unavailable · no embedding service is
+  configured (programs.pi.search.embedding)`, or `unavailable · the search settings
+  are refused: …` with the reader's reason; `available · <host> · not used in this
+  session`; `available · <host> · the last find was ranked`, with `· N passages
+  pending` and `· N episodes unindexed` where N is above 0; `available · <host> ·
+  the last find was refused (…)`; or `failed · … · refused until the next session`.
+  The last also stands where the text index failed in the session (`failed · the
+  search index failed in this session (…) · …`), since the mode needs that index.
+  Between the opening of the engine's half and the end of the first find it reads
+  `available · <host> · opened`. `<host>` is the host name of the service's
+  address, kept from the session's one reading of the settings; nothing else of the
+  service's configuration is shown, neither its key file nor the rest of its
+  address. A pane that shows a fault of the Historian shows that fault alone.
 - **What is sent, and where.** To the service the settings name, and nowhere else:
   titles and claims of this project's journal, a claim longer than a chunk of the
   index in its chunks, and the queries of the mode. No evidence text. A text is
@@ -483,7 +500,9 @@ one that its group or others can enter.
   `claim <position> <episode>`); the digest of all of them names the revision
   (`1:<revision>`, where 1 is the number of this scheme).
 - **Up to date at every `find`.** A `find` reads the latest revisions from the
-  journal and asks the index, an episode at a time, whether it holds that revision:
+  journal and asks the index for the digest of every document it holds, in one
+  statement (`SearchIndex.digests`); from that it says of each episode whether the
+  index holds that revision:
   whether the title's document and every claim's are there under the revision's
   digest. An episode it does not hold so, also one that a writer left half-way, is
   put: its
@@ -495,9 +514,20 @@ one that its group or others can enter.
   left as it is, and that call reads the episode from the journal and counts it in
   `unindexed` (the tool as it first landed wrote the earlier revision over the later
   one and counted 0; the hits are the same). One `find` puts at most 64 episodes (`MAX_EPISODES_INDEXED_A_CALL`) and
-  looks at no further episode once it has spent 100 ms on this
-  (`INDEXING_BUDGET_MILLISECONDS`, read before each episode from a clock that is
-  passed in), the newest episodes first.
+  puts no further episode once it has spent 100 ms on this
+  (`INDEXING_BUDGET_MILLISECONDS`, read before each episode it is to put from a
+  clock that is passed in), the newest episodes first. The episodes that the index
+  holds cost neither a question nor a look at the clock, so a call reaches the ones
+  it does not hold however many it holds, and the index of a journal of any size
+  becomes whole: after as many calls as its episodes divided by 64, where a call's
+  time suffices for 64 (the tool as it first landed asked a digest for every text
+  before it reached an episode to put, and above about 3,650 episodes never did).
+  The 100 ms are of the putting. Reading all digests, twice in such a call, and
+  reading the texts that are not indexed yet come on top: a filling call took 62 ms
+  at 1,700 synthetic episodes and 275 ms at 17,000. An episode that the call read as
+  not held is asked about again, before its transaction and inside it. Only an
+  episode that the call itself put counts among its 64: not one that another session
+  put meanwhile, and not one that the index holds under a later revision.
 - **An answer never depends on how much the index holds.** The question to the index
   and the check of which episodes it holds are one read transaction of the index, so a
   session that replaces an episode's documents meanwhile cannot change an answer.
@@ -506,7 +536,8 @@ one that its group or others can enter.
   whole text. `unindexed` counts those episodes. In both modes the index only names
   the texts that can match: each of them is read from the journal and held to the
   literal or to the word rule there, so no answer rests on the index alone, and its
-  ranking is not used. The question is a read transaction of the engine
+  ranking is not used: a word search asks for the keys of the documents that hold
+  the words, all of them in one statement (`SearchIndex.wordKeys`). The question is a read transaction of the engine
   (`SearchIndex.read`), which takes no write lock: two sessions of a project that
   search at one moment do not wait for each other.
 - **A claim longer than a chunk of the index** (2,048 bytes of UTF-8; a claim can
@@ -519,8 +550,21 @@ one that its group or others can enter.
   session that never calls `find` pays nothing for the index. Deciding whether the
   tool is offered asks the open journal whether it has an episode, one statement at
   each publication of the status, and reads the configuration once more only while
-  it has none. Each `find` reads every latest revision from the journal and asks the
-  index for the digest of every document of it; its time grows with the journal.
+  it has none. Each `find` reads every latest revision from the journal and all
+  digests of the index. A `find` that finds every latest revision held reads them
+  once and answers its question in that same read. One that finds a revision not
+  held reads them once more, in the read transaction of its question, after its
+  puts, whether or not it could put anything: what is to be put must be known
+  before the puts, a write is refused inside a read, and which revisions are held
+  must be read with the question. The second reading took 60 to 70 ms of a filling
+  call's 275 ms at 17,000 synthetic episodes. Either `find` asks the index one
+  question, and a digest by itself only for the episodes it is about to put. Its time grows in proportion to the journal and to the texts that the
+  index names, each of which is read: on synthetic episodes of the shape of a real
+  journal a search for a word that 73% of the texts hold took 19 ms at 1,700 episodes
+  and about 230 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
+  the tool as it first landed read the ranking in pages of a hundred and took time
+  with the square of the journal). Reading the journal itself
+  (`JournalStore.latest`) is not in these times and grows with it too.
 - **When it fails.** A failure of the index (no space, no permission, a damaged file,
   a directory that is not private, another session that kept this one from writing
   for more than the engine's five seconds) is kept by the search and reaches neither the
@@ -533,10 +577,7 @@ one that its group or others can enter.
   committed between two pages brings its episode to the front. The engine has no
   stemming, takes a text of a script without spaces as one word from punctuation to
   punctuation (the literal mode finds a term inside it), and folds a capital sigma
-  by its surroundings. The engine gives one digest a call: a `find` asks for the
-  digest of every document twice. A journal so large
-  that those digests take more than the 100 ms never has its oldest episodes
-  indexed; they are read from the journal each time. An evidence record whose time,
+  by its surroundings. An evidence record whose time,
   actor or session is not text as the Historian writes it refuses `read`, and a
   `find` that hits a claim of that revision, with a reason that holds nothing of the
   record.
@@ -676,14 +717,14 @@ Receipt metadata remains for the journal's lifetime. Schema-1/2 journals upgrade
 schema 3 without inventing historical attempt counts or upload eligibility. A persisted
 journal UUID and durable summary outbox preserve source identities and exact pending request bytes.
 
-The `d` (Details) view of `/historian status` also lists the ten most recent JSON or proposal
-validation failures in the project journal, across sessions, newest completion first.
-Each entry names the first failing rule and its schema path, for example
-`invalid-evidence-reference at $.proposals[0].claims[1].evidence[0]`. Only known field
-names and array positions are kept, not generated values, unknown keys, provider
-error text, or the failed response. When the tail fills, older rule/path pairs are
-removed without deleting their attempt receipts. Successes do not evict these details;
-older receipts recorded without them cannot be reconstructed. The tail stays local to
+The `d` (Details) view of `/historian status` also lists the ten most recent answers that
+the contract refused, in the project journal, across sessions, newest completion first.
+Each entry names the first rule that the answer broke and the line of the answer, for example
+`invalid-evidence-reference at line 7`. Only the rule and the number of the line are kept,
+not the line, provider error text, or the failed response. When the tail fills, older
+rule/line pairs are removed without deleting their attempt receipts. Successes do not evict
+these details; older receipts recorded without them cannot be reconstructed, and receipts of
+objective v2 keep the path into its JSON that they were recorded with. The tail stays local to
 the SQLite journal and is not included in the Markdown, worker context, or Chronicle uploads.
 
 - Counts are controller **admissions**, not wire requests; prerequisite failures
@@ -696,16 +737,8 @@ the SQLite journal and is not included in the Markdown, worker context, or Chron
   elapsed duration and usage remain unknown. Cancellation/deadline is not drain.
 - Usage is SDK-reported telemetry, not an independent measurement of actual usage.
 
-Objective v2 requires exactly a `{ "proposals": [...] }` envelope, exact nested
-fields, valid references and bounded proposals. There is no JSON repair/salvage.
-The qualified `openai-codex/gpt-6.1-sol` / `openai-codex-responses` binding requests
-strict `text.format` JSON schema over **SSE**. Other configured bindings explicitly
-use prompt-only JSON with the same local validator. A schema/provider rejection
-never removes the schema or switches model/transport as a fallback. Actual endpoint
-probes establish acceptance, schema-conditioned output and invalid-schema rejection,
-not decoding internals or universal semantic correctness. Claim-level citation
-instructions require literal sources and matching action results; structural
-validation still cannot prove entailment.
+The answer is read as [the contract with the model](#the-contract-with-the-model) says. A
+provider rejection never switches model or transport as a fallback.
 
 The worker sets no output limit of its own. A response is sized as for every other Pi request: by the model's own
 maximum, within what the context window leaves after the input. A batch whose estimated input leaves less than 8,192
@@ -733,11 +766,105 @@ from the failure before it; a repeated one updates the status only. The status t
 attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the storage error, applied
 settings do not resume, and a restart of the session does.
 
+## The contract with the model
+
+Objective v3 keeps the model's part small: it reads plain text, writes plain text, and the
+journal's bookkeeping is done in code. Every model gets the same request.
+
+**What the model reads.** The recent episodes come first, each as a line
+`E1 | kind | status | title` with its claims indented under it, each under the type name that
+an answer uses (`OBSERVATION: ...`); then the coverage gaps; then
+the batch, each event as a line `e1 | time | actor` with the recorded message indented under
+it. A string of a message is written as it is, so a command or a pattern can be copied
+character for character without unescaping. Recorded content never begins a line at the left
+margin, where only Historian's own lines begin: inside a recorded string every line end,
+whatever character makes it, is followed by the indentation (an empty line stays empty), and in
+a title, a time, an actor or a key it becomes a blank. The journal's identities (episode ids,
+revision numbers, evidence refs and digests, native session and entry ids) are not shown.
+
+Two kinds of event are shown instead as their JSON text, with JSON's escapes, after the name
+`message as JSON, escaped:`. One is an event whose text was cut at capture for its length; its
+gap says so. The other is a message that nests arrays and objects deeper than 16 levels, whose
+indentation would otherwise grow with every level. Of 12,304 events of real sessions looked at on
+6 December 2026, 8 had been cut and the deepest had 8 levels; the text shown for an event was at
+most 1.66 times its stored JSON, and 1.08 times over all of them. That factor has a bound but not
+a small one: a message made of very short values nested 16 levels deep takes up to 18 times its
+stored size, since every value is a line of its own behind its indentation.
+
+**What the model writes.** One item on a line:
+
+```text
+EPISODE: E2
+OBSERVATION e3: ./check --fixture F-22 returned 57 rows, the expected count.
+STATUS: succeeded
+EPISODE: new
+TITLE: Export of the Lark index times out
+KIND: investigation
+PROCEDURE e7, e8: Ran ./lark-export --chunk 62 --sample "lilac".
+HYPOTHESIS e8: The chunk size may be the cause; not verified.
+STATUS: ongoing
+```
+
+An entry is an `EPISODE` line (`new`, or the id of an episode of the request) and the lines up
+to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `OBSERVATION`,
+`OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
+colon and a statement of one line. The type is read in any case, because a model on real
+batches often writes `Observation e3:`; the names of the fields and the ids are read as they
+are shown. `STATUS` is required. `TITLE` and `KIND` are required for a
+new episode; an update that omits them keeps the episode's (a stored title that redaction made
+longer than the bound is kept as far as the bound, without a split character). An answer
+without entries is the word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300
+characters in a title and 8,000 in a statement. A line of the answer ends at every character
+that ends a line for some reader: line feed, carriage return, vertical tab, form feed, next
+line, line and paragraph separator.
+
+**What code derives.**
+- The episode's identity and the revision that an update expects: those of the episode that
+  the request showed under that id. A journal that another session moved meanwhile still
+  refuses the commit, and the batch is tried again with the current journal.
+- The evidence refs, from the ids of the request.
+- Section and basis of a claim. `HYPOTHESIS` is (learning, hypothesis) and `DECISION` is
+  (decision, decision). Any other type is its section, with basis `observed` when the claim
+  cites at least one event that a tool returned (a tool result, or a shell command of the
+  user) and `reported` otherwise. The model is not asked to tell observed from reported: the
+  events that it cites decide.
+
+**What is refused.** An answer with a line outside this form, an unknown id, a claim without
+evidence, a missing or repeated field or an entry without claims is refused whole as
+`invalid-proposals`, and the batch is tried again; no part of it is repaired or skipped. The
+status names the rule: `empty-answer`, `unknown-line`, `outside-entry` (a field or a claim
+before the first `EPISODE` line), `missing-field`, `duplicate-field`, `missing-evidence`,
+`invalid-evidence-reference`, `too-few-items` (an entry without claims), `too-many-items`,
+`invalid-text`, `invalid-choice` (an unknown episode id, kind or status) and
+`duplicate-episode`. Four things are read as they stand, not refused: blanks around a line, a
+field name without its colon (`EPISODE new`), ids separated by blanks instead of commas, and an
+id that a claim gives twice.
+
+**What this does not establish.**
+- That the cited events entail the statement. Citation instructions require literal sources and
+  matching action results; the validation checks that the cited events exist.
+- That an `observed` claim rests on an observation of the thing itself. It rests on what a tool
+  returned, also when the tool relays what someone wrote: a file, a recalled journal entry, the
+  report of a subagent.
+- That the answer is complete. An answer that a provider cut short and reported as complete is
+  accepted when the lines received form whole entries.
+
+**Why not JSON, and why no schema is enforced.** A JSON answer needs every double quote and
+backslash of a quoted command escaped, inside three levels of brackets. Measured on 6 December
+2026 with synthetic batches in the shape of Pi sessions: asked for JSON in the prompt alone,
+weaker models broke its syntax; with the same JSON enforced by the provider (Token Factory,
+constrained decoding), a model that wrote an unescaped quote closed the string there, the
+grammar closed the rest, and the claim was cut without any error: in 23 of 75 answers that
+validated, at least one claim ended where a quoted literal would have begun (counted by that
+pattern, 38 of 426 claims). In lines there is nothing to escape, and an answer outside the
+contract is always a visible failure.
+
 ## Evidence and limitations
 
 - Native session/entry identities and raw digests bind evidence. Copies are not
   new execution. Claims require citations; valid citations do not prove entailment.
-- Observations, reports, hypotheses and decisions remain distinct. Revisions
+- Observations, reports, hypotheses and decisions remain distinct; which of the first two a
+  claim is follows from the events that it cites, not from the model's word. Revisions
   preserve corrections; a successful command is not a verified postcondition.
 - The worker has no tools, filesystem reader, MCP, delegation, project instructions
   or discovered extensions. It receives only bounded evidence and published context.
