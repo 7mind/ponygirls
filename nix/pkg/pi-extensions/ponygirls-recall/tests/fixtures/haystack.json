@@ -1,0 +1,1751 @@
+{
+ "service": "haystack",
+ "recorded": {
+  "commit": "b339a830971498c6a4113db4b8d59178e921b5a3",
+  "dirty": false,
+  "at": "2026-12-06T14:43:48.288Z",
+  "server": "/nix/store/4spv1kiv585gg4ymgnpx518fzs1fhlpx-haystack-native-artifact-0.1.0/libexec/haystack-server",
+  "by": "tests/real/haystack.mjs"
+ },
+ "cases": [
+  {
+   "name": "its own default, the project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "default",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel gateway",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: hybrid (default)\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.03252247488101533 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.031746031746031744 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.0315136476426799 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.015151515151515152 harbour",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: hybrid (default)\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.03252247488101533 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.031746031746031744 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.0315136476426799 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.015151515151515152 harbour"
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": null,
+      "effective_mode": "hybrid",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.03252247488101533,
+        "generation": "a1c926ba-e299-40b1-83ad-aa99071d5dd0",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 0.031746031746031744,
+        "generation": "e414b89b-7676-43d3-8588-c8d39c4f1412",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.0315136476426799,
+        "generation": "867c50df-2849-4448-9ef6-5f877a913de1",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       },
+       {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "pointer": "/tags/0",
+        "text": "harbour",
+        "score": 0.015151515151515152,
+        "generation": "a8bf918c-a118-47da-bdf2-ca340a82ed45",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "tags",
+        "start": 0,
+        "end": 7
+       }
+      ],
+      "mode": "Hybrid",
+      "countScope": "CandidateWindow",
+      "total": "4",
+      "rankingLimit": 2000,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-harbour-ledger"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "document_json": "{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.284475Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.284475Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, the project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 3; 3 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.02 The gateway in front of the kestrel pool is the only way in.",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 3; 3 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.02 The gateway in front of the kestrel pool is the only way in."
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.1,
+        "generation": "7a176633-8bfb-41e2-98af-3d287cd4e36e",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.1,
+        "generation": "0f4184f6-2cce-4f02-8e73-292463adc97d",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 0.02,
+        "generation": "6ba99180-18f8-4cca-ac58-3bfd17832f4f",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       }
+      ],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "3",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "semantic, the project",
+   "query": {
+    "query": "rebooting the kestrel proxy",
+    "mode": "semantic",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "rebooting the kestrel proxy",
+     "mode": "semantic",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: semantic\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 tags /tags/0 score 1.0 restart\nrecall-fixture:fact-gateway-pool r1 description /description score 1.0 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 tags /tags/0 score 1.0 restart\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.0 harbour",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: semantic\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 tags /tags/0 score 1.0 restart\nrecall-fixture:fact-gateway-pool r1 description /description score 1.0 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 tags /tags/0 score 1.0 restart\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.0 harbour"
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "semantic",
+      "effective_mode": "semantic",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/tags/0",
+        "text": "restart",
+        "score": 1,
+        "generation": "a1c926ba-e299-40b1-83ad-aa99071d5dd0",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "tags",
+        "start": 0,
+        "end": 7
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 1,
+        "generation": "e414b89b-7676-43d3-8588-c8d39c4f1412",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/tags/0",
+        "text": "restart",
+        "score": 1,
+        "generation": "867c50df-2849-4448-9ef6-5f877a913de1",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "tags",
+        "start": 0,
+        "end": 7
+       },
+       {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "pointer": "/tags/0",
+        "text": "harbour",
+        "score": 0,
+        "generation": "a8bf918c-a118-47da-bdf2-ca340a82ed45",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "tags",
+        "start": 0,
+        "end": 7
+       }
+      ],
+      "mode": "Semantic",
+      "countScope": "CandidateWindow",
+      "total": "4",
+      "rankingLimit": 1000,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-harbour-ledger"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "document_json": "{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.284475Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.284475Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "hybrid, the project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "hybrid",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "hybrid",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: hybrid\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.03252247488101533 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.031746031746031744 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.0315136476426799 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.015151515151515152 harbour",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: hybrid\nCandidateWindow: 4; 4 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.03252247488101533 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.031746031746031744 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.0315136476426799 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-harbour-ledger r1 tags /tags/0 score 0.015151515151515152 harbour"
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "hybrid",
+      "effective_mode": "hybrid",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.03252247488101533,
+        "generation": "a1c926ba-e299-40b1-83ad-aa99071d5dd0",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 0.031746031746031744,
+        "generation": "e414b89b-7676-43d3-8588-c8d39c4f1412",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.0315136476426799,
+        "generation": "867c50df-2849-4448-9ef6-5f877a913de1",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       },
+       {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "pointer": "/tags/0",
+        "text": "harbour",
+        "score": 0.015151515151515152,
+        "generation": "a8bf918c-a118-47da-bdf2-ca340a82ed45",
+        "profile": "2eb2fd115168eb8d8686d0b3679bfb0e11bcb41c0b42a414fbd52336789612bc",
+        "embeddingSpace": "00ae4275d5c24ddb5c0fec98a91b85964a11f8d32724f019d6e34ef0da1e317b",
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "tags",
+        "start": 0,
+        "end": 7
+       }
+      ],
+      "mode": "Hybrid",
+      "countScope": "CandidateWindow",
+      "total": "4",
+      "rankingLimit": 2000,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-harbour-ledger"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-harbour-ledger revision 1\nmodified 2026-12-06T14:43:47.284475Z by recorder\ndocument_json:\n{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-harbour-ledger",
+        "revision": 1,
+        "document_json": "{\"description\":\"The ledger of the harbour office is rebuilt every night from the manifests of the day.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"harbour\"],\"title\":\"The harbour ledger is rebuilt nightly\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.284475Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.284475Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, every project",
+   "query": {
+    "query": "kestrel gateway",
+    "mode": "lexical",
+    "scope": "all",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel gateway",
+     "mode": "lexical",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 4; 4 shown from offset 0\nother-project:decision-kestrel-colours r1 description /description score 0.1 Another project that also speaks of a kestrel gateway.\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.02 The gateway in front of the kestrel pool is the only way in.",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 4; 4 shown from offset 0\nother-project:decision-kestrel-colours r1 description /description score 0.1 Another project that also speaks of a kestrel gateway.\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.02 The gateway in front of the kestrel pool is the only way in."
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [
+       {
+        "key": "other-project:decision-kestrel-colours",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Another project that also speaks of a kestrel gateway.",
+        "score": 0.1,
+        "generation": "973d4649-1764-472c-a21b-bcada9876c66",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 54
+       },
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.1,
+        "generation": "7a176633-8bfb-41e2-98af-3d287cd4e36e",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.1,
+        "generation": "0f4184f6-2cce-4f02-8e73-292463adc97d",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 0.02,
+        "generation": "6ba99180-18f8-4cca-ac58-3bfd17832f4f",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       }
+      ],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "4",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "other-project:decision-kestrel-colours"
+      }
+     },
+     "outcome": {
+      "text": "other-project:decision-kestrel-colours revision 1\nmodified 2026-12-06T14:43:47.295320Z by recorder\ndocument_json:\n{\"description\":\"Another project that also speaks of a kestrel gateway.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"palette\"],\"title\":\"The dashboards take the gateway palette\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "other-project:decision-kestrel-colours revision 1\nmodified 2026-12-06T14:43:47.295320Z by recorder\ndocument_json:\n{\"description\":\"Another project that also speaks of a kestrel gateway.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"palette\"],\"title\":\"The dashboards take the gateway palette\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "other-project:decision-kestrel-colours",
+        "revision": 1,
+        "document_json": "{\"description\":\"Another project that also speaks of a kestrel gateway.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"palette\"],\"title\":\"The dashboards take the gateway palette\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.295320Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.295320Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, no hit",
+   "query": {
+    "query": "zeppelin",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "zeppelin",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 0; 0 shown from offset 0",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 0; 0 shown from offset 0"
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "0",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "lexical, a quoted phrase",
+   "query": {
+    "query": "\"kestrel gateway\"",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "\"kestrel gateway\"",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 2; 2 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 2; 2 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up."
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.1,
+        "generation": "7a176633-8bfb-41e2-98af-3d287cd4e36e",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.1,
+        "generation": "0f4184f6-2cce-4f02-8e73-292463adc97d",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       }
+      ],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "2",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, a quoted phrase and a minus",
+   "query": {
+    "query": "\"kestrel gateway\" -queue",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "\"kestrel gateway\" -queue",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 1; 1 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 1; 1 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool."
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.1,
+        "generation": "7a176633-8bfb-41e2-98af-3d287cd4e36e",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       }
+      ],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "1",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "lexical, a colon",
+   "query": {
+    "query": "project:other-project mode:semantic kestrel",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "project:other-project mode:semantic kestrel",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 0; 0 shown from offset 0",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 0; 0 shown from offset 0"
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "0",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "lexical, the longest query",
+   "query": {
+    "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel ",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel ",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "mode: lexical\nExactMatches: 3; 3 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.1 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+    "isError": false,
+    "structured": {
+     "content": [
+      {
+       "type": "text",
+       "text": "mode: lexical\nExactMatches: 3; 3 shown from offset 0\nrecall-fixture:decision-kestrel-gateway r1 description /description score 0.1 Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\nrecall-fixture:fact-gateway-pool r1 description /description score 0.1 The gateway in front of the kestrel pool is the only way in.\nrecall-fixture:pitfall-kestrel-queue r1 description /description score 0.1 A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up."
+      }
+     ],
+     "structuredContent": {
+      "requested_mode": "lexical",
+      "effective_mode": "lexical",
+      "notice": null,
+      "sources": [
+       {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.",
+        "score": 0.1,
+        "generation": "7a176633-8bfb-41e2-98af-3d287cd4e36e",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 107
+       },
+       {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "The gateway in front of the kestrel pool is the only way in.",
+        "score": 0.1,
+        "generation": "6ba99180-18f8-4cca-ac58-3bfd17832f4f",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 60
+       },
+       {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "pointer": "/description",
+        "text": "A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.",
+        "score": 0.1,
+        "generation": "0f4184f6-2cce-4f02-8e73-292463adc97d",
+        "profile": null,
+        "embeddingSpace": null,
+        "policy": "9bcb4131a3602b01121776eec67dbd8b20becea3ce8a0d02705d0b418b828246",
+        "field": "description",
+        "start": 0,
+        "end": 90
+       }
+      ],
+      "mode": "Lexical",
+      "countScope": "ExactMatches",
+      "total": "3",
+      "rankingLimit": null,
+      "pending": "0"
+     }
+    }
+   },
+   "reads": [
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:decision-kestrel-gateway"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:decision-kestrel-gateway revision 1\nmodified 2026-12-06T14:43:47.247414Z by recorder\ndocument_json:\n{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:decision-kestrel-gateway",
+        "revision": 1,
+        "document_json": "{\"description\":\"Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"Restarts are done one node at a time\",\"type\":\"decision\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.247414Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.247414Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:fact-gateway-pool"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:fact-gateway-pool revision 1\nmodified 2026-12-06T14:43:47.277211Z by recorder\ndocument_json:\n{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:fact-gateway-pool",
+        "revision": 1,
+        "document_json": "{\"description\":\"The gateway in front of the kestrel pool is the only way in.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"pool\"],\"title\":\"The pool has one way in\",\"type\":\"fact\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.277211Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.277211Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    },
+    {
+     "call": {
+      "tool": "mcp__haystack__get",
+      "args": {
+       "key": "recall-fixture:pitfall-kestrel-queue"
+      }
+     },
+     "outcome": {
+      "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+      "isError": false,
+      "structured": {
+       "content": [
+        {
+         "type": "text",
+         "text": "recall-fixture:pitfall-kestrel-queue revision 1\nmodified 2026-12-06T14:43:47.269780Z by recorder\ndocument_json:\n{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}"
+        }
+       ],
+       "structuredContent": {
+        "key": "recall-fixture:pitfall-kestrel-queue",
+        "revision": 1,
+        "document_json": "{\"description\":\"A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.\",\"fields\":{},\"human-attention\":\"cleared\",\"importance\":\"low\",\"links\":[],\"status\":\"actual\",\"tags\":[\"restart\"],\"title\":\"A restart does not drain the queue\",\"type\":\"pitfall\"}",
+        "metadata": {
+         "createdAt": "2026-12-06T14:43:47.269780Z",
+         "createdBy": "recorder",
+         "modifiedAt": "2026-12-06T14:43:47.269780Z",
+         "modifiedBy": "recorder"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "an error: a query beyond the longest",
+   "query": {
+    "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel k",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel kestrel k",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "error unavailable: unavailable",
+    "isError": true,
+    "structured": {
+     "isError": true,
+     "structuredContent": {
+      "code": "unavailable",
+      "message": "unavailable"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "error unavailable: unavailable"
+      }
+     ]
+    }
+   },
+   "reads": []
+  },
+  {
+   "name": "an error: a NUL character",
+   "query": {
+    "query": "kestrel\u0000gateway",
+    "mode": "lexical",
+    "scope": "project",
+    "project": {
+     "directory": "/fixture/worktrees/recall-fixture-1",
+     "repository": {
+      "kind": "named",
+      "name": "recall-fixture",
+      "root": "/fixture/checkouts/recall-fixture"
+     }
+    },
+    "after": null,
+    "before": null,
+    "limit": 10
+   },
+   "call": {
+    "tool": "mcp__haystack__retrieve",
+    "args": {
+     "query": "kestrel\u0000gateway",
+     "mode": "lexical",
+     "project": "recall-fixture",
+     "limit": 10
+    }
+   },
+   "outcome": {
+    "text": "MCP HTTP request failed with status 400: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"bad-envelope\"}}",
+    "isError": true,
+    "structured": null
+   },
+   "reads": []
+  }
+ ]
+}

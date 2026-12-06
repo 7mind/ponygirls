@@ -1,9 +1,10 @@
 // The tool `recall`: its texts, its parameters, and one call of it in a session.
 import { Type, type Static } from 'typebox';
 import { defineTool, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
 import { ANSWER_MAX_CHARS, answerOf, answerText, type RecallAnswer } from './answer.ts';
 import { recall, type RecallBounds, type RecallQuery, type RecallTimers, type ToolHost } from './call.ts';
-import { RECALL_MODES, RECALL_SCOPES, type RecallMode, type RecallSource } from './source.ts';
+import { RECALL_MODES, RECALL_SCOPES, type RecallMode, type RecallSource, type SessionProject, type ToolOutcome } from './source.ts';
 import type { RecallStatistics } from './statistics.ts';
 
 export const RECALL_TOOL = 'recall';
@@ -11,6 +12,13 @@ export const DEFAULT_LIMIT = 3;
 export const MAX_LIMIT = 10;
 /** A calendar date, or a date and time with its zone. */
 const DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+const DAY_CHARS = 'YYYY-MM-DD'.length;
+/** Whether a text of the form above names a day of the calendar and a time of the clock: the parser alone takes 31 February for 3 March. */
+function isDate(value: string): boolean {
+  if (!DATE.test(value) || Number.isNaN(Date.parse(value))) return false;
+  const day = value.slice(0, DAY_CHARS);
+  return new Date(Date.parse(day)).toISOString().slice(0, DAY_CHARS) === day;
+}
 /** A signal that nothing aborts, for a call that pi gave none. */
 const NEVER_ABORTED = new AbortController().signal;
 
@@ -20,13 +28,21 @@ export interface RecallParts {
   readonly timers: RecallTimers;
   readonly bounds: RecallBounds;
   readonly statistics: RecallStatistics;
+  /** The project of a session by its working directory. */
+  readonly project: (cwd: string) => SessionProject;
+}
+
+/** What a nested call came to, as a source's adapter reads it. */
+export function outcomeOf(outcome: AgentToolCallOutcome): ToolOutcome {
+  const text = outcome.result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
+  return { text, isError: outcome.isError, structured: outcome.result.structuredContent === undefined ? null : outcome.result.structuredContent };
 }
 
 function descriptionOf(sources: readonly RecallSource[]): string {
   return 'Search the records of earlier work with one query, put at once to those of these sources that this session has: ' +
     `${sources.map(source => `${source.id} (${source.holds})`).join('; ')}. ` +
     'Each source is searched by its own tool and answers under its own heading, in its own order; nothing is ranked across sources. ' +
-    'Every source that gave no hits is listed after the groups with its status. Only "empty" means that it was searched and found nothing, in the mode and the place its line names; ' +
+    'A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, in the mode and the place its line names; ' +
     'failed, timed out, unavailable, not installed and not applicable to this query mean that nothing is known of what it holds. ' +
     'A hit has a line that says what it is, an excerpt where the source gave one, and a line "read:" with a tool and its arguments: call that tool with them to read the record from the hit on. ' +
     "recall gives each source's first hits and has no further page: to page, or to search one source more precisely, use that source's own tool. " +
@@ -57,7 +73,7 @@ function parametersOf(sources: readonly RecallSource[]) {
 type RecallParameters = Static<ReturnType<typeof parametersOf>>;
 
 /** The query that the arguments make. A null is an argument left out: some models fill every optional field of a flat schema. */
-export function queryOf(params: RecallParameters, sources: readonly RecallSource[]): RecallQuery {
+export function queryOf(params: RecallParameters, sources: readonly RecallSource[]): Omit<RecallQuery, 'project'> {
   const given = <T>(value: T | null | undefined): T | null => value === undefined ? null : value;
   if (params.query.trim() === '') throw new Error('query must hold something to look for');
   const asked = given(params.sources);
@@ -72,7 +88,7 @@ export function queryOf(params: RecallParameters, sources: readonly RecallSource
   if (mode === undefined) throw new Error(`mode must be one of: ${RECALL_MODES.join(', ')}`);
   const date = (name: 'after' | 'before'): string | null => {
     const value = given(params[name]);
-    if (value !== null && (!DATE.test(value) || Number.isNaN(Date.parse(value)))) throw new Error(`${name} must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z`);
+    if (value !== null && !isDate(value)) throw new Error(`${name} must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z`);
     return value;
   };
   const limit = given(params.limit) ?? DEFAULT_LIMIT;
@@ -91,7 +107,7 @@ function reached(input: Readonly<Record<string, unknown>>, sources: readonly Rec
  * `ctx.executeTool`: the tool has no client and no credential, and a nested call passes the session's hooks.
  */
 export function recallTool(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'>, parts: RecallParts) {
-  const { sources, timers, bounds, statistics } = parts;
+  const { sources, timers, bounds, statistics, project } = parts;
   return defineTool({
     name: RECALL_TOOL, label: 'Recall', description: descriptionOf(sources), parameters: parametersOf(sources),
     // Declared to the model and never callable from a tool, so it cannot reach itself.
@@ -104,13 +120,9 @@ export function recallTool(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTool
       const host: ToolHost = {
         registered: () => pi.getAllTools().map(({ name, exposure }) => ({ name, exposure })),
         active: () => pi.getActiveTools(),
-        execute: async (tool, args, nested) => {
-          const outcome = await ctx.executeTool(tool, args, { signal: nested });
-          const text = outcome.result.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n');
-          return { text, isError: outcome.isError };
-        },
+        execute: async (tool, args, nested) => outcomeOf(await ctx.executeTool(tool, args, { signal: nested })),
       };
-      const results = await recall(sources, query, host, timers, bounds, signal === undefined ? NEVER_ABORTED : signal);
+      const results = await recall(sources, { ...query, project: project(ctx.cwd) }, host, timers, bounds, signal === undefined ? NEVER_ABORTED : signal);
       statistics.record(results, timers.now());
       const answer: RecallAnswer = answerOf(results, ANSWER_MAX_CHARS);
       return { content: [{ type: 'text', text: answerText(answer) }], details: answer };
