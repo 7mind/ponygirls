@@ -178,7 +178,7 @@ def main():
     parser.add_argument("--slices", required=True, help="comma-separated, of R,T,H,S")
     arguments = parser.parse_args()
     data = store.require_data_dir(arguments.data_dir)
-    run = os.path.join(data, "runs", arguments.run)
+    run = os.path.join(data, "runs", store.run_name(arguments.run))
     slices = arguments.slices.split(",")
     prompt = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
     if store.read_json(os.path.join(run, "prepare.json"))["exports"] != store.read_json(os.path.join(data, "judge", "exports.json")):

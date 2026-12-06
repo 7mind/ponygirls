@@ -24,6 +24,15 @@ def require_data_dir(path):
     return real
 
 
+def run_name(name):
+    """The name of a run, refused unless it is exactly one path component. A run is named, not located: a path in
+    the name's place (an absolute one, or one that climbs with "..") would put what a tool reads and writes of the
+    run somewhere else than under its data directory's runs/."""
+    if not name or name in (".", "..") or "/" in name or os.sep in name:
+        raise SystemExit("refused: a run's name is one path component, not %r" % name)
+    return name
+
+
 def write_bytes(path, data):
     """Replaces `path` by `data` atomically and confirms that it reads back with the same length."""
     temporary = "%s.tmp-%d" % (path, os.getpid())

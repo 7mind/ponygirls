@@ -85,8 +85,11 @@ process, `max_model_len` 8,192 for every judge.
 - The harness's guard on the GPUs is now: `CUDA_VISIBLE_DEVICES` names exactly as many different GPUs as the
   options ask for, each of 1 to 7; GPU 0 is never taken.
 - The identity of a model directory (`local_llm.identity`) is unchanged: the SHA-256 of `config.json` and of
-  `model.safetensors.index.json`. For a model loaded from another weight format of its directory the options, not
-  the identity, say which files were read.
+  `model.safetensors.index.json`. It covers the
+  transformers configuration and the list of the transformers weight files. It does not cover the weight bytes, nor
+  the files a model in its own format is loaded from (J3: `params.json`, `consolidated-*.safetensors`,
+  `tekken.json`): for such a model the options, not the identity, say which files were read. The download's record
+  (`.fetch/manifest.json` in each downloaded model directory) holds the revision and the verified files.
 - The keys `max_concurrent_sequences` and `moe_backend` were added during the runs. A record written before a key
   existed does not hold it (J1's and J2's sanity records and J2's record of the pool lack `moe_backend`; it was
   null, not passed, for both); the views' `options.json` hold every key.
@@ -157,14 +160,15 @@ and one grade 2 **[O]**.
 its first: related 2.39, load 132 s. J2's repeat: related 2.25, unrelated 0.07, above its twin 83, load 192 s.
 J3's repeat: related 1.53, unrelated 0.42, above 69, below 8, load 255 s).
 
-**J3 does not repeat itself on this set when sequences share a batch, and does when they do not [O].** Of its 41
+**On this set J3's batched runs do not repeat each other, and its runs with one sequence at a time do [O].** Of its 41
 grades that differ between the two runs, 37 moved by one grade and 4 by two; 186 of 200 are on the same side of
 grade 2. With `max_concurrent_sequences` 1 (a scratch copy of its options, `j2-judges/env/mistral-one-sequence.json`;
 4.6 and 4.8 pairs a second) two runs gave the same 200 grades and the same 200 answer texts: related 1.47, unrelated 0.39,
 related above its twin 66, equal 29, below 5; against the two batched runs these grades are the same for 151 and
-149 of 200. So what shares a batch with a pair moves J3's answer, far more than it moves J1's or J2's. **Not known
-[N]:** whether that is the model (128 experts chosen per token), its 8-bit weights or the triton kernels: no run
-separates them. J3 is also weaker than J1 and J2 at the set's own task: it grades 12 related pairs below their
+149 of 200. So J3's answers under the batched protocol are not repeated exactly, far less than J1's or J2's, and under the
+one-sequence protocol they were repeated on this set. **Not known [N]:** why. No run varied only the pairs that
+share a batch with a pair, and none separates the engine, the model's routing (128 experts chosen per token), its
+8-bit weights or the triton kernels. On the order of the twins J3 is the weakest of the three: it grades 12 related pairs below their
 twins (8 in the repeat, 5 with one sequence at a time) against J1's 3 and J2's 1, and it gives a related pair grade 2
 where the others give 3. This unit read its 12 pairs "below": the answers are coherent, and several call an
 unrelated passage relevant for words it shares with the title.
@@ -181,7 +185,9 @@ Unit B3 adds arms to its copy of the run, and a pool grows with the arms. So the
 `student_judge.py freeze` copied the 56 ranking and pool files of `student/runs/tuning` to
 `student/judges/frozen-runs/tuning-13arms` with the SHA-256 of each (`frozen.json`), the tables, queries and vectors
 by links; before the copy the 56 files of the unit's run and of the benchmark's `runs/tuning` had the same digests
-**[O]**. A view is made of a frozen run, and a frozen run is graded, only while its files are those of its list. A
+**[O]**. What is copied, and fixed by the list of digests: the rankings and the pool. What is linked, and not fixed by
+it: the corpus tables (`chronicle`, `haystack`), `queries`, `vectors` and `prepare.json`, which `measure.py` reads
+through the links; a change of one of those live files would change what a view reads without failing the check. A view is made of a frozen run, and a frozen run is graded, only while its files are those of its list. A
 store of grades is of a judge, not of a run: unit B3's later grading of its grown pool by the same judge finds
 these grades.
 
@@ -213,7 +219,9 @@ All figures are points of a 0 to 100 scale, as in the benchmark's results; a dif
 queries with the 95 % interval of the paired bootstrap (10,000 resamples, seed 20261205). Slice S has no grades: its
 column is the same under every judge and is given once, with J1. The number of queries differs between judges
 because a query whose pool has nothing above grade 0 under a judge has no nDCG under that judge. J3b and J3s are
-J3's second pass and its pass with one sequence at a time (section 5).
+J3's second pass and its pass with one sequence at a time (section 5). **The tables of this section are of the
+stores as they were at the end of the first part** (2026-12-05 22:17 UTC), when two pairs of J3s had no grade;
+section 9 says what the same command gives on the stores as they are since the second part.
 
 ### 6.1 The headline differences
 
@@ -377,17 +385,19 @@ graded.
 On the sanity set it tells the two kinds apart best of the judges (84 of 100 related pairs above their twins, 1 below;
 unrelated pairs at a mean of 0.07) and repeats its grades (199 of 200). It is the strictest reader of the pool (mean
 grade 0.51 against J1's 0.85). It answers "does a stronger judge agree"; being of the family, it says nothing on the
-family question. J3 (`Mistral-Small-4-119B-2603`) is of another family and is the weaker judge by every check this
-unit has: on the sanity set 67 related pairs above their twins and 12 below, and grades that move with what shares a
-batch (159 of 200 the same in two runs). On the pool its two batched passes agree on 97.7 % of the pairs (kappa 0.97)
+family question. J3 (`Mistral-Small-4-119B-2603`) is of another family. On the one check of judging that this unit has, the order of
+the sanity set's twins, it is the weakest of the three: one sequence at a time 66 related pairs above their twins and
+5 below (batched 67 and 12), against J1's 75 and 3 and J2's 84 and 1; that set tests the pipeline and a construction,
+not the judging of the private task. On the repeat of that set it is not weaker one sequence at a time (200 of 200
+grades the same, where J1 and J2 give 199 of 200) and much weaker batched (159 of 200). On the pool its two batched passes agree on 97.7 % of the pairs (kappa 0.97)
 and move an arm's primary difference by at most 0.60 points; but its pass with one sequence at a time agrees with
 either of them on 83.7 % only (kappa 0.76 linear, 0.82 quadratic) and moves a student arm's primary difference by up
-to 1.7 points and a guard difference by up to 3.5 (section 6.1: J3, J3b, J3s). **[I]** The two batched passes agree
-because the same pairs in the same order form nearly the same batches, not because J3's grade is a property of the
-pair. **Measured: J3's grade of a pair depends on what shares a batch with it; whether through the model, its 8-bit
-weights or the triton kernels is not known [N].** It gives grade 3 to 403 of 18,903 pairs: its scale is in practice 0
-to 2. It can be trusted for the direction and the rough size of a large difference as another family sees it, not for
-a difference of one or two points. None of the judges was checked against a person's grades **[N]**.
+to 1.7 points and a guard difference by up to 3.5 (section 6.1: J3, J3b, J3s). **Measured: J3's batched answers are not
+repeated exactly, and its batched and its one-sequence protocol give one pair in six another grade. Not known [N]:**
+why; no run varied only the pairs that share a batch, and none separates the engine, the routing, the 8-bit weights
+or the kernels. It gives grade 3 to 403 of 18,903 pairs. How far its figure for a difference can be trusted was not
+measured: no repeat here measures a judge's precision on the private task, and none of the judges was checked against
+a person's grades **[N]**.
 
 What the tables show **[O]**:
 
@@ -402,15 +412,18 @@ What the tables show **[O]**:
    +4.00; +2.98, +4.42, +3.78), at 256 not distinguishable from it under any (+2.25, +1.22, +2.31), at 128 at or below
    it (−0.29, −2.43, −0.27; every interval includes zero). On H it is 15.8 to 16.9 points above at 768 under each.
    J3's pass with one sequence at a time gives less on R+T (+2.73 at 768, interval above zero; +2.12 at 512, interval
-   −0.33 to +4.56) and more on H (+19.29 at 768): the size of the gain under J3 is known to about a point and a half,
-   its sign at 768 under every column. The pairs that only the student's arms found on R+T have a higher mean grade
+   −0.33 to +4.56) and more on H (+19.29 at 768): between J3's passes the gain at 768 on R+T goes from +2.73
+   to +4.00, and it is above zero under every column. The pairs that only the student's arms found on R+T have a higher mean grade
    than those that only the stock model's arms found, under each judge: by 0.22 (J1), 0.17 (J2) and 0.09 (J3) of a
    grade.
-4. **The reference model's lead is smaller under the judge of the other family, and so is every large difference.**
+4. **On R+T the reference model's lead is smaller under the judge of the other family, and so are the other large R+T
+   differences cited here; the student's gains are not.**
    reference-full is +14.60, +17.00 and +10.13 above the stock model on R+T (+9.92 and +9.24 under J3b and J3s). J3's
    figure is 0.69 of J1's; J3's loss of eg2-128 is 0.73 of J1's and its distance of the random control 0.76 of J1's.
-   **[I]** A judge whose scale is narrower shrinks large differences alike; the tables do not single out the Qwen
-   embedding model as what J3 grades down. Beside it: the pairs that only the reference model found on R+T are graded
+   Not every difference shrinks under J3: the October student's R+T gain at 768 is +3.33 under J1 and +4.00 under
+   J3, and its H gain at 768 is +16.61 under J1 and +19.29 under J3's pass with one sequence at a time (+15.78 under
+   its batched pass). The tables do not show that J3 shrinks differences uniformly, and a narrower distribution of
+   grades is not shown to be the cause; among the R+T rows that shrink, the Qwen embedding model's is not singled out. Beside it: the pairs that only the reference model found on R+T are graded
    above those that only the stock model found by 0.55 (J1), 0.60 (J2) and 0.25 (J3) of a grade, or, as multiples of
    each judge's mean grade of the R+T pool, 1.44, 1.67 and 1.35 for the reference's pairs against 0.98, 0.88 and 1.02
    for the stock model's and 1.16, 1.10 and 1.14 for the student's. By this count the two Qwen judges grade what only
@@ -452,8 +465,8 @@ What they do not show:
   (200 of 200) was not run **[N]**: the pool has one such pass.
 
 **Open for the final test (the coordinator's and the owner's decision, not made here).** The judges' protocol of the
-final test is fixed beforehand. For J3 the facts are: batched, it grades 145 pairs a second and its grade of a pair
-depends on the other pairs of its batch; one sequence at a time, it grades 4.4 pairs a second (18,903 pairs in 71
+final test is fixed beforehand. For J3 the facts are: batched, it grades 145 pairs a second, its two passes gave 2.3 % of the pairs another grade, and a batched pass
+and the one-sequence pass 16.3 %; one sequence at a time, it grades 4.4 pairs a second (18,903 pairs in 71
 minutes on two GPUs), gave the same 200 grades twice on the sanity set, and left 2 of 18,903 answers without a grade
 (the batched passes none).
 
@@ -487,6 +500,37 @@ minutes on two GPUs), gave the same 200 grades twice on the sanity set, and left
   --views J1=<view>,J2=<view>,… --groups eg2=eg2,student=student,reference=reference,random=random --tables
   headline,grades,agreement,arms,groups` (run again after the stores were moved and the script changed in the
   second part: the same tables **[O]**).
+- **Which cut each table is of.** `judges_tables.py` reads a pair's last answer in a store. The tables of section 6
+  are of the stores at the end of the first part (their output is kept as `j2-judges/tables/judges.md`); the tables
+  of section 10 are of the stores at the end of the second part. In the second part the two pairs of J3s that had
+  no grade were asked again and both got grade 0 (section 10.2), so the command above on today's stores gives
+  other figures for J3s than section 6 has (`j2-judges/tables/judges-todays-stores.md`; J3s' measures recomputed in
+  a scratch copy of its view, the view's own results left as they were) **[O]**. The headline figures, the grades
+  and the agreement of J1, J2, J3 and J3b with one another are the same in both cuts, and so is J3s' H column. In
+  section 6.3 a mean is over the pairs every judge graded: two more pairs count today, and the means of the rows
+  that hold them (the random control's pairs, every pair) move by at most 0.001 for every judge. What else differs:
+
+  | J3s | Section 6: the first part's end | Today's stores |
+  |---|---:|---:|
+  | Pairs without a grade; pairs of grade 0 (section 6.2) | 2; 11,366 | 0; 11,368 |
+  | Pairs it graded with another judge (the agreement rows; the shares are the same but J3b, J3s kappa linear 0.758, now 0.759) | 18,901 | 18,903 |
+  | R+T queries with a value (section 6.1) | 214 | 216 |
+  | eg2-768, value | 37.67 | 37.75 |
+  | eg2-512 | -0.21 (-1.38 to +0.88) | -0.18 (-1.29 to +0.92) |
+  | eg2-256 | -1.80 (-3.57 to -0.05) | -1.72 (-3.45 to +0.03) |
+  | eg2-128 | -8.46 (-11.06 to -5.99) | -8.42 (-10.92 to -6.01) |
+  | eg2-256>768 | -0.06 (-0.14 to -0.00) | the same |
+  | eg2-128>768 | -1.12 (-2.00 to -0.29) | -1.11 (-1.99 to -0.25) |
+  | eg2-128>256 | -2.00 (-3.74 to -0.25) | -1.91 (-3.60 to -0.18) |
+  | student-768 | +2.73 (+0.33 to +5.11) | +2.84 (+0.50 to +5.25) |
+  | student-512 | +2.12 (-0.33 to +4.56) | +2.25 (-0.12 to +4.71) |
+  | student-256 | +1.44 (-1.07 to +3.88) | +1.57 (-0.86 to +4.04) |
+  | student-128 | -1.01 (-3.68 to +1.70) | -0.92 (-3.58 to +1.81) |
+  | reference-full | +9.24 (+6.04 to +12.46) | +9.31 (+6.15 to +12.40) |
+  | random | -30.77 (-33.64 to -27.91) | -30.91 (-33.73 to -27.96) |
+
+  With today's stores the interval of eg2-256 under J3s reaches zero (+0.03) where section 6 has it below (−0.05).
+  What the rule's conditions would give by J3s' grades is the same in both cuts.
 - The launchers (the GPU guard on `nvidia-smi`, logs, status files) and every log are under
   `/mnt/jade-locust/pshirshov/ponygirls-embedding-models/j2-judges/` (`env/`, `logs/`, `sanity/`, `tables/`).
 - What other users of the harness must change: `judge.py` takes `--options <file>`; `student_judge.py view` takes
@@ -507,10 +551,13 @@ section gives the same figures by J2's and J3's grades.
 1. **The choice does not change**, whatever these columns say. The rule's verdict and the choice are J1's, fixed
    before the runs. The other columns stand beside them.
 2. **The judges' protocols.** J2 with its recorded options, as in section 2. **J3 one sequence at a time**
-   (`max_concurrent_sequences` 1; its other options as in section 2), here and in the final test: batched, its
-   grade of a pair depends on what shares a batch (section 5: two batched passes agree on 97.7 % of the first
-   pool's pairs, a batched pass and the one-sequence pass on 83.7 %); one at a time a grade is a property of the
-   pair. **From here on "J3" is the one-sequence protocol.** For the pairs of the first pool its grades are those
+   (`max_concurrent_sequences` 1; its other options as in section 2), here and in the final test. The reason given when this
+   was declared: batched, its answers are not repeated exactly (section 5: two batched passes agree on 97.7 % of the
+   first pool's pairs, a batched pass and the one-sequence pass on 83.7 %), and one at a time it had repeated every
+   answer of the sanity set, so that a grade was expected to be a property of the pair. **That expectation did not
+   hold in this part's own data [O]:** two pairs that had no grade in the one-sequence pass got grade 0 when they
+   were asked again alone with the same options (section 10.2). One sequence at a time, too, J3's answer to a pair
+   can differ between two askings; what it depends on is not measured **[N]**. **From here on "J3" is the one-sequence protocol.** For the pairs of the first pool its grades are those
    of the pass called J3s in sections 5 to 7; the tables of those sections keep J3's batched first pass, as
    declared for them.
 3. **A pair whose answer has no grade**: unit B3's plan, 12.7, for every judge: asked again at most twice with the
@@ -524,7 +571,9 @@ section gives the same figures by J2's and J3's grades.
 - **The merge.** `agent/em-b3` at `91df06973` was merged into `agent/em-j2`. Unit B3's callers of the forms this
   unit changed were brought to them: `student_regrade.py` (the model is loaded by the loading options of the
   judge's view, which the record holds; a pair is asked again at most the stated number of times over every
-  call, so that a pair of both runs' pools is not asked four times); `student-env/stage2_jobs.py`, the
+  call, so that a pair of both runs' pools is not asked four times; that count is read from the store without a
+  lock, so `again` is run one at a time for a store: two at once could each take the same budget, and the final
+  test's launcher runs them in sequence); `student-env/stage2_jobs.py`, the
   repository's copy of the launcher, and its live copy in the unit's private directory (`student_judge.py view
   --from`); the benchmark's launcher `env/full-run.sh` in the data directory (`judge.py --options`). Each changed
   host file has its earlier text beside it (`….before-unit-J2`).
@@ -559,7 +608,10 @@ section gives the same figures by J2's and J3's grades.
   whole-corpus run). They were asked again as 12.7 says (`student_regrade.py again`, at most two further answers
   each): two got a grade at their first further answer, and one has none after two further answers (its last
   answer is 212 characters long and holds no "GRADE"); that pair is in both runs' pools. So for J3 every figure
-  is computed under each of the four grades that pair could have: a figure that the grade moves is printed as
+  of the rule (the differences and their intervals, the conditions, the recipes' means and eligibility, the A2
+  reading) is computed under each of the four grades that pair could have; the grades' distribution, the agreement
+  of judges and the mean grades of section 10.3 are of the observed answers, that pair left out, and are no ranges.
+  Of the rule's figures one that the grade moves is printed as
   [its least, its most] where the two differ at two decimals (the widest such range of a primary difference is
   0.03 points), and a condition counts as held only if it holds under every grade. The harness's own handling
   (the pair's query left out for every arm) is not used. How it is computed for any number of such pairs
@@ -820,10 +872,12 @@ corpus (J1 +10.76, J2 +10.98, J3 +6.72 to +6.73), ahead of LK128 (+9.92, +10.87,
 under each judge (K at 128, on the confirming condition, which reads no grade). On the reserved run J3 has K above LK
 (+6.38 against +6.11 to +6.12); the unit's rule reads the whole corpus. (3) The judge of the same family as the writer
 of the training queries and the stronger judge of that family give the chosen checkpoint nearly the same gain at 256
-(+10.95 and +10.80); the judge of the other family gives 0.63 of it. That is what J3 does to every large difference
-here and in the first pool, not to the trained checkpoints in particular: by J3 the stock model's loss at 128 is 0.65
-of J1's (−7.52 to −7.54 against −11.59), the October student's gain at 256 is 0.64 of J1's, and in the first pool J3's
-one-sequence pass gave the reference model 0.63 and the random control 0.77 of J1's distance (section 6.1). (4)
+(+10.95 and +10.80); the judge of the other family gives 0.63 of it. Other R+T differences are smaller under J3 by a like share:
+the stock model's loss at 128 is 0.65 of J1's (−7.52 to −7.54 against −11.59), the October student's gain at 256 is
+0.64 of J1's, and in the first pool J3's one-sequence pass gave the reference model 0.63 and the random control 0.77 of
+J1's distance (section 6.1). On H the same checkpoint's gain is larger under J3 than under J1: +24.38 against +17.68
+at 256, +27.76 against +21.04 at 128. So J3 does not shrink every difference, and the R+T figures do not say whether
+its smaller gain is a narrower use of the scale or another judgment of what the student retrieves. (4)
 Without the 14 scored queries whose text a training passage holds, the chosen checkpoint at 256 has +9.33 (J1), +8.85
 (J2) and +5.84 to +5.85 (J3); each interval lies above zero. (5) The pairs that only the trained checkpoints' arms
 found on R+T (5,453) have a mean grade above that of the whole R+T pool under each judge, by nearly the same factor:
@@ -835,9 +889,11 @@ against J1's +10.41) and J3 gives it +6.1: the gain at 128 is less sure in size 
 pairs, the same side of grade 2 for 0.82 to 0.88, kappa 0.39 to 0.50 (linear) and 0.49 to 0.59 (quadratic).
 
 **What they cannot show.** One further judge is of the family of the model that wrote the training queries (J2: its
-agreement with J1 on the student's gain is not evidence against a family effect). The one judge of another family is
-the weakest of the three by the sanity set (section 4), its scale is in practice 0 to 2, and it was asked one sequence
-at a time because its batched grades depend on the batch; its column is of that protocol and of the triton kernels,
+agreement with J1 on the student's gain is not evidence against a family effect). The one judge of another family orders the
+fewest of the sanity set's twins as constructed (one sequence at a time 66 above and 5 below, against 75 and 3, 84 and
+1: section 4; that set tests the pipeline, not the judging of the private task), it gives grade 3 to 605 of the 25,389
+pairs it graded of the whole-corpus pool, and it was asked one sequence at a time because its batched answers are not
+repeated exactly; its column is of that protocol and of the triton kernels,
 with one pair under each grade it could have. No person graded a pair: three language models reading one prompt can
 share an error, and where J3 gives two thirds of the Qwen judges' gain the tables do not say which size is right. The
 figures are of the tuning split, on which the checkpoint was chosen: they are selection figures by three judges, not a
