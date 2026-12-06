@@ -138,7 +138,7 @@ for (const place of places()) {
     assert.deepEqual(index.counts(), { documents: 0, chunks: 0 });
     index.put({ key: 'k', digest: 'd', text: 'alpha', group: 'g'.repeat(MAX_NAME_UNITS) });
     assert.equal(index.words('alpha', groupsOf('g'.repeat(MAX_NAME_UNITS)), FIRST_PAGE).total, 1);
-    assert.deepEqual([index.removeGroup('g\ud800'), index.removeGroup('never put')], [{ removed: 0, left: 0 }, { removed: 0, left: 0 }]);
+    assert.deepEqual([index.removeGroup('g\ud800'), index.removeGroup('never put')], [{ removed: 0, more: false }, { removed: 0, more: false }]);
     assert.equal(index.counts().documents, 1);
   }));
 
@@ -200,12 +200,12 @@ for (const place of places()) {
 
     let left = [...large];
     for (let call = 1; left.length > 0; call++) {
-      assert.ok(call <= 4, 'the removal comes to an end');
+      assert.ok(call <= 8, 'the removal comes to an end');
       const told = index.removeGroup('large');
       // Whole documents in the order they were put, until those removed had the bound's chunks together.
       let removed = 0, chunks = 0;
       while (removed < left.length && chunks < REMOVE_GROUP_CHUNKS) { chunks += Math.max(1, chunksOf(left[removed] as SearchDocument)); removed += 1; }
-      assert.deepEqual(told, { removed, left: left.length - removed }, `call ${call}`);
+      assert.deepEqual(told, { removed, more: left.length > removed }, `call ${call}`);
       left = left.slice(removed);
       assert.equal(index.counts().documents, others.length + left.length);
       assert.equal(index.counts().chunks, [...others, ...left].reduce((sum, document) => sum + chunksOf(document), 0));
@@ -213,7 +213,7 @@ for (const place of places()) {
       assert.equal(vectors.counts(EVERYWHERE).withVector, [...others, ...left.filter((document) => withVectors.includes(document))].reduce((sum, document) => sum + chunksOf(document), 0));
       for (const document of left.slice(0, 3)) assert.equal(index.digestOf(document.key), 'l', 'what is left is the documents put later');
     }
-    assert.deepEqual(index.removeGroup('large'), { removed: 0, left: 0 });
+    assert.deepEqual(index.removeGroup('large'), { removed: 0, more: false });
     assert.deepEqual(index.counts(), { documents: others.length, chunks: others.reduce((sum, document) => sum + chunksOf(document), 0) });
     assert.deepEqual(places(index.words('shared', EVERYWHERE, FIRST_PAGE)), sharedOfOthers, 'the chunks of the other documents are found, and no other');
     assert.deepEqual(index.literalCandidates('shared', EVERYWHERE), { kind: 'narrowed', keys: candidatesOfOthers });
@@ -223,13 +223,13 @@ for (const place of places()) {
     const again = large[0] as SearchDocument;
     index.put(again);
     assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), chunkRefs(again.key, again.digest, again.text));
-    assert.deepEqual(index.removeGroup('large'), { removed: 1, left: 0 });
+    assert.deepEqual(index.removeGroup('large'), { removed: 1, more: false });
   }));
 
   test(`${place.name}: removeGroup is a call that writes: inside a transaction it is undone with it, inside a read it is refused`, () => withIndex(place, (index) => {
     for (const key of ['a', 'b', 'c']) index.put({ key, digest: 'd', text: `shared ${key}`, group: 'g' });
     assert.throws(() => index.transaction(() => {
-      assert.deepEqual(index.removeGroup('g'), { removed: 3, left: 0 });
+      assert.deepEqual(index.removeGroup('g'), { removed: 3, more: false });
       assert.equal(index.counts().documents, 0);
       throw new RangeError('given up');
     }), RangeError);
@@ -314,16 +314,16 @@ test('a removal that fails part of the way leaves the whole group, and another c
   const writer = openSearchIndex({ directory });
   const reader = openSearchIndex({ directory });
   try {
-    const keys = Array.from({ length: 40 }, (_, number) => `doc-${String(number).padStart(2, '0')}`);
+    const keys = Array.from({ length: 20 }, (_, number) => `doc-${String(number).padStart(2, '0')}`);
     writer.transaction(() => { for (const key of keys) writer.put({ key, digest: 'd', text: `shared ${key}`, group: 'g' }); });
     writer.put({ key: 'outside', digest: 'd', text: 'shared outside' });
-    const observed = (index: SearchIndex): unknown => [index.counts(), index.words('shared', EVERYWHERE, FIRST_PAGE).total, index.words('shared', groupsOf('g'), FIRST_PAGE).total, index.digestOf('doc-00'), index.digestOf('doc-39')];
+    const observed = (index: SearchIndex): unknown => [index.counts(), index.words('shared', EVERYWHERE, FIRST_PAGE).total, index.words('shared', groupsOf('g'), FIRST_PAGE).total, index.digestOf('doc-00'), index.digestOf('doc-19')];
     const before = observed(reader);
-    assert.deepEqual(before, [{ documents: 41, chunks: 41 }, 41, 40, 'd', 'd']);
+    assert.deepEqual(before, [{ documents: 21, chunks: 21 }, 21, 20, 'd', 'd']);
 
     // The deletion of the group's last document fails: SQLite takes back that statement only, the call the rest.
     const database = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
-    try { database.exec("CREATE TRIGGER refuse_the_last BEFORE DELETE ON document WHEN old.key = 'doc-39' BEGIN SELECT RAISE(ABORT, 'the test refuses this deletion'); END"); } finally { database.close(); }
+    try { database.exec("CREATE TRIGGER refuse_the_last BEFORE DELETE ON document WHEN old.key = 'doc-19' BEGIN SELECT RAISE(ABORT, 'the test refuses this deletion'); END"); } finally { database.close(); }
     assert.throws(() => writer.removeGroup('g'), /the test refuses this deletion/);
     assert.deepEqual([observed(writer), observed(reader)], [before, before], 'nothing of the group is removed');
     const dropping = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
@@ -333,7 +333,7 @@ test('a removal that fails part of the way leaves the whole group, and another c
     const after = [{ documents: 1, chunks: 1 }, 1, 0, null, null];
     reader.read(() => {
       assert.deepEqual(observed(reader), before);
-      assert.deepEqual(writer.removeGroup('g'), { removed: 40, left: 0 });
+      assert.deepEqual(writer.removeGroup('g'), { removed: 20, more: false });
       assert.deepEqual(observed(writer), after);
       assert.deepEqual(observed(reader), before, 'the read transaction goes on reading its state');
     });
@@ -341,7 +341,7 @@ test('a removal that fails part of the way leaves the whole group, and another c
     // Inside a transaction of the writer the removal is not read by the other connection before the commit.
     writer.transaction(() => { for (const key of keys) writer.put({ key, digest: 'd', text: `shared ${key}`, group: 'g' }); });
     writer.transaction(() => {
-      assert.deepEqual(writer.removeGroup('g'), { removed: 40, left: 0 });
+      assert.deepEqual(writer.removeGroup('g'), { removed: 20, more: false });
       assert.deepEqual(observed(reader), before);
     });
     assert.deepEqual(observed(reader), after);

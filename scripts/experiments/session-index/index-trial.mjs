@@ -46,11 +46,11 @@ const PAGE = { limit: 10, offset: 0 };
 /** The confirmation of a literal search reads candidates until the page is full, or for this long. */
 const CONFIRM_BUDGET_MILLISECONDS = 5_000;
 const EVERYWHERE = { kind: 'all' };
-/** How often each query of section 5 is asked without a scope and narrowed, in turn. */
-const COMPARISON_ROUNDS = 3;
+/** How often each query of section 5 is asked without a scope and narrowed, the one first in half of the rounds and the other in the other half. */
+const COMPARISON_ROUNDS = 6;
 const OWN_QUERY_CHUNKS = 60;
 /** The removal of a group is ended after this many calls, whatever is left. */
-const REMOVAL_CALLS_AT_MOST = 10_000;
+const REMOVAL_CALLS_AT_MOST = 100_000;
 const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
 const ms = (value) => value.toFixed(1);
 const sum = (values) => values.reduce((total, value) => total + value, 0);
@@ -373,14 +373,20 @@ if (options.groups && performance.now() < deadline && perFile.size > 0) {
   /** The times of `call` for each query, without a scope and under `scope`, in turn; and what the narrowed call counted. */
   function compared(queries, scope, call) {
     const everywhere = [], narrowed = [], counted = [];
+    const timed = (query, under, times) => {
+      const started = performance.now();
+      let told = null;
+      try { told = call(query, under); } catch { /* a refused query is refused under every scope */ }
+      times.push(performance.now() - started);
+      return told;
+    };
+    // Whichever of the two is asked second finds what the first has read: each is first in every other round.
     for (let round = 0; round < COMPARISON_ROUNDS; round++) {
       for (const query of queries) {
-        let started = performance.now();
-        try { call(query, EVERYWHERE); } catch { /* a refused query is refused under every scope */ }
-        everywhere.push(performance.now() - started);
-        started = performance.now();
-        try { counted.push(call(query, scope)); } catch { /* as above */ }
-        narrowed.push(performance.now() - started);
+        if (round % 2 === 0) timed(query, EVERYWHERE, everywhere);
+        const told = timed(query, scope, narrowed);
+        if (told !== null) counted.push(told);
+        if (round % 2 === 1) timed(query, EVERYWHERE, everywhere);
       }
     }
     return { everywhere, narrowed, counted };
@@ -427,17 +433,17 @@ if (options.groups && performance.now() < deadline && perFile.size > 0) {
   const [largestFile, largestPlaces] = bySize[bySize.length - 1];
   const before = index.counts();
   const callTimes = [], removedByCall = [];
-  let left = -1;
-  for (let calls = 0; calls < REMOVAL_CALLS_AT_MOST && left !== 0; calls++) {
+  let more = true;
+  for (let calls = 0; calls < REMOVAL_CALLS_AT_MOST && more; calls++) {
     const started = performance.now();
     const told = index.removeGroup(String(largestFile));
     callTimes.push(performance.now() - started);
     removedByCall.push(told.removed);
-    left = told.left;
+    more = told.more;
   }
   const after = index.counts();
   console.log(`   the write lock of a transaction of ${BATCH_DOCUMENTS} puts while the index was filled, ms: ${lockSpread(putTransactions)}`);
-  console.log(`   removeGroup of the group with the most documents (${largestPlaces.length / 2} documents): ${callTimes.length} calls, ms a call ${lockSpread(callTimes)}, ${(sum(callTimes) / 1000).toFixed(1)} s together; documents removed a call ${counts(removedByCall)}; left ${left}`);
+  console.log(`   removeGroup of the group with the most documents (${largestPlaces.length / 2} documents): ${callTimes.length} calls, ms a call ${lockSpread(callTimes)}, ${(sum(callTimes) / 1000).toFixed(1)} s together; documents removed a call ${counts(removedByCall)}; more left ${more}`);
   console.log(`     documents ${before.documents} before and ${after.documents} after (${before.documents - after.documents} removed), chunks ${before.chunks} and ${after.chunks} (${before.chunks - after.chunks} removed, ${((before.chunks - after.chunks) / Math.max(1, callTimes.length)).toFixed(0)} a call)`);
   const gone = index.words(lastQueries.wordQueries[0], { kind: 'groups', groups: new Set([String(largestFile)]) }, PAGE).total;
   console.log(`     a words query narrowed to the removed group counts ${gone}`);

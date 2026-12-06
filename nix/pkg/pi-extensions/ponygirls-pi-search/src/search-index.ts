@@ -24,8 +24,8 @@ export interface Page { readonly limit: number; readonly offset: number }
 export interface WordHit { readonly key: string; readonly start: number; readonly length: number; readonly score: number }
 export interface WordPage { readonly hits: readonly WordHit[]; readonly total: number }
 export interface IndexCounts { readonly documents: number; readonly chunks: number }
-/** What one call of `removeGroup` did: the documents it removed, and the documents of the group that are left. */
-export interface GroupRemoval { readonly removed: number; readonly left: number }
+/** What one call of `removeGroup` did: how many documents it removed, and whether documents of the group are left. */
+export interface GroupRemoval { readonly removed: number; readonly more: boolean }
 
 export interface SearchIndex {
   /** Indexes `text` under `key`. Same key, digest and group as held: nothing happens. Same key and digest and
@@ -35,8 +35,8 @@ export interface SearchIndex {
   digestOf(key: string): string | null;
   remove(key: string): boolean;
   /** Removes documents of `group` with their chunks and vectors, as `remove` does: whole documents, in the order
-   *  they were put, until those removed had `REMOVE_GROUP_CHUNKS` chunks together or none is left. `left` above 0:
-   *  call again. */
+   *  they were put, until those removed had `REMOVE_GROUP_CHUNKS` chunks together or none is left. `more`: call
+   *  again. */
   removeGroup(group: string): GroupRemoval;
   counts(): IndexCounts;
   /** Every indexed document in scope whose text contains `literal` is among the keys, or the answer is `unnarrowed`. */
@@ -65,7 +65,7 @@ export const MIN_PAGE_LIMIT = 1;
 export const MAX_PAGE_LIMIT = 100;
 /** How many chunks the documents that one `removeGroup` removes have together, at least: it bounds how long the
  *  call holds the write lock. A document without a chunk counts as one. */
-export const REMOVE_GROUP_CHUNKS = 64;
+export const REMOVE_GROUP_CHUNKS = 32;
 
 const DIRECTORY_MODE = 0o700;
 const ACCESS_OF_OTHERS = 0o077;
@@ -311,7 +311,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly insertGroup: StatementSync;
   private readonly deleteGroup: StatementSync;
   private readonly selectDocumentsOfGroup: StatementSync;
-  private readonly countDocumentsOfGroup: StatementSync;
+  private readonly anyDocumentOfGroup: StatementSync;
   private readonly deleteDocument: StatementSync;
   private readonly insertLiteral: StatementSync;
   private readonly deleteLiteral: StatementSync;
@@ -349,7 +349,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.insertGroup = database.prepare('INSERT INTO document_group(name) VALUES(?)');
     this.deleteGroup = database.prepare('DELETE FROM document_group WHERE id = ?');
     this.selectDocumentsOfGroup = database.prepare('SELECT d.id AS id, d.key AS key, (SELECT count(*) FROM chunk c WHERE c.document = d.id) AS chunks FROM document d WHERE d.document_group = ? ORDER BY d.id LIMIT ?');
-    this.countDocumentsOfGroup = database.prepare('SELECT count(*) AS n FROM document WHERE document_group = ?');
+    this.anyDocumentOfGroup = database.prepare('SELECT EXISTS (SELECT 1 FROM document WHERE document_group = ?) AS n');
     this.deleteDocument = database.prepare('DELETE FROM document WHERE id = ?');
     this.insertLiteral = database.prepare('INSERT INTO lit(rowid, body) VALUES(?, ?)');
     this.deleteLiteral = database.prepare('DELETE FROM lit WHERE rowid = ?');
@@ -437,10 +437,10 @@ class SqliteSearchIndex implements SearchIndex, Store {
 
   removeGroup(group: string): GroupRemoval {
     this.refuseInsideRead();
-    if (unstorable(group) !== null) return { removed: 0, left: 0 };
+    if (unstorable(group) !== null) return { removed: 0, more: false };
     return this.writing(() => {
       const named = this.selectGroup.get(group);
-      if (named === undefined) return { removed: 0, left: 0 };
+      if (named === undefined) return { removed: 0, more: false };
       const row = integer(named, 'id');
       let removed = 0;
       // No more documents are read than the call can remove: each counts for one chunk at least.
@@ -455,9 +455,9 @@ class SqliteSearchIndex implements SearchIndex, Store {
           chunks += Math.max(1, integer(document, 'chunks'));
         }
       }
-      const left = this.count(this.countDocumentsOfGroup, row);
-      if (left === 0) this.deleteGroup.run(row);
-      return { removed, left };
+      const more = this.count(this.anyDocumentOfGroup, row) > 0;
+      if (!more) this.deleteGroup.run(row);
+      return { removed, more };
     });
   }
 
