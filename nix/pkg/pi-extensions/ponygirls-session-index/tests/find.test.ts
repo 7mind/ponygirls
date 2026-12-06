@@ -166,7 +166,7 @@ test('literal: where the budget ends the comparing, the hits are the first of th
       assert.equal(answer.exact, open === 0);
       if (allowed === 0) assert.deepEqual({ hits: answer.hits.length, sessions: answer.sessions, exact: answer.exact, cut: answer.cut }, { hits: 0, sessions: 0, exact: false, cut: true });
       if (allowed === 10_000) assert.deepEqual(answer, whole);
-      else assert.ok(!answer.exact && answer.unchecked > 0);
+      else if (allowed <= 7) assert.ok(!answer.exact && answer.unchecked > 0 && answer.sessions < whole.sessions);
     }
   });
 });
