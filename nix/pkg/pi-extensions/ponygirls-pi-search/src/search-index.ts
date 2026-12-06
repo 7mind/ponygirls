@@ -312,6 +312,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly deleteGroup: StatementSync;
   private readonly selectDocumentsOfGroup: StatementSync;
   private readonly anyDocumentOfGroup: StatementSync;
+  private readonly anyDocumentOfGroups: StatementSync;
   private readonly deleteDocument: StatementSync;
   private readonly insertLiteral: StatementSync;
   private readonly deleteLiteral: StatementSync;
@@ -350,6 +351,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
     this.deleteGroup = database.prepare('DELETE FROM document_group WHERE id = ?');
     this.selectDocumentsOfGroup = database.prepare('SELECT d.id AS id, d.key AS key, (SELECT count(*) FROM chunk c WHERE c.document = d.id) AS chunks FROM document d WHERE d.document_group = ? ORDER BY d.id LIMIT ?');
     this.anyDocumentOfGroup = database.prepare('SELECT EXISTS (SELECT 1 FROM document WHERE document_group = ?) AS n');
+    this.anyDocumentOfGroups = database.prepare('SELECT EXISTS (SELECT 1 FROM document WHERE document_group IN (SELECT g.id FROM document_group g WHERE g.name IN (SELECT value FROM json_each(?)))) AS n');
     this.deleteDocument = database.prepare('DELETE FROM document WHERE id = ?');
     this.insertLiteral = database.prepare('INSERT INTO lit(rowid, body) VALUES(?, ?)');
     this.deleteLiteral = database.prepare('DELETE FROM lit WHERE rowid = ?');
@@ -467,7 +469,11 @@ class SqliteSearchIndex implements SearchIndex, Store {
 
   literalCandidates(literal: string, scope: Scope): Candidates {
     const expression = trigramExpression(literal);
-    if (expression === null) return { kind: 'unnarrowed' };
+    if (expression === null) {
+      // The index can exclude no document for this literal; groups that no document belongs to exclude them all.
+      const none = scope.kind === 'groups' && this.reading(() => this.count(this.anyDocumentOfGroups, scopeJson(scope.groups)) === 0);
+      return none ? { kind: 'narrowed', keys: new Set() } : { kind: 'unnarrowed' };
+    }
     const rows = this.reading(() => {
       switch (scope.kind) {
         case 'all': return this.literalAll.all(expression);
