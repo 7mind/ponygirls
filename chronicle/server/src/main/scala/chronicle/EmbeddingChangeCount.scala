@@ -161,16 +161,28 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
       case Some(_) => throw DomainError("internal","the retargeting gives a head no such state")
     }
   }
-  /** A session's unit: its class for `destination`. */
-  private def session(destination: Destination,id: UUID,observe: Moment => Unit): Outcome = unit { c =>
-    observe(Moment.Begun(id,c))
-    classed(c,destination,id,observe)
-  }
+  /** A session's unit: its class for `destination`, or what ended the unit.
+    *  - A failure of the walk's own code, a `DomainError` of [[classed]] that the session's job meets too: the
+    *    session is `Faulty` under the failure's code.
+    *  - A statement that ran or waited too long, which leaves the unit as the store's failure of the class
+    *    `DeadlineExceeded` or `LockTimeout`: the session is `NotWalked`, and nothing is tried again.
+    *  - Any other failure of the store (it cannot be reached, a lost connection, a fault), and any other exception,
+    *    is raised: it ends the count. The unit's own check is among them: a unit that is not read-only at REPEATABLE
+    *    READ is no session's fault. */
+  private def session(destination: Destination,id: UUID,observe: Moment => Unit): Outcome =
+    try unit { c =>
+      observe(Moment.Begun(id,c))
+      try classed(c,destination,id,observe) catch { case failed: DomainError => Outcome.Faulty(failed.code) }
+    } catch {
+      case failed: StorageFailure if failed.failureClass==StorageFailureClass.DeadlineExceeded => Outcome.NotWalked(Missed.Timeout)
+      case failed: StorageFailure if failed.failureClass==StorageFailureClass.LockTimeout => Outcome.NotWalked(Missed.Lock)
+    }
   /** The count: the list, then each listed session in the list's order, each in a unit of its own; `print` is given
     * each line of [[EmbeddingChangeCount.Lines]] when what it says is complete, and `observe` each moment of the
     * walk ([[EmbeddingChangeCount.Moment]]). One blocking section a unit, so that a stop takes effect when the unit
-    * in hand has ended: nothing is printed after it. Answers whether the count is complete: every listed session was
-    * walked. */
+    * in hand has ended: nothing is printed after it. A failure of the list's unit, and what [[session]] raises, end
+    * the count where they happen: no line follows, the last one included. Answers whether the count is complete:
+    * every listed session was walked. An answer of an incomplete count, and no answer, decide nothing. */
   def run(observe: Moment => Unit,print: String => Unit): IO[Boolean] = IO.monotonic.flatMap { began =>
     IO.blocking(listed(observe)).flatMap { list =>
       val identity=resolution.decision match {
@@ -186,7 +198,10 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
           .flatTap(outcomes => IO.blocking(print(Lines.owner(owner,outcomes))))
           .map(owner -> _)
       }
-      counted.flatMap(owners => IO.monotonic.flatMap(ended => IO.blocking(Lines.tail(owners,(ended-began).toSeconds).foreach(print)).as(true)))
+      counted.flatMap { owners =>
+        val complete=owners.forall(_._2.forall(outcome => !outcome.isInstanceOf[Outcome.NotWalked]))
+        IO.monotonic.flatMap(ended => IO.blocking(Lines.tail(owners,(ended-began).toSeconds).foreach(print)).as(complete))
+      }
     }
   }
 }
@@ -251,7 +266,15 @@ object EmbeddingChangeCount {
     /** A queued job that fails `annotation-decision-unmatched` at its first expected window without a decision.
       * `keyed`: the decision that was compared carries a content hash. */
     case Unmatched(reason: Reason,keyed: Boolean)
+    /** Its walk ended by a failure of the walk's own code, under the failure's `code`: the session's job meets the
+      * same failure, which ends the worker where the code is `internal`. */
+    case Faulty(code: String)
+    /** Its unit ended by a statement that ran or waited too long: the session is not classed. */
+    case NotWalked(why: Missed)
   }
+  /** Why a session was not walked: a statement of its unit ran into the statement timeout, or waited out the lock
+    * timeout. */
+  enum Missed { case Timeout,Lock }
   /** What the walk tells its observer, in the walk's own thread: the list's unit after its first statement; the
     * end of the list's unit; a session before its unit begins; a session's unit after its first statement; a read
     * of a session's messages that has ended; a session's class. The command observes nothing. */
@@ -317,6 +340,11 @@ object EmbeddingChangeCount {
     case Outcome.CarriedFailed(another) => Set(Field.carriedFailed)++Option.when(another)(Field.carriedFailedPublished)
     case Outcome.NoJob(embedded,another) => Set(Field.noJob)++Option.when(embedded)(Field.noJobEmbedded)++Option.when(another)(Field.noJobPublished)
     case Outcome.Unregistered => Set(Field.unregistered)
+    case Outcome.Faulty(_) => Set(Field.faulty)
+    case Outcome.NotWalked(why) => Set(Field.notWalked,why match {
+      case Missed.Timeout => Field.notWalkedTimeout
+      case Missed.Lock => Field.notWalkedLock
+    })
   })
   /** The lines of the count, on standard output. They hold owners' ids, a profile's id, fixed codes of the server
     * and counts; never a session's id or text. */
@@ -339,15 +367,18 @@ object EmbeddingChangeCount {
     private def indexing(on: Boolean): String = if(on) "on" else "off"
     /** A selected owner's line, when its last session is done. */
     def owner(of: Owner,outcomes: List[Outcome]): String = s"$prefix owner=${of.id} indexing=${indexing(of.indexing)} ${numbers(outcomes)}"
-    /** What follows the last owner: the total of the owners that a claim would ask and the total of the others,
-      * and the last line. */
+    /** What follows the last owner: the total of the owners that a claim would ask and the total of the others; a
+      * line for each code under which a session was faulty, in the order of the codes; and the last line, which
+      * says `complete` only where every listed session was walked. */
     def tail(owners: List[(Owner,List[Outcome])],seconds: Long): List[String] = {
       val totals=List(true,false).map { on =>
         val of=owners.filter(_._1.indexing==on)
         s"$prefix total indexing=${indexing(on)} owners=${of.size} ${numbers(of.flatMap(_._2))}"
       }
-      val sessions=owners.map(_._2.size).sum
-      totals:+s"$prefix complete: $sessions of $sessions sessions walked in $seconds s"
+      val outcomes=owners.flatMap(_._2)
+      val faulty=outcomes.collect { case Outcome.Faulty(code) => code }.groupMapReduce(identity)(_ => 1)(_+_).toList.sortBy(_._1).map((code,sessions) => s"$prefix faulty code=$code sessions=$sessions")
+      val walked=outcomes.count(outcome => !outcome.isInstanceOf[Outcome.NotWalked])
+      totals++faulty:+s"$prefix ${if(walked==outcomes.size) "complete" else "incomplete"}: $walked of ${outcomes.size} sessions walked in $seconds s"
     }
   }
 }

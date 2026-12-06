@@ -370,3 +370,75 @@ made last); and CC.N7's second case expected an annotation request that the read
 | `20261206T101035Z-s4-n1.log` | CC.N1, three runs, the first time all three passed | 12.40 |
 | `20261206T103925Z-s4-count-u7.log` | `EmbeddingChangeCountTest` 10, U7's twelve suites 163, `EmbeddingIdentityStartTest` 15: 14 suites, 188 cases, none failed | 28.72 |
 | `20261206T104306Z-s4-fast.log` | `test-fast.sh`: 85 suites, none failed | 29.68 |
+
+## Slice S5: what ends a unit, and what ends the count (CC.R11, CC.R13; CC.N4, CC.N10)
+
+### What was built, and where
+
+- `EmbeddingChangeCount.session`: a `DomainError` of `classed` is the session's (`Outcome.Faulty(code)`); a
+  `StorageFailure` of the class `DeadlineExceeded` or `LockTimeout` that leaves the unit is `Outcome.NotWalked`
+  (`Missed.Timeout`, `Missed.Lock`), and nothing is tried again; every other failure is raised and ends the count
+  where it happens. A failure of the list's unit is raised by `listed`, which catches nothing.
+- `counted` gives `faulty`, `notWalked` and its two reasons their sessions. `Lines.tail` adds a line for each code
+  under which a session was faulty, in the order of the codes, and its last line says `incomplete` where a session
+  was not walked. `run` answers whether the count is complete; the command's status is S7's.
+- The suite: CC.N4 in four cases (a session's unit, a lost connection, the list's unit, a stop) and CC.N10.
+  `EmbeddingChangeCountCases.Run` is a count whose lines and classes can be read where it fails or is stopped; its
+  `io` is the count in the stage `count-embedding-change`, so that a case reads the one line of a failed command
+  from `Main.failureLine`, as `Main` will print it. `Held` is an exclusive lock that another connection holds.
+
+### What differs from the plan, and from the specification's letter
+
+- **CC.N10 has two of the three `internal` states.** A decision "that cannot be applied" has no stored state:
+  `ProblemPassages.decode` validates a decision for the window with the flag that `accept` validates it with again
+  (`ProblemPassages.scala:390-392`, `:194-196`; a state's `carry` is its open passage's, `:179`), and what `accept`
+  does beyond that cannot fail for a window that `Source.next` cut (the tail's bound: a fragment has at most 2,048
+  bytes, a byte at most six in JSON text, a message id and a role at most 320 units, under the 16 KiB of
+  `maximumTailJsonBytes`). The count maps a failure of `accept` to `internal` as the worker does
+  (`Models.scala:647`); that line is held by review, and by no case. The case has a decision that does not hash to
+  its output hash, one that does not decode, and a message beyond the budget.
+- **The unit's own check is no session's fault.** A unit that PostgreSQL does not report read-only at REPEATABLE
+  READ fails `internal` (CC.R8); that failure is raised and ends the count, in a session's unit as in the list's.
+  CC.R11's `faulty` is of the walk's code, which `classed` is.
+- **How a case ends a unit by a timeout.** The hook sets the limit on the unit's own connection (`SET LOCAL
+  statement_timeout` or `lock_timeout`, 300 ms) while another connection holds an exclusive lock on a table that
+  the unit's next statement reads: the statement that PostgreSQL ends is the unit's own.
+- **How a case stops a count.** The count runs as a future that can be cancelled (`unsafeToFutureCancelable`); the
+  hook holds the first session's unit, the case asks for the stop, sees that it has not taken effect after 500 ms,
+  and lets the unit go on. The stop then takes effect at that unit's end: its class was told, no line follows.
+
+### What failed first
+
+| | The mutation as made | Cases failed | Log |
+|---|---|---|---|
+| X4 | the last line's word is `complete` whatever was walked | CC.N4, a session's unit | `20261206T111656Z-mut-X4.log` |
+| X13 | a failure of the class `Unavailable` is `notWalkedTimeout` | CC.N4, a lost connection | `20261206T111738Z-mut-X13.log` |
+| X14 | `classed` without the catch of a `DomainError` | CC.N10 | `20261206T111815Z-mut-X14.log` |
+
+**A stall seen once, not explained.** In the first run of the suite with this slice's cases
+(`20261206T105002Z-s5-count.log`) the case of the stop passed after 60.2 s, where it takes 1 to 2 s. PostgreSQL
+ended one connection by the idle-in-transaction timeout of 60 s at that case's end (the cluster's `server.log`,
+10:51:31.947 UTC): the unit that the hook held was held for the hook's whole bound, so the case's thread came to
+the stop about 59.5 s late. In that form the case started the count by `io.start.unsafeRunSync()`, which waits for
+an answer of the runtime before the case goes on. Tried: the same case alone, the four cases of CC.N4 together and
+the whole suite five times with the times of each step printed (`…-s5-debug-*.log`), and 400 rounds of the same
+pattern of blocking sections, start and cancel without a database (`20261206T111325Z-s5-probe.log`): no stall
+again. Changed: the case starts the count without waiting for the runtime (above), the hook's bound is 50 s, below
+PostgreSQL's 60 s, and the case fails where the bound and not the case let the unit go on, so that a stall cannot
+pass unseen. **Not established:** the cause. The count's own path was not late in that run: its list and its first
+unit followed each other at once.
+
+### What the next slice must know
+
+- A failure inside a continuation under candidates must not leave the unit's transaction failed: a statement that
+  PostgreSQL ended leaves it so until a rollback, and the unit then cannot end as a unit that classed its session.
+  The continuation is therefore a savepoint of its own (S6).
+- The four cases of CC.N4 do not run a worker; CC.N10 runs one, after its count.
+
+### Runs
+
+| Log | Result | Load before |
+|---|---|---|
+| `20261206T105002Z-s5-count.log` | the suite, 15 cases, none failed; the stall above | 18.82 |
+| `20261206T111953Z-s5-count-u7.log` | `EmbeddingChangeCountTest` 15, U7's twelve suites 163: 13 suites, 178 cases, none failed | 10.38 |
+| `20261206T112306Z-s5-fast.log` | `test-fast.sh`: 85 suites, none failed | 5.62 |
