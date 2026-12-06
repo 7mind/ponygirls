@@ -395,6 +395,14 @@ enum StorePart {
     * expectation rests on that removal needs it; the store on ClickHouse retires the lineage alone until a slice of
     * its own builds the removal there. */
   case PartRetirement
+  /** A second registered embedding space of an annotation identity, and what a store does where one is
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7): the registration of a second space
+    * without a start (ContractStore.register), a process under another space (ContractStore.under), the reads of a
+    * decision and of a reference across the profiles of the identity, the runs that a run continues and the record
+    * of a retargeting. The store on ClickHouse has the reads of the state with one space, and refuses the read of a
+    * window's decision where a second space is registered, until a slice of its own builds the rule of that state
+    * there (A3-4). */
+  case SecondSpace
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
