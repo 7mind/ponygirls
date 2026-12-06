@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import test from 'node:test';
-import { QUESTION_THREAD, WALL_CLOCK, ask, type BoundClock } from '../src/asking.ts';
+import { OWN_END_GRACE_MILLISECONDS, QUESTION_THREAD, WALL_CLOCK, ask, type BoundClock } from '../src/asking.ts';
 import { find, identityOfFile, list } from '../src/asked.ts';
 import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, type Question } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
@@ -178,6 +178,25 @@ function heldBound(): { clock: BoundClock; come(): void; asked(): number | null 
     asked: () => asked,
   };
 }
+/** What a promise has come to at this moment, or that it is still awaited: no time is given to it. */
+const AWAITED = Symbol('awaited');
+const atThisMoment = <T>(promise: Promise<T>): Promise<T | typeof AWAITED> => Promise.race([promise, Promise.resolve(AWAITED)]);
+/** A promise's outcome, or a failure where it has not come within the test's wait: so that a test fails and does not hang. */
+function within<T>(promise: Promise<T>, what: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`waited in vain for ${what}`)), WAIT_MILLISECONDS);
+    void promise.then((value) => { clearTimeout(timer); resolve(value); }, (error: unknown) => { clearTimeout(timer); reject(error); });
+  });
+}
+/** Ends what a test's processes may have left where the test failed. */
+function endAll(pids: readonly number[]): void {
+  for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone, as it should be */ } }
+}
+/** After the asker has ended a question, how long its process and what it started may still be seen: the asker
+ *  ends them at once, and does not leave it to the question's process, which would only at its own bound. */
+const GONE_AFTER_THE_ASKER_MILLISECONDS = OWN_END_GRACE_MILLISECONDS / 2;
+const READER_GONE_MILLISECONDS = 2_000;
+const STARTED_GONE_MILLISECONDS = 1_000;
 /** The numbers in a file that a process of the test wrote, once it has written them all. */
 function numbersIn(path: string, count: number): number[] | null {
   if (!existsSync(path)) return null;
@@ -204,21 +223,26 @@ test('a question whose Git does not return is ended at the bound, and neither it
     writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$ $PPID" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
     const path = process.env['PATH'];
     process.env['PATH'] = `${bin}:${path}`;
+    const started: number[] = [];
     try {
       // The bound comes when the question is inside Git, however long its process took to get there.
       const bound = heldBound();
       const pending = ask({ root, question: LIST, projectOf: scratch, bound: HELD_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: bound.clock });
       await until('the question to have started Git', () => numbersIn(told, 2) !== null);
       const [git, asker] = numbersIn(told, 2) as [number, number];
+      started.push(git, asker);
       assert.ok(asker !== process.pid, 'Git was started by a process that is not this one');
       assert.ok(alive(git) && alive(asker), 'and does not return');
       assert.equal(bound.asked(), HELD_BOUND_MILLISECONDS, 'the question waits for its bound and for nothing shorter');
+      assert.equal(await atThisMoment(pending), AWAITED, 'nothing is answered before the bound');
       bound.come();
-      assert.deepEqual(await pending, { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
-      // The asker ends them: the question's process would end itself only after its own bound, which is not near.
-      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker));
+      // The outcome is there with the bound: it is not waited for.
+      assert.deepEqual(await atThisMoment(pending), { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
+      // At once: the asker ends them, and does not leave it to the question's process, whose own bound is not near.
+      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker), GONE_AFTER_THE_ASKER_MILLISECONDS);
     } finally {
       process.env['PATH'] = path;
+      endAll(started);
     }
     // With the Git of this host the same question is answered.
     const answered = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
@@ -232,6 +256,7 @@ test('a question that stands still while it reads the index is ended at the boun
     const files = fixtures(corpus, scratch, 71);
     const root = join(scratch, 'index');
     const bench = holdingBench({ root, agentDirectory: corpus.agentDirectory, redaction: repositoryRedaction() });
+    const started: number[] = [];
     try {
       await bench.pass('everything');
       const told = join(scratch, 'reading');
@@ -240,10 +265,13 @@ test('a question that stands still while it reads the index is ended at the boun
       const pending = ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: HELD_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER, clock: bound.clock });
       await until('the question to have begun to read the index', () => numbersIn(told, 1) !== null);
       const [reader] = numbersIn(told, 1) as [number];
+      started.push(reader);
       assert.ok(reader !== process.pid && alive(reader), 'the read has begun, in another process, and stands still');
+      assert.equal(bound.asked(), HELD_BOUND_MILLISECONDS, 'the question waits for its bound and for nothing shorter');
+      assert.equal(await atThisMoment(pending), AWAITED, 'nothing is answered before the bound');
       bound.come();
-      assert.deepEqual(await pending, { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
-      await until('the question\'s process to be gone', () => !alive(reader));
+      assert.deepEqual(await atThisMoment(pending), { kind: 'timed-out', bound: HELD_BOUND_MILLISECONDS });
+      await until('the question\'s process to be gone', () => !alive(reader), READER_GONE_MILLISECONDS);
       // The worker writes on, and the next question reads what it wrote.
       write(corpus.mainPath('--p--', 'later'), [{ type: 'session', version: 3, id: 'later', timestamp: '2026-12-20T08:00:00.000Z', cwd: scratch }, { type: 'message', id: 'u', parentId: null, timestamp: '2026-12-20T08:00:01.000Z', message: { role: 'user', content: 'written after the question was ended', timestamp: 1 } }]);
       await bench.pass('everything');
@@ -252,6 +280,7 @@ test('a question that stands still while it reads the index is ended at the boun
       assert.deepEqual({ total: after.answer.total, first: after.answer.sessions[0]!.session, built: after.answer.state.built }, { total: files.length + 1, first: 'later', built: true });
     } finally {
       bench.close();
+      endAll(started);
     }
   });
 });
@@ -259,7 +288,8 @@ test('a question that stands still while it reads the index is ended at the boun
 test('the question\'s process ends itself, at its own bound and when the process that asked is gone', async () => {
   await withScratch(async (scratch) => {
     const asked = { root: join(scratch, 'index'), question: LIST, projectOf: null, checkUntil: Date.now() + 60_000 };
-    const start = () => fork(fileURLToPath(new URL('../src/question-process.ts', import.meta.url)), [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const QUESTION_PROCESS = fileURLToPath(new URL('../src/question-process.ts', import.meta.url));
+    const start = () => fork(QUESTION_PROCESS, [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
     const ended = (child: ReturnType<typeof start>) => new Promise<string | null>((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     // Nobody ends it: the slow thread would answer after three seconds.
     const bounded = start();
@@ -275,19 +305,42 @@ test('the question\'s process ends itself, at its own bound and when the process
     orphan.disconnect();
     assert.equal(await ended(orphan), 'SIGKILL');
     assert.ok(performance.now() - left < 2_000);
-    // And when it ends itself it takes with it the Git that it started and that does not return. It is left by its
-    // asker once it is inside Git, however long it took to get there; its own bound is not near.
-    const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
-    mkdirSync(bin);
-    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
-    const withGit = fork(fileURLToPath(new URL('../src/question-process.ts', import.meta.url)), [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: `${bin}:${process.env['PATH']}` } });
-    const gone = ended(withGit);
-    withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: HELD_BOUND_MILLISECONDS, heapMegabytes: 64 });
-    await until('the question to have started Git', () => numbersIn(told, 1) !== null);
-    const [git] = numbersIn(told, 1) as [number];
-    assert.ok(alive(git));
-    withGit.disconnect();
-    assert.equal(await gone, 'SIGKILL');
-    await until('Git to be gone', () => !alive(git));
+    const started: number[] = [];
+    try {
+      // At its own bound it takes with it what it started. The process that it started is there before it is given
+      // its question, and with the question its bound: so the bound comes with that process running, however long
+      // anything took. The thread never answers: nothing but the bound ends this one.
+      const tellStarted = join(scratch, 'started-before');
+      const withStarted = fork(QUESTION_PROCESS, [], { detached: true, execArgv: ['--import', new URL('./started-before.ts', import.meta.url).href], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        env: { PATH: process.env['PATH'], SESSION_INDEX_TEST_STARTED: tellStarted } });
+      const atItsBound = ended(withStarted);
+      await until('the question\'s process to have started a process', () => numbersIn(tellStarted, 2) !== null);
+      const [itself, before] = numbersIn(tellStarted, 2) as [number, number];
+      started.push(itself, before);
+      assert.equal(itself, withStarted.pid);
+      assert.ok(alive(before));
+      withStarted.send({ asked, thread: new URL('./still-thread.ts', import.meta.url).href, bound: SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
+      assert.equal(await within(atItsBound, 'the question\'s process to end at its own bound'), 'SIGKILL');
+      await until('the process that it had started to be gone', () => !alive(before), STARTED_GONE_MILLISECONDS);
+
+      // And when its asker is gone it takes with it the Git that it started and that does not return. It is left
+      // once it is inside Git, however long it took to get there; its own bound is not near.
+      const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
+      mkdirSync(bin);
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
+      const withGit = fork(QUESTION_PROCESS, [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { PATH: `${bin}:${process.env['PATH']}` } });
+      const gone = ended(withGit);
+      if (withGit.pid !== undefined) started.push(withGit.pid);
+      withGit.send({ asked: { ...asked, projectOf: scratch }, thread: QUESTION_THREAD.href, bound: HELD_BOUND_MILLISECONDS, heapMegabytes: 64 });
+      await until('the question to have started Git', () => numbersIn(told, 1) !== null);
+      const [git] = numbersIn(told, 1) as [number];
+      started.push(git);
+      assert.ok(alive(git));
+      withGit.disconnect();
+      assert.equal(await within(gone, 'the question\'s process to end when it is left'), 'SIGKILL');
+      await until('Git to be gone', () => !alive(git), STARTED_GONE_MILLISECONDS);
+    } finally {
+      endAll(started);
+    }
   });
 });
