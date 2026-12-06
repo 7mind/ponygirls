@@ -470,38 +470,43 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
   server writes no request line for a sign-in, so no server-side duration exists. Reported per build: median,
   quartiles, range and count; per round also the load at its start and end. It passes when every sign-in of both builds
   was answered 200.
-- **models-view** (unit V6 of the embedding models; no entry of the block). The one place where the page of the
-  Models view meets a real server's answers: the packaged executable with the scripted endpoint as its declared
-  embedding model (the second rendering, to which the scenario switches `serve` and from which it switches back), its
-  own loop writing at the minute boundaries of its clock, its plane behind its admission and the rendered proxy. The
-  dashboard's Chromium cases answer `/api/models/v1` from example answers of the shared plane
-  (`web/README.md`, "Tests"), and the server's suites have no page. Without a page first: through the proxy the
-  view's resource answers a request without a credential 401 `unauthorized` and alice's issued token 403 `forbidden`.
-  In alice's tab the user menu's items are Account, Access tokens, Models, Sign out, and the view shows the card of
-  the declared model (`contract-suite-scripted`, in use, "Declared in configuration"). "What the server recorded":
-  alice posts three messages in a room of her own (`00-models-…`), a barrier message of the operator's in
-  `<room>.index` reaches the endpoint, and her Semantic search of the room finds all of hers with `pending` 0; so the
-  documents' client and the queries' client have each called the endpoint. The store is the run's one store, and the
-  server of search-by-meaning wrote its minutes under the same adoption, the minute it stopped in among them: a
-  recorded minute with calls is therefore no evidence of this server's loop. The scenario reads, before alice posts,
-  what the hour's data lists for the current minute (the Latency chart's data, the calls chosen as Documents and as
-  Queries; 0 while the minute is not recorded) and requires more of each after the boundary. A stopped server writes
-  nothing more and a running one writes a minute only at the boundary that ends it, so an increase is this server's
-  loop having written the minute. That needs the reading before, the posts, their embedding and the search within
-  one minute of the clock (the host's, which is the server's); where a boundary passed meanwhile the scenario does
-  them again in the minute that began, at most three times (not a repeat of a check that failed: no check is made
-  until they fit). **The one wait in real time**: from the answer of the search the scenario reopens the view every
-  2 s, as a reader would, until that minute is listed with more calls of both clients, at most 90 s
-  (`RECORDED_POINT_MS`: the rest of the minute, the loop's write and a read; the bound of this wait alone, no
-  product deadline; a minute that shows after it fails the scenario as one that never shows). The duration of the
-  scenario therefore depends on where in a minute it begins; it reports the wait (`models-view: alice's minute was
-  listed … s after her search was answered`). Then, the view opened once more so that its summary was asked after the
-  write: the minute is listed for all calls with a median latency, the Latency chart draws the hour's points, the
-  tile of the calls counts at least the minute's, the index line has its four figures in messages, they add up
-  (embedded, waiting and failed are what the index is to hold) and at least alice's messages are embedded (the index
-  holds every indexed message of the run, so the scenario states no total), and no element of the view carries a
-  `style` attribute; a violation of the page's content security policy would be a console error, which fails any
-  scenario. Lines and failures name counts only. Not shown here: which reading of the index the line is when the
-  loop's probe failed at that boundary (the line is then an earlier reading of this run, or none, and the scenario
-  may fail on it); the other ranges; a hold; a server without an endpoint (the Chromium cases and the server's
-  suites).
+- **models-view** (unit V6 of the embedding models; no entry of the block). The check of the Models view's mounting:
+  it runs alone, `blabber/integration/run.sh models-view`, by hand and on the landing tree of a change of the
+  mounting; in a whole run it is the last of part C. It is the one place where the page of the view meets a real
+  server's answers: the packaged executable with the scripted endpoint as its declared embedding model (the second
+  rendering, to which the scenario switches `serve` and from which it switches back), its own loop writing at the
+  minute boundaries of its clock, its plane behind its admission and the rendered proxy. The dashboard's Chromium
+  cases answer `/api/models/v1` from example answers of the shared plane (`web/README.md`, "Tests"), and the
+  server's suites have no page. Without a page first: through the proxy the view's resource answers a request
+  without a credential 401 `unauthorized` and alice's issued token 403 `forbidden`. In alice's tab the user menu's
+  items are Account, Access tokens, Models, Sign out, and the view shows the card of the declared model
+  (`contract-suite-scripted`, in use, "Declared in configuration"). **What the server recorded** is shown by the
+  growth of one minute, so that nothing recorded before the scenario's own calls can satisfy it (in a whole run an
+  earlier scenario's server with the endpoint has written minutes into the same store, under the same adoption, the
+  minute it stopped in among them). The scenario first reads from the view, as it is, what the hour's data lists for
+  the minute the clock is in (the Latency chart's data, the calls chosen as Documents and as Queries; 0 while the
+  minute is not recorded). Then it makes its own calls through the server: alice posts three messages in a room of
+  her own (`00-models-…`), a barrier message of the operator's in `<room>.index` reaches the endpoint, and her one
+  Semantic search of the room finds all of hers with `pending` 0. A stopped server writes nothing more and a running
+  one writes a minute only at the boundary that ends it, so a growth of that minute is this server's loop having
+  written it. That needs the reading, the posts, their embedding and the search within one minute of the clock (the
+  host's, which is the server's); where a boundary passed meanwhile the scenario does them once more in the minute
+  that began (not a repeat of a check that failed: no check is made until they fit). Then it reopens the view every
+  2 s, as a reader would, until the minute is listed with more calls of both clients, and requires the queries' calls
+  grown by exactly the one search and the documents' by at least alice's three messages. The view opened once more,
+  so that its summary was asked after the write: the minute is listed for all calls with a median latency, the
+  Latency chart draws the hour's points, the tile of the calls counts at least the minute's, the index line has its
+  four figures in messages, they add up (embedded, waiting and failed are what the index is to hold) and at least
+  alice's messages are embedded (the index holds every indexed message of a run, so the scenario states no total),
+  and no element of the view carries a `style` attribute; a violation of the page's content security policy would be
+  a console error, which fails any scenario. **One bound in real time**, 90 s (`RECORDED_POINT_MS`), from the
+  scenario's first step to its last check: what it is for is the rest of the minute, the loop's write and a read; no
+  product deadline. Each wait of the page is given what is left of it, each read of the page and each request is
+  raced against what is left of it, and the failure names the step and what the page listed at the readings before
+  (it reads nothing more). The two switches of `serve` are the environment's: the first one's time counts against the
+  bound, the one back follows the last check, and one that hangs is ended by the scenario's limit. The duration
+  depends on where in a minute the scenario begins; it reports it (`models-view: its last check … s after its
+  start, of them … s the wait for the minute's write`). Lines and failures name counts only. Not shown here: which
+  reading of the index the line is when the loop's probe failed at that boundary (the line is then an earlier
+  reading of the run, or none, and the scenario may fail on it); the other ranges; a hold; a server without an
+  endpoint (the Chromium cases and the server's suites).

@@ -14,8 +14,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Locator, Page } from "playwright-core";
+import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
 import { MODELS_PATH, openWorld, type ModelsAnswers, type World } from "./harness.ts";
-import { main, same, scene, text, until } from "./scenes.ts";
+import { holding, main, same, scene, text, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -108,6 +109,35 @@ test("a server without the view: when /api/models/v1 is no operation of the serv
     await page.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
     same([await outlet(page).count(), asked(loaded)], [0, ["summary"]], "no outlet, one question");
   });
+});
+
+test("a server whose answer to the page's question never comes: until the view's own deadline for a request has passed on the page's clock there is no entry and no outlet, and a page loaded at #models shows its room list under that address; at the deadline the request is ended, the entry and the outlet are there, and the view opens and shows what the server answers it", async () => {
+  const from = world.requests.length;
+  const summaries: { sent: number } = { sent: 0 };
+  let question: { release(): Promise<void> } | null = null;
+  await scene(world, "alice", "#models", async ({ page }) => {
+    await page.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
+    same(await (await userMenu(page, "alice")).getByRole("menuitem").allInnerTexts(), ["Account", "Access tokens", "Sign out"], "no entry while the server has not answered");
+    await page.keyboard.press("Escape");
+    same([summaries.sent, asked(from), await address(page), await outlet(page).count(), await main(page).isVisible()], [1, [], "#models", 0, true],
+      "the question is under way and has reached no server: the room list under the address, no outlet");
+    await world.advance(MODELS_REQUEST_TIMEOUT_MS - 1_000);
+    same([summaries.sent, await outlet(page).count(), await address(page)], [1, 0, "#models"], "a second before the deadline nothing has changed");
+    await world.advance(1_000);
+    // The outlet is there and the fragment is the view's: it opens by itself and asks the server, which answers now.
+    await opened(page);
+    await outlet(page).locator('[data-role="embedding"] .model-name').getByText(DECLARED_MODEL, { exact: true }).waitFor();
+    same([await address(page), asked(from)[0]], ["#models", "summary"], "the address is the view's, and the view's own read reached the server");
+    await page.locator("a.brand").click();
+    await closed(page);
+    same(await (await userMenu(page, "alice")).getByRole("menuitem").allInnerTexts(), ["Account", "Access tokens", "Models", "Sign out"], "the entry is offered");
+    // The held request is the one the page ended: handing it over now finds it aborted.
+    if (question === null) throw new Error("the case holds the page's question");
+    await question.release();
+  }, { models: DECLARED, prepare: async (page) => {
+    // The page's first request of the view's resource is held and never answered; every later one goes to the origin.
+    question = await holding(page, MODELS_PATH, false, () => { summaries.sent += 1; return summaries.sent === 1; });
+  } });
 });
 
 test("a server that does not say whether it has the view: answered 503, and not answered at all, the user menu offers the entry all the same (only \"no such operation\" means no view), and the view opened says in its own words what it could not read", async () => {
