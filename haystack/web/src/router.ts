@@ -1,9 +1,13 @@
 import {
-  carriesEarlierSearchText, isSearchHash, PRESET_ORDER, PRESETS, readBrowseState, readViewState, SEARCH_LABEL, SEARCH_PATH, SEARCH_VIEW, type BrowseState, type Preset,
+  carriesEarlierSearchText, isLegacyHash, isSearchHash, PRESET_ORDER, PRESETS, readBrowseState, readViewState, SEARCH_LABEL, SEARCH_PATH, SEARCH_VIEW, viewHash,
+  type BrowseState, type Preset, type View as RouteView,
 } from "./browse-state.ts";
 
 // Fragment routes (spec §5): #/<preset>?q=&sort=&direction=, #/search?q=, #/item/<key>,
 // #/item/<key>/edit. Fragments starting with #account belong to the shared account module and are never routes here.
+// Fragments starting with #models belong to the shared Models module, whatever follows the prefix, on a server that has
+// a Models view and until the server has said whether it has one: the workspace then reads nothing of them
+// (readAddress). Once the server is known to have no Models view such a fragment is read as every unknown one is.
 export type Route =
   | { readonly name: "list"; readonly preset: Preset; readonly hash: string; readonly state: BrowseState }
   /** `earlierText`: the address was a link of the earlier Search view with a text, which is now read as a query. */
@@ -16,6 +20,7 @@ export type Origin = Preset | typeof SEARCH_PATH;
 const ITEM_PREFIX = "#/item/";
 const EDIT_SUFFIX = "/edit";
 const ACCOUNT_PREFIX = "#account";
+const MODELS_PREFIX = "#models";
 export const DEFAULT_LIST_HASH = "#/browse";
 
 /**
@@ -38,6 +43,7 @@ function entryState(value: unknown): EntryState | null {
 const entry = (state: EntryState) => ({ [STATE_KEY]: state });
 
 export function isAccountHash(hash: string): boolean { return hash.startsWith(ACCOUNT_PREFIX); }
+export function isModelsHash(hash: string): boolean { return hash.startsWith(MODELS_PREFIX); }
 
 export function itemHash(key: string, edit: boolean): string {
   return `${ITEM_PREFIX}${encodeURIComponent(key)}${edit ? EDIT_SUFFIX : ""}`;
@@ -64,6 +70,26 @@ export function parseRoute(hash: string, historyState: unknown): Route {
   if (isSearchHash(hash)) return { name: "search", hash, state: readViewState(hash, SEARCH_VIEW), earlierText: carriesEarlierSearchText(hash) };
   const preset = presetOf(hash);
   return { name: "list", preset, hash: hash === "" ? DEFAULT_LIST_HASH : hash, state: readBrowseState(hash, preset) };
+}
+
+/** Whether the server has a Models view; `null` until it has answered. */
+export type ModelsView = boolean | null;
+
+/**
+ * An address as the workspace reads it: its route, and the address the page's is to be rewritten to, which a link
+ * with the legacy URL filters has (its canonical expression; the route then carries that address); `rewritten` is null
+ * where the address stays. The answer is null for a fragment that is not the workspace's to read, and nothing of
+ * such a fragment is read or rewritten: an account fragment always, and a models fragment unless the server is known
+ * to have no Models view (`modelsView` false).
+ */
+export function readAddress(hash: string, historyState: unknown, modelsView: ModelsView): { readonly route: Route; readonly rewritten: string | null } | null {
+  if (isAccountHash(hash) || (modelsView !== false && isModelsHash(hash))) return null;
+  const route = parseRoute(hash, historyState);
+  if (route.name === "item") return { route, rewritten: null };
+  const shown: RouteView = route.name === "search" ? SEARCH_VIEW : { presentation: "list", preset: route.preset };
+  if (route.state.migrationError !== null || !isLegacyHash(route.hash, shown)) return { route, rewritten: null };
+  const rewritten = viewHash(route.state, shown);
+  return { route: { ...route, hash: rewritten }, rewritten };
 }
 
 // Navigation that pushes or replaces entries does not fire hashchange: callers re-read the route afterwards.

@@ -28,7 +28,7 @@ abstract class StaticAssetsHttpContract(adapter:StorageAdapter) extends Contract
       _<-served(server.http.routes(ws).orNotFound,root)
     } yield ()
   }
-  Vector("account.js","account-client.js","account.css","ui/tokens.css").foreach { name=>
+  Vector("account.js","account-client.js","account.css","models.js","models-client.js","models.css","ui/tokens.css").foreach { name=>
     check(s"fixed $name serves replacement bytes despite equal size and Nix timestamp") { directory { dir=>run(withApp(dir) { (app,root)=>
       val file=root.resolve(name)
       val original="/* account version 1 */\n"

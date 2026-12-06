@@ -1,0 +1,93 @@
+QUERY PLAN
+Sort  (cost=85017.50..85050.17 rows=13067 width=32) (actual time=132.207..132.703 rows=13067.00 loops=1)
+  Sort Key: s.owner, s.id
+  Sort Method: quicksort  Memory: 1099kB
+  Buffers: shared hit=4826 read=1
+  I/O Timings: shared read=0.015
+  CTE n
+    ->  Seq Scan on ch_index_profiles p  (cost=1.04..2.11 rows=1 width=128) (actual time=0.093..0.098 rows=1.00 loops=1)
+          Filter: (profile = (InitPlan 1).col1)
+          Rows Removed by Filter: 3
+          Buffers: shared hit=5
+          InitPlan 1
+            ->  Limit  (cost=1.03..1.04 rows=1 width=40) (actual time=0.063..0.067 rows=1.00 loops=1)
+                  Buffers: shared hit=4
+                  ->  Sort  (cost=1.03..1.04 rows=1 width=40) (actual time=0.060..0.063 rows=1.00 loops=1)
+                        Sort Key: (count(*)) DESC, t.profile
+                        Sort Method: quicksort  Memory: 25kB
+                        Buffers: shared hit=4
+                        ->  HashAggregate  (cost=1.01..1.02 rows=1 width=40) (actual time=0.034..0.036 rows=1.00 loops=1)
+                              Group Key: t.profile
+                              Batches: 1  Memory Usage: 32kB
+                              Buffers: shared hit=1
+                              ->  Seq Scan on ch_owner_targets t  (cost=0.00..1.01 rows=1 width=32) (actual time=0.014..0.016 rows=2.00 loops=1)
+                                    Buffers: shared hit=1
+  CTE x_moved
+    ->  Nested Loop  (cost=0.16..1.86 rows=1 width=64) (actual time=0.134..0.154 rows=2.00 loops=1)
+          Join Filter: (t_1.profile IS DISTINCT FROM n_1.profile)
+          Buffers: shared hit=2 read=1
+          I/O Timings: shared read=0.015
+          ->  Hash Join  (cost=0.04..1.15 rows=1 width=64) (actual time=0.069..0.082 rows=1.00 loops=1)
+                Hash Cond: ((p_1.policy = n_1.policy) AND (p_1.descriptor = n_1.descriptor))
+                Join Filter: (p_1.embedding_space IS DISTINCT FROM n_1.embedding_space)
+                Buffers: shared hit=1
+                ->  Seq Scan on ch_index_profiles p_1  (cost=0.00..1.06 rows=6 width=128) (actual time=0.033..0.035 rows=4.00 loops=1)
+                      Buffers: shared hit=1
+                ->  Hash  (cost=0.02..0.02 rows=1 width=128) (actual time=0.018..0.020 rows=1.00 loops=1)
+                      Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                      ->  CTE Scan on n n_1  (cost=0.00..0.02 rows=1 width=128) (actual time=0.001..0.002 rows=1.00 loops=1)
+                            Storage: Memory  Maximum Storage: 17kB
+          ->  Index Only Scan using ch_owner_targets_profile on ch_owner_targets t_1  (cost=0.12..0.69 rows=1 width=64) (actual time=0.063..0.068 rows=2.00 loops=1)
+                Index Cond: (profile = p_1.profile)
+                Heap Fetches: 2
+                Index Searches: 1
+                Buffers: shared hit=1 read=1
+                I/O Timings: shared read=0.015
+  ->  Hash Right Join  (cost=765.73..84120.17 rows=13067 width=32) (actual time=78.427..124.174 rows=13067.00 loops=1)
+        Hash Cond: ((j.session_id = s.id) AND (j.revision = s.revision) AND (j.profile = m.earlier))
+        Buffers: shared hit=4820 read=1
+        I/O Timings: shared read=0.015
+        ->  Seq Scan on ch_jobs j  (cost=0.00..2568.64 rows=64864 width=93) (actual time=0.038..15.456 rows=65072.00 loops=1)
+              Buffers: shared hit=1920
+        ->  Hash  (cost=537.06..537.06 rows=13067 width=170) (actual time=11.432..11.435 rows=13067.00 loops=1)
+              Buckets: 16384  Batches: 1  Memory Usage: 5845kB
+              Buffers: shared hit=493 read=1
+              I/O Timings: shared read=0.015
+              ->  Nested Loop  (cost=0.00..537.06 rows=13067 width=170) (actual time=3.912..6.670 rows=13067.00 loops=1)
+                    Join Filter: (s.owner = m.owner)
+                    Rows Removed by Join Filter: 13067
+                    Buffers: shared hit=493 read=1
+                    I/O Timings: shared read=0.015
+                    ->  Nested Loop  (cost=0.00..0.05 rows=1 width=160) (actual time=0.235..0.257 rows=2.00 loops=1)
+                          Buffers: shared hit=7 read=1
+                          I/O Timings: shared read=0.015
+                          ->  CTE Scan on n  (cost=0.00..0.02 rows=1 width=96) (actual time=0.098..0.099 rows=1.00 loops=1)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=5
+                          ->  CTE Scan on x_moved m  (cost=0.00..0.02 rows=1 width=64) (actual time=0.135..0.153 rows=2.00 loops=1)
+                                Storage: Memory  Maximum Storage: 17kB
+                                Buffers: shared hit=2 read=1
+                                I/O Timings: shared read=0.015
+                    ->  Seq Scan on ch_sources s  (cost=0.00..373.67 rows=13067 width=42) (actual time=0.019..2.278 rows=13067.00 loops=2)
+                          Filter: (NOT tombstone)
+                          Buffers: shared hit=486
+        SubPlan 5
+          ->  Hash Join  (cost=1.14..1818.49 rows=42430 width=84) (actual time=0.091..18.096 rows=43134.00 loops=1)
+                Hash Cond: (g.profile = gp.profile)
+                Buffers: shared hit=1204
+                ->  Seq Scan on ch_generations g  (cost=0.00..1627.30 rows=42430 width=85) (actual time=0.047..9.266 rows=43134.00 loops=1)
+                      Buffers: shared hit=1203
+                ->  Hash  (cost=1.06..1.06 rows=6 width=96) (actual time=0.027..0.028 rows=4.00 loops=1)
+                      Buckets: 1024  Batches: 1  Memory Usage: 10kB
+                      Buffers: shared hit=1
+                      ->  Seq Scan on ch_index_profiles gp  (cost=0.00..1.06 rows=6 width=96) (actual time=0.017..0.018 rows=4.00 loops=1)
+                            Buffers: shared hit=1
+        SubPlan 7
+          ->  Seq Scan on ch_generations g_1  (cost=0.00..1627.30 rows=42430 width=85) (actual time=0.035..7.278 rows=43134.00 loops=1)
+                Buffers: shared hit=1203
+Planning:
+  Buffers: shared hit=679 read=1
+  I/O Timings: shared read=0.084
+Planning Time: 2.707 ms
+Execution Time: 135.328 ms
+(91 rows)

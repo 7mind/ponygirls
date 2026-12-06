@@ -1,0 +1,3 @@
+read_at_utc	published_generations	at_version_0	greatest_version	median_chain_length	p99_chain_length	chain_members	chains_with_a_gap	chains_with_an_incomplete_member	chains_with_a_snapshot_revision
+2026-12-06 01:38:42.712676	13030	10372	1040	1	36	40425	0	0	3120
+(1 row)
