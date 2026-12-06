@@ -574,7 +574,11 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *  - Without a scope, for a text without a phrase: the first step comes first and is one read through both
     *    indexes: `below` is the matching rows at an ordinal below W of the corpus' sessions. Then a gate (owner
     *    decision Q103): the text is ''dense'' when those rows number more than `ranking.dense` times the corpus'
-    *    sessions ([[SearchPolicy.rankedDensity]]).
+    *    sessions ([[SearchPolicy.rankedDensity]]). A corpus whose sessions times W are no more than `rankedPieces`
+    *    makes not even the first step and is not dense: under a filter that leaves few sessions the two steps
+    *    seldom find more pieces than are ranked whole, and the statement then paid both steps and the read of
+    *    every matching row as well (1.19 to 1.44 times the request of before, measured on a copy of production's
+    *    size, 2026-12-06). A rule of speed as the gate is: no answer depends on it.
     *    Dense: `win` is the pieces of `below`; `head` and `unfinished` are as above; `beyond` is the matching rows
     *    from W on of the unfinished sessions, a second read through both indexes, and `rest` the pieces among them.
     *    `win` and `rest` are pieces of the reader, so more of them than `rankedPieces` (`bounded`) means that the
@@ -688,7 +692,10 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
           // every matching row.
           // `below` is the matching rows below the window of every session of the corpus. `density` says whether
           // the text is dense: more such rows than `ranking.dense` times the corpus' sessions (compared as numeric:
-          // no value of either overflows).
+          // no value of either overflows). It asks that only of a corpus whose sessions times the window number
+          // more than `rankedPieces`. A smaller corpus is not dense whatever its rows, and `below`, which is read
+          // for the gate and by `win` alone, is then never executed: the index is not asked at all, and the
+          // statement is the read of every matching row with the count of the corpus before it.
           // Dense: `win` is the pieces of `below`, `head` and `unfinished` are as in the other statement, `beyond`
           // is the matching rows from the window on of the unfinished sessions, read through the index, and `rest`
           // the pieces among them. Together the pieces of the two steps are pieces of the reader: more of them than
@@ -706,7 +713,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
           def read(name: String): String = s"read_$name"
           SearchStatement(s"${readable.sql},$asked,"+
             s"${reached("below","corpus",s" AND ch.ordinal<$window")},"+
-            s"density AS MATERIALIZED(SELECT (SELECT count(*) FROM below)>?::numeric*(SELECT count(*) FROM corpus) AS dense),"+
+            s"density AS MATERIALIZED(SELECT CASE WHEN (SELECT count(*) FROM corpus)::numeric*$window>? THEN (SELECT count(*) FROM below)>?::numeric*(SELECT count(*) FROM corpus) ELSE false END AS dense),"+
             s"win AS MATERIALIZED(SELECT ${of("m")} FROM below m WHERE $dense AND $piece),"+
             s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
             s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t GROUP BY t.id HAVING sum(t.n)<?),"+
@@ -718,7 +725,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
             s"many AS MATERIALIZED(SELECT $dense AS dense,n.own<=? AS tested,CASE WHEN (SELECT decided FROM bounded) THEN true WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
             stepped(read,condition => gate(s"NOT dense AND $condition"))+
             s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM rest WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM ${read("head")} UNION ALL SELECT $row FROM ${read("rest")})")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
-            readable.args++List[Sql.Param](text)++space++List[Sql.Param](ranking.dense,sessionPieces,sessionPieces)++space++List[Sql.Param](rankedPieces)++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
+            readable.args++List[Sql.Param](text)++space++List[Sql.Param](rankedPieces,ranking.dense,sessionPieces,sessionPieces)++space++List[Sql.Param](rankedPieces)++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
         case Ranked.Placed =>
           // Under a scope the corpus is the scope's sessions: `matched` is their matching rows at every ordinal,
           // read through the index, and from there the statement is the other one.
