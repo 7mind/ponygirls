@@ -26,6 +26,12 @@ import scala.util.Using
   * changes: a start under another embedding space and a worker over every job, which must take every decision of
   * the published sessions without an annotation request and publish them.
   *
+  *     Test/runMain chronicle.EmbeddingChangeCountMeasurement space JDBC_URL DIRECTORY REVISION
+  *
+  * `space` writes `DIRECTORY/config-REVISION.json`, the same configuration under another embedding space (the
+  * revision `REVISION`): given to the command on rows that the first configuration's start made, it is the
+  * configuration of a change that is pending.
+  *
   * `SESSIONS.tsv` has a line a session: its number, its kind, its windows, its messages (not read: a window here has
   * [[perWindow]] messages) and its chain's members; docs/drafts/20261205-0030-embedding-models/u7c-measurements/
   * generate.py writes it at the counts of the readings. `DIRECTORY` takes the configuration file of the process
@@ -292,8 +298,11 @@ object EmbeddingChangeCountMeasurement {
     case List("generate",url,sessions,directory) => generate(url,Path.of(sessions),Path.of(directory))
     case List("walk",url,sessions,directory) => walk(url,Path.of(sessions),Path.of(directory))
     case List("jobs",url,sessions,directory) => jobs(url,Path.of(sessions),Path.of(directory))
+    case List("space",url,directory,revision) =>
+      val next=EmbeddingSpaceCases.space(config(url,Path.of(directory)),revision)
+      Files.writeString(Path.of(directory).resolve(s"config-$revision.json"),IdentityCases.json(next,IdentityCases.declared(next)).noSpaces); ()
     case _ =>
-      System.err.println("usage: EmbeddingChangeCountMeasurement generate|walk|jobs JDBC_URL SESSIONS.tsv DIRECTORY")
+      System.err.println("usage: EmbeddingChangeCountMeasurement generate|walk|jobs JDBC_URL SESSIONS.tsv DIRECTORY | space JDBC_URL DIRECTORY REVISION")
       sys.exit(2)
   } catch { case refused: DomainError => System.err.println(s"refused: ${refused.code}: ${refused.detail}"); sys.exit(1) }
 }
