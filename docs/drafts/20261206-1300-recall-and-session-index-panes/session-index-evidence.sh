@@ -68,12 +68,13 @@ launch() { # launch [ARGUMENTS OF PI…]: the command line of Pi in the fixture,
 launch > "$run/launch.sh"
 
 pane=tui:0.0
-wait_screen() { # wait_screen TEXT SECONDS
+wait_screen() { # wait_screen TEXT SECONDS: TEXT as the screen has it once its lines are joined, since a pane wraps
   local deadline=$((SECONDS + $2))
   while (( SECONDS < deadline )); do
-    tm capture-pane -p -J -t "$pane" > "$run/current.txt"
+    tm capture-pane -p -t "$pane" > "$run/current.txt"
+    tr -s '[:space:]' ' ' < "$run/current.txt" > "$run/current.flat"
     [[ $(tm display-message -p -t "$pane" '#{pane_dead}') == 1 ]] && { echo "evidence: Pi exited" >&2; cat "$run/current.txt" >&2; return 1; }
-    grep -Fq -- "$1" "$run/current.txt" && return 0
+    grep -Fq -- "$1" "$run/current.flat" && return 0
     sleep 0.1
   done
   echo "evidence: no '$1' on the screen after $2 s" >&2; cat "$run/current.txt" >&2; return 1
@@ -118,7 +119,7 @@ status_until() { # status_until TEXT SECONDS: opens the status pane again and ag
   local deadline=$((SECONDS + $2))
   while (( SECONDS < deadline )); do
     command '/session-index' 'esc close'
-    grep -Fq -- "$1" "$run/current.txt" && return 0
+    grep -Fq -- "$1" "$run/current.flat" && return 0
     key Escape; sleep 0.5
   done
   echo "evidence: the status pane did not come to '$1' within $2 s" >&2; cat "$run/current.txt" >&2; return 1
@@ -216,7 +217,7 @@ for width in 100 60; do
   choose 1 'every session •'
   printf '{"version":1,"indexed":"conversation-only"}\n' > "$run/store-file"; ln -sf "$run/store-file" "$agent/session-index-activity.json"
   key C-s; expect 'Apply did not complete'; shot 22-refused-save; key Escape
-  setting_row; shot 23-setting-managed; key Escape
+  settings; key Tab; key Tab; key Down; expect 'is a symbolic link and is not written here'; shot 23-setting-managed; key Escape
   rm "$agent/session-index-activity.json"
   # 12. The overview lists the entry.
   command '/pony' 'Session index'; shot 24-overview; key Escape
@@ -245,6 +246,4 @@ for asked in '/session-index' '/session-index settings'; do
   { echo "\$ pi -p '$asked'"; sed -n '/^Session index/,$p' "$run/print.err"; echo; } >> "$out/print-mode.txt"
 done
 [ "$(grep -c '^Session index' "$out/print-mode.txt")" -ge 2 ] || { echo "evidence: a print run said nothing" >&2; cat "$run/print.err" >&2; exit 1; }
-# Nothing of the owner's account in what is published: the fixture's own paths are shortened to their place in it.
-sed -i "s|$run|<fixture>|g" "$out"/*.txt
 echo "captured $(find "$out" -name '*.pane.png' | wc -l) panes in $out"
