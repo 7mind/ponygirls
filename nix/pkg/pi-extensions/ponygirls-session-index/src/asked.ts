@@ -133,7 +133,7 @@ function wordSearch(index: SessionIndex, query: string): Search {
               found.push({ file, key: hit.key, excerpt: excerpt(hit.start, hit.length) });
             }
             // Every matching chunk of the sessions that were left was on this page.
-            if (page.total <= page.hits.length) exhausted = true;
+            if (page.total <= page.hits.length || found.length === 0) exhausted = true;
           }
         },
       };
