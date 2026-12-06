@@ -27,6 +27,17 @@
  * It writes numbers and booleans only: never a title, a claim, a word, a literal, an excerpt, an episode id, a session
  * id, a project name or a path. The journals are numbered by the size of their files, the largest first. The queries
  * are drawn inside the process by a seeded rule and are neither printed nor written. No model, no network.
+ *
+ * What bounds a run on a large journal that sessions are writing. A call of `find` costs a time that grows with the
+ * journal, and a query for a common word has thousands of hits, so the replay does not ask the tool for every page of
+ * every answer (pages of 20, each a whole `find`): it compares the whole answer, every hit by its place, through the
+ * search that the tool's `find` calls (one call of `JournalSearch.find` through the index, one without it, over one
+ * reading of the journal, so a revision that a session commits meanwhile cannot part them), and asks the tool itself
+ * for the first pages and the last page only. Not fetched through the tool are then the pages between those of an
+ * answer of more than 80 hits; the table says how many hits that is. Where the journal gained a revision during the
+ * tool's pages of a case, they are asked again, and after the last time they are counted as not settled and not
+ * compared. Between two calls the replay lets the event loop run, so that a signal ends it and removes its index. It
+ * writes to standard error, as it goes, the seconds of each part of each journal.
  */
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -56,6 +67,10 @@ const DRAW_ATTEMPTS = 500;
 const MAX_FILL_CALLS = 500;
 /** How often a comparison is made again because the journal gained a revision while it ran. */
 const MAX_REPEATS = 3;
+/** How many pages of an answer the tool is asked for from its beginning; of a longer answer the last page is asked for too. */
+const MAX_PAGES_FOLLOWED = 3;
+/** The limit of a call of the search that returns every hit. */
+const ALL_HITS = Number.MAX_SAFE_INTEGER;
 /** The bounds of a request to the embedding service: those the Home Manager option gives by default. */
 const EMBEDDING_BOUNDS = { deadlineMs: 30_000, maxBatch: 16, maxInputBytes: 16_384, maxRequestBytes: 1_048_576, maxResponseBytes: 1_048_576 };
 /** How often `find` of mode hybrid is called to embed a journal before the replay says that it does not end. */
@@ -115,6 +130,9 @@ const ms = (value) => Number.isNaN(value) ? '-' : value.toFixed(1);
 const megabytes = (bytes) => (bytes / 1e6).toFixed(2);
 const load = () => loadavg().map((value) => value.toFixed(0)).join(' / ');
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+/** Lets the event loop run: a loop of calls that never wait would keep a signal's handler from ever running. */
+const breath = () => new Promise((resolve) => { setImmediate(resolve); });
+const seconds = (milliseconds) => (milliseconds / 1000).toFixed(1);
 
 /** A deterministic stream of numbers (mulberry32). */
 class Random {
@@ -202,31 +220,62 @@ async function outcome(run) {
   try { return { value: await run() }; } catch (error) { return { kind: kindOf(error) }; }
 }
 
-/** Every page of a find, followed by `nextOffset`: the hits, the total of the first page, the time of each call. */
-async function wholeAnswer(call, mode, query) {
-  const hits = [], times = [];
+/**
+ * The pages of a find that the tool is asked for: the first ones, followed by `nextOffset`, and the last one of an
+ * answer that goes on after them. The hits with the offset of each, the total of the first page, the time of each
+ * call, and how many hits of the answer were not asked for.
+ */
+async function pagesAnswer(call, mode, query) {
+  const hits = [], offsets = [], times = [];
   let total = null, unindexed = null, firstPage = null;
-  for (let offset = 0; offset !== null;) {
+  for (let offset = 0, pages = 0; offset !== null; pages++) {
+    // The last page begins at the last multiple of the page's size below the total, as following `nextOffset` gets there.
+    if (pages === MAX_PAGES_FOLLOWED) offset = Math.max(offset, Math.floor((total - 1) / MAX_PAGE_ITEMS) * MAX_PAGE_ITEMS);
+    await breath();
     const started = now();
     const page = await outcome(() => call({ action: 'find', mode, query, offset, limit: MAX_PAGE_ITEMS }));
     times.push(now() - started);
-    if (page.value === undefined) return { refused: page.kind, hits, total, unindexed, times, firstPage };
+    if (page.value === undefined) return { refused: page.kind, hits, offsets, total, unindexed, times, firstPage, notAsked: null };
     if (total === null) { total = page.value.total; unindexed = page.value.unindexed; firstPage = page.value.hits; }
-    hits.push(...page.value.hits);
-    offset = page.value.nextOffset;
+    page.value.hits.forEach((hit, at) => { hits.push(hit); offsets.push(offset + at); });
+    offset = pages === MAX_PAGES_FOLLOWED ? null : page.value.nextOffset;
   }
-  return { refused: null, hits, total, unindexed, times, firstPage };
+  return { refused: null, hits, offsets, total, unindexed, times, firstPage, notAsked: total - hits.length };
 }
 const identity = (hit) => `${hit.episodeId} ${hit.revision} ${hit.matched === 'title' ? 'title' : hit.claim}`;
-/** In what kinds two whole answers differ; empty where they are equal. Kinds only, nothing of the answers. */
+/** In what kinds the pages of two answers differ; empty where they are equal. Kinds only, nothing of the answers. */
 function differences(indexed, scanned) {
   if (indexed.refused !== null || scanned.refused !== null) return indexed.refused === scanned.refused && same(indexed.hits, scanned.hits) ? [] : ['refusal'];
   const kinds = [];
   const left = indexed.hits.map(identity), right = scanned.hits.map(identity);
   if (indexed.total !== scanned.total || left.length !== right.length) kinds.push('count');
   else if (!same(left, right)) kinds.push(same([...left].sort(), [...right].sort()) ? 'order' : 'identity');
-  else if (!same(indexed.hits, scanned.hits)) kinds.push('content');
+  else if (!same(indexed.hits, scanned.hits) || !same(indexed.offsets, scanned.offsets)) kinds.push('content');
   return kinds;
+}
+/**
+ * The whole answer of the search that the tool's `find` calls, over one reading of the journal: every hit as its
+ * episode, revision, title or claim, and the place in the text where what was asked begins.
+ */
+function wholeFound(search, latest, mode, query) {
+  const started = now();
+  try {
+    const page = search.find(latest, mode, query, 0, ALL_HITS);
+    const places = page.found.map(({ text, at }) => `${text.revision.episodeId} ${text.revision.revision} ${text.claim === null ? 'title' : text.claim + 1} ${at}`);
+    return { refused: null, places, total: page.total, ms: now() - started };
+  } catch (error) { return { refused: kindOf(error), places: [], total: null, ms: now() - started }; }
+}
+/** In what kinds two whole answers differ. */
+function wholeDifferences(indexed, scanned) {
+  if (indexed.refused !== null || scanned.refused !== null) return indexed.refused === scanned.refused ? [] : ['refusal'];
+  if (indexed.total !== scanned.total || indexed.places.length !== scanned.places.length || indexed.total !== indexed.places.length) return ['count'];
+  if (same(indexed.places, scanned.places)) return [];
+  return [same([...indexed.places].sort(), [...scanned.places].sort()) ? 'order' : 'identity or place'];
+}
+/** Whether the hits that the tool's pages gave are, by episode, revision and claim, those of the whole answer at their offsets. */
+function pagesOfWhole(pages, whole) {
+  if (pages.refused !== null || whole.refused !== null) return pages.refused !== null && whole.refused !== null;
+  return pages.total === whole.total && pages.hits.every((hit, at) => { const place = whole.places[pages.offsets[at]]; return place !== undefined && place.startsWith(`${identity(hit)} `); });
 }
 
 const scratch = privateScratch();
@@ -249,7 +298,7 @@ console.log(`host: ${cpus().length} processors, load average ${load()} at the st
 console.log(`a find is asked for pages of ${MAX_PAGE_ITEMS}; times in ms; a text is a title or a claim of a latest revision`);
 
 const exceptions = new Tally();
-const rows = { sizes: [], read: [], fill: [], find: [], cost: [], hits: [], embedded: [], proxy: [], known: [] };
+const rows = { sizes: [], read: [], fill: [], find: [], cost: [], hits: [], parts: [], embedded: [], proxy: [], known: [] };
 // The embedding service of the trial of the mode hybrid; no request is made here.
 const service = options.embedding === null ? null : embeddingService({ ...options.embedding, model: null, revision: null, dimensions: null, sendDimensions: null,
   queryPrefix: null, documentPrefix: null, normalization: null, ...EMBEDDING_BOUNDS }, nodeEmbeddingDependencies());
@@ -271,6 +320,11 @@ async function replay(index, { path, bytes }) {
   const state = () => { const row = database.prepare('SELECT count(*) AS revisions, coalesce(max(seq), 0) AS last FROM revisions').get(); return `${row.revisions} ${row.last}`; };
   const schema = database.prepare('PRAGMA user_version').get().user_version;
 
+  // The seconds of each part, written to standard error as it ends and into a table at the end.
+  const partSeconds = [];
+  let partStarted = now();
+  const partEnds = (name) => { partSeconds.push(seconds(now() - partStarted)); console.error(`journal ${index + 1}: ${name} ended after ${partSeconds.at(-1)} s`); partStarted = now(); };
+
   // Sizes.
   const latest = reader.latest();
   const texts = latest.flatMap((revision) => [revision.title, ...revision.claims.map((claim) => claim.text)]);
@@ -287,9 +341,11 @@ async function replay(index, { path, bytes }) {
   // read: every revision of every episode, page by page to the end. The revisions of an episode are numbered from 1.
   const readKinds = new Tally();
   let answered = 0, pagesRead = 0, largestText = 0, mostPages = 0;
+  partEnds('sizes');
   const readStarted = now();
   for (const head of latest) {
     for (let revision = 1; revision <= head.revision; revision++) {
+      await breath();
       let pages = 0, failed = false;
       for (let offset = 0; offset !== null;) {
         const page = await outcome(() => call({ action: 'read', episodeId: head.episodeId, revision, offset }));
@@ -304,16 +360,25 @@ async function replay(index, { path, bytes }) {
     }
   }
   const readTime = now() - readStarted;
-  // list: its pages join to the episodes that `latest` gave.
-  const listed = [];
-  let listRefused = false;
-  for (let offset = 0; offset !== null && latest.length > 0;) {
-    const page = await outcome(() => call({ action: 'list', offset, limit: MAX_PAGE_ITEMS }));
-    if (page.value === undefined) { exceptions.add(page.kind); listRefused = true; break; }
-    listed.push(...page.value.episodes.map((episode) => episode.episodeId));
-    offset = page.value.nextOffset;
+  partEnds('read');
+  // list: its pages join to the episodes that the journal has. Each page is a reading of the journal of its own, so
+  // the pages are asked for again where the journal gained a revision meanwhile; `unsettled` where it did every time.
+  let listJoins = 'unsettled';
+  for (let attempt = 0; attempt <= MAX_REPEATS && listJoins === 'unsettled'; attempt++) {
+    const before = state();
+    const listed = [];
+    let listRefused = false;
+    for (let offset = 0; offset !== null && latest.length > 0;) {
+      await breath();
+      const page = await outcome(() => call({ action: 'list', offset, limit: MAX_PAGE_ITEMS }));
+      if (page.value === undefined) { exceptions.add(page.kind); listRefused = true; break; }
+      listed.push(...page.value.episodes.map((episode) => episode.episodeId));
+      offset = page.value.nextOffset;
+    }
+    const joins = !listRefused && same(listed, reader.latest().map((revision) => revision.episodeId));
+    if (state() === before || listRefused) listJoins = joins;
   }
-  const listJoins = !listRefused && same(listed, latest.map((revision) => revision.episodeId));
+  partEnds('list');
   rows.read.push(`${number} ${String(answered + readKinds.total).padStart(9)} ${String(answered).padStart(8)} ${String(readKinds.total).padStart(5)} ${String(pagesRead).padStart(6)} ${String(largestText).padStart(13)} ${String(mostPages).padStart(10)} ` +
     `${ms(readTime).padStart(8)} ${String(listJoins).padStart(10)}  ${readKinds}`);
 
@@ -321,6 +386,7 @@ async function replay(index, { path, bytes }) {
   const fillTimes = [];
   let firstUnindexed = null, lastUnindexed = null, fillRefused = null;
   for (let calls = 0; calls < MAX_FILL_CALLS && lastUnindexed !== 0; calls++) {
+    await breath();
     const started = now();
     const answer = await outcome(() => call({ action: 'find', query: 'a', limit: 1 }));
     fillTimes.push(now() - started);
@@ -332,6 +398,7 @@ async function replay(index, { path, bytes }) {
   rows.fill.push(`${number} ${ms(fillTimes[0]).padStart(13)} ${String(firstUnindexed).padStart(15)} ${String(fillTimes.length).padStart(5)} ${ms(sum(fillTimes)).padStart(8)} ${String(lastUnindexed).padStart(14)} ` +
     `${megabytes(directorySize(indexDirectory)).padStart(8)} ${String(indexFailed).padStart(12)}${fillRefused === null ? '' : `  refused: ${fillRefused}`}`);
   besides.push({ number, before: besideBefore, after: beside });
+  partEnds('filling');
 
   // find, answers: the same question through the index and from the journal alone.
   const random = new Random(SEED + index);
@@ -357,30 +424,43 @@ async function replay(index, { path, bytes }) {
     ...Array.from({ length: LITERALS }, () => ({ mode: 'literal', query: drawnLiteral() })),
     ...Array.from({ length: ABSENT_LITERALS }, () => ({ mode: 'literal', query: absent() })),
   ].filter(({ query }) => query !== null);
-  const result = { words: { cases: 0, equal: 0, hits: 0, empty: 0, indexed: [], scanned: [], pages: 0 }, literal: { cases: 0, equal: 0, hits: 0, empty: 0, indexed: [], scanned: [], pages: 0 } };
+  const tallyOfMode = () => ({ cases: 0, equal: 0, hits: 0, empty: 0, indexed: [], scanned: [], whole: [], pages: 0, notAsked: 0, unsettled: 0 });
+  const result = { words: tallyOfMode(), literal: tallyOfMode() };
   const kinds = new Tally();
   let repeated = 0, unindexedDuring = 0;
   const checks = { claims: 0, readBegins: 0, excerptHolds: 0, titles: 0 };
   for (const { mode, query } of cases) {
-    let indexed, scanned;
+    await breath();
+    // The whole answer, through the index and without it, over one reading of the journal.
+    const read = reader.latest();
+    const wholeIndexed = wholeFound(search, read, mode, query), wholeScanned = wholeFound(scanning, read, mode, query);
+    // The tool's pages: every call reads the journal again, so they are compared only where it stayed as it was.
+    let indexed, scanned, settled, ofWhole;
     for (let attempt = 0; ; attempt++) {
       const before = state();
-      indexed = await wholeAnswer(call, mode, query);
-      scanned = await wholeAnswer(scan, mode, query);
-      if (state() === before || attempt === MAX_REPEATS) break;
+      const whole = attempt === 0 ? wholeIndexed : wholeFound(search, reader.latest(), mode, query);
+      indexed = await pagesAnswer(call, mode, query);
+      scanned = await pagesAnswer(scan, mode, query);
+      settled = state() === before;
+      ofWhole = pagesOfWhole(indexed, whole);
+      if (settled || attempt === MAX_REPEATS) break;
       repeated++;
     }
     const tally = result[mode];
     tally.cases++;
-    const differing = differences(indexed, scanned);
+    const differing = wholeDifferences(wholeIndexed, wholeScanned).map((kind) => `whole answer: ${kind}`);
+    if (settled) differing.push(...differences(indexed, scanned).map((kind) => `pages: ${kind}`), ...(ofWhole ? [] : ['pages: not those of the whole answer']));
+    else tally.unsettled++;
     if (differing.length === 0) tally.equal++;
-    for (const kind of differing) kinds.add(`${mode} ${kind}`);
-    for (const side of [indexed, scanned]) if (side.refused !== null) exceptions.add(side.refused);
-    tally.hits += scanned.hits.length;
-    if (scanned.total === 0) tally.empty++;
+    for (const kind of differing) kinds.add(`${mode}, ${kind}`);
+    for (const side of [indexed, scanned, wholeIndexed, wholeScanned]) if (side.refused !== null) exceptions.add(side.refused);
+    tally.hits += wholeScanned.places.length;
+    if (wholeScanned.total === 0) tally.empty++;
     tally.pages += indexed.times.length;
+    tally.notAsked += indexed.notAsked === null ? 0 : indexed.notAsked;
     tally.indexed.push(indexed.times[0]);
     tally.scanned.push(scanned.times[0]);
+    tally.whole.push(wholeIndexed.ms);
     if (indexed.unindexed !== null && indexed.unindexed > 0) unindexedDuring++;
 
     // Hits of the first page: read at the hit's offset begins with its claim, and the excerpt holds what was asked.
@@ -391,7 +471,9 @@ async function replay(index, { path, bytes }) {
       const read = await outcome(() => call({ action: 'read', episodeId: hit.episodeId, revision: hit.revision, offset: hit.readOffset }));
       if (read.value === undefined) exceptions.add(read.kind);
       else {
-        const revision = latest.find((candidate) => candidate.episodeId === hit.episodeId && candidate.revision === hit.revision);
+        // The revision of the hit, which may be later than the one that the replay began with.
+        const episode = reader.episodeRevision(hit.episodeId, hit.revision);
+        const revision = episode === null || episode.revision === null ? undefined : episode.revision;
         const claim = revision === undefined ? undefined : revision.claims[hit.claim - 1];
         const whole = claim === undefined ? null : `Claim ${hit.claim} of ${revision.claims.length}: ${claim.section} (${claim.basis})\n${claim.text}\n`;
         // A claim longer than a page of read is compared as far as the page goes.
@@ -401,11 +483,15 @@ async function replay(index, { path, bytes }) {
       if (holds) checks.excerptHolds++;
     }
   }
-  const part = (tally) => `${String(tally.cases).padStart(5)} ${String(tally.equal).padStart(5)} ${String(tally.empty).padStart(8)} ${String(tally.hits).padStart(6)} ${String(tally.pages).padStart(5)}`;
+  const part = (tally) => `${String(tally.cases).padStart(5)} ${String(tally.equal).padStart(5)} ${String(tally.empty).padStart(8)} ${String(tally.hits).padStart(6)} ${String(tally.pages).padStart(5)} ${String(tally.notAsked).padStart(9)} ${String(tally.unsettled).padStart(9)}`;
   rows.find.push(`${number} | ${part(result.words)} | ${part(result.literal)} | ${String(repeated).padStart(8)} ${String(unindexedDuring).padStart(15)}  ${kinds}`);
-  rows.cost.push(`${number} ${ms(median(result.words.indexed)).padStart(11)} ${ms(median(result.words.scanned)).padStart(10)} ${ms(median(result.literal.indexed)).padStart(13)} ${ms(median(result.literal.scanned)).padStart(12)}`);
+  const longest = (values) => values.length === 0 ? Number.NaN : Math.max(...values);
+  rows.cost.push(`${number} ${ms(median(result.words.indexed)).padStart(11)} ${ms(longest(result.words.indexed)).padStart(9)} ${ms(median(result.words.scanned)).padStart(10)} ${ms(longest(result.words.scanned)).padStart(9)} ` +
+    `${ms(median(result.literal.indexed)).padStart(13)} ${ms(longest(result.literal.indexed)).padStart(9)} ${ms(median(result.literal.scanned)).padStart(12)} ${ms(longest(result.literal.scanned)).padStart(9)} ${ms(longest([...result.words.whole, ...result.literal.whole])).padStart(13)}`);
   rows.hits.push(`${number} ${String(checks.claims).padStart(10)} ${String(checks.readBegins).padStart(21)} ${String(checks.excerptHolds).padStart(18)} ${String(checks.titles).padStart(10)}`);
   for (const [kind, count] of readKinds.counts) for (let n = 0; n < count; n++) exceptions.add(`read: ${kind}`);
+  partEnds('answers');
+  rows.parts.push(`${number} ${partSeconds.map((value) => value.padStart(8)).join(' ')}`);
   if (service !== null && serviceFailure === null) await hybridTrial(number, random, reader, search);
 }
 
@@ -420,6 +506,7 @@ async function hybridTrial(number, random, reader, search) {
   const refused = new Tally();
   /** One find: its answer or null, and its time. A refusal that is the service's stops the trial. */
   const asked = async (params) => {
+    await breath();
     const started = now();
     const answer = await outcome(() => ask(params));
     if (answer.value === undefined) {
@@ -488,6 +575,7 @@ async function hybridTrial(number, random, reader, search) {
 }
 
 const stopped = [];
+const began = now();
 for (const [index, journal] of journals.entries()) {
   // What a journal's replay throws may hold text of the journal: only its kind is kept.
   try { await replay(index, journal); }
@@ -503,11 +591,12 @@ for (const row of rows.read) console.log(row);
 console.log('\nfind, filling an empty index: calls until unindexed is 0');
 console.log('journal first-call-ms first-unindexed calls total-ms last-unindexed index-MB index-failed');
 for (const row of rows.fill) console.log(row);
-console.log('\nfind, answers: the whole answer through the index against the whole answer from the journal alone (all pages followed)');
-console.log('journal | words: cases equal no-match   hits pages | literal: cases equal no-match   hits pages | repeated cases-unindexed  differing by kind');
+console.log(`\nfind, answers: the whole answer through the index against the whole answer from the journal alone, every hit by its place, through the search of the tool; through the tool the first ${MAX_PAGES_FOLLOWED} pages and the last`);
+console.log('journal | words: cases equal no-match   hits pages not-asked unsettled | literal: cases equal no-match   hits pages not-asked unsettled | repeated cases-unindexed  differing by kind');
 for (const row of rows.find) console.log(row);
-console.log('\nfind, cost: the first page of a case, median');
-console.log('journal words-index words-scan literal-index literal-scan');
+console.log('not-asked: hits of the pages between, which the tool was not asked for; unsettled: cases whose pages were not compared, since the journal gained a revision each time they were asked for');
+console.log('\nfind, cost: the first page of a case through the tool, median and longest; the longest call for a whole answer through the index');
+console.log('journal words-index   longest words-scan   longest literal-index   longest literal-scan   longest whole-longest');
 for (const row of rows.cost) console.log(row);
 console.log('\nclaim hits of the first pages (through the index)');
 console.log('journal claim-hits read-begins-with-claim excerpt-holds-asked title-hits');
@@ -526,8 +615,18 @@ if (service !== null) {
     `known words, of ${trial.claims}: words ${trial.knownWords}, hybrid ${trial.knownHybrid}; a title query, median and longest ms: hybrid ${ms(median(trial.hybridTimes))} and ${ms(Math.max(0, ...trial.hybridTimes))}, words ${ms(median(trial.wordsTimes))} and ${ms(Math.max(0, ...trial.wordsTimes))}`);
   console.log(`the embedding service: ${serviceFailure === null ? 'answered every request the trial needed' : `did not answer as it must, and the trial of the mode stopped (${serviceFailure})`}`);
 }
-console.log(`\nnames in a journal's directory the same after the replay as before it: ${besides.map(({ number, before, after }) => `${number.trim()}: ${same(before, after())}`).join('; ')}`);
+console.log('\nthe parts of a replay, seconds');
+console.log('journal    sizes     read     list  filling  answers');
+for (const row of rows.parts) console.log(row);
+/** A session that writes a journal makes and removes SQLite's own files beside it; the replay opens a journal read-only and makes none. */
+const OF_A_WRITING_SESSION = new Set(['-journal', '-wal', '-shm'].map((suffix) => `${JOURNAL_FILE}${suffix}`));
+const besideSame = (before, after) => {
+  if (same(before, after)) return 'true';
+  const changed = [...before.filter((name) => !after.includes(name)), ...after.filter((name) => !before.includes(name))];
+  return changed.every((name) => OF_A_WRITING_SESSION.has(name)) ? `false (${changed.length} of SQLite's own files of a session that writes)` : `false (${changed.length} names, not all of them SQLite's own)`;
+};
+console.log(`\nnames in a journal's directory the same after the replay as before it: ${besides.map(({ number, before, after }) => `${number.trim()}: ${besideSame(before, after())}`).join('; ')}`);
 console.log(`calls that threw, by kind, all journals: ${exceptions}`);
 console.log(`replays that stopped before their end: ${stopped.length === 0 ? 'none' : stopped.join('; ')}`);
-console.log(`host: load average ${load()} at the end; resident memory ${megabytes(process.memoryUsage().rss)} MB`);
+console.log(`host: the replays took ${seconds(now() - began)} s; load average ${load()} at the end; resident memory ${megabytes(process.memoryUsage().rss)} MB`);
 if (serviceFailure !== null) process.exitCode = 1;
