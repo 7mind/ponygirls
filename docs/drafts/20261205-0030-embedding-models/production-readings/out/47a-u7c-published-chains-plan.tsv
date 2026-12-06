@@ -1,0 +1,34 @@
+QUERY PLAN
+Aggregate  (cost=2480955.65..2480955.67 rows=1 width=100)
+  CTE pub
+    ->  Hash Join  (cost=538.52..2455.93 rows=13100 width=117)
+          Hash Cond: (g.id = s.published)
+          ->  Seq Scan on ch_generations g  (cost=0.00..1627.30 rows=42430 width=101)
+          ->  Hash  (cost=374.34..374.34 rows=13134 width=32)
+                ->  Seq Scan on ch_sources s  (cost=0.00..374.34 rows=13134 width=32)
+                      Filter: (NOT tombstone)
+  ->  HashAggregate  (cost=2477024.13..2477334.78 rows=31065 width=30)
+        Group Key: "*SELECT* 1".published, "*SELECT* 1".published_version
+        ->  Append  (cost=425.75..14330.40 rows=310652 width=169)
+              ->  Subquery Scan on "*SELECT* 1"  (cost=425.75..2474.16 rows=13100 width=169)
+                    ->  Hash Join  (cost=425.75..2343.16 rows=13100 width=185)
+                          Hash Cond: (m_1.id = p.generation)
+                          ->  Seq Scan on ch_generations m_1  (cost=0.00..1627.30 rows=42430 width=117)
+                          ->  Hash  (cost=262.00..262.00 rows=13100 width=68)
+                                ->  CTE Scan on pub p  (cost=0.00..262.00 rows=13100 width=68)
+              ->  Subquery Scan on "*SELECT* 2"  (cost=0.41..10302.98 rows=297552 width=169)
+                    ->  Nested Loop  (cost=0.41..7327.46 rows=297552 width=185)
+                          ->  CTE Scan on pub p_1  (cost=0.00..262.00 rows=11257 width=84)
+                                Filter: (lineage_version IS NOT NULL)
+                          ->  Index Scan using ch_generations_lineage_version on ch_generations m_2  (cost=0.41..0.61 rows=2 width=137)
+                                Index Cond: ((lineage = p_1.lineage) AND (lineage_version <= p_1.lineage_version))
+                                Filter: (id <> p_1.generation)
+        SubPlan 3
+          ->  Seq Scan on ch_jobs j  (cost=0.00..2568.64 rows=64864 width=85)
+        SubPlan 5
+          ->  Seq Scan on ch_revisions r  (cost=0.00..9589.50 rows=52254 width=20)
+                Filter: ((epoch IS NULL) OR (envelope ? 'digest'::text))
+        SubPlan 7
+          ->  Seq Scan on ch_revisions r_1  (cost=0.00..9440.80 rows=8410 width=20)
+                Filter: (epoch IS NULL)
+(32 rows)
