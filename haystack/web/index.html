@@ -14,11 +14,14 @@
     <link rel="stylesheet" href="/ui/tokens.css" vite-ignore />
     <link rel="stylesheet" href="/ui/components.css" vite-ignore />
     <script type="module" src="/account.js" vite-ignore></script>
+    <!-- After account.js: a navigation between the two modules' pages is right only when its listener runs first. -->
+    <script type="module" src="/models.js" vite-ignore></script>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <!-- After the app stylesheet that the build injects into <head>: tokens, components, app view CSS, account.css. -->
+    <!-- After the app stylesheet that the build injects into <head>: tokens, components, app view CSS, account.css, models.css. -->
     <link rel="stylesheet" href="/account.css" vite-ignore />
+    <link rel="stylesheet" href="/models.css" vite-ignore />
   </body>
 </html>

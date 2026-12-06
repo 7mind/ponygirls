@@ -1,7 +1,6 @@
 package ponygirls.retrieval
 
 import cats.effect.IO
-import cats.syntax.all.*
 import io.circe.Json
 import org.http4s.{Header,Method,Request,Response,Status}
 import org.typelevel.ci.CIString
@@ -9,13 +8,15 @@ import java.time.Instant
 import scala.concurrent.duration.*
 
 /** What a service's process knows of its embedding, for the models' answer: the manifest it is bound to, how it came
-  * by it, what it knows of its service's identity now, and whether the service is embedding its sources again
-  * after the adoption of that manifest. `rebuilding` is the mounting service's to say and the plane derives nothing
-  * for it: a service that cannot tell gives a constant false. */
-final case class ModelsBinding(manifest: EmbeddingManifest,source: ManifestSource,state: IO[IdentityState],rebuilding: IO[Boolean])
+  * by it, the adoption of that manifest it is bound under, what it knows of its service's identity now, and whether
+  * the service is embedding its sources again after the adoption of that manifest. `adoption` is the key of the
+  * adoption as the service's ledger gave it at the start, the one the process's [[ModelReadingsWriter]] is given.
+  * `rebuilding` is the mounting service's to say and the plane derives nothing for it: a service that cannot tell
+  * gives a constant false. */
+final case class ModelsBinding(manifest: EmbeddingManifest,source: ManifestSource,adoption: AdoptionKey,state: IO[IdentityState],rebuilding: IO[Boolean])
 object ModelsBinding {
-  /** The facts of a bound embedding service. */
-  def of(bound: BoundEmbedding,rebuilding: IO[Boolean]): ModelsBinding = ModelsBinding(bound.manifest,bound.source,bound.state,rebuilding)
+  /** The facts of a bound embedding service, under `adoption`. */
+  def of(bound: BoundEmbedding,adoption: AdoptionKey,rebuilding: IO[Boolean]): ModelsBinding = ModelsBinding(bound.manifest,bound.source,adoption,bound.state,rebuilding)
 }
 /** A service's read of its manifest ledger for the models' answer: the adoptions, the last one first, at most
   * `limit` ([[ManifestLedger.history]]), in a unit of work of the service's own that only reads. */
@@ -50,7 +51,8 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   * which a dashboard's Models view reads. Shared code behind each service's own authentication: nothing here is a
   * part of a service's wire contract.
   *
-  * `binding`: None for a service without an embedding block. `history`: the service's manifest ledger. `annotation`:
+  * `binding`: None for a service without an embedding block (`config` unless its adoption is a key a ledger gives,
+  * [[AdoptionKey.wellFormed]], of the bound manifest's id). `history`: the service's manifest ledger. `annotation`:
   * the annotation model of a service that has one. `clock`: the answer's time.
   *
   * '''Every request''' under `/api/models/` is first given to `settings.authorized`; its failure is the request's
@@ -67,14 +69,23 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   * adoptions before that one, the newest first, at most [[ModelsPlane.MaxEarlier]]: `manifest`, `source`, `from`,
   * `until`, the time of the adoption that replaced it; `earlierTruncated`, true, is present where the ledger holds
   * more). An earlier adoption has `embedded` and `at` where the readings hold a reading of the index under it
-  * ([[ModelReadings.recordIndex]]): what the index held under that model when the service last read it before the
-  * model was replaced, and the minute of that reading; both are absent for an adoption nothing was written under
-  * (one made before this was recorded). `annotation` (`model`, `revision`, `policy`) is present for a service that
-  * has such a model. `index`: the last stored reading of the index among the last
-  * [[ModelsPlane.IndexWindowMinutes]] minutes (`minute`, `sources`, `embedded`, `pending`, `failed`), or null
-  * without an embedding block and where there is none. The numbers are whole sources as the service's probe counts
-  * them; for the services of the shared index `failed` is the sources returned by a failed attempt and waiting for
-  * their retry.
+  * ([[ModelReadings.recordIndex]]): the last reading written under that adoption, and its minute. A process that
+  * still runs under an adoption after the ledger replaced it goes on writing them, so `at` can be later than
+  * `until`. Both are absent for an adoption nothing was written under (one made before this was recorded).
+  * `annotation` (`model`, `revision`, `policy`) is present for a service that
+  * has such a model. `index`: the last reading of the index under the key of the adoption this process is bound
+  * under (`binding.adoption`; [[AdoptionKey]]; [[ModelReadings.recordIndex]]) where its minute is among the last
+  * [[ModelsPlane.IndexWindowMinutes]] minutes of the answer's time (`minute`, `sources`, `embedded`, `pending`,
+  * `failed`), or null: without an embedding block, where nothing was written under that key (so after a start that
+  * adopted under a key of its own, until the process has written its first minute: what an earlier process read
+  * under an adoption of another key is not this member), and where the last such reading is older, or of a later
+  * minute than the answer's. Under a key that two adoptions share the member is the last reading written under
+  * either: the process bound under the later of them answers the earlier one's until it has written its own. A process
+  * bound under an adoption that the ledger has since replaced (`adopted` is another's) answers the reading under
+  * its own: the one that adoption has among `earlier` where that list reaches it (at most
+  * [[ModelsPlane.MaxEarlier]] adoptions), and the member does not depend on the list. The numbers are whole sources
+  * as the service's probe counts them; for the services of the shared index `failed` is the sources returned by a
+  * failed attempt and waiting for their retry.
   *
   * '''`/api/models/v1/history/<range>`''', `<range>` one of `1h`, `24h`, `7d`, `30d` ([[HistoryRange]]): `version`,
   * `range`, `from`, `until`, `stepSeconds`. `from` and `until` are whole multiples of `stepSeconds` since the epoch,
@@ -119,6 +130,7 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
 final class ModelsPlane(store: ModelReadingsStore,binding: Option[ModelsBinding],history: AdoptionHistory,annotation: Option[AnnotationModel],clock: IO[Instant],
   settings: ModelsPlaneSettings) {
   import ModelsPlane.*
+  RetrievalChecks(binding.forall(bound => bound.adoption.wellFormed && bound.adoption.manifestId==bound.manifest.id),"config","the adoption of a binding of the models' plane is no key of a ledger's adoption of the bound manifest")
 
   /** Every request under `/api/models/`. */
   val routes: PartialFunction[Request[IO],IO[Response[IO]]] = {
@@ -156,9 +168,8 @@ final class ModelsPlane(store: ModelReadingsStore,binding: Option[ModelsBinding]
       adoptions <- history.last(AdoptionsRead)
       shown=adoptions.drop(1).take(MaxEarlier)
       minute=Math.floorDiv(now.getEpochSecond,SecondsAMinute)
-      read <- store.read(ReadDeadline)(stored => (stored.read(minute+1-IndexWindowMinutes,minute+1,1),stored.lastIndex(shown.map(AdoptionKey.of).distinct)))
+      counted <- store.read(ReadDeadline)(_.lastIndex((bound.adoption::shown.map(AdoptionKey.of)).distinct))
     } yield {
-      val (minutes,counted)=read
       val under=counted.map(reading => reading.adoption -> reading).toMap
       // An earlier adoption was replaced by the one before it in the ledger's order, the newest first.
       val earlier=shown.zip(adoptions).map { (entry,next) =>
@@ -170,8 +181,9 @@ final class ModelsPlane(store: ModelReadingsStore,binding: Option[ModelsBinding]
         List("adopted" -> adoptions.headOption.fold(Json.Null)(adopted => Json.obj("id" -> Json.fromString(adopted.manifest.id),"source" -> source(adopted.source),"at" -> time(adopted.adoptedAt))),
           "earlier" -> Json.arr(earlier*))++
         Option.when(adoptions.size>MaxEarlier+1)("earlierTruncated" -> Json.True)*)
-      answer(now,embedding,lastIndex(minutes).fold(Json.Null) { (at,index) =>
-        Json.obj("minute" -> time(minuteStart(at)),"sources" -> Json.fromLong(index.sources),"embedded" -> Json.fromLong(index.embedded),"pending" -> Json.fromLong(index.pending),"failed" -> Json.fromLong(index.failed))
+      answer(now,embedding,under.get(bound.adoption).filter(reading => reading.minute>minute-IndexWindowMinutes && reading.minute<=minute).fold(Json.Null) { reading =>
+        val index=reading.index
+        Json.obj("minute" -> time(minuteStart(reading.minute)),"sources" -> Json.fromLong(index.sources),"embedded" -> Json.fromLong(index.embedded),"pending" -> Json.fromLong(index.pending),"failed" -> Json.fromLong(index.failed))
       })
     }
   }
@@ -225,7 +237,7 @@ object ModelsPlane {
   /** What the ledger is asked for: the current adoption, the earlier ones of an answer, and one more, by which the
     * plane knows that the ledger holds more. */
   private val AdoptionsRead = MaxEarlier+2
-  /** How far back the last stored reading of the index is looked for. */
+  /** The minutes, the answer's last, among which the last reading of the index under the bound adoption is given. */
   val IndexWindowMinutes = 60
   /** How long the store lets each statement of the plane's read last: a deadline of a statement, not of an answer. */
   val ReadDeadline: FiniteDuration = 5.seconds
@@ -274,12 +286,6 @@ object ModelsPlane {
     case IdentityState.Unverified(since) => Json.obj("state" -> Json.fromString("unverified"),"since" -> time(since))
     case IdentityState.Changed(reported,since) => Json.obj("state" -> Json.fromString("changed"),"since" -> time(since),"reported" -> manifest(reported))
   }
-  /** The latest minute of `points` that has a reading of each of the index's four series, with them. */
-  private def lastIndex(points: List[Point]): Option[(Long,IndexState)] = points.groupBy(_.start).toList.sortBy(-_._1).collectFirst(Function.unlift { (minute,held) =>
-    def last(series: Series): Option[Long] = held.collectFirst { case Point(_,of,level: Aggregate.Level) if of eq series => level.last }
-    (last(Series.IndexSources),last(Series.IndexEmbedded),last(Series.IndexPending),last(Series.IndexFailed)).mapN((sources,embedded,pending,failed) => minute -> IndexState(sources,embedded,pending,failed))
-  })
-
   /** The series of the calls that ended in a minute: each pair's, and each role's. */
   private val endedSeries: List[Series] = ModelPair.values.toList.flatMap(Series.call(_,CallMeasure.EndedMax))++ModelRole.values.toList.map(Series.ended)
   private def seriesOf(pair: ModelPair): List[Series] = CallMeasure.of(pair.role).flatMap(Series.call(pair,_))++FailureName.values.toList.map(Series.failed(pair,_))

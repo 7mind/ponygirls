@@ -1,0 +1,761 @@
+{
+ "author": "claude-fable-5-2 (the unit's agent), from the text of each target chunk and the command of its document",
+ "questions": [
+  {
+   "target": "m001",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "Which legacy-code deletion unit removed the `migrate-model-identities` CLI?",
+   "gold": "DEL-C1",
+   "literal": "migrate-model-identities",
+   "failed": []
+  },
+  {
+   "target": "m007",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "How many characters does the row `held-z/precedent-writer-7` report in the held-out tables of the subagent brief pilot?",
+   "gold": "5451",
+   "literal": "held-z/precedent-writer-7",
+   "failed": []
+  },
+  {
+   "target": "m013",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "In the text-index unit brief that refuses a query of more than `MAX_QUERY_UNITS` UTF-16 units, a capital sigma before what kind of character makes the fold depend on what follows a letter?",
+   "gold": "case-ignorable",
+   "literal": "MAX_QUERY_UNITS",
+   "failed": []
+  },
+  {
+   "target": "m027",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "In the staged generation test that steps `PassageStorage.retireStep`, which table follows `ch_problem_passages` in the list of tables checked for no rows of the old generation?",
+   "gold": "ch_problem_spans",
+   "literal": "PassageStorage.retireStep",
+   "failed": []
+  },
+  {
+   "target": "m033",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "In the Search.scala excerpt whose lexical leg uses `websearch_to_tsquery`, the one count that chooses the statement is counted to one past which parameter?",
+   "gold": "manyAbove",
+   "literal": "websearch_to_tsquery",
+   "failed": []
+  },
+  {
+   "target": "m039",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "What path does the notify module test assign to `tokenFile`?",
+   "gold": "/run/agenix/matrix-notify",
+   "literal": "tokenFile",
+   "failed": []
+  },
+  {
+   "target": "m053",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "Which commit, by its abbreviated hash, is the manure tests change about a strip of `360 px`?",
+   "gold": "abaaf6be307e",
+   "literal": "360 px",
+   "failed": []
+  },
+  {
+   "target": "m066",
+   "class": "L",
+   "split": "development",
+   "replaces": "m059",
+   "question": "In the commit whose subject is about the `down-024` preflight, what WAL multiple was measured in the clone rehearsal?",
+   "gold": "6.0x",
+   "failed": [],
+   "literal": "down-024"
+  },
+  {
+   "target": "m073",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "In the commit message that names `StorageLimits.of(engineConfig)`, how many bytes are answered now for a page whose budget refuses it?",
+   "gold": "822",
+   "literal": "StorageLimits.of(engineConfig)",
+   "failed": []
+  },
+  {
+   "target": "m087",
+   "class": "L",
+   "split": "development",
+   "replaces": null,
+   "question": "In the search output for `ChunkProvenance`, which function wraps `r.getString(\"chunk_id\")` where an `InputChunk` is built?",
+   "gold": "unkey",
+   "literal": "ChunkProvenance",
+   "failed": []
+  },
+  {
+   "target": "m002",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?",
+   "gold": "b287ce39f",
+   "literal": "scripts/experiments/local-search/archive-replay.mjs",
+   "failed": []
+  },
+  {
+   "target": "m008",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the investigation that mentions the throwaway scripts under `debug/p4/`, which of those scripts counts the reports?",
+   "gold": "analyze.py",
+   "literal": "debug/p4/",
+   "failed": []
+  },
+  {
+   "target": "m014",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the reviewer-focus document that adds a negative control with the input bound `0 <= attempt <= 20`, at what time of day (UTC) did screening start?",
+   "gold": "17:26:06",
+   "literal": "0 <= attempt <= 20",
+   "failed": []
+  },
+  {
+   "target": "m028",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "literal": "deliveryOf",
+   "failed": []
+  },
+  {
+   "target": "m034",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the `FindOrder.Relevance` branch of the Postgres find, which val holds `flags(\"page\")`?",
+   "gold": "matchedOfPage",
+   "literal": "FindOrder.Relevance",
+   "failed": []
+  },
+  {
+   "target": "m040",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which test follows `test_metadata_scalar_boundaries_and_exact_filters` in the metadata client tests of manure?",
+   "gold": "test_cli_upload_forwards_metadata_and_rejects_duplicates_locally",
+   "literal": "test_metadata_scalar_boundaries_and_exact_filters",
+   "failed": []
+  },
+  {
+   "target": "m054",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which commit, by its abbreviated hash, introduced `stripStaleThinking` in the log of the context archive extension?",
+   "gold": "9f16d17012a6",
+   "literal": "stripStaleThinking",
+   "failed": []
+  },
+  {
+   "target": "m060",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the diff stat that lists `OwnerLeaseBoundaryTest.scala`, which JSON file at the repository root changed besides `deps.lock.json`?",
+   "gold": "lockfile-config",
+   "literal": "OwnerLeaseBoundaryTest.scala",
+   "failed": []
+  },
+  {
+   "target": "m074",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the `flake.nix` diff, which provider does `defaultModelsCheck` assert for `defaultModels.pi.provider`?",
+   "gold": "xiaomi-token-plan-ams",
+   "literal": "defaultModels.pi.provider",
+   "failed": []
+  },
+  {
+   "target": "m088",
+   "class": "L",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the search output for `ProblemPassageHttp`, a comment in AnnotationContinuationTest.scala names the cases from G2-T1 up to which last case?",
+   "gold": "G2-T18",
+   "literal": "ProblemPassageHttp",
+   "failed": []
+  },
+  {
+   "target": "m003",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which evidence file backs the statement that folding lets a single member escape the set of joinable glyphs?",
+   "gold": "02-closure",
+   "failed": []
+  },
+  {
+   "target": "m009",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "What is the disposable helper called that exports every declaration offered to agents so that sizes can be compared?",
+   "gold": "TmpCatalogDump",
+   "failed": [
+    "What is the disposable helper called that exports every definition offered to agents so that sizes can be compared?"
+   ]
+  },
+  {
+   "target": "m015",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "What was the smallest size reached by the lengthy closing inputs?",
+   "gold": "185,398",
+   "failed": []
+  },
+  {
+   "target": "m029",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which registry type do these teardown specs instantiate before creating a delegated work handle?",
+   "gold": "NativeSessions",
+   "failed": []
+  },
+  {
+   "target": "m035",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which layout label do the seeded index builds carry in the retargeting SQL script?",
+   "gold": "ContextAwareProblems",
+   "failed": []
+  },
+  {
+   "target": "m041",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which telemetry notification is emitted if grabbing the upcoming task blows up?",
+   "gold": "ClaimFailed",
+   "failed": []
+  },
+  {
+   "target": "m055",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "How many lines did the investigation note about a sporadically red concurrency check gain in that summary of changed paths?",
+   "gold": "676",
+   "failed": []
+  },
+  {
+   "target": "m061",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which change, by its abbreviated id, merely re-flowed a single bullet of the benchmark chapter to fit the line length?",
+   "gold": "fc7bbcf47175",
+   "failed": []
+  },
+  {
+   "target": "m075",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which secret phrase does the end-to-end harness for the terminal client employ for its made-up account?",
+   "gold": "synthetic-cli-acceptance",
+   "failed": []
+  },
+  {
+   "target": "m089",
+   "class": "Rp",
+   "split": "development",
+   "replaces": null,
+   "question": "Which labelling implementation backed by a vendor API gets constructed for the capturing task runner?",
+   "gold": "OpenAIProblemPassageAnnotator",
+   "failed": []
+  },
+  {
+   "target": "m004",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which fake upstream stands in during the verification that exercises launching against a vector vendor's self-description?",
+   "gold": "ProviderStub",
+   "failed": []
+  },
+  {
+   "target": "m010",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which literal did the starting version wrongly hand to a floating-point conversion in the sub-second scenario?",
+   "gold": "250m",
+   "failed": []
+  },
+  {
+   "target": "m016",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "What is the row label, in the taxonomy of revisions to remembered statements, for swapping a condensed rendering while keeping what lies beneath?",
+   "gold": "Distillation",
+   "failed": []
+  },
+  {
+   "target": "m030",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which SQLSTATE value is thrown when somebody tries to modify a frozen row of stored history?",
+   "gold": "23514",
+   "failed": []
+  },
+  {
+   "target": "m036",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which database option decides the duration for which superseded pieces linger before deletion in live deployments?",
+   "gold": "old_parts_lifetime",
+   "failed": []
+  },
+  {
+   "target": "m042",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which network wrapper does the steering helper for the simulated backend instantiate inside its constructor?",
+   "gold": "LoopbackTransport",
+   "failed": []
+  },
+  {
+   "target": "m056",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which spec got the largest number of modified lines in the messaging backend's summary of changed paths?",
+   "gold": "BatchingPullSuite",
+   "failed": []
+  },
+  {
+   "target": "m062",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which commit hash introduces a proof that no query route returns records that are provisional, withdrawn, replaced or inaccessible?",
+   "gold": "c094c1ca84e6",
+   "failed": []
+  },
+  {
+   "target": "m076",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "What made-up future upgrade step does the hand-over spec plant to simulate a deployment newer than the program understands?",
+   "gold": "9999-later",
+   "failed": [
+    "What made-up future upgrade step does the hand-over spec plant to simulate an instance newer than the program understands?"
+   ]
+  },
+  {
+   "target": "m090",
+   "class": "Rp",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which slash verb of the chooser plugin sets the reasoning effort?",
+   "gold": "pick-thinking",
+   "failed": [
+    "Which slash entry of the chooser plugin sets the reasoning effort?"
+   ]
+  },
+  {
+   "target": "m005",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the Manure ClickHouse design table, which application function computes the case fold used for catalogue matching?",
+   "gold": "Exact.matching",
+   "failed": []
+  },
+  {
+   "target": "m011",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the tracker fixes notes, what was the id of the supervised background task under which Chronicle's final full backend run completed?",
+   "gold": "bgt-6f6a7822d5d03310",
+   "failed": []
+  },
+  {
+   "target": "m017",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "Which log file recorded the bounded red browser run in the Haystack search UX notes?",
+   "gold": "browser-red-bounded",
+   "failed": []
+  },
+  {
+   "target": "m031",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the ClickHouse retrieval test backends, what string is the Kind of the test preference rows?",
+   "gold": "test.indexing-preference",
+   "failed": []
+  },
+  {
+   "target": "m037",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the NixOS podman module, with which permission mode do the tmpfiles rules create the LLM socket directory?",
+   "gold": "0750",
+   "failed": []
+  },
+  {
+   "target": "m043",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "Which collector id with a slash in it does the activity snapshot plan test report for owner a?",
+   "gold": "host-2/root",
+   "failed": []
+  },
+  {
+   "target": "m063",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "Which commit repaired the Home Manager fixtures of Haystack after pi's MCP override change?",
+   "gold": "f27969fcf836",
+   "failed": []
+  },
+  {
+   "target": "m065",
+   "class": "Rm",
+   "split": "development",
+   "replaces": "m057",
+   "question": "Which commit repaired the diagnostics for ast-grep patterns and how Git worktrees are looked up?",
+   "gold": "53a121a99485",
+   "failed": []
+  },
+  {
+   "target": "m077",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the semantic leg patch, which detail value does the DomainError carry when a recounted leg turns out incomplete?",
+   "gold": "incompleteDetail",
+   "failed": []
+  },
+  {
+   "target": "m091",
+   "class": "Rm",
+   "split": "development",
+   "replaces": null,
+   "question": "In the rites Postgres store, which failure code is set when running runs with a persisted intent are marked PublicationUncertain?",
+   "gold": "publication-reconciliation-required",
+   "failed": []
+  },
+  {
+   "target": "m006",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the Manure artifact browsing and passwords validation notes, which receipts directory was kept for the migration handoff?",
+   "gold": "migration-handoff-receipts",
+   "failed": []
+  },
+  {
+   "target": "m012",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the brief of the semantic check unit, which script is listed last among the deliverables, after the runner?",
+   "gold": "measurer",
+   "failed": []
+  },
+  {
+   "target": "m018",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?",
+   "gold": "Bustamante",
+   "failed": []
+  },
+  {
+   "target": "m032",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the main.ts of the worker of Rites, which function comes out of the stdio module?",
+   "gold": "readAllBounded",
+   "failed": []
+  },
+  {
+   "target": "m038",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the blabber Postgres indexing preference suite, which table besides the retrieval chunks table must hold zero rows after Bob disables indexing while his request is out?",
+   "gold": "pony_retrieval_accepted",
+   "failed": []
+  },
+  {
+   "target": "m044",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the cuckoo memory pilot's grade tests, which helper fetches the task of an id in the test about source provenance?",
+   "gold": "getCase",
+   "failed": []
+  },
+  {
+   "target": "m058",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which commit introduced Home Manager user units for an embedding server, together with its hm-eval check?",
+   "gold": "244c96e252e3",
+   "failed": []
+  },
+  {
+   "target": "m064",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which new fixture module was added under the Historian tests in the diff stat where ponygirls-decisions became ponygirls-inbox?",
+   "gold": "counted-journal",
+   "failed": []
+  },
+  {
+   "target": "m078",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the nix/tests diff, which constant replaced the literal 8 for maxConnections in the limits of the test databases?",
+   "gold": "SERVER_MAX_CONNECTIONS",
+   "failed": []
+  },
+  {
+   "target": "m092",
+   "class": "Rm",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the search output for SearchIndexContract, which private val does TagSearchTest define right after its class declaration?",
+   "gold": "emptyFilter",
+   "failed": []
+  },
+  {
+   "target": "m101",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the Manure test triage document, which environment variable's text in the Tests section of the README needs updating?",
+   "gold": "MANURE_FIREFOX_BIN",
+   "failed": []
+  },
+  {
+   "target": "m103",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the added held-out tables of the subagent brief pilot, how many characters does the eleventh cap-writer run of arm z report?",
+   "gold": "7914",
+   "failed": []
+  },
+  {
+   "target": "m105",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the objective steward pilot notes, during which case did the first interruption control of an owned process fail?",
+   "gold": "case2",
+   "failed": []
+  },
+  {
+   "target": "m115",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the ClickHouse retrieval statements test, which Names helper builds the vectors table name passed to RetrievalStatements?",
+   "gold": "Names.vectors",
+   "failed": []
+  },
+  {
+   "target": "m117",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the cuckoo extension's preferences.ts, which function resolves the preferences up to a given scope from the layers?",
+   "gold": "throughScope",
+   "failed": []
+  },
+  {
+   "target": "m119",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the ontology memory curation clock controls test, what terminal code does an attempt get whose response arrives late?",
+   "gold": "curation-expired",
+   "failed": []
+  },
+  {
+   "target": "m129",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the diff stat that touches pi's package of subagents for Claude Code, which C source file was added for ponygirls-subagents?",
+   "gold": "darwin-process-info",
+   "failed": []
+  },
+  {
+   "target": "m131",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "Which owner question is cited as the source of the wording that held rows of Chronicle's web activity page show about the end of their hold?",
+   "gold": "Q178",
+   "failed": []
+  },
+  {
+   "target": "m141",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "In the commit with Manure's CLI specification, which environment variable gives fetch the external password?",
+   "gold": "MANURE_EXTERNAL_PASSWORD",
+   "failed": []
+  },
+  {
+   "target": "m151",
+   "class": "N",
+   "split": "development",
+   "replaces": null,
+   "question": "Which table does Chronicle's migration number 011, about context coverage, create?",
+   "gold": "ch_context_spans",
+   "failed": []
+  },
+  {
+   "target": "m102",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the benchmark dataset notes of the embedding models work, how many records at most, out of 602, does one tuning query find that already existed at asking time?",
+   "gold": "467",
+   "failed": []
+  },
+  {
+   "target": "m104",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the Chronicle UX groundwork findings, which inventory entry documents the silent validation of an account name made only of whitespace?",
+   "gold": "account-whitespace-name",
+   "failed": []
+  },
+  {
+   "target": "m106",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the constructive test taxonomy skill, what short label stands for a performance test that is effectual with good communication?",
+   "gold": "Perf-E-Good",
+   "failed": []
+  },
+  {
+   "target": "m116",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the inner-loop test script of Haystack, which script of the browser part serves the packaged web root?",
+   "gold": "restart.mjs",
+   "failed": []
+  },
+  {
+   "target": "m118",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In 04_sizes.py of the Chronicle ClickHouse design, which single owner id is used for the scope of one owner?",
+   "gold": "owner-007",
+   "failed": []
+  },
+  {
+   "target": "m120",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In Chronicle's StoreFailureHttpTest, which fixture helper sends a part before the call that commits an upload?",
+   "gold": "UploadFixtures.send",
+   "failed": []
+  },
+  {
+   "target": "m130",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the Manure diff stat that changes the CLI and its output module, which browser test of the viewer about heading links is listed?",
+   "gold": "heading-links.browser",
+   "failed": []
+  },
+  {
+   "target": "m132",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "Which commit made the navigation strip in the masthead of Chronicle's web app scroll on phones to keep the active entry visible?",
+   "gold": "327ee4de6c09",
+   "failed": []
+  },
+  {
+   "target": "m142",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the Manure ArtifactsContract patch, what name does the upload get that is initialised for the test of a fault at commit?",
+   "gold": "commit-fault",
+   "failed": []
+  },
+  {
+   "target": "m152",
+   "class": "N",
+   "split": "held-out",
+   "replaces": null,
+   "question": "In the notes on how reliable the browser suite is, found by a search for heartbeatInterval, the heartbeat case of Activity sets that interval to half of which constant?",
+   "gold": "ACTIVITY_POLL_INTERVAL_MS",
+   "failed": []
+  }
+ ],
+ "dropped": [
+  {
+   "target": "m059",
+   "reason": "no token of the chunk is held by its document alone: the commit lines are printed by overlapping ranges of git log in the sample"
+  },
+  {
+   "target": "m057",
+   "reason": "no token of the chunk is held by its document alone: the paths are listed by other diff stats in the sample"
+  }
+ ]
+}

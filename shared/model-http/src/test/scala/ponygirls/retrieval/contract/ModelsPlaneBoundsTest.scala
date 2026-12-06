@@ -16,8 +16,9 @@ class ModelsPlaneBoundsTest extends munit.FunSuite {
     val readings=Series.all.map(series => if(series.kind==SeriesKind.Histogram) Reading(series,Max,Max,Vector.fill(DurationBounds.counts-1)(0L):+Max) else Reading.of(series,Max))
     val minute=minuteOf(Now)
     f.unit(stored => (minute-1445 to minute).foreach(at => List(writer,otherWriter).foreach(stored.record(_,at,readings))))
+    f.unit(_.recordIndex(AdoptionKey(wide33.id,at("2026-12-05T13:39:00Z")),minute,IndexState(Max,Max,Max,Max)))
     (0 until 30).foreach(n => f.adopt(if(n%2==0) wide32 else wide33,ManifestSource.Reported,at("2026-12-05T13:10:00Z").plusSeconds(n*60L)))
-    val plane=f.plane(f.bound(wide33,ManifestSource.Reported,IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),Some(annotator))
+    val plane=f.plane(f.bound(wide33,ManifestSource.Reported,AdoptionKey(wide33.id,at("2026-12-05T13:39:00Z")),IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),Some(annotator))
     val day=f.get(plane,history(HistoryRange.Day))
     assertEquals(day.status,Status.Ok)
     // The answer has everything an answer can have: six entries, each with every failure name, and no point without a number.

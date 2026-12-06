@@ -122,7 +122,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     start <- EmbeddingStart(config, stated.saved, timing, IO.pure(now), line => world.said.update(_ :+ line)).map(_.getOrElse(fail("the configuration has no embedding block")))
     storage = world.store.serving(config.policy, Some(start.profile), indexing)
     _ <- Resource.eval(storage.openIndex(recording(start)).flatMap(projection => start.opened *> projection))
-    embedding <- start.bound
+    embedding <- start.bound(EmbeddingTelemetry.noop)
   } yield new Server(start, storage, embedding, new HaystackRetrieval(config.policy, Some(start.profile), storage.index, storage.background, Some(embedding.client), config.batchSize),
     world.said.get.map(_.drop(before)), failed)
   private def serving(world: World, config: RetrievalConfig, timing: EmbeddingStart.Timing, now: Instant): Resource[IO, Server] = serving(world, config, timing, now, _.record)
@@ -220,7 +220,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     auth <- IO.blocking(Auth.load(authConfig(world.dir)))
     hub <- LiveHub.create
     accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(server.storage.accounts), () => auth, imperative)
-  } yield new Surface(new Http(() => auth, new ItemService(server.storage.items, (_, _) => IO.unit), hub, None, server.retrieval, accounts))
+  } yield new Surface(new Http(() => auth, new ItemService(server.storage.items, (_, _) => IO.unit), hub, None, server.retrieval, accounts, None))
 
   check("a first start with a reported identity adopts the manifest its service reports: the adoption is recorded with its source and the start's time, the index is opened under the manifest's profile, everything the store holds is embedded and found by a semantic query; the service is asked for its manifest once and bound verified") { world =>
     val config = reported(world)

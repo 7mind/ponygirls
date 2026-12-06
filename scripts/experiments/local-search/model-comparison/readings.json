@@ -1,0 +1,44 @@
+{
+ "about": "The reader's notes that the refined coding rests on (protocol, amendment 1). A question is ambiguous where a run gave an answer that the reader finds correctly taken from another document of the session than the target's; such a question is left out of both arms for both subjects in the refined figures.",
+ "ambiguous": [
+  {
+   "question": "m009",
+   "seenIn": [
+    "pilot-fable-BC-m009-1",
+    "pilot-sol-AC-m009-1",
+    "pilot-sol-BC-m009-1",
+    "counted-fable-AC-m009-1",
+    "counted-fable-AV-m009-1",
+    "counted-fable-BC-m009-1",
+    "counted-fable-BV-m009-1",
+    "counted-sol-AC-m009-1",
+    "counted-sol-AV-m009-1",
+    "counted-sol-BC-m009-1",
+    "counted-sol-BV-m009-1"
+   ],
+   "answer": "/dump-tools",
+   "rationale": "The archived report on the size of tool definitions says its numbers come from a throwaway `/dump-tools` command that dumps pi's registry of tools; that is a disposable helper that exports what agents are offered so that sizes can be compared, as the question asks, and fits its word \"every\" better than the target's helper, which dumps one server's catalog."
+  },
+  {
+   "question": "m075",
+   "seenIn": [
+    "counted-fable-AV-m075-1",
+    "counted-sol-AC-m075-1",
+    "counted-sol-AV-m075-1",
+    "counted-sol-BC-m075-1"
+   ],
+   "answer": "protected-password",
+   "rationale": "The archived tests of Haystack's command-line client run that client against a server of their own with a made-up account `alice`, whose password file they write as `protected-password`; that is a harness for a terminal client with a secret phrase for a made-up account, as the question asks. The target's runner is the one of Chronicle's client."
+  }
+ ],
+ "notAmbiguous": [
+  {
+   "question": "m062",
+   "seenIn": [
+    "counted-sol-BV-m062-1"
+   ],
+   "answer": "325c40be637d26c3bf2764efb842c761a01d27f7",
+   "rationale": "That commit is about which stored start may fail a read filtered by time; it adds no test that a search path finds no staged, retired, superseded or unreadable row. The answer stays wrong."
+  }
+ ]
+}
