@@ -11,7 +11,8 @@ reads only files that are new or changed and then writes sessions.jsonl, calls.j
 A file that no longer exists drops out of the outputs. The files the outputs were made from (those found by this
 run, each as it was last read) are an output too, transcripts/scanned-files.jsonl: what is derived later from "the
 scan" (a family of sessions, for one) is derived from that list and not from the files that exist then. The record
-names when the run began: every file was found, and its size and time compared, after that instant.
+names when the run began: every file was found, and its size and time compared, after that instant. A scan is made
+after its limit: while the host's clock is before --until, it refuses before it lists or opens anything.
 
 Bounds: --max-files (more files found: refused before reading), --max-line-bytes (a longer line is counted and
 skipped), --deadline-seconds (no file is started after it; the run then ends 3 and a later run continues).
@@ -175,10 +176,23 @@ def main():
     parser.add_argument("--max-files", required=True, type=int)
     parser.add_argument("--max-line-bytes", required=True, type=int)
     parser.add_argument("--deadline-seconds", required=True, type=int)
-    arguments = parser.parse_args()
+    scan(parser.parse_args())
+
+
+def clock():
+    """The host's clock, in seconds since the epoch."""
+    return time.time()
+
+
+def scan(arguments):
+    """One scan, with the command's arguments. A scan is made after its limit: while the clock is before it, the
+    scan refuses before it lists or opens anything (a transcript read before the limit can lack calls made before
+    the limit, and a scan started early reads calls that nothing may read yet)."""
+    until_ms = benchmark_data.instant_ms(arguments.until)
+    if clock() * 1000 < until_ms:
+        raise SystemExit("refused: the scan's limit (%s) is still to come; a scan is made after its limit, and before it nothing is listed or opened" % arguments.until)
     started = time.monotonic()
     began_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    until_ms = benchmark_data.instant_ms(arguments.until)
     directory = os.path.join(store.require_data_dir(arguments.data_dir), "transcripts")
     os.makedirs(directory, mode=0o700, exist_ok=True)
     state_path = os.path.join(directory, "files.jsonl")

@@ -4,6 +4,11 @@ A4 and A6 of docs/drafts/20261205-0030-embedding-models/student-training-plan.md
 each command holds). The final test is one run, of the checkpoint that was chosen, as it was scored when it was
 chosen, over queries that nothing before the choice has read.
 
+    scan      the scan of the final test: scan_transcripts.py into <student-dir>/scans/final, with the window's end as
+              its limit. The command takes no limit and no tree: the window's end is the constant WINDOW_END, and
+              while the host's clock is before it the scan refuses before it lists or opens anything; the
+              transcripts are the host's (TRANSCRIPT_ROOTS). A rehearsal does not use this command: its driver
+              scans the made-up tree in the rehearsal's own directory, which is no argument either.
     queries   refuses without the recorded choice, and unless the scan it reads was made for the window's end and
               began after it (a file read before the end can lack calls made before the end). Everything it takes
               from transcripts it takes from that scan's outputs, the campaign's family among it (the scan's own
@@ -222,6 +227,24 @@ def scan_gate(record, end, end_ms):
         raise SystemExit("refused: the scan must be complete, made after the window's end (%s) and with that instant as its limit" % end)
     if "began_at" not in record or benchmark_data.instant_ms(record["began_at"]) < end_ms:
         raise SystemExit("refused: the scan began before the window's end (%s), or does not say when it began" % end)
+
+
+# The transcripts of the host that the final test's scan reads: the roots of main sessions and of subagent runs, as
+# the benchmark's own scan read them (benchmark-dataset.md). They are no argument of the final test's scan.
+TRANSCRIPT_ROOTS = ("~/.pi/agent/sessions", "~/.pi/agent/subagents")
+
+
+def scan(arguments):
+    """The scan of the final test (the command `scan`). The limit is no argument: it is the window's end."""
+    import scan_transcripts
+    student = unit_dir(arguments.student_dir, FINAL)
+    if scan_transcripts.clock() * 1000 < WINDOW_END_MS:
+        raise SystemExit("refused: the window of the final test ends at %s; before that instant its scan lists and opens nothing" % WINDOW_END)
+    directory = os.path.join(student, "scans", FINAL.whole)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
+    scan_transcripts.scan(argparse.Namespace(data_dir=directory, main_root=TRANSCRIPT_ROOTS[0], subagents_root=TRANSCRIPT_ROOTS[1], until=WINDOW_END, workers=arguments.workers,
+                                             max_files=arguments.max_files, max_line_bytes=arguments.max_line_bytes, deadline_seconds=arguments.deadline_seconds))
 
 
 def recorded_choice(student):
@@ -759,6 +782,10 @@ def main():
     one.add_argument("--first-judge-dir", required=True, help="the model directory of the judge by whose grades the choice was made")
     one.add_argument("--other-family-judge-dir", required=True, help="the model directory of the judge of another family: the rule must hold by its grades too")
     one.add_argument("--judge-beside-dir", required=True, help="the model directory of the judge whose figures stand beside")
+    five = commands.add_parser("scan")
+    five.add_argument("--student-dir", required=True)
+    for bound in ("--workers", "--max-files", "--max-line-bytes", "--deadline-seconds"):
+        five.add_argument(bound, required=True, type=int)
     two = commands.add_parser("queries")
     two.add_argument("--data-dir", required=True, help="the benchmark's data directory")
     two.add_argument("--student-dir", required=True)
@@ -775,7 +802,7 @@ def main():
     four.add_argument("--slice", required=True, choices=["S2", "S2r"], help="S2 into the run %s, then S2r into the run %s" % (FINAL_RUN, FINAL_RESERVED_RUN))
     four.add_argument("--model-dir", required=True)
     arguments = parser.parse_args()
-    {"manifest": manifest, "queries": queries, "draw": draw, "write": write}[arguments.command](arguments)
+    {"manifest": manifest, "scan": scan, "queries": queries, "draw": draw, "write": write}[arguments.command](arguments)
 
 
 if __name__ == "__main__":
