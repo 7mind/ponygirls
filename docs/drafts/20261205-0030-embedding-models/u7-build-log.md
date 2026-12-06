@@ -1348,8 +1348,9 @@ Lines are of the tree at `e9f3ecfff`. `operations.md` is `chronicle/docs/operati
   The new case of `OwnerProfileSwitchHttpTest` (the browser's process is of the fixture's second annotation model;
   the other process is `EmbeddingSpaceCases.space` of it). S3's author had inferred it. The case passes on the code
   as it is: it is a case of what the unit built, and nothing was changed to make it pass.
-- **Read in the code, as the table says, and asserted by cases of the slices before** (their titles read, not run
-  again here): everything else that the texts say of this release.
+- **Read in the code, as the table says**: everything else that the texts say of this release. Cases of the slices
+  before hold much of it; which sentence is held by which case was not gone through, and no suite was run for it.
+  The first reading then found thirteen sentences that said more than the lines they were read from (below).
 - **Read in the specification and not in code of this tree**: what a process of a release before the unit does
   with the jobs that a retargeting queued (3.2's second and third point; the first was read in that release's
   code); which sessions fail `annotation-decision-unmatched` (4.9: model identity v1; the text says that it was
@@ -1414,6 +1415,44 @@ Lines are of the tree at `e9f3ecfff`. `operations.md` is `chronicle/docs/operati
 - U7.R26, the measurement (D16).
 - The runs of the slice's end and the README's leg tables: after the merge of the review's corrections (point 10).
 
+### After the first reading
+
+The texts at `e8af3d5ed` were read once by a second model family against the code and the specification
+(`.local/embedding-models-20261205/evidence/U7/review-S8-texts-1.md`: revise, 13 blocking; the coordinator's rulings
+in `classification-S8-texts-1.md` beside it). Each finding is a sentence that said more than the code does, or an
+order that let the one-way step come before its backup. Each is corrected by narrowing the sentence to the cited
+lines, which were read again on this branch; nothing is added but what those lines do. Lines of `operations.md`,
+`chronicle/CONTRACT.md` and `nix/nixos/chronicle.nix` are of the tree of the commit that holds this part.
+
+| | The finding | Read again | The text now |
+|---|---|---|---|
+| A1 | the order put the installation before the backup, also where a second embedding space of an annotation identity is registered already, so that the installation itself passes the one-way step | `operations.md`, "The one-way step" (its statement); `PublishedDecisions.scala:23-25` | the preconditions' head (`:1375-1380`): the exception, checked before anything else, with the backup and the stop of earlier releases before the installation; precondition 2 (`:1401-1405`); the order's step 1 begins with the statement, and its backup comes before the installation where the statement returns a row (`:1443-1449`); `CONTRACT.md:159` and `README.md:866` name the installation as the step |
+| A2 | the gate was said to refuse where the start goes on | `PostgresLifecycle.scala:176-181`, `:249`, `:278-279` | the three outcomes (`:1556-1565`: missing above the bound refused; invalid refused at any size; a valid index passes whatever the table measures, a missing one within the bound is built by the start); the second ask "by the same rule" (`:1566-1568`); "**The gate is no safeguard against an adoption**" (`:1569-1570`); "a process that is restarted first is refused there", of an archive above the bound (`:1580-1582`); the order's step 9 (`:1463`) |
+| B1 | "the job of a new revision … fails at the same window, so content that is appended is not published" | `PublishedDecisions.scala:219-229`; `IndexCheckpoints.scala:83-85` | `:1740-1744`: it fails there for as long as that window holds published content alone; where an append adds a message to that very window, the window is no longer of published content and the annotation model is asked for it unless a run holds a decision for its new content. `CONTRACT.md:163` alike, and without "only" before the rebuild |
+| B2 | "the sessions' new jobs take the published decisions, and not what the rebuild had decided" | `PublishedDecisions.scala:219-229` (`rebuilding`, `continued`); `EmbeddingSpaceChange.scala:116-136` | `:1698-1700`: so for published content; for content that is not published the job in the place of a member's unfinished job takes what that member's run had accepted |
+| B3 | "is searched from that start on" (a return) | `IndexProfiles.scala:90-103`, `:116-118` | `:1804-1808`: it counts as embedded from that start on; a reader is answered again only once no session that it can read is pending, under a scope as without one; a replaced session is pending while its job is queued or running |
+| B4 | one refusal of `RetryJob` and a job in the ended job's place were promised; "each is asked whole again" | `Database.scala:235-242`; `EmbeddingSpaceChange.scala:96-106`, `:116-128` | `:1722-1729`: a job stands in its place only where it was the head's job under the owner's earlier target and the session was not published under the new profile at that head; the conflict is of the newer revision where there is one (checked first), of the target profile otherwise. `chainsDropped` (`:1551`): the clause is deleted |
+| B5 | "a start that finds no owner to move writes nothing"; the module's descriptions took an adoption for a retargeting | `PostgresLifecycle.scala:278-283`, `:315`; `EmbeddingSpaceChange.scala:60-62`, `:158-169` | `:1484-1489`: the start decides on the stored targets and not on what it decided of its manifest; no row of the retargeting is written, the adoption and the registration are; an adopted manifest alone says nothing of targets or jobs. `:1344` (a switch from a declared to a reported block): "the switch refuses no owner's target and queues no job", with the rule beside it. The module's `manifestUrl` and `revision` (`chronicle.nix:128`, `:130`): which owners a start retargets, decided by their stored targets |
+| B6 | the visible-profile text was promised also for the reader's own target | `IndexProfiles.scala:44-55`, `:104-117` | `:1651-1653` and `CONTRACT.md:165`: a reader whose indexing is on and whose own target is not a registered profile is refused before either check, `unavailable`, "index profile has no verified descriptor" |
+| C1 | failed jobs in Activity were named as what shows the waiting sessions | `IndexProfiles.scala:94-101`; `EmbeddingSpaceChange.scala:119-125` | `:1668-1671`: no view counts or lists them; an owner's failed jobs explain those of its own sessions that wait for a failure, and no others |
+| D1 | `CONTRACT.md:175`, "no … implicit boot retarget" | `EmbeddingSpaceChange.scala:60-62` | "no implicit boot retarget to another annotation identity: a start retargets only an owner whose target differs from the deployed profile in the embedding space alone" |
+| D2 | `CONTRACT.md:163` promised readable views for any job of a source published under another space | `PublishedDecisions.scala:219-221`; `ReindexCohort.scala:89-103` | "and that is no member of a confirmed owner rebuild"; a rebuild's member reuses nothing and retires the earlier generations |
+| D3 | every job for a published session was called bulk | `EmbeddingSpaceChange.scala:123-124`; `Database.scala:242`; `ClaimOrderSeed.scala:16-21` | `CONTRACT.md:321`, `operations.md:411-413`, `:417-419`, `:1615-1622` and the module's `claimOrder` (`chronicle.nix:114`): bulk is the job in the place of a Complete or a Failed one; a job in the place of an unfinished job keeps that job's class, also where its session is published, until a reseed |
+| D4 | "every value of a declared block" is part of the identity | `IndexProfiles.scala:9-11` | the module's `revision` (`chronicle.nix:130`) and "A declared identity" (`operations.md:1767-1774`): six values are the identity; the endpoint, the credential file, the timeout and the response bound are not, and a change of the endpoint alone changes no embedding space |
+
+Found by the author while the checks ran, and corrected by the same rule:
+
+- `operations.md:1683-1685`: a process of the earlier identity refuses the retargeted owners' `Activity` and
+  `ActivityJobs` reads and their retries; the two claim-order reads answer, with the reason `ProfileNotRun`
+  (`Activity.scala:232-246`, `:109`). The text said "their Activity reads".
+- `CONTRACT.md:153`: a start that retargets rotates the run of the jobs that it ends or writes again and of the
+  jobs of another profile that had failed at their source's head (`EmbeddingSpaceChange.scala:104-136`); the
+  sentence named a Complete job's retry and a rebuild alone.
+- `operations.md:1314`, `:1329`: "retargets the owners" is "the owners of the deployment's annotation identity" and
+  "the owners whose profile differs from the new one in the embedding space alone"; `:1607-1608`, `:1759`: "asks
+  the annotation model only for a window that no run decided" is "for a window for which it finds no such
+  decision" (a decision that no lookup finds is asked for again).
+
 ### Runs
 
 Inside `nix develop .#chronicle`, one sbt at a time, on one PostgreSQL cluster that the run made and removed; the
@@ -1423,5 +1462,12 @@ output is in the author's scratch directory (`/tmp/em-u7-s8.UCWV15`).
   its commit, 03:50:06 to 03:50:42 UTC, the 1-minute load 37 and 41: `OwnerProfileSwitchHttpTest` 6 cases (5 before
   the slice), `SearchIndexDummyTest` 44; none failed or ignored. The new case and the case with the new title are in
   the reports by their names.
-- Not run for these commits: `test.sh backend`, `test.sh clickhouse`, the Nix checks, the native build,
-  `scripts/verify`.
+- The three Nix checks that evaluate `nix/nixos/chronicle.nix`, each with stub packages (`nix build --no-link
+  .#checks.x86_64-linux.<name>`), one after another, on the coordinator's word: `chronicle-modules`,
+  `chronicle-models`, `chronicle-hm-server`. On `e8af3d5ed`, 03:59:47 to 04:00:52 UTC, and again on the tree of the
+  texts after their first reading, before its commit, 04:10:09 to 04:11:13: each exit 0 both times, and each
+  answered the store path that it had, without a build step. The derivations do not depend on a description's text,
+  so what the checks show of the slice is that the module evaluates with the changed file; `nix-instantiate --parse`
+  of the file is ok. No check takes `docs/operations.md` or `CONTRACT.md` as input; `chronicle/README.md` is an
+  input of the package `chronicle`, which needs the native artifact and is the coordinator's.
+- Not run for these commits: `test.sh backend`, `test.sh clickhouse`, the native build, `scripts/verify`.
