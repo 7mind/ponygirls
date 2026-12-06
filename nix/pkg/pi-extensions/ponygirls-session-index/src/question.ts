@@ -140,9 +140,14 @@ export interface Ranked {
   /** The session that asks is one of the `sessions`, on this page or another. */
   readonly ownAmong: boolean;
   readonly view: string;
-  /** Passages of the sessions asked about that took no part in the ranking by meaning: they have no vector of
-   *  the model yet, or the saved graph does not hold it. Where they hold the query's words they are ranked by those. */
-  readonly withoutVector: number;
+  /** Passages of the sessions asked about that have a vector and were not ranked by meaning: the saved graph does
+   *  not hold their vectors yet. Exact for this question. */
+  readonly notRanked: number;
+  /** Whether the embedding of the conversation is complete, as the worker recorded it; a passage without a
+   *  vector is ranked by its words only. `unembedded`: how many passages of the whole conversation index, not of
+   *  this question's sessions, had no vector when the worker last counted, `countedAgo` milliseconds before
+   *  this answer; both null where it has not counted. */
+  readonly embedding: { readonly complete: boolean; readonly unembedded: number | null; readonly countedAgo: number | null };
   /** The model that the vectors are of, as the embedding service names it. */
   readonly model: string;
   readonly state: IndexState;

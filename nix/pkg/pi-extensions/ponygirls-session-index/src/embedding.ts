@@ -1,7 +1,7 @@
 import {
-  SearchSettingsError, VectorGraphUnavailable, openSemanticWriter,
+  GRAPH_SAVE_INTERVAL_MILLISECONDS, SearchSettingsError, VectorGraphUnavailable, openSemanticWriter,
   type EmbeddingConfiguration, type EmbeddingFailure, type EmbeddingService, type GraphFiles, type GraphSavePolicy, type HoldReason, type SearchIndex, type SemanticWriter,
-  type SemanticWriterStatus, type TextSource, type WorkBudget,
+  type TextSource, type WorkBudget,
 } from '@ponygirls/pi-search';
 import { digestOf } from './parts.ts';
 import type { PartRead } from './session-index.ts';
@@ -18,17 +18,27 @@ export const GRAPH_DIRECTORY = 'conversation-graph';
 export const STEP_VECTORS = 1_024;
 export const STEP_MILLISECONDS = 250;
 export const STEP_BUDGET: WorkBudget = { vectors: STEP_VECTORS, milliseconds: STEP_MILLISECONDS };
+/** While there is more to embed, the chunks without a vector are counted when this long has passed since the
+ *  last count: the count reads every vector, and this is the interval of the engine's saves of the graph. */
+export const COUNT_INTERVAL_MILLISECONDS = GRAPH_SAVE_INTERVAL_MILLISECONDS;
+
+/** The conversation index counted in one state of it: its chunks, those with a vector of the adopted model, and
+ *  those without one whose document cannot be embedded. */
+export interface Counted { readonly chunks: number; readonly withVector: number; readonly unavailable: number }
 
 /** What a step came to. `more`: whether another step has work now: a chunk to embed, or a vector for the graph.
  *  `failure`: why nothing is embedded now, in words; null where the last request succeeded or none was needed.
+ *  `counted`: the count of the index after the step, where one was made: when the step found nothing left, and
+ *  while there is more, at the pace of the graph's saves; the count reads every vector.
  *  `cancelled`: the step was ended by a stop, and says nothing about the service. */
 export type Stepped =
-  | { readonly kind: 'stepped'; readonly embedded: number; readonly more: boolean; readonly failure: string | null }
+  | { readonly kind: 'stepped'; readonly embedded: number; readonly more: boolean; readonly failure: string | null; readonly counted: Counted | null }
   | { readonly kind: 'cancelled' };
 
-/** What the settings came to. `open`: a writer is open and steps embed. `failure`: why none is although the
- *  settings may name a service, in words; null where they name none. */
-export interface Followed { readonly open: boolean; readonly failure: string | null }
+/** What the settings came to. `open`: a writer is open and steps embed; `opened`: it was opened by this call, and
+ *  may adopt another model than the index had. `failure`: why none is open although the settings may name a
+ *  service, in words; null where they name none. */
+export interface Followed { readonly open: boolean; readonly opened: boolean; readonly failure: string | null }
 
 /** The conversation's search by meaning as the holder of the lease keeps it. */
 export interface Embedding {
@@ -36,7 +46,8 @@ export interface Embedding {
    *  service is open; without one, none is, and nothing was made or asked. A writer that holds is closed, and
    *  another is opened, which adopts what the service serves then. */
   follow(): Promise<Followed>;
-  /** One step: at most one request to the service. Without a writer it does nothing. */
+  /** One step: at most one request to the service. Without a writer it does nothing. A graph that was never
+   *  saved is saved by the step that finds nothing left, so that a question has one to map. */
   step(): Promise<Stepped>;
   /** Saves the graph where it holds vectors that no saved graph has. */
   save(): void;
@@ -63,6 +74,8 @@ export interface EmbeddingPorts {
   readonly graphDirectory: string;
   readonly save: GraphSavePolicy;
   readonly budget: WorkBudget;
+  /** While there is more to embed, the index is counted when this long has passed since the last count. */
+  readonly countEvery: number;
   readonly clocks: EmbeddingClocks;
   readonly files: GraphFiles;
   /** Aborted when the worker is told to stop: a request that is out ends then. */
@@ -99,8 +112,13 @@ export function settingsWords(error: SearchSettingsError): string {
   return `the account's search settings cannot be read (${error.reason.kind})`;
 }
 
-/** `held`: the writer holds, and answers and embeds nothing for the rest of its life. */
-interface Open { readonly configuration: string; readonly writer: SemanticWriter; held: boolean }
+/** `held`: the writer holds, and answers and embeds nothing for the rest of its life. `failed`: the failure that
+ *  its requests wait after, until the time the writer names. */
+interface Open {
+  readonly configuration: string; readonly writer: SemanticWriter; held: boolean; failed: { readonly until: number; readonly words: string } | null;
+  /** The reading of the work clock at this writer's last count; null before it. */
+  countedAt: number | null;
+}
 
 class ConversationEmbedding implements Embedding {
   readonly #ports: EmbeddingPorts;
@@ -116,14 +134,14 @@ class ConversationEmbedding implements Embedding {
       if (!(error instanceof SearchSettingsError)) throw error;
       // Which service is meant is not known: nothing is sent anywhere until the settings read again.
       this.close();
-      return { open: false, failure: settingsWords(error) };
+      return { open: false, opened: false, failure: settingsWords(error) };
     }
     if (configuration === null) {
       this.close();
-      return { open: false, failure: null };
+      return { open: false, opened: false, failure: null };
     }
     const named = JSON.stringify(configuration);
-    if (this.#open !== null && this.#open.configuration === named && !this.#open.held) return { open: true, failure: null };
+    if (this.#open !== null && this.#open.configuration === named && !this.#open.held) return { open: true, opened: false, failure: null };
     this.save();
     this.close();
     try {
@@ -132,34 +150,40 @@ class ConversationEmbedding implements Embedding {
         graphDirectory: this.#ports.graphDirectory, save: this.#ports.save,
         dependencies: { clock: this.#ports.clocks.wall, graph: { clock: this.#ports.clocks.work }, files: this.#ports.files },
       });
-      this.#open = { configuration: named, writer, held: false };
+      this.#open = { configuration: named, writer, held: false, failed: null, countedAt: null };
     } catch (error) {
       if (!(error instanceof VectorGraphUnavailable)) throw error;
-      return { open: false, failure: 'the addon of the vector graph cannot be loaded' };
+      return { open: false, opened: false, failure: 'the addon of the vector graph cannot be loaded' };
     }
-    return { open: true, failure: null };
+    return { open: true, opened: true, failure: null };
   }
 
   async step(): Promise<Stepped> {
     const open = this.#open;
-    if (open === null) return { kind: 'stepped', embedded: 0, more: false, failure: null };
+    if (open === null) return { kind: 'stepped', embedded: 0, more: false, failure: null, counted: null };
     const report = await open.writer.step(this.#ports.budget, this.#ports.halted);
     if (report.cancelled) return { kind: 'cancelled' };
-    // A request is waited for after a failure: until then a step has work only where the graph lacks vectors.
     if (report.nextAttemptAt !== null) {
-      const status = open.writer.status();
-      return { kind: 'stepped', embedded: 0, more: status.inGraph < status.withVector, failure: status.lastFailure === null ? null : failureWords(status.lastFailure) };
+      // A request is waited for after a failure. What failed is asked of the writer once for each failure: its
+      // status counts the index.
+      if (open.failed === null || open.failed.until !== report.nextAttemptAt) {
+        const { lastFailure } = open.writer.status();
+        open.failed = { until: report.nextAttemptAt, words: lastFailure === null ? 'the embedding service failed' : failureWords(lastFailure) };
+      }
+      return { kind: 'stepped', embedded: 0, more: false, failure: open.failed.words, counted: null };
     }
-    if (report.more) return { kind: 'stepped', embedded: report.embedded, more: true, failure: null };
+    open.failed = null;
+    const now = this.#ports.clocks.work.now();
+    if (report.more && open.countedAt !== null && now - open.countedAt < this.#ports.countEvery) return { kind: 'stepped', embedded: report.embedded, more: true, failure: null, counted: null };
     const status = open.writer.status();
+    open.countedAt = now;
     if (status.hold !== null) {
       open.held = true;
-      return { kind: 'stepped', embedded: report.embedded, more: false, failure: holdWords(status.hold) };
+      return { kind: 'stepped', embedded: report.embedded, more: false, failure: holdWords(status.hold), counted: null };
     }
-    // A graph that was never saved is saved once everything is embedded, so that a reader has one to map; after
-    // that the engine's own policy decides, and a reader ranks what is newer than the file by itself.
-    if (unsavedFirst(status)) open.writer.save();
-    return { kind: 'stepped', embedded: report.embedded, more: false, failure: null };
+    if (status.adopted === null) return { kind: 'stepped', embedded: report.embedded, more: report.more, failure: null, counted: null };
+    if (!report.more && status.graph !== null && status.graph.saved === null && status.graph.unsaved > 0 && !status.graph.behind) open.writer.save();
+    return { kind: 'stepped', embedded: report.embedded, more: report.more, failure: null, counted: { chunks: status.chunks, withVector: status.withVector, unavailable: status.unavailable } };
   }
 
   save(): void {
@@ -173,10 +197,6 @@ class ConversationEmbedding implements Embedding {
     if (this.#open !== null) this.#open.writer.close();
     this.#open = null;
   }
-}
-
-function unsavedFirst(status: SemanticWriterStatus): boolean {
-  return status.graph !== null && status.graph.saved === null && status.graph.unsaved > 0 && !status.graph.behind;
 }
 
 export function conversationEmbedding(ports: EmbeddingPorts): Embedding {

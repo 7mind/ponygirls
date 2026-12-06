@@ -70,14 +70,20 @@ const SCHEMA = `
   INSERT INTO state(only) VALUES (1);
 `;
 
-/** What the embedding of the conversation failed at last. The table is no part of the catalogue's form: a worker
- *  that embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it. */
+/** How far the embedding of the conversation is. The table is no part of the catalogue's form: a worker that
+ *  embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it. */
 const EMBEDDING_TABLE = 'embedding';
-const EMBEDDING_SCHEMA = `CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
-  only INTEGER PRIMARY KEY CHECK(only = 1),
-  failure TEXT NOT NULL,
-  failure_at INTEGER NOT NULL
-) STRICT`;
+const EMBEDDING_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
+    only INTEGER PRIMARY KEY CHECK(only = 1),
+    complete INTEGER NOT NULL,
+    unembedded INTEGER,
+    counted_at INTEGER,
+    failure TEXT,
+    failure_at INTEGER
+  ) STRICT;
+  INSERT OR IGNORE INTO ${EMBEDDING_TABLE}(only, complete) VALUES (1, 0);
+`;
 
 /** The root of an index is not the user's own, or its group or others can read, write or enter it. */
 export class RootNotPrivate extends Error {
@@ -183,6 +189,21 @@ export interface Lease {
 }
 
 export interface Failure { readonly at: number; readonly text: string }
+
+/** How far the embedding of the conversation is, as the holder of the lease recorded it. */
+export interface EmbeddingState {
+  /** Every passage of the conversation index that can be embedded has a vector of the adopted model. It is
+   *  false from before text of the conversation is put or removed until a step of the worker has found nothing
+   *  left to embed, and in a catalogue in which no worker has embedded. */
+  readonly complete: boolean;
+  /** How many passages of the whole conversation index had no vector when the worker last counted, and when
+   *  that was; null where it has not counted. Where `complete`, these are passages that cannot be embedded. */
+  readonly unembedded: number | null;
+  readonly countedAt: number | null;
+  /** What the embedding failed at last; null where its last request succeeded. */
+  readonly failure: Failure | null;
+}
+const NOTHING_EMBEDDED: EmbeddingState = { complete: false, unembedded: null, countedAt: null, failure: null };
 
 /** What the index does not hold yet of what it should. */
 export interface Progress {
@@ -389,13 +410,25 @@ export class Catalogue {
     this.#run('UPDATE state SET failure = ?, failure_at = ?', failure === null ? null : failure.text, failure === null ? null : failure.at);
   }
 
-  /** What the embedding of the conversation failed at last; null: its last request succeeded. */
-  setEmbeddingFailure(failure: Failure | null): void {
+  #embedding(sql: string, ...values: SQLInputValue[]): void {
     this.#write(() => {
       this.#database.exec(EMBEDDING_SCHEMA);
-      this.#run(`DELETE FROM ${EMBEDDING_TABLE}`);
-      if (failure !== null) this.#run(`INSERT INTO ${EMBEDDING_TABLE}(only, failure, failure_at) VALUES (1, ?, ?)`, failure.text, failure.at);
+      this.#run(sql, ...values);
     });
+  }
+
+  /** Whether the embedding of the conversation is complete: false before its text is put or removed, true only
+   *  after a step that found nothing left to embed. */
+  setEmbeddingComplete(complete: boolean): void { this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET complete = ?`, complete ? 1 : 0); }
+
+  /** How many passages of the conversation had no vector at `at`, and whether that is all that can be embedded. */
+  setEmbeddingCount(unembedded: number, at: number, complete: boolean): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET unembedded = ?, counted_at = ?, complete = ?`, unembedded, at, complete ? 1 : 0);
+  }
+
+  /** What the embedding of the conversation failed at last; null: its last request succeeded. */
+  setEmbeddingFailure(failure: Failure | null): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET failure = ?, failure_at = ?`, failure === null ? null : failure.text, failure === null ? null : failure.at);
   }
 
   // ------------------------------------------------------------------------------------------- what anyone reads
@@ -432,12 +465,15 @@ export class Catalogue {
     return row === undefined || row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
   }
 
-  /** What the embedding of the conversation failed at last, as the worker recorded it; null where its last
-   *  request succeeded, and for a catalogue in which no worker has embedded. */
-  embeddingFailure(): Failure | null {
-    if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return null;
-    const row = this.#one(`SELECT failure, failure_at FROM ${EMBEDDING_TABLE}`);
-    return row === undefined ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
+  /** How far the embedding of the conversation is, as a worker recorded it under its lease. */
+  embedding(): EmbeddingState {
+    if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return NOTHING_EMBEDDED;
+    const row = this.#one(`SELECT complete, unembedded, counted_at, failure, failure_at FROM ${EMBEDDING_TABLE}`);
+    if (row === undefined) return NOTHING_EMBEDDED;
+    return {
+      complete: number(row, 'complete') === 1, unembedded: optionalNumber(row, 'unembedded'), countedAt: optionalNumber(row, 'counted_at'),
+      failure: row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') },
+    };
   }
 
   /** The text seen in the live files of one origin, by kind: of every kind, whatever the setting indexes. */

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, embeddingService, nodeEmbeddingDependencies, nodeGraphFiles, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
-import { GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding } from './embedding.ts';
+import { COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding } from './embedding.ts';
 import { Indexer, LIMITS, SYSTEM_CLOCK, TIMES, type Control } from './indexer.ts';
 import { repositoryRedaction } from './redaction.ts';
 import { openSessionIndex } from './session-index.ts';
@@ -81,7 +81,7 @@ async function main(): Promise<void> {
       service: (configuration) => embeddingService(configuration, nodeEmbeddingDependencies()),
       conversation: index.conversation, read: index.read, graphDirectory: join(start.root, GRAPH_DIRECTORY),
       save: { afterVectors: GRAPH_SAVE_AFTER_VECTORS, intervalMilliseconds: GRAPH_SAVE_INTERVAL_MILLISECONDS },
-      budget: STEP_BUDGET, clocks: { wall: SYSTEM_CLOCK, work: performance }, files: nodeGraphFiles(), halted: halted.signal,
+      budget: STEP_BUDGET, countEvery: COUNT_INTERVAL_MILLISECONDS, clocks: { wall: SYSTEM_CLOCK, work: performance }, files: nodeGraphFiles(), halted: halted.signal,
     });
     const indexer = new Indexer({
       catalogue: index.catalogue, conversation: index.conversation, activity: index.activity,
