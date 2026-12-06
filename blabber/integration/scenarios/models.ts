@@ -17,9 +17,9 @@
  * - alice posts in a room of her own and searches it by meaning: calls of the scenario's own through the server, of
  *   both of its embedding clients, in that same minute;
  * - once the server's loop has written that minute, at the boundary that ends it, the view lists it with the queries'
- *   calls grown by the one search and the documents' by at least alice's messages, with a latency and a point drawn in
- *   the Latency chart; the index line counts in messages, its four figures add up, and at least alice's messages are
- *   embedded with the model;
+ *   calls grown by the scenario's search and the documents' by at least alice's messages, with a latency and a point
+ *   drawn in the Latency chart; the index line counts in messages, its four figures add up, and at least alice's
+ *   messages are embedded with the model;
  * - nothing in the view is styled inline (the page's content security policy, as the server sends it through the
  *   proxy: a violation is a console error, which fails a scenario).
  *
@@ -205,7 +205,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   journal.check("the card of the declared model, in use, declared in configuration");
 
   step(`the view's reading of the current minute, then the scenario's own calls in that minute: alice posts ${MESSAGES} room messages, the barrier message reaches the endpoint, alice searches the room by meaning`);
-  let posted = 0, answered = 0;
+  let posted = 0, searches = 0, answered = 0;
   for (let round = 1; told.before === null; round++) {
     assert.ok(round <= ROUNDS, `the reading, alice's posts, their embedding and her search were within one minute of the clock in one of ${ROUNDS} rounds`);
     const begun = Date.now();
@@ -221,13 +221,14 @@ async function run(world: World, journal: Journal): Promise<void> {
     await bounded(() => embedding.seen(marker));
     const found = await bounded(() => alice.person().search(new SearchRequest(CONCEPT.harbour[0], SearchMode.Semantic, room, undefined, undefined, false, false, 0, SEARCH_LIMIT), never));
     assert.deepEqual([found.hits.length, found.pending], [posted, 0n], "alice's messages are embedded and found by meaning, nothing of the room pending");
+    searches += 1;
     answered = Date.now();
     if (minuteOf(begun) === minuteOf(answered)) told.before = before;
     else journal.check(`round ${round}: a minute boundary passed during it; once more in the minute that began`);
   }
   const before: Calls = told.before;
   const minute = minuteLabel(answered);
-  journal.check(`${posted} messages embedded and found by meaning by one search, within one minute; before, the page listed for that minute ${listed(before)}`);
+  journal.check(`${MESSAGES} messages embedded and found by meaning by one search, within one minute (round ${searches}); before, the page listed for that minute ${listed(before)}`);
 
   step("the wait for the server's loop: the boundary that ends the minute, in real time");
   let last: Calls = before;
@@ -240,8 +241,11 @@ async function run(world: World, journal: Journal): Promise<void> {
     told.last = last;
   }
   const waited = Math.round((Date.now() - answered) / 1000);
-  assert.deepEqual([last.Queries, last.Documents >= before.Documents + MESSAGES], [before.Queries + 1, true],
-    `the minute's calls grew by the scenario's own: the queries' by its one search, the documents' by at least alice's ${MESSAGES} messages of the minute (now ${listed(last)}, before ${listed(before)})`);
+  // Only a search by meaning calls the queries' client, and only the scenario searches: the minute's one search, and
+  // beside it at most the search of a round that a boundary ended, whose call the loop may have taken in this minute.
+  const grown = last.Queries - before.Queries;
+  assert.deepEqual([grown >= 1 && grown <= searches, last.Documents >= before.Documents + MESSAGES], [true, true],
+    `the minute's calls grew by the scenario's own: the queries' by its search (1, at most the ${searches} it made), the documents' by at least alice's ${MESSAGES} messages of the minute (now ${listed(last)}, before ${listed(before)})`);
   journal.check(`${waited} s after the search's answer the view lists for the minute ${listed(last)}: the loop's write at its boundary`);
 
   step("the view opened again, after the write: the index line, the Latency chart and its data, the tile of the calls");
@@ -273,5 +277,5 @@ async function run(world: World, journal: Journal): Promise<void> {
 
 export const modelsScenario: Scenario = {
   name: "models-view", part: "C", run,
-  criterion: "The dashboard's Models view against the real server with the scripted embedding endpoint, through the proxy, under one bound of 90 s of real time from its first step to its last check: without a page the view's resource refuses nobody as unauthorized and a bearer token as forbidden; the user menu offers Models; the view shows the card of the declared model; the view's reading of the current minute, alice's posts, their embedding and her one search by meaning fall within one minute of the clock, and after the boundary that ends it the view lists that minute with the queries' calls grown by one and the documents' by at least alice's messages, with a latency, drawn in the Latency chart; the index line counts in messages, its figures add up and at least alice's messages are embedded; nothing in the view is styled inline.",
+  criterion: "The dashboard's Models view against the real server with the scripted embedding endpoint, through the proxy, under one bound of 90 s of real time from its first step to its last check: without a page the view's resource refuses nobody as unauthorized and a bearer token as forbidden; the user menu offers Models; the view shows the card of the declared model; the view's reading of the current minute, alice's posts, their embedding and her one search by meaning fall within one minute of the clock, and after the boundary that ends it the view lists that minute with the queries' calls grown by the scenario's search and the documents' by at least alice's messages, with a latency, drawn in the Latency chart; the index line counts in messages, its figures add up and at least alice's messages are embedded; nothing in the view is styled inline.",
 };
