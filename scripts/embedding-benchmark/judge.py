@@ -8,9 +8,10 @@ one export of the corpora (judge/exports.json, written with the first grade): a 
 its piece, which for a Haystack chunk holds nothing of the content, so a run made of another export is refused.
 
 The judge model is loaded by its loading options (--options, a file: local_llm), which the record of the run holds
-beside the model's identity. A store takes the grades of one model loaded one way: a writer whose model or options
-are not those the directory and the store's log name is refused (checked_judge). What the judge is asked and how its answer is read are no options: the prompt, the
-sampling and the parsing of benchmark_eval, the same for every judge.
+beside the model's identity. A writer whose model or options are not those the directory and the store's log name
+is refused (checked_judge, which also says what that check does not cover: grades that reached a store without a
+record in its log). What the judge is asked and how its answer is read are no options: the prompt, the sampling and
+the parsing of benchmark_eval, the same for every judge.
 
 Needs vLLM and the GPUs the options ask for (never GPU 0 of this host). Everything written is private.
 """
@@ -44,11 +45,11 @@ def checked_store(data, run, earlier):
 
 
 def checked_judge(data, identity, options):
-    """Refuses a writer of a store of grades that is not the store's judge: every writer passes this before it
-    appends (this script's grading, judge_parts.py's parts and their merge, student_regrade.py's further
-    answers). A store holds the grades of one model loaded one way; its readers see a pair's grade, not who gave
-    it. `identity`, `options`: the writer's model (local_llm.identity) and loading options. They are compared
-    with what the directory says already, and nothing is written:
+    """Refuses a writer of a store of grades when the directory or the store's log names another model or other
+    loading options than the writer's. These writers pass it before they append: this script's grading,
+    judge_parts.py's parts and their merge, student_regrade.py's further answers. A store's readers see a pair's
+    grade, not who gave it. `identity`, `options`: the writer's model (local_llm.identity) and loading options.
+    They are compared with what the directory says already, and nothing is written:
 
     - a judge's view (a directory with identity.json: student_judge.py) names its model there and its loading
       options in options.json, without which it takes no grade;
@@ -58,7 +59,16 @@ def checked_judge(data, identity, options):
       does not hold did not exist when it was written and was not stated.
 
     An empty store in a directory that is no view is bound by the record of its first grading, as it is bound to
-    its exports."""
+    its exports.
+
+    What this does not cover: grades that reached a store without a record in its log are compared with nothing,
+    so it is not a fact of every store that it holds the grades of one model loaded one way. Two writers put
+    grades into a store so. student_judge.py view seeds a new view of the first judge with the unit's copy of the
+    benchmark's grades and writes the identity, no options and no log: such a view takes its first loading
+    options unchecked (student_judge.py options refuses other options only where an options file exists), and a
+    later grading by those options is appended to grades of the plain loading. student_runs.py adopt copies the
+    benchmark's grades and exports without the log: the copy is no view and has no log, so this check accepts
+    any model for it."""
     def refuse(what):
         raise SystemExit("refused: the store of grades %s is of %s than this writer's" % (data, what))
     said = []

@@ -90,6 +90,16 @@ process, `max_model_len` 8,192 for every judge.
   the files a model in its own format is loaded from (J3: `params.json`, `consolidated-*.safetensors`,
   `tekken.json`): for such a model the options, not the identity, say which files were read. The download's record
   (`.fetch/manifest.json` in each downloaded model directory) holds the revision and the verified files.
+- What a store of grades is checked for, and what not. A writer (`judge.py`, `judge_parts.py`,
+  `student_regrade.py again`) is refused when the directory (a view's `identity.json` and `options.json`) or the
+  store's own log (`judge/runs.jsonl`) names another model or other loading options than the writer's
+  (`judge.checked_judge`). Grades that reached a store without a record in its log are not covered: `student_judge.py
+  view` seeds a new view of the first judge with copied grades and writes no options and no log, so that view
+  takes its first loading options unchecked; `student_runs.py adopt` copies the benchmark's grades without the
+  log, and that copy, which is no view, takes any model. It is therefore not a fact of every store that it holds
+  the grades of one model loaded one way. The final test is planned not to rest on this check: unit B3's
+  `student_rule.py final` is to admit a judge's store only if the store's log accounts for every answer of a
+  pooled pair it reads (as planned there; not built or checked by this unit).
 - The keys `max_concurrent_sequences` and `moe_backend` were added during the runs. A record written before a key
   existed does not hold it (J1's and J2's sanity records and J2's record of the pool lack `moe_backend`; it was
   null, not passed, for both); the views' `options.json` hold every key.
