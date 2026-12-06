@@ -222,7 +222,18 @@ test('a reader that mapped a generation answers the same while the next is writt
     return null;
   });
   // Outside it, the row is read again and the file that it names is there.
-  assert.equal(readerOf(place, late).state().mapped?.generation, 3);
+  const holding = readerOf(place, late);
+  assert.equal(holding.state().mapped?.generation, 3);
+  // The store names a generation whose file cannot be mapped: a reader that has a graph mapped answers from it,
+  // ranks what is newer than it, and says both what is mapped and why the one named is not.
+  const last = clusteredVectors(new Random(10), 7, DIMENSIONS, CLUSTERS);
+  putCorpus(writing.index, writing.vectors, FIRST + 130, last);
+  writer.advance(TO_THE_END);
+  assert.equal(writer.save()?.generation, 4);
+  truncateSync(fileOf(place, 4), statSync(fileOf(place, 4)).size - 1);
+  assert.deepEqual([holding.state().mapped?.generation, holding.state().unmapped, holding.state().newer, holding.state().lacking], [3, 'cut-short', 7, 0]);
+  assert.equal(firstFor(holding, last[3] as Float32Array), keyOf(FIRST + 133));
+  assert.equal(firstFor(holding, given[120] as Float32Array), keyOf(120));
   writing.index.close();
   reading.index.close();
   late.index.close();
