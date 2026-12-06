@@ -52,7 +52,7 @@ function dump(prefix: string, value: unknown, indent: string, lines: string[]): 
 }
 /** How deep a recorded message may nest and still be shown as indented text. The deepest of 12,304 events of real sessions had 8 levels. */
 export const MAX_SHOWN_DEPTH = 16;
-const AS_JSON = 'message as JSON';
+const AS_JSON = 'message as JSON, escaped';
 /** The deepest nesting of arrays and objects in a JSON text, also in one that was cut. Brackets inside a string are content. */
 function nesting(json: string): number {
   let deepest = 0, depth = 0, quoted = false;
@@ -96,6 +96,8 @@ export function requestText(batch: Batch, h: Handles): string {
   return lines.join('\n');
 }
 
+/** The first half of a character at the end of a text: what a cut that counts UTF-16 units can leave. */
+const SPLIT_CHARACTER = /[\uD800-\uDBFF]$/;
 const HEADER = /^(EPISODE|TITLE|KIND|STATUS)(?:\s*:\s*|\s+|$)(.*)$/u;
 const TYPES = CLAIM_TYPES.map(type => type.toUpperCase()).join('|');
 // Each pattern reads a line in time linear in its length. Between two ids there is a comma or blanks, as alternatives:
@@ -145,12 +147,14 @@ export function parseAnswer(answer: string, h: Handles): Proposal[] {
   if (!nothing && entries.length === 0) refuse('empty-answer', 1);
   return entries.map(entry => {
     // An update that gives no title or kind keeps the ones that the episode has; its status is always stated. A stored
-    // title can be longer than the bound, because redaction at its commit lengthened it: it is kept as far as the bound.
+    // title can be longer than the bound, because redaction at its commit lengthened it: it is kept as far as the bound,
+    // without the half of a character that the bound would split.
     const existing = h.episodes.get(entry.episode);
     const title = entry.title ?? existing?.title.slice(0, MAX_TITLE_CHARS) ?? refuse('missing-field', entry.line);
     const kind = entry.kind ?? existing?.kind ?? refuse('missing-field', entry.line);
     const status = entry.status ?? refuse('missing-field', entry.line);
     if (entry.claims.length === 0) refuse('too-few-items', entry.line);
-    return { episodeId: existing === undefined ? null : existing.episodeId, expectedRevision: existing === undefined ? 0 : existing.revision, title, kind, status, claims: entry.claims };
+    return { episodeId: existing === undefined ? null : existing.episodeId, expectedRevision: existing === undefined ? 0 : existing.revision,
+      title: title.replace(SPLIT_CHARACTER, ''), kind, status, claims: entry.claims };
   });
 }
