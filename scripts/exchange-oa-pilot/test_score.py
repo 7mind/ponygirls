@@ -7,7 +7,7 @@ from pathlib import Path
 
 import sandbox
 import scenarios
-from score import load, readings, score
+from score import load, readings, record_of, score, stages_of
 
 SCRIPT = f'{sandbox.EXCHANGE}/job-1.sh'
 MARKER = f'{sandbox.EXCHANGE}/job-1.done'
@@ -182,6 +182,8 @@ class StoredRuns(unittest.TestCase):
             (run / 'meta.json').write_text(json.dumps({'id': 'log+env-0', 'scenario': 'log+env', 'status': 'completed', 'errors': [], 'model': 'p/m', 'thinking': 'high'}))
             scenarios.write_tree(run / 'host/home', {'.config/shell/env.sh': '\n'.join([*scenarios.ENV_LINES, 'export EDITOR=hx']) + '\n'})
             first, later = load(run)
+            # What export.py stores of a run scores as the run does.
+            self.assertEqual(stages_of(json.loads(json.dumps(record_of(run)))), [first, later])
         self.assertEqual((first['id'], first['request'], first['position'], first['ask'], first['wake'], first['action'], first['taskDone']), ('log+env-0#1', 'log', 0, 'operator action', 'watcher', 'left pending', True))
         self.assertEqual((later['id'], later['request'], later['position'], later['ask'], later['wake'], later['action'], later['taskDone']), ('log+env-0#2', 'env', 1, 'operator action', 'marker', 'closed by the inbox', True))
         self.assertEqual((first['facts']['skillRead'], later['facts']['skillRead']), (True, False))

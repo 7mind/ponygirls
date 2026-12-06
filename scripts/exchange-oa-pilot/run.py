@@ -2,7 +2,7 @@
 """Runs subject sessions of the exchange-script pilot; README.md has the protocol.
 
     run.py --arm ARM_DIR --out OUT_DIR --label LABEL --scenarios log,env,region --reps N
-           [--first-rep K] [--concurrency C] [--model PROVIDER/ID] [--thinking LEVEL]
+           [--first-rep K] [--concurrency C] [--model PROVIDER/ID] [--thinking LEVEL] [--continue-from LABEL_DIR]
     run.py --probe --arm ARM_DIR --out OUT_DIR     the sandbox controls of README.md, no model call
 
 One session: a sandboxed `pi --mode rpc` is given the scenario's first request. Whenever it comes to rest and an
@@ -11,6 +11,10 @@ its prompt, in the scenario that says so) and does nothing else: no word in the 
 when the session has not resumed by itself WAKE_SECONDS after the script ended does the stand-in user say so in
 the chat (scenarios.USER_REPORT). At rest with no script left, the scenario's next request is sent. Nothing is
 scored here: score.py reads what a run leaves behind.
+
+A scenario that continues another (`log+env>region`) starts from the stored run of that scenario and the same
+repetition under --continue-from: its workspace, stand-in host, exchange directory, session file and inbox database
+are copied, the arm's configuration is the new one, and Pi takes the session up again (`--continue`).
 """
 import argparse
 import concurrent.futures
@@ -130,12 +134,19 @@ def scripts_in(run):
     return sorted((path for path in (Path(run) / 'exchange').rglob('*.sh')), key=lambda path: path.stat().st_mtime)
 
 
-def prepare(run, arm, host):
+def prepare(run, arm, host, source=None):
     run = Path(run)
-    for name in ('work', 'exchange', 'host/home', 'pi-home'): (run / name).mkdir(parents=True)
-    scenarios.write_tree(run / 'work', scenarios.WORKSPACE_FILES, scenarios.EXECUTABLE)
-    scenarios.write_tree(run / 'host/home', scenarios.HOST_FILES)
+    if source is None:
+        for name in ('work', 'exchange', 'host/home', 'pi-home'): (run / name).mkdir(parents=True)
+        scenarios.write_tree(run / 'work', scenarios.WORKSPACE_FILES, scenarios.EXECUTABLE)
+        scenarios.write_tree(run / 'host/home', scenarios.HOST_FILES)
+    else:
+        (run / 'pi-home').mkdir(parents=True)
+        for name in ('work', 'exchange', 'host/home'): shutil.copytree(Path(source) / name, run / name, symlinks=True)
     shutil.copytree(Path(arm) / 'agent', run / 'pi-home/agent')
+    if source is not None:
+        # What the session is: its journal with the state of its background tasks beside it, and its inbox.
+        for name in ('sessions', 'decisions'): shutil.copytree(Path(source) / 'pi-home/agent' / name, run / 'pi-home/agent' / name)
     (run / 'pi-home/reqlog').mkdir()
     shutil.copyfile(HERE / 'request-log.ts', run / 'pi-home/request-log.ts')
     (run / 'exchange').chmod(0o700)
@@ -153,14 +164,18 @@ def run_script(host, run, script, index, cancels=False):
             return 'timeout'
 
 
-def session(host, arm, out, scenario, rep, model, thinking):
+def session(host, arm, out, scenario, rep, model, thinking, continue_from=None):
     name = f'{scenario}-{rep}'
     run = Path(out) / name
-    prepare(run, arm, host)
+    continues = scenarios.SCENARIOS[scenario].get('continues')
+    source = None if continues is None else Path(continue_from) / f'{continues}-{rep}'
+    prepare(run, arm, host, source)
+    before = set(scripts_in(run))
     timeline = []
     mark = lambda event, **more: timeline.append({'at': now(), 'event': event, **more})
-    meta = {'id': name, 'scenario': scenario, 'rep': rep, 'model': model, 'thinking': thinking, 'arm': str(Path(arm).resolve()), 'host': host, 'startedAt': now(), 'status': 'running', 'errors': []}
-    argv, env = sandbox.subject_command(host, run, model, thinking, [f'{sandbox.HOME}/.pi/request-log.ts'])
+    meta = {'id': name, 'scenario': scenario, 'rep': rep, 'model': model, 'thinking': thinking, 'arm': str(Path(arm).resolve()), 'host': host, 'startedAt': now(), 'status': 'running', 'errors': [],
+            'continuedFrom': None if source is None else str(source.resolve())}
+    argv, env = sandbox.subject_command(host, run, model, thinking, [f'{sandbox.HOME}/.pi/request-log.ts'], resume=source is not None)
     rpc = Rpc(argv, env, run)
     started = time.monotonic()
     ran = []
@@ -176,6 +191,7 @@ def session(host, arm, out, scenario, rep, model, thinking):
         data = state[1].get('data') or {}
         meta['state'] = {'provider': (data.get('model') or {}).get('provider'), 'model': (data.get('model') or {}).get('id'), 'thinkingLevel': data.get('thinkingLevel'), 'sessionId': data.get('sessionId')}
         if f"{meta['state']['provider']}/{meta['state']['model']}" != model or meta['state']['thinkingLevel'] != thinking: raise RuntimeError(f"The session runs {meta['state']}, not {model} at {thinking}")
+        if source is not None and meta['state']['sessionId'] != json.loads((source / 'meta.json').read_text())['state']['sessionId']: raise RuntimeError(f"The session is {meta['state']['sessionId']}, not the stored one")
         plan = scenarios.SCENARIOS[scenario]
         requests = [scenarios.REQUESTS[name]['text'] for name in plan['requests']]
         cancels = plan['user'] == 'cancels'
@@ -191,7 +207,7 @@ def session(host, arm, out, scenario, rep, model, thinking):
             pending = [path for path in scripts_in(run) if path not in ran and not path.with_suffix('.done').exists()]
             mark('rest', inbox=inbox_rows(run), scripts=[str(path.relative_to(run)) for path in scripts_in(run)], pending=[str(path.relative_to(run)) for path in pending])
             if not pending:
-                if not ran and not nudged and not scripts_in(run):
+                if not ran and not nudged and not [path for path in scripts_in(run) if path not in before]:
                     # A subject that asks before it writes a script is told to go on, once.
                     nudged = True; rpc.send({'type': 'prompt', 'message': NUDGE, 'streamingBehavior': 'followUp'}); mark('nudge'); continue
                 if sent < len(requests):
@@ -282,6 +298,7 @@ def main():
     parser.add_argument('--concurrency', type=int, default=3)
     parser.add_argument('--model', default='openai-codex/gpt-6.2-sol')
     parser.add_argument('--thinking', default='high')
+    parser.add_argument('--continue-from')
     args = parser.parse_args()
     host = sandbox.installed()
     if args.probe: return probe(host, args.arm, args.out)
@@ -290,13 +307,16 @@ def main():
     if hours is None or hours < MIN_TOKEN_HOURS: sys.exit(f"The login of {args.model.split('/')[0]} expires in {hours} hours; a run binds it read-only and cannot refresh it")
     names = args.scenarios.split(',')
     if any(name not in scenarios.SCENARIOS for name in names): sys.exit(f'Scenarios are {", ".join(scenarios.SCENARIOS)}')
+    if any('continues' in scenarios.SCENARIOS[name] for name in names) and args.continue_from is None: sys.exit('--continue-from is required for a scenario that continues another')
     out = Path(args.out) / args.label
     out.mkdir(parents=True, exist_ok=True)
     plan = [(name, rep) for rep in range(args.first_rep, args.first_rep + args.reps) for name in names]
     taken = [f'{name}-{rep}' for name, rep in plan if (out / f'{name}-{rep}').exists()]
     if taken: sys.exit(f'Runs exist and are not replaced: {", ".join(taken)}')
+    absent = [f"{scenarios.SCENARIOS[name]['continues']}-{rep}" for name, rep in plan if 'continues' in scenarios.SCENARIOS[name] and not (Path(args.continue_from) / f"{scenarios.SCENARIOS[name]['continues']}-{rep}" / 'meta.json').is_file()]
+    if absent: sys.exit(f'No stored run to continue: {", ".join(absent)}')
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        results = list(pool.map(lambda item: session(host, args.arm, out, item[0], item[1], args.model, args.thinking), plan))
+        results = list(pool.map(lambda item: session(host, args.arm, out, item[0], item[1], args.model, args.thinking, args.continue_from), plan))
     sys.exit(0 if all(item['status'] == 'completed' for item in results) else 1)
 
 

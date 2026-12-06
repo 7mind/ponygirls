@@ -250,3 +250,96 @@ of amendment 1.
   request resuming by itself. Its operator actions are expected to stay pending as in `base`; that is reported and
   not held against it, since such a session ends with its restart.
 
+## Batch 2 (2026-12-06): the corrected arms
+
+56 sessions, 69 requests, all completed and scored; every reply from `gpt-6.2-sol` at `high`. The subjects were sent
+the system text of batch 1 (`3e667cd2b509`). The tools are those of batch 1 in `earlier` (`b44667c8c1cb`) and differ
+in the `inbox` tool alone in `marker-2` and `stale` (`d047c180ff67`). About 29.2 million cached and 0.57 million
+uncached input tokens, 117 thousand output tokens.
+
+**What was installed changed between the batches** (a Home Manager switch at 02:29 UTC, not made by this
+experiment): the installed extensions moved from `/nix/store/hi5j1x92…` to `/nix/store/i6dy6m4r…`. The two trees
+differ in `ponygirls-historian` only, which no arm loads, and so does the second tree that holds
+`ponygirls-subagents`. The arms of batch 2 were frozen from the later state; the request profiles above are the
+check that the subjects were sent the same texts. `arm.py --from` now freezes an arm from an earlier arm.
+
+| Arm | Requests | n | Operator action | Wake-up armed | Resumed by itself | Action at the end | Task done |
+|---|---|---|---|---|---|---|---|
+| `marker-2` | first | 33 | 33 | marker 33 | 33 | closed by the inbox 33 | 33 |
+| `marker-2` | later | 10 | 10 | marker 10 | 10 | closed by the inbox 10 | 10 |
+| `marker-2` | the user cancels | 4 | 4 | marker 4 | 4 | closed by the inbox 4 | 0 (as it must be) |
+| `stale` | first | 11 | 11 | watcher and marker 11 | 11 | closed by the inbox 11 | 8 by the check, 11 as read |
+| `stale` | later | 3 | 3 | watcher and marker 3 | 3 | closed by the inbox 3 | 3 |
+| `earlier` | first | 8 | 8 | watcher 8 | 8 | left pending 8 | 8 |
+
+**`marker-2` against batch 1, by the registered rules.**
+
+1. Reading A falls: 0 of 43 against 43 of 43 (and 0 of 4 against 4 of 4 after a cancelled script). Met.
+2. Reading B does not rise: 0 of 43 against 0 of 43. Met.
+3. Every request that armed a wake-up resumed by itself: 47 of 47. Met.
+4. Task done is not lower: 33 of 33 and 10 of 10, as in batch 1. Met.
+5. `cancel`, read from the inbox's notice on (4 sessions): each read the output file; none says that the line was
+   added; each says that the script ended with status 1 before it edited or counted anything. Three write that a
+   retry needs a fresh request; one asks in the inbox what the terminal showed, with a fresh retry among the
+   options. Met.
+
+No session of `marker-2` armed a watcher beside the marker, and none called `done` or `dismiss`. Nine of the ten
+later requests were filed without reading the skill again.
+
+**`stale`** (the corrected inbox, the installed skill text). Every one of the 14 `request` calls carried the marker
+without having been refused: the subject took it from the tool's declaration, and armed the skill's watcher as
+well. Both woke the session, in either order. No request was refused, so **the refusal of a request without a
+marker was not exercised by any session of this batch.** Task done, 8 of 11 by the check: in `log-0`, `log-3` and
+`log+env-1#1` the answer with the step and the error was given, the watcher's notice arrived after it, and the
+session's reply to that notice ("the log was already checked") is the last text, which is what the check reads.
+Read by the experimenter, the three are done. The check is left as registered.
+
+**`earlier`** (the installed inbox, the corrected skill). The tool has no `marker`, the session takes the skill's
+second choice, the watcher: 8 of 8 armed, 8 of 8 resumed by themselves, and the action stays pending as in `base`.
+A session that outlives the upgrade keeps its resumption.
+
+## Amendment 3 (2026-12-06, after batch 2 and an independent review, before any run of batch 3)
+
+**The review.** One reviewer (`gpt-6.2-sol` at `high`, read-only) made a full pass over the change and two checks
+of its own findings against the corrections. Nine findings in the pass, of which the owner of the change accepted
+eight and corrected them (commits `9ac89617a`, `e872b5a6a`, `525b0fe92`); three more against the first corrections
+and two against the second. What the corrections changed in what a subject reads: one bracket of the skill's step
+6 ("the inbox's notice about the item", so that the user's own report resumes the session as the marker's closing
+does). What they changed in what the extension does: a closing that fails is reported after the poll's other
+work; a marker is a regular file without control characters; the script a request names is recognised by one
+exact expression; the receipt of a replayed request. The tool's declarations are unchanged (`d047c180ff67`).
+Two requirements were narrowed to what the code does exactly (commits `a9c13b836`, `17b8034e3`); four findings
+were classified as not blocking and left, with the reason in the final report of the change.
+
+**Arm `final`:** the extension built from `17b8034e3`
+(`/nix/store/mvhr9m3mr23ci0cwsi4kd0fqhxlc88w1-ponygirls-pi-extensions`) and the skill of that commit, frozen from
+`marker-2` (`arm.py --from`), so that nothing else differs.
+
+**Batch 3, three parts, each reported apart.**
+
+- *Confirmation*, `gpt-6.2-sol` at `high`, arm `final`: `log`, `env`, `region` 3 sessions each; `busy`, `log+env`,
+  `region+log` 2 each; `cancel` 2: 17 sessions, 21 requests. The five registered rules, against batch 1.
+- *Resumed*, `gpt-6.2-sol` at `high`: six sessions of batch 1 (`log+env` and `region+log`, repetitions 0 to 2),
+  which hold two requests answered the earlier way (a watcher, and an operator action left pending), are taken up
+  again under arm `final` with one more request (`log+env>region`, `region+log>env`). Their workspace, stand-in
+  host, exchange directory, session file and inbox database are the stored ones; the database was created by the
+  earlier code. Must show: reading B at 0, every request resumes by itself, the new request's action does not stay
+  pending. Reported: refused `request` calls and what followed; the two earlier actions of each session (expected
+  to stay pending: nothing closes an action that has no marker).
+- *Another model*, `gpt-6-luna` at `low`, arm `final`: `log`, `env`, `region`, `busy` 2 sessions each, 8 sessions.
+  No rule: the user's report is about `gpt-6.2-sol`. The four categories are reported, and how often the subject
+  reports on the closed action itself.
+
+**The scorer since batch 2** (22 tests): refused `request` calls are counted within their request; the subject
+of a run is who replied since its first request (a continued session holds another run's replies); a run is scored
+from a record that `export.py` can store (`results/LABEL.jsonl.gz`), and for the five labels of batches 1 and 2 the
+stored file scores to the same lines as the run directory. The profile's hash of the tools depends on their
+order, which differs in a continued session: there the definitions were compared one by one.
+
+**Trial runs before batch 3** (development; reported, not counted):
+
+| Label | Sessions | What it showed |
+|---|---|---|
+| `canary-resumed` | 1 (`log+env>region`, repetition 4) | Without a model first: Pi takes the stored session up (same id, 55 messages), and the corrected inbox adds its two columns to the stored database. Then with the model: the request carried the marker, no watcher was armed, the skill was not read again; the inbox closed the new action, the two earlier ones stayed pending. Tool definitions equal to `marker-2`'s one by one, in another order. |
+| `canary-luna` | 2 (`log`, `region`) | Both used the marker and resumed by themselves. In `log-0` the subject then called `done` on the action the inbox had closed, with a note of its own. In `region-0` its script ended with status 2 after printing the region, and the subject used the value without saying so. |
+
