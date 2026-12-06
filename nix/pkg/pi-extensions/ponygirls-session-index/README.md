@@ -36,7 +36,7 @@ at again at each pass.
 | `assistant` | a `text` block of an assistant message | conversation |
 | `summary` | the `summary` of a `compaction` or `branch_summary` entry | conversation |
 | `thinking` | a `thinking` block of an assistant message | activity |
-| `call` | the arguments of a `toolCall` block, as JSON (not the tool's name) | activity |
+| `call` | the arguments of a `toolCall` block, as JSON (not the tool's name); `null` where it has none | activity |
 | `result` | a `text` block of a tool result | activity |
 
 Nothing else is a part: no system message with its prompt sections and tool declarations, no `custom` entry and
@@ -105,10 +105,13 @@ indexes; the timestamp of the last entry read.
 Git common directory, so every worktree of a repository is one project, and outside Git the directory itself. A
 directory that is gone is placed by its nearest ancestor that exists. A subagent's session has the project of
 the live main session whose id its tree's directory names, whichever of the two the worker found first; without
-such a session it is placed by its own working directory. A session whose header has no absolute working
+such a session it is placed by its own working directory. Several main files can carry one id (`pi --session-id`
+run in two directories): then the one whose path sorts first by its bytes, among those that have a project,
+places the subagents' sessions of that id, in whatever order the files were found. They are placed again
+whenever a main file of the id is found, changes or goes; when the last one goes, they stay where they were. A session whose header has no absolute working
 directory has no project. Where Git cannot say (`resolveProject` throws), the session has no project, the
-failure is recorded, and a worker that starts later asks again. A project is decided when a file is found and is
-not looked at again: a session keeps it when its directory is removed later.
+failure is recorded, and a worker that starts later asks again. Apart from that, a project is decided when a
+file is found and is not looked at again: a session keeps it when its directory is removed later.
 
 **A change other than an append.** For each file the catalogue keeps device and inode, the size and the two
 times (`mtime`, `ctime`) of the last look, and the SHA-256 of two windows of what was read: its first 4,096 bytes
@@ -132,7 +135,9 @@ conversation of every session, the activity of main sessions), `everything`, `co
 conversation index is always whole. When the value changes, the worker indexes the activity that is missing
 (reading those files again up to where their conversation was read) or removes the activity that the new value
 leaves out. `Catalogue.progress(setting)` says how far that is: files and bytes of activity missing, files whose
-activity is still to be removed, files retired and not removed yet, and files and bytes not read yet.
+activity is still to be removed, files retired and not removed yet, and files and bytes not read yet. It counts
+the files that have a row: a file that the worker has not reached in its first pass, or whose header is not
+complete, is not in these numbers yet.
 
 ## The worker
 
@@ -141,8 +146,9 @@ renewed, and what the holder was doing then (`starting`, `listing`, `indexing`, 
 takes the lease when nobody holds it or the holder has not renewed it for 30 s (`LEASE_EXPIRY_MILLISECONDS`),
 renews it every 5 s (`LEASE_RENEWAL_MILLISECONDS`: between two batches and while it waits), and deletes it when
 it is told to stop. A worker that is killed leaves a lease that expires 30 s after its last renewal. Only time
-decides: process ids are not probed. The clock is the host's wall clock; a clock set back delays a takeover by as
-much. Everything a worker writes into the catalogue is one transaction that first checks that it still holds the
+decides: process ids are not probed. The clock is the host's wall clock: a clock set back delays a takeover by as
+much, and a clock set forward by 30 s or more lets a waiting worker take the lease from a holder that is alive,
+which then finds it gone and stops indexing as described next. Everything a worker writes into the catalogue is one transaction that first checks that it still holds the
 lease, and a worker that finds the lease gone stops in the middle of its file. The two indices are other databases than
 the catalogue, so each of them names its writer too: a document without text under the key `holder`, whose digest
 is the holder's name. A worker that has taken the lease names itself in both before it does anything else, and
@@ -150,6 +156,11 @@ every write of a worker to an index is one transaction that first reads that nam
 (a stopped process) and lost the lease meanwhile writes to neither index again, and whatever it committed, it
 committed before the new holder began. That document is in no group, has no chunk and matches no search;
 `counts().documents` of an index includes it, `partDocuments(index)` (`src/engine.ts`) does not.
+
+**An index that lost its documents.** The engine empties an index that was written under other versions of its
+format, word rule or chunk rule, and an index's directory can be removed. Either takes the writer's document
+with it. A worker that takes the lease and finds an index without one, where the catalogue says that a worker
+wrote before, retires every file and reads all again.
 
 **A pass**, every 5 s (`PASS_INTERVAL_MILLISECONDS`): list the two trees and read each file's status; retire the
 rows of files that are gone; give each new file a row (its header is read, and its project decided); remove the
@@ -173,10 +184,15 @@ indices and of the catalogue wait for none of it (WAL).
 told its root, agent directory and setting over the channel to its parent, never by arguments, and of its
 parent's environment it gets `PATH`, `HOME` and `XDG_CONFIG_HOME` only (`WORKER_ENVIRONMENT`). It ends, giving
 the lease back, when it is told to stop, when a termination signal reaches it, and when the channel closes
-because its parent is gone; `stop()` kills it if it has not ended within 10 s. A failure of a pass is recorded in
-the catalogue and the pass is tried again at the next look; a failure of one file (it cannot be opened or read)
-is recorded and the other files are still indexed. If the process itself fails, `exited` resolves with its code
-and the last 8 KB it wrote; nothing is thrown in the process that started it, and nothing restarts it. A worker
+because its parent is gone. It hears any of these between two batches, between two calls that remove documents,
+between two files and after every 256 files it gives a row, so one of those is the longest it goes on; what it
+leaves undone the catalogue still names, and the next worker does it. `stop()` kills it if it has not ended within
+10 s. A failure of one file (it cannot be opened or read) is recorded and the other files are still indexed. A
+failure of a pass is recorded in the catalogue, the lease is given up, and the worker tries again at the next
+look, so a worker that keeps failing does not keep another from indexing. A failure that cannot be recorded
+(the catalogue fails too) ends the process. When the process ends by a failure, `exited` resolves with its code
+and the last 8 KB it wrote; nothing is thrown in the process that started it, and nothing restarts it. The
+channel and the pipe to a worker keep the process that started it from ending by itself: it calls `stop()`. A worker
 that does not get the lease stays and tries every 5 s: whoever starts workers decides how many wait.
 
 **Why a process and not a thread.** Measured on the host of the trial (128 processors, load 30 to 40) with
@@ -218,5 +234,6 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 and the identity of the rules; projects with a real Git repository and worktree; one pass, many passes while
 files grow, and a worker killed with SIGKILL after each of its steps; changes other than appends; the lease with
 a controlled clock and with two processes; the three settings and every change between two; the catalogue's
-counts against a count by other code; the worker's process. The trial on a host's real session files is
+counts against a count by other code; a stop during removal, a failing pass and an emptied index; the worker's
+process. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
