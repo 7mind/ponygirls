@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync } from 'node:fs';
 import type { SearchIndex } from '@ponygirls/pi-search';
 import { LeaseLost, noText, type Catalogue, type SessionFile } from './catalogue.ts';
 import { sessionFiles, statusOf, type FileStatus, type FoundFile } from './discovery.ts';
+import type { Embedding } from './embedding.ts';
 import { asHolderOf, nameHolder, namesHolder, putPart, removeSomeOf } from './engine.ts';
 import { LINE_FEED, linesOf } from './lines.ts';
 import { bodyOf, readEntry, type Part, type PartKind } from './parts.ts';
@@ -40,13 +41,15 @@ export const SYSTEM_CLOCK: Clock = { now: () => Date.now() };
 
 /** What a worker did last; it is told after each, so that a test can end the worker between any two. */
 export type Step = 'state' | 'registered' | 'retired' | 'removed' | 'forgotten' | 'activity-claimed' | 'activity-released'
-  | 'conversation-put' | 'activity-put' | 'advanced' | 'settled';
+  | 'conversation-put' | 'activity-put' | 'advanced' | 'settled' | 'embedded';
 
 export interface IndexerPorts {
   readonly catalogue: Catalogue;
   readonly conversation: SearchIndex;
   readonly activity: SearchIndex;
   readonly redaction: Redaction;
+  /** The conversation's vectors: it embeds for the service that the account's search settings name, or nothing. */
+  readonly embedding: Embedding;
   readonly clock: Clock;
   /** `resolveProject` of the inbox. */
   readonly resolveProject: (directory: string) => string;
@@ -136,6 +139,8 @@ export class Indexer {
   #renewed = 0;
   #doing = 'starting';
   #projectsRetried = false;
+  /** What the catalogue says the embedding failed at last, once this worker has read or written it. */
+  #embeddingFailure: string | null | undefined = undefined;
 
   constructor(ports: IndexerPorts, options: IndexerOptions) {
     this.#ports = ports;
@@ -219,8 +224,14 @@ export class Indexer {
     try {
       while (!control.stopped()) {
         try {
-          if (!this.#holding && !this.acquire()) { await control.sleep(passInterval); continue; }
+          if (!this.#holding) {
+            // Vectors are embedded and a graph is kept only by the holder of the lease.
+            this.#ports.embedding.close();
+            if (!this.acquire()) { await control.sleep(passInterval); continue; }
+          }
           await this.pass(control.setting(), control);
+          // Until the next look the worker embeds, where there is something to embed, and waits otherwise.
+          if (await this.#embed(control)) continue;
           for (let waited = 0; waited < passInterval && !control.stopped(); waited += leaseRenewal) {
             await control.sleep(Math.min(leaseRenewal, passInterval - waited));
             this.#beat('waiting');
@@ -238,8 +249,53 @@ export class Indexer {
         }
       }
     } finally {
-      this.release();
+      try {
+        // What was embedded since the last save is saved by a worker that is told to stop and still holds the lease.
+        if (this.#holding && control.stopped()) {
+          this.#asHolder(() => {});
+          this.#ports.embedding.save();
+        }
+      } catch (error) {
+        if (!(error instanceof LeaseLost)) throw error;
+      } finally {
+        this.#ports.embedding.close();
+        this.release();
+      }
     }
+  }
+
+  /** Embeds the conversation in steps for the time between two looks: before each step the lease is renewed
+   *  when that is due, and after each the worker hears a stop. What was appended to the session files is put by
+   *  the look before, and by the next one, before another step is spent on vectors. Whether the time between
+   *  two looks was used up: false where the steps ended because nothing was left to embed now. */
+  async #embed(control: Pick<Control, 'stopped'>): Promise<boolean> {
+    const { embedding, clock } = this.#ports;
+    const began = clock.now();
+    const followed = await embedding.follow();
+    if (!followed.open) {
+      this.#embeddingFailed(followed.failure);
+      return false;
+    }
+    while (!control.stopped()) {
+      if (clock.now() - began >= this.#options.times.passInterval) return true;
+      this.#beat('embedding');
+      const stepped = await embedding.step();
+      this.#ports.observe('embedded');
+      if (stepped.kind === 'cancelled') return false;
+      this.#embeddingFailed(stepped.failure);
+      if (!stepped.more) return false;
+      await this.#ports.breathe();
+    }
+    return false;
+  }
+
+  /** Records what the embedding failed at, and that it no longer fails, where the catalogue says otherwise. */
+  #embeddingFailed(failure: string | null): void {
+    const { catalogue, clock } = this.#ports;
+    if (this.#embeddingFailure === undefined) this.#embeddingFailure = catalogue.embeddingFailure()?.text ?? null;
+    if (failure === this.#embeddingFailure) return;
+    this.#asHolder(() => catalogue.setEmbeddingFailure(failure === null ? null : { at: clock.now(), text: failure }));
+    this.#embeddingFailure = failure;
   }
 
   /** One look at the session files: what is new, gone or changed, then what was appended, newest files first. */

@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { setPriority } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, embeddingService, nodeEmbeddingDependencies, nodeGraphFiles, nodeSearchSettingsDependencies, readSearchSettings } from '@ponygirls/pi-search';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
+import { GRAPH_DIRECTORY, STEP_BUDGET, conversationEmbedding } from './embedding.ts';
 import { Indexer, LIMITS, SYSTEM_CLOCK, TIMES, type Control } from './indexer.ts';
 import { repositoryRedaction } from './redaction.ts';
 import { openSessionIndex } from './session-index.ts';
@@ -40,7 +44,9 @@ async function main(): Promise<void> {
   let stopped = false;
   let setting: Setting | null = null;
   let wake: (() => void) | null = null;
-  const stop = (): void => { stopped = true; if (wake !== null) wake(); };
+  /** Ends a request to the embedding service that is out when the worker is told to stop. */
+  const halted = new AbortController();
+  const stop = (): void => { stopped = true; halted.abort(); if (wake !== null) wake(); };
   const started = new Promise<Extract<WorkerMessage, { kind: 'start' }> | null>((resolve) => {
     process.on('message', (raw) => {
       const received = message(raw);
@@ -68,9 +74,18 @@ async function main(): Promise<void> {
         wake = () => { clearTimeout(timer); wake = null; resolve(); };
       }),
     };
+    // The account's search settings are read at every look, as the worker follows the setting of what is indexed.
+    const settings = nodeSearchSettingsDependencies();
+    const embedding = conversationEmbedding({
+      configured: async () => (await readSearchSettings(start.agentDirectory, settings)).embedding,
+      service: (configuration) => embeddingService(configuration, nodeEmbeddingDependencies()),
+      conversation: index.conversation, read: index.read, graphDirectory: join(start.root, GRAPH_DIRECTORY),
+      save: { afterVectors: GRAPH_SAVE_AFTER_VECTORS, intervalMilliseconds: GRAPH_SAVE_INTERVAL_MILLISECONDS },
+      budget: STEP_BUDGET, clocks: { wall: SYSTEM_CLOCK, work: performance }, files: nodeGraphFiles(), halted: halted.signal,
+    });
     const indexer = new Indexer({
       catalogue: index.catalogue, conversation: index.conversation, activity: index.activity,
-      redaction, clock: SYSTEM_CLOCK, resolveProject,
+      redaction, embedding, clock: SYSTEM_CLOCK, resolveProject,
       observe: () => {},
       breathe: () => new Promise((resolve) => { setImmediate(resolve); }),
     }, { agentDirectory: start.agentDirectory, holder: randomUUID(), pid: process.pid, times: TIMES, limits: LIMITS });
