@@ -413,7 +413,9 @@ starts again adds only what is newer than the file), and `save()` writes it. The
 writers: the caller guarantees that an index has one at a time (below, Two writers).
 
 **The store and the file.** The directory is the caller's: it is created where there is none, mode 0700, and held
-to the privacy of an index's directory (it may be that directory). A saved graph is one file of the addon,
+to the privacy of an index's directory (it may be that directory). It is the directory of one index: a writer
+removes every file in it that has the name of a saved graph and that its own store does not name, so two indices
+never share one. A saved graph is one file of the addon,
 `graph-<generation>-<token>.usearch`, whose token no other save has. The store names it: the table `vector_graph`
 has one row a space (the space's row, which no second space gets) with the version of the saved form
 (`GRAPH_FILE_FORMAT`), the generation, the token, the last vector id the graph took in (`frontier`), the number of
