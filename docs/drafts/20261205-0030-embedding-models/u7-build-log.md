@@ -2103,3 +2103,104 @@ hold their names and not their counts; the counts are in "The runs" above, from 
 - U7.R26, the measurement (D16).
 - The head of `chronicle/scripts/clickhouse-legs.py` says that each lane moves the earlier reports into its run's
   directory; the backend lane does not. Not changed here: it is no text of this slice.
+
+## Unit U7t: the operations text after the native rehearsal (texts only)
+
+2026-12-06, branch `agent/em-u7t` from the campaign's line at `c761df359`. A change of the embedding model was
+performed natively from the section "A change of the embedding model (migration 040)" as `4e388b0ab` had it
+(`evidence/U7/native-change/`: `REPORT.md`, `README.md`, `EXPECTATIONS.md`; the recorded run `run-recorded/`: 196
+assertions, none failed, no finding against the code). Its report lists nine places where the text did not say what
+an operator sees, or said it inexactly. This unit corrects those nine, in `chronicle/docs/operations.md`, and the one
+sentence of `chronicle/CONTRACT.md` that the first of them makes untrue. **No code changes, no option's description,
+nothing of `chronicle/README.md`.** The rule of slice S8 holds (a sentence about what the server does is read from
+the code), and what the server prints is quoted from the recorded run where the run has it. Paths without a
+directory are of `chronicle/server/src/main/scala/chronicle/`; `output.txt` and the `*.log` files are of
+`run-recorded/`; lines of `operations.md` are of the commit that holds this section.
+
+### The nine places
+
+| | The text before | The text now | Read from |
+|---|---|---|---|
+| 1 | "After a return to its profile it is a job of its owner's target again, and the retries treat it as any failed job." | `:1764-1769`: "A start that returns to its profile writes the row again wherever it gives the session's head a job under that profile …: `Queued`, or `Failed` with a carried failure, and no longer with this error …"; where the start gives the head none, the earlier sentence; "A superseded job of a revision below its session's head is written by no start and taken by no retry: it stays as it is." | `EmbeddingSpaceChange.scala:97-103` (`heads`), `:116-128` (`made`: the `CASE` lines `:119-124`, `WHERE NOT …` `:125`, `ON CONFLICT … DO UPDATE` `:126-128`); `Database.scala:240-242` (`Jobs.retry`: the head, then the target); `RetryFailedJobs.scala:14`. Seen: `output.txt:470` (`ahead` revision 2 under A's profile right after the returning start: Running, one attempt, no error) |
+| 2 | nothing said when a change has ended; "After the change" in three places | `:1483-1485` (the order's step 11): "Nothing tells an operator that a change has ended: … It is read in the database, with the statement of "How far the change is" below."; `:1700-1717`: the statement, "**The change has ended when it returns no row `Queued` and no row `Running`.**", and who then waits for a person; `:1871-1872`: a pointer | `IndexProfiles.scala:90-103` (`visible`, the server's read of embedded, pending and waiting for one reader: the statement is its form without a reader, by the state of the head's job); the columns in `chronicle/migrations/001.sql:8`, `:11`, `:12`, `007_owner_profiles.sql:5-10`; `Database.scala:485` and `ClaimOrder.scala:108` (a claim takes only the jobs of enabled owners whose indexing is allowed); `Database.scala:298-301` (no reader is shown such an owner's sessions). The rehearsal read that no job was Queued or Running (`native-change.py:1114-1122`; `output.txt:403`) |
+| 3 | not said whether the restart waits for the hold's line | `:1475-1480` (step 10): "With a reported identity neither the start that adopts nor a restart waits for a serving process's line of the hold (…). A process that has not held yet has stored nothing of the other model: it takes no vector from an answer that does not carry the stamp of its own manifest." | `shared/model-http/…/HttpEmbeddingService.scala:148-150` (`answer`: exactly one stamp, the bound manifest's id; a refusal wakes the watch), `:157` (`watch`), `:17`, `:19`; `Models.scala:91-93`, `:125` (the answer's headers are checked before its body is read), `:164-168`; `Main.scala:157-161` (a warning). Seen: `main-start-2-u7.log:16`; the hold 1 to 28 s after the change (`REPORT.md`) |
+| 4 | no word of where an operator sees that the start applied 040 or built the index | `:1492-1494`: "No line of a start says that the migration was applied. The database does: `SELECT version FROM ch_schema_migrations WHERE version=40;` …"; `:1583-1586`: "No line of a start says that it built the index. The catalogue does, by the index's name and its validity: `SELECT c.relname,i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='ch_search_hnsw_d<d>';` …" | `chronicle/migrations/040_embedding_space_change.sql` (its last statement), `002.sql:1`; `PostgresLifecycle.scala:100-102` (`indexAndSize`: `pg_index.indisvalid` by the index's name), `:279` (the build; no line). Seen: `output.txt:311` (the two lines of step 1's start), `:440` (no line of step 4's start names the index) |
+| 5 | not said that a refused search has sent its query | `:1664-1667`: "A search that is refused so has asked the embedding server first (the search's text, or each text operand of an archive search, is embedded before the index is asked): during a change the embedding server gets those requests from every refused search, beside the requests of the jobs." | `Application.scala:130` (the query is embedded) before `:135` (the index is asked); `:121` (each text operand) before `:25`, `:95`; the index's check: `Search.scala:608`, `ArchiveIndex.scala:518`, `IndexProfiles.scala:118`. Seen for the search: `output.txt:351`. The archive search was not rehearsed: read |
+| 6 | "The retried job asks the annotation model only for a window that is not wholly of published content; …" | `:1799-1801`: "…, and of those only where it finds no decision that a run had accepted ("The job of a session" above); how many windows that is, nothing of this release tells before the retry." | `PublishedDecisions.scala:219-230` (`read`: the run's own work, the continued run's decision, the lookup by content, else the annotation model); `Database.scala:242` (a retried Failed job keeps its run). Seen: `output.txt:391` (the two retries asked 3 windows, those that the failed runs had left undecided), `:394` |
+| 7 | `chronicle start …`; `windows accepted … reusedDecisions=N`; `window decision unmatched jobId=… …` | `:1545-1547`: "`serve`: info lines `chronicle start line=…` … What follows `line=`, or `chronicle `, is:"; `:1697-1700`; `:1773-1777` | the list below |
+| 8 | "The way back is the backup (precondition 2). No undo exists, and none is specified."; `pg_dump`/`pg_restore` named and no more | `:1918-1925`: "The repository has no command of a restore: it is made with the deployment's own tool …"; what is restored (the backup of the order's step 1; a later one only if the statement returned no row on it); the three checks; `:2015`: one sentence and a pointer | `nix/postgres/backup.py:3` ("No restore/activation tool"); `nix/hm/chronicle-server.nix:188-200` (a unit that dumps, none that restores); `pg_restore` in `nix`, `chronicle/scripts` and `scripts`: a test alone; `EmbeddingIdentity.scala:24-25` and `shared/model-http/…/EmbeddingService.scala:199` (`kept` when the manifest is the saved one). Seen: `restored-start-1-before.log:13`, `output.txt:557-562` |
+| 9 | "The clearing of the unserved vectors and the vacuum (precondition 4)." | `:1462-1465`: "The clearing has ended when the script's preflight prints `UNSERVED.chunks.to_clear\|0` (`chronicle/scripts/clear-unserved-vectors.sql:224`), and the vacuum then ends the step. Where the preflight prints that line before anything was cleared, neither the clearing nor the vacuum is run: the step has ended." | the script, `:224`; `operations.md`, migration 039 ("What certifies the whole table is the preflight"). Seen: `output.txt:332` (the preflight's lines; no apply and no vacuum followed), `:333` |
+
+`chronicle/CONTRACT.md:161`, the one clause that place 1 makes untrue: "and after a return to its profile the retries
+treat it as any Failed job" is now "and a start that returns to its profile writes it again as the job of its
+source's head, by the rule of the next sentence (where that rule gives no job, the retries treat it as any Failed
+job; below its source's head it stays `Failed`, and no retry takes it)". No sentence of `chronicle/README.md` is
+made untrue by the nine.
+
+### The lines of the log that the section quotes (place 7)
+
+The server's log names each interpolated value by the expression that it is of. In the recorded lines that name is
+the first name of the expression, in lower case with underscores, and has `.1` where a line uses it a second time
+(`jobId=${claim.jobId} fence=${claim.fence}` is printed `jobId=claim=… fence=claim.1=…`; `$exceptionClass` as
+`exception_class=…`; `${AnnotationAttempts.rejectionLimit}` as `annotation_attempts=…`). A line that the start
+builds as a string and logs whole (`chronicle start $line`) has one such name, `line`. Every line that the section
+quotes, with what it was checked against:
+
+| The line, as the text has it now | In the text | Checked against |
+|---|---|---|
+| `chronicle start line=…` (`serve`), `chronicle …` (`migrate`) | `:1545-1547`, corrected | seen: `main-start-3-u7.log:12-14`; `copy2-migrate-u7.json`, standard error, lines 7 to 9. `Main.scala:178`, `:27` |
+| `embedding manifest adopted id=… model=… revision=… dimensions=… replaced=…` | `:1548-1549`, as it was | seen: `main-start-3-u7.log:13` (the model and the revision in double quotes); `replaced=none`: `main-start-1-before.log:13`. `shared/model-http/…/EmbeddingService.scala:159` |
+| `embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=N` | `:1387-1389`, `:1551-1553`, as it was | **not seen**: no start of the run left an owner on another space. Read: `EmbeddingIdentity.scala:76-77`, a string of the start, printed in the frame of the first row, so nothing in it is named twice |
+| `embedding space last changed` and `embedding space last changed: at=… profile=… space=… earlierProfiles=… owners=… jobsEnded=… jobsQueued=… failuresCarried=… runsContinued=… chainsDropped=…` | `:1397`, `:1506`, `:1702`; `:1554-1555`, as it was | seen: `main-start-3-u7.log:14`; `copy2-migrate-u7.json`, line 9. `EmbeddingSpaceChange.scala:43-44` |
+| the two messages of the gate (`ch_search_chunks has <bytes> bytes, more than the 1073741824 a start builds index …`; `index ch_search_hnsw_d<d> is invalid (an interrupted concurrent build); …`) | `:1577-1582`, as it was | **not seen**: the gate was not rehearsed. Read: `PostgresLifecycle.scala:179-181`. The section quotes the message; a refused start prints it inside its one line, `chronicle failure stage=… code=migration-required error=… message="…"` (`shared/service-runtime/…/StartFailure.scala:69-73`), a plain string in which no value is named |
+| `windows accepted jobId=claim=… fence=claim.1=… totalWindows=total=… reusedDecisions=decisions=N` | `:1697-1698`, corrected | seen: `main-start-3-u7.log:48` (23 such lines in the run). `Models.scala:641`. With `indexing.annotationContinuations` the line has two more values (`:640`), not seen: the quoted line is its beginning |
+| `window decision unmatched jobId=claim=… fence=claim.1=… windowOrdinal=index=… totalWindows=total=… publishedGeneration=generation=… governingVersion=governing_version=… stored=stored=own\|reference\|none verified=verified=input\|named\|none contentKey=content_key=true\|false` | `:1773-1775`, corrected | **not seen**: no job of the run failed so. Read: `Models.scala:298-300`. **The form is inferred**, by the rule above, from the code's interpolation and the recorded lines of `Models.scala:328` and `:708` |
+| `window failed jobId=claim=… …`, `job failed jobId=claim=… …` | `:1777`, their beginnings | seen for another code (`model-identity`): `main-start-6-u7.log:20`, `:21`. `Models.scala:328`, `:708` |
+| `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt` | `:1476-1477`, new in the section (the section above quotes it so) | seen: `main-start-2-u7.log:16`, a warning, logged without a name (`Main.scala:161`). `shared/model-http/…/EmbeddingService.scala:161` |
+| `embedding manifest kept id=…` | `:1924-1925`, new in the section | seen: `restored-start-1-before.log:13` (the release before, on the restored backup), `main-start-2-u7.log:13`. `shared/model-http/…/EmbeddingService.scala:158` |
+
+Not lines of the server: `EMBPARTS.removable|0` (`:1460`; seen, `output.txt:331`) and `UNSERVED.chunks.to_clear|0`
+(`:1463`; seen, `output.txt:332`) are printed by the operator's scripts. The texts of refusals that the section has
+in double quotes are answers on the wire, not lines of the log; the run has two of them, letter for letter: the
+refusal during a change (`output.txt:352`, `main-cli/019.json`) and "visible publications or owner targets have an
+unknown or incompatible embedding profile" (`output.txt`, step 7b). The others stand as slice S8 read them.
+
+### The three statements, executed once
+
+The statements that this unit adds for an operator were executed once, on a scratch PostgreSQL 18.7 (the binaries of
+the store path that the fixtures' clusters run, a cluster in a temporary directory, listening on a socket there
+alone, removed afterwards), with the tables as `chronicle/migrations/001.sql`, `002.sql` and `007_owner_profiles.sql`
+create them (the foreign key to `ch_users` left out) and eight invented sessions: published under the earlier space
+with the head's job under the new profile Queued, Running, Failed and absent; published under the new space; never
+published; purged; and of an owner of another profile. The statement of "How far the change is" answered Queued 1,
+Running 1, Failed 1 and 2 without a state. `SELECT version FROM ch_schema_migrations WHERE version=40;` answered no
+row and then one. The read of the index answered no row, then `t`, then `f` for an index marked invalid. That is a
+check of the statements' syntax and of what they count on invented rows. **No server ran: no sbt, no test, no Nix
+build**, and the statements were run on no database that a server of this release had started.
+
+### What does not fit
+
+1. **The brief's premise for place 8** ("The repository does not own a deployment's backup tool") is not what the
+   tree has for backups: the Home Manager server module has a unit that dumps the database daily
+   (`nix/hm/chronicle-server.nix:188-200`), and the shared PostgreSQL provider has a backup script
+   (`nix/postgres/backup.py`). Neither restores, and nothing else of the repository does. The text therefore says
+   only that the repository has no command of a restore.
+2. **The statement of place 2 is not the rehearsal's read.** The rehearsal waited until no job of the database was
+   Queued or Running, on an archive that received nothing meanwhile. On a serving archive the jobs of new sessions
+   are of the same profile, so the statement counts the published sessions of another embedding space by the job of
+   their head: what the server's own read counts for one reader, without the reader. It names more as unfinished
+   than a reader is refused for (a disabled owner's job, or one of an owner whose indexing is off, stays `Queued`),
+   and the text says so.
+3. **Place 9.** The brief asks for "`UNSERVED.chunks.to_clear|0` ends the step". After a run that cleared, the step
+   ends with the vacuum (precondition 4), so the text says that the line ends the clearing, and the step where
+   nothing was cleared, which is what the rehearsal met.
+4. **Place 1.** The earlier sentence stays true where the returning start gives the head no job (the session is
+   published under the profile returned to at its head already; the table's third row), so the text keeps it for
+   those, behind the rule.
+5. **The same wrong frame stands outside the section**, in "Start fill" under "Claim order columns"
+   (`operations.md:428-429`, of 2026-11-25): "`serve`: an info line `chronicle start claim order start fill rows=N`",
+   where the log has `chronicle start line=claim order start fill rows=N` (`main-start-2-u7.log:12`). Not changed:
+   it is none of the nine and not of the section.
+6. Not taken up, being none of the nine: what the release before answers on a database that this release has
+   retargeted (`EXPECTATIONS.md`, O7.3: it starts, logs `kept`, refuses semantic search as "unknown or incompatible",
+   answers word search), and what `REINDEX … CONCURRENTLY` prints (E3.3).
