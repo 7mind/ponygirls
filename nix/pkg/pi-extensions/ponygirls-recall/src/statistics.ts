@@ -1,5 +1,5 @@
 // What the calls of `recall` came to, a source: counts and times only, in memory.
-import { SOURCE_STATUSES, type SourceResult, type SourceStatus } from './call.ts';
+import type { SourceResult, SourceStatus } from './call.ts';
 
 export interface LastCall {
   readonly status: SourceStatus;
@@ -17,13 +17,14 @@ export interface SourceStatistics {
   readonly last: LastCall | null;
 }
 
+/** The counts of a source that no call has asked for. */
+export const NO_CALLS: Readonly<Record<SourceStatus, number>> = { 'answered': 0, 'empty': 0, 'failed': 0, 'timed-out': 0, 'unavailable': 0, 'not-installed': 0, 'not-applicable': 0 };
+
 /** Holds no query, no reason and no hit. */
 export class RecallStatistics {
   readonly #sources = new Map<string, SourceStatistics>();
   constructor(ids: readonly string[]) {
-    for (const id of ids) {
-      this.#sources.set(id, { id, calls: Object.fromEntries(SOURCE_STATUSES.map(status => [status, 0])) as Record<SourceStatus, number>, hits: 0, last: null });
-    }
+    for (const id of ids) this.#sources.set(id, { id, calls: NO_CALLS, hits: 0, last: null });
   }
   /** Counts the results of one call that ended at `at`. */
   record(results: readonly SourceResult[], at: number): void {

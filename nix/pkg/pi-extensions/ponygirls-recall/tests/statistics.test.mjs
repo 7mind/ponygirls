@@ -1,13 +1,13 @@
 // The statistics for the later pane: counts and times of what the calls came to, and no part of a query or a result.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_BOUNDS, SOURCE_STATUSES } from '../src/call.ts';
-import { RecallStatistics } from '../src/statistics.ts';
+import { DEFAULT_BOUNDS } from '../src/call.ts';
+import { NO_CALLS, RecallStatistics } from '../src/statistics.ts';
 import { recallTool } from '../src/tool.ts';
 import { hitsOf, manualTimers, scriptedSource } from './fixtures.mjs';
 
 const QUERY = 'UNIQUE_QUERY_MARKER';
-const zero = Object.fromEntries(SOURCE_STATUSES.map(status => [status, 0]));
+const zero = { 'answered': 0, 'empty': 0, 'failed': 0, 'timed-out': 0, 'unavailable': 0, 'not-installed': 0, 'not-applicable': 0 };
 
 /** The tool over scripted sources, called as pi calls it: nested calls go to `answers`, by tool. */
 function fixture(ids, answers) {
@@ -29,6 +29,7 @@ test('the statistics count what each call came to for each source, its hits, and
     steady_tool: async () => { await f.timers.advance(40); return hitsOf('steady', 2, 9); },
     moody_tool: async () => failing ? { error: `SECRET_REASON about ${QUERY}` } : '{"total":0,"hits":[]}',
   });
+  assert.deepEqual(NO_CALLS, zero);
   assert.deepEqual(f.statistics.snapshot(), ['steady', 'moody', 'absent'].map(id => ({ id, calls: zero, hits: 0, last: null })), 'nothing before the first call');
   f.timers.time = 1_000;
   await f.call({ query: QUERY });
@@ -55,7 +56,7 @@ test('the statistics hold no part of a query, of a reason or of a hit', async ()
   // Everything a statistic holds is its source's id, counts by status, and numbers.
   for (const source of f.statistics.snapshot()) {
     assert.deepEqual(Object.keys(source).sort(), ['calls', 'hits', 'id', 'last']);
-    assert.deepEqual(Object.keys(source.calls).sort(), [...SOURCE_STATUSES].sort());
+    assert.deepEqual(Object.keys(source.calls).sort(), Object.keys(NO_CALLS).sort());
     assert.deepEqual(Object.keys(source.last).sort(), ['at', 'durationMs', 'status']);
   }
 });

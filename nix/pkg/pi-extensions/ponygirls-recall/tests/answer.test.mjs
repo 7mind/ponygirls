@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ANSWER_MAX_CHARS, EXCERPT_MAX_CHARS, HIT_LABEL_MAX_CHARS, RECALL_FIRST_LINE, answerOf, answerText } from '../src/answer.ts';
-import { REASON_MAX_CHARS, SOURCE_STATUSES, beginning } from '../src/call.ts';
+import { REASON_MAX_CHARS, beginning } from '../src/call.ts';
+import { NO_CALLS } from '../src/statistics.ts';
 import { Random } from './fixtures.mjs';
 
 const asked = { mode: 'words', modeChosen: false, searched: 'this fixture', durationMs: 7 };
@@ -101,7 +102,7 @@ test('over generated results every source has either a group or a line with its 
   const random = new Random(612);
   for (let round = 0; round < 300; round++) {
     const results = Array.from({ length: 1 + random.below(7) }, (_unused, index) => {
-      const id = `s${index}`, status = random.pick(SOURCE_STATUSES);
+      const id = `s${index}`, status = random.pick(Object.keys(NO_CALLS));
       if (status !== 'answered') return silent(id, status, 'r'.repeat(1 + random.below(REASON_MAX_CHARS)));
       const count = 1 + random.below(10);
       return answered(id, count, { total: random.pick([null, count, count + 5]), partial: random.pick([null, 'p'.repeat(120)]),

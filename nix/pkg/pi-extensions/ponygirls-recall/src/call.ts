@@ -57,7 +57,6 @@ type AskedOutcome =
 type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-applicable'; readonly reason: string };
 export type SourceResult = { readonly id: string; readonly title: string } & ((Asked & AskedOutcome) | UnaskedOutcome);
 export type SourceStatus = SourceResult['status'];
-export const SOURCE_STATUSES: readonly SourceStatus[] = ['answered', 'empty', 'failed', 'timed-out', 'unavailable', 'not-installed', 'not-applicable'];
 
 /** The beginning of a text, in one line, without parting a surrogate pair. */
 export function beginning(text: string, most: number): string {
@@ -81,7 +80,8 @@ function presence(source: RecallSource, host: ToolHost): Unasked | null {
     if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session` };
     if (found.exposure === 'hidden') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is withdrawn: ${source.withdrawn}` };
     // Pi lets a tool call a direct tool only while it is active, and a model-only tool never.
-    if (found.exposure === 'model-only' || (found.exposure === 'direct' && !active.has(tool))) {
+    if (found.exposure === 'model-only') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is declared to the model only, so no tool can call it` };
+    if (found.exposure === 'direct' && !active.has(tool)) {
       return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is registered but not active in this session, so no tool can call it` };
     }
   }
