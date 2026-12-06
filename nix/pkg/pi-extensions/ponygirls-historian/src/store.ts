@@ -189,7 +189,7 @@ export class JournalStore implements JournalReader {
       cacheRead: finish.usage.cacheRead, cacheWrite: finish.usage.cacheWrite, totalTokens: finish.usage.totalTokens };
     if (usage !== null && !Object.values(usage).every(value => Number.isFinite(value) && value >= 0)) throw new Error('Invalid attempt usage');
     const validation = finish.validation === undefined ? undefined : copyValidationDiagnostic(finish.validation);
-    if (validation !== undefined && (finish.outcome !== 'failed' || finish.failure !== (validation.rule === 'json-syntax' ? 'invalid-json' : 'invalid-proposals'))) {
+    if (validation !== undefined && (finish.outcome !== 'failed' || finish.failure !== 'invalid-proposals')) {
       throw new Error('Invalid response validation diagnostic');
     }
     this.transaction(() => {
