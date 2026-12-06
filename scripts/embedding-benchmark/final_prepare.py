@@ -505,12 +505,17 @@ OCTOBER_STUDENT, TEACHER_ARM = "student", "reference-full"
 # The judges of the final test (the owner's decision of 2026-12-06T00:37:36Z, the plan's 12.8): the rule must hold
 # by the grades of the first judge, by whose grades the choice was made, and by the grades of the judge of another
 # family, asked one sequence at a time; a third judge's figures stand beside and decide nothing.
-# (role, the name of the model's directory, whether its grades decide, its loading options below judge-options/)
+# (role, the name of the model's directory, whether its grades decide, its checked-in loading options: a file below
+# the scripts' directory.) The first judge's and the third judge's options are unit J2's files of judge-options/.
+# The judge of another family is asked one sequence at a time: unit J2's record made that its protocol with a file
+# of its host, and its checked-in file of that model is of the batched use. The one-sequence options (that file
+# with max_concurrent_sequences 1, and what the judge's view holds) are checked in beside the launchers, because
+# judge-options/ holds unit J2's three files and no other.
 FIRST_JUDGE, OTHER_FAMILY_JUDGE, JUDGE_BESIDE = "the first judge", "the judge of another family", "the judge beside"
-JUDGES = ((FIRST_JUDGE, "Qwen__Qwen3-30B-A3B-Instruct-2507", True, "Qwen__Qwen3-30B-A3B-Instruct-2507.json"),
-          (OTHER_FAMILY_JUDGE, "mistralai__Mistral-Small-4-119B-2603", True, "mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
-          (JUDGE_BESIDE, "Qwen__Qwen3.8-27B", False, "Qwen__Qwen3.8-27B.json"))
-OPTIONS_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "judge-options")
+JUDGES = ((FIRST_JUDGE, "Qwen__Qwen3-30B-A3B-Instruct-2507", True, "judge-options/Qwen__Qwen3-30B-A3B-Instruct-2507.json"),
+          (OTHER_FAMILY_JUDGE, "mistralai__Mistral-Small-4-119B-2603", True, "student-env/mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
+          (JUDGE_BESIDE, "Qwen__Qwen3.8-27B", False, "judge-options/Qwen__Qwen3.8-27B.json"))
+SCRIPTS_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
 
 def final_arms(chosen_run):
@@ -570,7 +575,7 @@ def judges_of(judge_dirs):
         if identity["directory_name"] != name:
             raise SystemExit("refused: %s is %s, and %s is not its directory" % (role, name, judge_dirs[role]))
         out.append({"role": role, "decides": decides, "directory": os.path.realpath(judge_dirs[role]), "identity": identity, "key": student_judge.judge_key(identity),
-                    "options_file": options_file, "options": local_llm.read_options(os.path.join(OPTIONS_DIRECTORY, options_file))})
+                    "options_file": options_file, "options": local_llm.read_options(os.path.join(SCRIPTS_DIRECTORY, options_file))})
     return out
 
 
@@ -648,8 +653,9 @@ def manifest_now(setting, student, judge_dirs, arms, rankings):
             "scripts": {"commit": scripts_commit()}}
 
 
-def manifest_differences(earlier, now, path=""):
-    """The members that differ between two manifests, as sorted paths; none when they are the same manifest."""
+def manifest_differences(earlier, now, path):
+    """The members that differ between two manifests, as sorted paths (`path`: where the two are in their
+    manifests, "" at the root); none when they are the same manifest."""
     if isinstance(earlier, list) and isinstance(now, list) and len(earlier) == len(now) and any(isinstance(value, dict) for value in earlier):
         return [line for place, (one, other) in enumerate(zip(earlier, now)) for line in manifest_differences(one, other, "%s/%d" % (path, place))]
     if isinstance(earlier, dict) and isinstance(now, dict):
@@ -674,7 +680,7 @@ def write_manifest(setting, student_dir, judge_dirs, arms, rankings):
     path = os.path.join(student, "final", "manifest.json")
     if os.path.exists(path):
         earlier = store.read_json(path)
-        differs = manifest_differences(earlier["manifest"], now)
+        differs = manifest_differences(earlier["manifest"], now, "")
         if differs:
             raise SystemExit("refused: a manifest exists and this is not its run: %s" % json.dumps(differs))
         return earlier, True
@@ -696,7 +702,7 @@ def verified_manifest(setting, student_dir):
         raise SystemExit("refused: the manifest is of %s and this is %s" % (stored.get("of"), kind_of(setting)))
     if setting.rehearsal is None and (stored["arms"] != final_arms(stored["choice"]["run"]) or stored["rankings"] != final_rankings(stored["choice"]["run"])):
         raise SystemExit("refused: the manifest's arms are not the final test's")
-    differs = manifest_differences(stored, manifest_now(setting, student, {judge["role"]: judge["directory"] for judge in stored["judges"]}, stored["arms"], stored["rankings"]))
+    differs = manifest_differences(stored, manifest_now(setting, student, {judge["role"]: judge["directory"] for judge in stored["judges"]}, stored["arms"], stored["rankings"]), "")
     if differs:
         raise SystemExit("refused: the run is not the manifest's: %s" % json.dumps(differs))
     return stored

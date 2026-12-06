@@ -26,6 +26,14 @@ POINTS = benchmark_eval.POINTS
 
 
 NO_VALUE = "no query has a value"
+ONLY_UNDER_SOME = "a value under some grades of a pair without one, none under others"
+
+
+def only_under_some(row):
+    """Whether a folded figure has a value under some assignments of the grades of the pairs without one and none
+    under others: student_rule.fold gives {"differs": ...} for a figure that is a comparison under some assignments
+    and none under others."""
+    return isinstance(row, dict) and set(row) == {"differs"}
 
 
 def points(value):
@@ -33,6 +41,14 @@ def points(value):
     if isinstance(value, dict):
         return "%+.2f to %+.2f" % (value["least"] * POINTS, value["most"] * POINTS)
     return "%+.2f" % (value * POINTS)
+
+
+def level(value):
+    """A value in points that is no difference (a baseline's mean), without a sign; one that differs with the grade
+    of a pair without one as its least and most value."""
+    if isinstance(value, dict):
+        return "%.2f to %.2f" % (value["least"] * POINTS, value["most"] * POINTS)
+    return "%.2f" % (value * POINTS)
 
 
 def count(value):
@@ -43,10 +59,18 @@ def held(value):
     return value["under_every_grade"] if isinstance(value, dict) else value
 
 
+def end(value):
+    """An end of an interval in points; one that differs with the grade of a pair without one in brackets, with its
+    least and most value, so that the interval's two ends stay apart."""
+    return "[%s]" % points(value) if isinstance(value, dict) else points(value)
+
+
 def difference(row):
+    if only_under_some(row):
+        return ONLY_UNDER_SOME
     if row.get("no_query_has_a_value"):
         return NO_VALUE
-    return "%s (%s to %s; clustered %s to %s)" % tuple(points(row[key]) for key in ("difference", "low", "high", "clustered_low", "clustered_high"))
+    return "%s (%s to %s; clustered %s to %s)" % ((points(row["difference"]),) + tuple(end(row[key]) for key in ("low", "high", "clustered_low", "clustered_high")))
 
 
 def marks(conditions):
@@ -57,9 +81,11 @@ NOT_GRADED = "not graded yet"
 
 
 def short(row):
+    if only_under_some(row):
+        return ONLY_UNDER_SOME
     if row.get("no_query_has_a_value"):
         return NO_VALUE
-    return "%s (%s to %s)" % tuple(points(row[key]) for key in ("difference", "low", "high"))
+    return "%s (%s to %s)" % (points(row["difference"]), end(row["low"]), end(row["high"]))
 
 
 def judge_cells(figures, model, width, label):
@@ -118,7 +144,7 @@ def main():
             first = next((by_width[width][label] for by_width in figures["models"].values() if by_width[width][label] is not None), None)
             if first is not None:
                 print("\n" + "; ".join("%s: %s" % (name, NO_VALUE) if first[key].get("no_query_has_a_value") else "%s: %s queries with a value in %s clusters, %s scored queries without one, baseline %s" % (
-                    name, count(first[key]["queries"]), count(first[key]["clusters"]), count(first[key]["scored_queries_without_a_value"]), points(first[key]["baseline"]).lstrip("+")) for key, name in MEASURES) + ".")
+                    name, count(first[key]["queries"]), count(first[key]["clusters"]), count(first[key]["scored_queries_without_a_value"]), level(first[key]["baseline"])) for key, name in MEASURES) + ".")
     print("\n**The same differences with a query without a value counted as zero for every arm (256 dimensions)**\n")
     print("| Model | R+T nDCG@10, whole corpus | H nDCG@10, whole corpus | R+T nDCG@10, reserved run |")
     print("|---|---:|---:|---:|")

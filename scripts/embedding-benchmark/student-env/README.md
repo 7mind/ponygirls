@@ -20,6 +20,7 @@ directory (`student/src/`, its local branch `b3-domain-stage`).
 | `screen.sh`, `without_cudnn_attention.py` | control 7.4, the general screen of one model directory, run with the cuDNN attention backend off as the harness embeds |
 | `after_queue.sh` | the screen and the start's agreement report after the queue's last GPU job (it stopped with the queue on 2026-12-05; the jobs were started by hand) |
 | `stage3_jobs.py` | stage 3, the final test, as a list of jobs for `gpu_queue.py`; the same list for a rehearsal of it on scratch copies (`student_rehearsal.py`) |
+| `mistralai__Mistral-Small-4-119B-2603.one-sequence.json` | the loading options the final test gives the judge of another family: unit J2's checked-in options of that model (`judge-options/`) with one sequence at a time, which is what that judge's view holds (`final_prepare.JUDGES` names it) |
 | `serving_check.sh` | the serving check of the chosen checkpoint (the plan's A10; `student_serving.py`): the texts, the launcher's weights directory, the harness's vectors, a start of the model server for each of 768, 256 and 128, the comparison |
 
 With `NAME=trial` the stage 1 launchers run on a trial corpus of 100 sessions: the rehearsal the plan's 12.6 names.
@@ -38,7 +39,8 @@ The plan's 12.8 says which command holds which sentence; this is what the operat
        nohup setsid python3 $S/env/gpu_queue.py $S/tmp/stage3-jobs.json 1,2,3,4,5,6 $S/logs/stage3-queue.status 4 &
 
    The first job scans the transcripts; `final_prepare.py queries` refuses a scan that began before the window's
-   end. Every job has `$S/logs/final-<name>.log` and `.status`; the queue's lines are in its status file.
+   end. The campaign's own sessions are those of the family of the session named in `$S/env/campaign_root.txt`.
+   Every job has `$S/logs/final-<name>.log` and `.status`; the queue's lines are in its status file.
 3. A failed job stops the queue; a queue started again goes on after the jobs that ended 0. Nothing is deleted to
    make a job pass, with one exception: a part of a judge's grading that stopped half-way leaves its part file
    (`<view>/judge/parts/…`), which holds no line of the store and is removed before the part is graded again.

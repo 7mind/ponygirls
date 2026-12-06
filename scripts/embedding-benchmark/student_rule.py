@@ -32,8 +32,9 @@ amendments A5, A7, A11 and A12 of its section 12).
             the primary measure apart for Chronicle's and Haystack's queries, for the held-out and the later
             cohort, and without the queries whose text a training passage holds (A2); the guard apart for the two
             cohorts. The outcome of the rule is named for each judge and for each width (256, 128) of the chosen
-            checkpoint on the whole corpus: the conditions hold; or it is not decided at this number of queries;
-            or a loss is shown; or the judge's reading is withheld (more pairs without a grade than
+            checkpoint on the whole corpus: the conditions hold; or a loss is shown (on the primary measure); or
+            neither is shown ("not shown either way": the arm's figures say which condition does not hold, and
+            how); or the judge's reading is withheld (more pairs without a grade than
             MOST_PAIRS_WITHOUT_GRADE). The verdict of a width is "proposed" only if the conditions hold by the
             first judge's grades and by those of the judge of another family; the third judge's outcome stands
             beside and decides nothing.
@@ -100,6 +101,7 @@ TOO_MANY = "withheld: more pairs without a grade than the reading under each gra
 
 # The outcome of the rule for one width by one judge's grades (the plan's section 6 and A11), and the verdict.
 THE_CONDITIONS_HOLD = "the conditions hold"
+NOT_SHOWN = "not shown either way"
 PROPOSED, NOT_PROPOSED = "proposed", "not proposed"
 FINAL_WIDTHS = ("256", "128")
 
@@ -727,12 +729,16 @@ def rule_outcome(figures):
     """The outcome of the rule for one arm by one judge's grades, from the arm's folded figures on the whole
     corpus (the plan's section 6 and A11): the conditions hold (all three, on the interval that resamples
     clusters, under every grade a pair without one could have); or a loss is shown (the primary measure's
-    interval lies below -1.0 point, under every such grade); or it is not decided at this number of queries."""
+    interval lies below -1.0 point, under every such grade); or neither is shown, NOT_SHOWN: a condition does not
+    hold under some grade and no loss on the primary measure is shown under every grade. That covers a primary
+    measure that is not decided at this number of queries, and also a confirming measure or a guard that is not
+    held, or a measure of which no query has a value: the arm's figures say which (`outcome`, A11's words for
+    each measure), and the report names it."""
     if all(held(value) for value in figures["conditions_on_the_clustered_interval"].values()):
         return THE_CONDITIONS_HOLD
     if figures["outcome_on_the_clustered_interval"]["primary"] == LOSS_SHOWN:
         return LOSS_SHOWN
-    return NOT_DECIDED
+    return NOT_SHOWN
 
 
 def verdict_of(outcomes):
@@ -794,7 +800,7 @@ def final_reading(setting, student_dir):
     started_path = result[:-len(".json")] + ".started.json"
     if os.path.exists(started_path):
         earlier = store.read_json(started_path)
-        differs = final_prepare.manifest_differences(earlier["reads"], reads)
+        differs = final_prepare.manifest_differences(earlier["reads"], reads, "")
         if differs:
             raise SystemExit("refused: a scoring began at %s and what it read is not what is there now: %s" % (earlier["started_at"], json.dumps(differs)))
     else:

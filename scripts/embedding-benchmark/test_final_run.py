@@ -73,7 +73,7 @@ class Laid(test_final_prepare.Fabricated):
                     handle.write('{"judge": %d}' % number)
             self.identities[role] = local_llm.identity(self.judge_dirs[role])
             self.keys[role] = student_judge.judge_key(self.identities[role])
-            self.options[role] = local_llm.read_options(os.path.join(final_prepare.OPTIONS_DIRECTORY, options_file))
+            self.options[role] = local_llm.read_options(os.path.join(final_prepare.SCRIPTS_DIRECTORY, options_file))
         self.judge_dir, self.identity, self.key = self.judge_dirs[FIRST], self.identities[FIRST], self.keys[FIRST]
         # The chosen run's delivered directory, and the choice that records it.
         self.chosen = os.path.join(self.student, "train", "LK-s1")
@@ -211,10 +211,14 @@ class Manifest(Laid):
         self.assertEqual((stored["prompt"], stored["corpus_exports"]), (PROMPT, {"chronicle": "x", "haystack": "y"}))
         # The three judges: the first, by whose grades the choice was made, and the judge of another family decide.
         self.assertEqual([(judge["role"], judge["decides"], judge["key"], judge["options_file"]) for judge in stored["judges"]],
-                         [(FIRST, True, self.keys[FIRST], "Qwen__Qwen3-30B-A3B-Instruct-2507.json"), (OTHER, True, self.keys[OTHER], "mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
-                          (BESIDE, False, self.keys[BESIDE], "Qwen__Qwen3.8-27B.json")])
-        # The judge of another family is asked one sequence at a time; its options are not those of its batched use.
+                         [(FIRST, True, self.keys[FIRST], "judge-options/Qwen__Qwen3-30B-A3B-Instruct-2507.json"),
+                          (OTHER, True, self.keys[OTHER], "student-env/mistralai__Mistral-Small-4-119B-2603.one-sequence.json"),
+                          (BESIDE, False, self.keys[BESIDE], "judge-options/Qwen__Qwen3.8-27B.json")])
+        # The judge of another family is asked one sequence at a time; its options are those of its batched use
+        # (unit J2's checked-in file) in everything else.
         self.assertEqual([judge["options"]["max_concurrent_sequences"] for judge in stored["judges"]], [None, 1, 256])
+        batched = local_llm.read_options(os.path.join(final_prepare.SCRIPTS_DIRECTORY, "judge-options", "mistralai__Mistral-Small-4-119B-2603.json"))
+        self.assertEqual(stored["judges"][1]["options"], dict(batched, max_concurrent_sequences=1))
         self.assertNotIn("unrelated", json.dumps(stored))
 
     def test_every_member_of_the_fixed_list_is_required(self):
@@ -383,9 +387,9 @@ class Scoring(Laid):
             self.assertIn("the view of %s (%s) is not of its model" % (role, self.keys[role]), self.refused(self.score))
             store.write_json(os.path.join(view, "identity.json"), self.identities[role])
         # The judge of another family is asked one sequence at a time: a view with its batched options is not its.
-        batched = local_llm.read_options(os.path.join(final_prepare.OPTIONS_DIRECTORY, "mistralai__Mistral-Small-4-119B-2603.json"))
+        batched = local_llm.read_options(os.path.join(final_prepare.SCRIPTS_DIRECTORY, "judge-options", "mistralai__Mistral-Small-4-119B-2603.json"))
         store.write_json(os.path.join(self.views[OTHER], "options.json"), batched)
-        self.assertIn("does not have the judge's checked-in loading options (mistralai__Mistral-Small-4-119B-2603.one-sequence.json)", self.refused(self.score))
+        self.assertIn("does not have the judge's checked-in loading options (student-env/mistralai__Mistral-Small-4-119B-2603.one-sequence.json)", self.refused(self.score))
         os.remove(os.path.join(self.views[OTHER], "options.json"))
         self.assertIn("options.json", self.refused(self.score))
         store.write_json(os.path.join(self.views[OTHER], "options.json"), self.options[OTHER])
@@ -443,7 +447,7 @@ class Scoring(Laid):
         self.assertEqual(out["verdict"]["256"]["by"], {FIRST: by_role[FIRST]["outcomes"]["256"], OTHER: by_role[OTHER]["outcomes"]["256"]})
 
     def test_a_width_is_proposed_only_if_the_conditions_hold_by_both_judges_that_decide(self):
-        hold, undecided, loss, withheld = student_rule.THE_CONDITIONS_HOLD, student_rule.NOT_DECIDED, student_rule.LOSS_SHOWN, student_rule.TOO_MANY
+        hold, undecided, loss, withheld = student_rule.THE_CONDITIONS_HOLD, student_rule.NOT_SHOWN, student_rule.LOSS_SHOWN, student_rule.TOO_MANY
         for first, other, beside, expected in ((hold, hold, loss, student_rule.PROPOSED), (hold, hold, withheld, student_rule.PROPOSED), (hold, undecided, hold, student_rule.NOT_PROPOSED),
                                                (undecided, hold, hold, student_rule.NOT_PROPOSED), (hold, loss, hold, student_rule.NOT_PROPOSED), (hold, withheld, hold, student_rule.NOT_PROPOSED),
                                                (loss, loss, hold, student_rule.NOT_PROPOSED)):
@@ -461,6 +465,12 @@ class Scoring(Laid):
         self.assertEqual(outcome(dict(holds, guard={"under_every_grade": False}), student_rule.HOLDS), undecided)
         self.assertEqual(outcome(dict(holds, primary={"under_every_grade": True}), student_rule.HOLDS), hold)
         self.assertEqual(outcome(dict(holds, primary=False), student_rule.NOT_DECIDED), undecided)
+        # A confirming measure or a guard that is not held, and a measure without a value, are "not shown either
+        # way" too: the name does not say that more queries would decide it.
+        self.assertEqual(undecided, "not shown either way")
+        self.assertEqual(outcome(dict(holds, confirming=False), student_rule.HOLDS), undecided)
+        self.assertEqual(outcome(dict(holds, guard=False), student_rule.HOLDS), undecided)
+        self.assertEqual(outcome(dict(holds, primary=False), student_rule.NO_VALUE), undecided)
         self.assertEqual(outcome(dict(holds, primary=False), student_rule.LOSS_SHOWN), loss)
         # A loss that is shown under some grades only is not shown.
         self.assertEqual(outcome(dict(holds, primary=False), {"differs": [student_rule.LOSS_SHOWN, student_rule.NOT_DECIDED]}), undecided)
