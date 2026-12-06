@@ -22,19 +22,33 @@
      command 2>&1 | tee -a "{exchange}/{name}.out"
      ```
      The `EXIT` trap writes the exit status before touching the completion marker, including on command failure or prompt cancellation; the signal handlers ensure interruptions record a nonzero status. `.done` means the script finished, NOT that it succeeded. Keep all host commands synchronous and capture each command's output with `tee -a`, so the marker cannot precede unfinished work or overwrite earlier output. Uncatchable termination (such as `SIGKILL`) cannot create a marker; if the script is killed that way, use explicit user input to report it and stop the watcher.
-  4. **When background tasks are available**, arm a completion-notifying watcher BEFORE asking the user to run the script. Use the available background-task tool, not a detached shell process; the latter cannot wake an idle agent. For `bg_task`, substitute the same absolute paths and unique name in:
-     ```json
-     {
-       "action": "spawn",
-       "label": "exchange {name}",
-       "command": "while [ ! -f \"{exchange}/{name}.done\" ]; do sleep 1; done",
-       "cwd": "{exchange}",
-       "notify": true
-     }
-     ```
-     Record the returned task ID and its script/marker paths. An equivalent tool must also notify the agent and start a continuation when the watcher exits. If watcher launch fails, report the failure and explicitly use the user-confirmation fallback below; do not claim automatic resumption is armed.
-  5. Ask the user to run: `bash "{exchange}/{name}.sh"`. Never execute the host script yourself. If the watcher is armed, say that execution will resume automatically; continue independent work or end the turn while waiting, without blocking on a foreground sleep/poll loop. **When background tasks are unavailable**, ask the user to confirm execution as in the existing protocol.
-  6. On the matching watcher completion, automatically resume WITHOUT waiting for user input: verify that `{exchange}/{name}.done` exists and use the Read tool to read `{exchange}/{name}.out`. Without a watcher, read the output after the user confirms execution. In either case, check the recorded `exit_status`; do not treat watcher exit 0 or marker existence as host-command success. A failed/terminated watcher or missing marker is not proof of script completion. Stop obsolete watchers when an exchange request is cancelled or replaced.
+  4. Arm the resumption BEFORE asking the user to run the script, with the first of these that the session has:
+     - **An `inbox` tool whose `request` takes a `marker`.** Request the run as an operator action that carries the script's marker. This one call asks the user and arms the resumption: when the marker appears, the inbox closes the item and resumes the session. Arm no watcher beside it and do not close the item yourself. Substitute the same absolute paths and unique name in:
+       ```json
+       {
+         "action": "request",
+         "request": "Run the exchange script {name} on the host",
+         "instructions": "bash \"{exchange}/{name}.sh\"",
+         "context": "<what the script does and what waits on it>",
+         "marker": "{exchange}/{name}.done"
+       }
+       ```
+     - **A background-task tool, and no such inbox.** Arm a completion-notifying watcher. Use the tool, not a detached shell process; the latter cannot wake an idle agent. For `bg_task`, substitute the same absolute paths and unique name in:
+       ```json
+       {
+         "action": "spawn",
+         "label": "exchange {name}",
+         "command": "while [ ! -f \"{exchange}/{name}.done\" ]; do sleep 1; done",
+         "cwd": "{exchange}",
+         "notify": true
+       }
+       ```
+       Record the returned task ID and its script/marker paths. An equivalent tool must also notify the agent and start a continuation when the watcher exits.
+     - **Neither.** Use the user-confirmation fallback below.
+
+     If the call fails, report the failure and explicitly use the user-confirmation fallback below; do not claim automatic resumption is armed.
+  5. Ask the user to run: `bash "{exchange}/{name}.sh"`, in the chat as well when the request went to the inbox. Never execute the host script yourself. If the resumption is armed, say that execution will resume automatically; continue independent work or end the turn while waiting, without blocking on a foreground sleep/poll loop. **When no resumption is armed**, ask the user to confirm execution as in the existing protocol.
+  6. On the matching resumption (the inbox's notice about the item, or the watcher's completion), automatically resume WITHOUT waiting for user input: verify that `{exchange}/{name}.done` exists and use the Read tool to read `{exchange}/{name}.out`. Without an armed resumption, read the output after the user confirms execution. In every case, check the recorded `exit_status`; do not treat a closed item, watcher exit 0 or marker existence as host-command success. A failed/terminated watcher or missing marker is not proof of script completion. An attempt that failed or was cancelled is over, its item closed and its watcher spent: a retry is a new script under a fresh name, requested again. Stop obsolete watchers when an exchange request is cancelled or replaced.
   7. NEVER proceed with dependent work without reading the output file and checking its exit status — it contains the information you need. Report failures or cancellation instead of assuming the requested host action succeeded.
 - **Verbose debug scripts**: Use `set -x` so the user can see commands together with output.
 - **Nix environment**: Use `flake.nix` and `direnv` for dependencies.
