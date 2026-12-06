@@ -225,11 +225,16 @@ no watcher is needed beside it, and neither the user nor the agent closes the it
   names a script of that directory and gives no marker is refused, with the marker
   to pass. Such a request without a marker would leave the session without a
   resumption and the item open after the script ran. What is recognised is the
-  spelling of the `environment` skill and nothing else: `<directory>/<name>.sh`
-  directly in the directory, with a name of letters, digits and `._@+-`, anywhere
-  in the request, the instructions or the context, and not as the tail of a longer
-  path (`/var/tmp/exchange/...`). A name with a space, a script in a subdirectory
-  or a path through `..` is not recognised, and its request is taken as before.
+  spelling of the `environment` skill, by one expression and nothing more:
+  `<directory>/<name>.sh` anywhere in the request, the instructions or the context,
+  with a name of letters, digits and `._@+-`, where the directory is not preceded
+  by a letter, a digit or one of `_./~-` (the tail of a longer path such as
+  `/var/tmp/exchange/...`) and `.sh` is not followed by a letter, a digit or one
+  of `_@+-`, nor by a dot and one of those (`job.sh.bak`). A name with a space, a
+  script in a subdirectory or a path through `..` is not recognised, and its
+  request is taken as before. The expression reads text, not paths: the same
+  characters at the end of a URL, or before `..bak`, are refused too, and the
+  refusal says what to pass.
 - A closing that fails (a storage fault) is reported as any storage fault is, once,
   and tried again at every poll. The poll that failed still closes the other items
   and delivers what the store gives. Of several closings that fail in one poll the
