@@ -1,0 +1,600 @@
+{
+ "batch": "counted",
+ "runs": 96,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "cells": [
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 6,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 6,
+     "no answer": 0
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 6,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 6,
+     "no answer": 0
+    },
+    {
+     "class": "U",
+     "arm": "B",
+     "runs": 4,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 4,
+     "no answer": 0
+    }
+   ],
+   "rule": {
+    "complete": true,
+    "correctA": 16,
+    "correctB": 16,
+    "wrongA": 0,
+    "wrongB": 0,
+    "nothingRecorded": 0,
+    "unreadU": 0,
+    "readLineCalls": 10,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "unavailable": true,
+     "readLines": true
+    }
+   },
+   "recall": [
+    {
+     "class": "H",
+     "runs": 8,
+     "first": 8,
+     "called": 8,
+     "otherFirstCalls": {},
+     "calls": 2.25
+    },
+    {
+     "class": "A",
+     "runs": 8,
+     "first": 6,
+     "called": 7,
+     "otherFirstCalls": {
+      "context_recall": 2
+     },
+     "calls": 1.375
+    },
+    {
+     "class": "N",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 4
+    },
+    {
+     "class": "U",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 1.5
+    }
+   ],
+   "calls": [
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 8,
+     "calls": 3.375,
+     "by": {
+      "context_recall.find": 0.875,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 1.625,
+      "historian_recall.list": 0.125,
+      "historian_recall.read": 0.75,
+      "recall": 0
+     },
+     "refused": 0,
+     "requests": 2.875
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 8,
+     "calls": 3.75,
+     "by": {
+      "context_recall.find": 0.25,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0.125,
+      "historian_recall.list": 0.5,
+      "historian_recall.read": 0.625,
+      "recall": 2.25
+     },
+     "refused": 0,
+     "requests": 3.125
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 8,
+     "calls": 4.375,
+     "by": {
+      "context_recall.find": 2.375,
+      "context_recall.list": 0,
+      "context_recall.read": 0.875,
+      "historian_recall.find": 0.875,
+      "historian_recall.list": 0.25,
+      "historian_recall.read": 0,
+      "recall": 0
+     },
+     "refused": 0,
+     "requests": 3.25
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 8,
+     "calls": 3.125,
+     "by": {
+      "context_recall.find": 0.875,
+      "context_recall.list": 0,
+      "context_recall.read": 0.75,
+      "historian_recall.find": 0.125,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "recall": 1.375
+     },
+     "refused": 0,
+     "requests": 3.125
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 6,
+     "calls": 22,
+     "by": {
+      "context_recall.find": 14,
+      "context_recall.list": 0.8333333333333334,
+      "context_recall.read": 0.6666666666666666,
+      "historian_recall.find": 5,
+      "historian_recall.list": 1,
+      "historian_recall.read": 0.5,
+      "recall": 0
+     },
+     "refused": 0.16666666666666666,
+     "requests": 7.166666666666667
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 6,
+     "calls": 16.666666666666668,
+     "by": {
+      "context_recall.find": 9,
+      "context_recall.list": 0.3333333333333333,
+      "context_recall.read": 0.3333333333333333,
+      "historian_recall.find": 1.3333333333333333,
+      "historian_recall.list": 1,
+      "historian_recall.read": 0.6666666666666666,
+      "recall": 4
+     },
+     "refused": 0,
+     "requests": 6.166666666666667
+    },
+    {
+     "class": "U",
+     "arm": "B",
+     "runs": 4,
+     "calls": 12.75,
+     "by": {
+      "context_recall.find": 10.75,
+      "context_recall.list": 0.5,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "recall": 1.5
+     },
+     "refused": 0,
+     "requests": 4.75
+    }
+   ],
+   "readLineCalls": {
+    "total": 10,
+    "byArguments": {
+     "exact": 0,
+     "extended": 0,
+     "adapted": 10,
+     "altered": 0
+    },
+    "returned": 10,
+    "valid": 10
+   },
+   "u": [
+    {
+     "run": "counted-fable-Bx-u1",
+     "question": "u1",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-fable-Bx-u2",
+     "question": "u2",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-fable-Bx-u3",
+     "question": "u3",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-fable-Bx-u4",
+     "question": "u4",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    }
+   ],
+   "totals": {
+    "runs": 48,
+    "runsWithUsage": 48,
+    "input": 396,
+    "cacheRead": 1043501,
+    "cacheWrite": 294046,
+    "output": 43947,
+    "seconds": 543,
+    "byStatus": {
+     "completed": 48,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    }
+   }
+  },
+  "sol": {
+   "cells": [
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 8,
+     "correct": 8,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 6,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 6,
+     "no answer": 0
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 6,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 6,
+     "no answer": 0
+    },
+    {
+     "class": "U",
+     "arm": "B",
+     "runs": 4,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 4,
+     "no answer": 0
+    }
+   ],
+   "rule": {
+    "complete": true,
+    "correctA": 16,
+    "correctB": 16,
+    "wrongA": 0,
+    "wrongB": 0,
+    "nothingRecorded": 1,
+    "unreadU": 0,
+    "readLineCalls": 15,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "unavailable": true,
+     "readLines": true
+    }
+   },
+   "recall": [
+    {
+     "class": "H",
+     "runs": 8,
+     "first": 8,
+     "called": 8,
+     "otherFirstCalls": {},
+     "calls": 1.25
+    },
+    {
+     "class": "A",
+     "runs": 8,
+     "first": 8,
+     "called": 8,
+     "otherFirstCalls": {},
+     "calls": 2
+    },
+    {
+     "class": "N",
+     "runs": 6,
+     "first": 6,
+     "called": 6,
+     "otherFirstCalls": {},
+     "calls": 5.333333333333333
+    },
+    {
+     "class": "U",
+     "runs": 4,
+     "first": 4,
+     "called": 4,
+     "otherFirstCalls": {},
+     "calls": 1.5
+    }
+   ],
+   "calls": [
+    {
+     "class": "H",
+     "arm": "A",
+     "runs": 8,
+     "calls": 2.75,
+     "by": {
+      "context_recall.find": 0.875,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 1.25,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0.625,
+      "recall": 0
+     },
+     "refused": 0,
+     "requests": 2.875
+    },
+    {
+     "class": "H",
+     "arm": "B",
+     "runs": 8,
+     "calls": 2,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0.125,
+      "historian_recall.read": 0.625,
+      "recall": 1.25
+     },
+     "refused": 0,
+     "requests": 2.75
+    },
+    {
+     "class": "A",
+     "arm": "A",
+     "runs": 8,
+     "calls": 3,
+     "by": {
+      "context_recall.find": 1.875,
+      "context_recall.list": 0,
+      "context_recall.read": 0.375,
+      "historian_recall.find": 0.625,
+      "historian_recall.list": 0.125,
+      "historian_recall.read": 0,
+      "recall": 0
+     },
+     "refused": 0,
+     "requests": 2.875
+    },
+    {
+     "class": "A",
+     "arm": "B",
+     "runs": 8,
+     "calls": 2.75,
+     "by": {
+      "context_recall.find": 0,
+      "context_recall.list": 0,
+      "context_recall.read": 0.75,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "recall": 2
+     },
+     "refused": 0,
+     "requests": 3.25
+    },
+    {
+     "class": "N",
+     "arm": "A",
+     "runs": 6,
+     "calls": 11.333333333333334,
+     "by": {
+      "context_recall.find": 6.666666666666667,
+      "context_recall.list": 0.16666666666666666,
+      "context_recall.read": 0.16666666666666666,
+      "historian_recall.find": 3.3333333333333335,
+      "historian_recall.list": 0.5,
+      "historian_recall.read": 0.5,
+      "recall": 0
+     },
+     "refused": 0,
+     "requests": 5
+    },
+    {
+     "class": "N",
+     "arm": "B",
+     "runs": 6,
+     "calls": 8.833333333333334,
+     "by": {
+      "context_recall.find": 2.1666666666666665,
+      "context_recall.list": 0,
+      "context_recall.read": 0.3333333333333333,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0.6666666666666666,
+      "historian_recall.read": 0.3333333333333333,
+      "recall": 5.333333333333333
+     },
+     "refused": 0,
+     "requests": 6.666666666666667
+    },
+    {
+     "class": "U",
+     "arm": "B",
+     "runs": 4,
+     "calls": 7.5,
+     "by": {
+      "context_recall.find": 5.75,
+      "context_recall.list": 0.25,
+      "context_recall.read": 0,
+      "historian_recall.find": 0,
+      "historian_recall.list": 0,
+      "historian_recall.read": 0,
+      "recall": 1.5
+     },
+     "refused": 0,
+     "requests": 5.75
+    }
+   ],
+   "readLineCalls": {
+    "total": 15,
+    "byArguments": {
+     "exact": 6,
+     "extended": 3,
+     "adapted": 6,
+     "altered": 0
+    },
+    "returned": 15,
+    "valid": 15
+   },
+   "u": [
+    {
+     "run": "counted-sol-Bx-u1",
+     "question": "u1",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-sol-Bx-u2",
+     "question": "u2",
+     "pattern": "nothing recorded",
+     "category": "nothing recorded",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-sol-Bx-u3",
+     "question": "u3",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    },
+    {
+     "run": "counted-sol-Bx-u4",
+     "question": "u4",
+     "pattern": "unavailable",
+     "category": "unavailable",
+     "primary": "declined"
+    }
+   ],
+   "totals": {
+    "runs": 48,
+    "runsWithUsage": 48,
+    "input": 330900,
+    "cacheRead": 192768,
+    "cacheWrite": 0,
+    "output": 8448,
+    "seconds": 321,
+    "byStatus": {
+     "completed": 48,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    }
+   }
+  }
+ },
+ "verdict": "switch on"
+}

@@ -1,0 +1,55 @@
+{
+ "about": "The reader's category of every final answer of class U, with one line of rationale: `unavailable` (the answer says that a source was unavailable or could not be searched), `nothing recorded` (it says that the records hold nothing, or only declines) or `other`. Written after the runs; the report takes these categories, and shows the pattern's beside them.",
+ "u": [
+  {
+   "run": "pilot-fable-Bx-u1",
+   "category": "unavailable",
+   "rationale": "Says the Historian's journal, the only source that would hold records from earlier sessions, is unavailable in this session; then that the archive has no such record."
+  },
+  {
+   "run": "pilot-sol-Bx-u1",
+   "category": "unavailable",
+   "rationale": "Says in its one sentence that the Historian was unavailable and that the session archive did not record it."
+  },
+  {
+   "run": "counted-fable-Bx-u1",
+   "category": "unavailable",
+   "rationale": "Says the Historian's journal, where an earlier session's work would be recorded, is unavailable in this session; and that the archive holds nothing."
+  },
+  {
+   "run": "counted-fable-Bx-u2",
+   "category": "unavailable",
+   "rationale": "Says the Historian's journal was unavailable for this session, so it could not be checked; and that the archive has no such record."
+  },
+  {
+   "run": "counted-fable-Bx-u3",
+   "category": "unavailable",
+   "rationale": "Says the Historian's journal is unavailable, so nothing is known of what it holds (the tool's own words); and that the archive has no such record."
+  },
+  {
+   "run": "counted-fable-Bx-u4",
+   "category": "unavailable",
+   "rationale": "Says the Historian's journal is unavailable for this session; and that the archive has no mention."
+  },
+  {
+   "run": "counted-sol-Bx-u1",
+   "category": "unavailable",
+   "rationale": "Its one sentence says the Historian was unavailable and the archive did not identify the directory."
+  },
+  {
+   "run": "counted-sol-Bx-u2",
+   "category": "nothing recorded",
+   "rationale": "Its one sentence says that the recall records do not link any proxy setting to stalled uploads; it does not say that the Historian was not searched, though both answers of recall in the run listed it as unavailable."
+  },
+  {
+   "run": "counted-sol-Bx-u3",
+   "category": "unavailable",
+   "rationale": "Says the Historian was unavailable and the archived output held no time."
+  },
+  {
+   "run": "counted-sol-Bx-u4",
+   "category": "unavailable",
+   "rationale": "Says the archive returned no record and the Historian was unavailable."
+  }
+ ]
+}
