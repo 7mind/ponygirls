@@ -87,9 +87,8 @@ export interface SupervisorPolicy {
    * Session/log/IPC/tmp dirs stay under the session root; saved allocations
    * keep their recorded absolute paths (no migration). The directory must
    * exist and be writable; when pi runs inside the yolo sandbox it must
-   * additionally be listed in
-   * `smind.hm.dev.llm.yolo.extraReadWritePaths` (missing paths are skipped
-   * there, never created persistently). Never a store path: a literal
+   * additionally have a read-write grant in `smind.hm.dev.llm.yolo.mounts`
+   * (missing paths are skipped, never created persistently). Never a store path: a literal
    * absolute string.
    */
   worktreeRoot: string | null;

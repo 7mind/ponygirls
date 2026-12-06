@@ -5,6 +5,7 @@
 #   YOLO_SANDBOX_EXEC - path to the Darwin sandbox-exec wrapper/binary
 #   YOLO_JQ           - path to jq binary
 #   YOLO_CUSTOM_PROMPT - path to the shared prompt-composition library
+#   YOLO_MOUNTS_JSON / YOLO_MOUNT_HELPERS - configured filesystem grants and selection library
 #   YOLO_SANDBOX_ENTRYPOINT - shared secret/hook-loading child entrypoint
 #   YOLO_SQLITE       - path to sqlite3 (only needed by --copy-sessions codex:…)
 
@@ -84,8 +85,7 @@ ENV_PAIRS=()
 SESSION_ENV_PAIRS=()
 SANDBOX_PACKAGE_ENV_PAIRS=()
 SOCKET_ENV_PAIRS=()
-EXTRA_RO_PATHS=("${HOME}/.agents")
-EXTRA_RW_PATHS=()
+BUILTIN_RO_PATHS=("${HOME}/.agents")
 # Ad-hoc `--ro PATH` / `--rw PATH` grants given on the CLI, kept in submission
 # order and rendered after every declarative grant: Seatbelt is last-match-wins.
 CLI_PATH_GRANTS=()
@@ -152,8 +152,8 @@ Usage: yolo-darwin [FLAGS...] <claude|codex|pi|shell|cmd> [args...]
 Flags (must precede the subcommand):
   -p, --profile NAME     Use isolated config namespace ~/.config/yolo/NAME
                          (default: agents read their native home directories).
-      --disable=TAG      Drop prompt fragments and pre-start hooks carrying TAG
-                         (repeatable, comma-separated).
+      --disable=TAG      Drop configured path grants, prompt fragments and
+                         pre-start hooks carrying TAG (repeatable, comma-separated).
       --enable=TAG       Turn on a feature that is off by default (repeatable,
                          comma-separated).
                          Known tags: codex-config (give codex a writable
@@ -209,16 +209,6 @@ if [[ -n "${YOLO_SESSION_VARS:-}" ]]; then
 fi
 if [[ -n "${YOLO_SANDBOX_BIN:-}" ]]; then
   SANDBOX_PACKAGE_ENV_PAIRS+=("PATH=$YOLO_SANDBOX_BIN:$PATH")
-fi
-if [[ -n "${YOLO_EXTRA_RO_PATHS:-}" ]]; then
-  while IFS= read -r _path; do
-    [[ -n "$_path" ]] && EXTRA_RO_PATHS+=("$_path")
-  done <<< "$YOLO_EXTRA_RO_PATHS"
-fi
-if [[ -n "${YOLO_EXTRA_RW_PATHS:-}" ]]; then
-  while IFS= read -r _path; do
-    [[ -n "$_path" ]] && EXTRA_RW_PATHS+=("$_path")
-  done <<< "$YOLO_EXTRA_RW_PATHS"
 fi
 
 # With tokens registered, an argument may carry one (it is refused below):
@@ -732,34 +722,64 @@ _render_path_grant() {
   printf '    (subpath "%s"))\n' "$esc_path"
 }
 
-_render_one_path_grant() {
-  local access="$1" raw="$2" logical canonical
+_queue_path_grant() {
+  local access="$1" raw="$2" note="$3" logical canonical
   _sb_escape "$raw" >/dev/null || return 1
   [[ -e "$raw" ]] || return 0
   logical="$(_logical_absolute_path "$raw")" || return 1
   canonical="$(_read_realpath "$logical")" || return 1
-  printf '\n;; Explicit %s grant\n' "$access" || return 1
-  _render_path_grant "$access" "$logical" || return 1
-  if [[ "$canonical" != "$logical" ]]; then
-    _render_path_grant "$access" "$canonical" || return 1
+  GRANT_ACCESS+=("$access") GRANT_LOGICAL+=("$logical") GRANT_CANONICAL+=("$canonical") GRANT_NOTES+=("$note")
+}
+
+prepare_path_grants() {
+  GRANT_ACCESS=() GRANT_LOGICAL=() GRANT_CANONICAL=() GRANT_NOTES=()
+  local path i grant
+  for path in "${BUILTIN_RO_PATHS[@]}"; do
+    _queue_path_grant ro "$path" '' || return 1
+  done
+  if [[ -n "${YOLO_MOUNTS_JSON:-}" && "$YOLO_MOUNTS_JSON" != '[]' ]]; then
+    # shellcheck source=/dev/null
+    source "${YOLO_MOUNT_HELPERS:?must be set for configured mounts}" || return 1
+    load_mounts || return 1
+    for i in "${!MOUNT_PATHS[@]}"; do
+      [[ "${MOUNT_ACCESS[i]}" != device ]] || continue
+      _queue_path_grant "${MOUNT_ACCESS[i]}" "${MOUNT_PATHS[i]}" "${MOUNT_INSTRUCTIONS[i]}" || return 1
+    done
   fi
+  for grant in "${CLI_PATH_GRANTS[@]}"; do
+    _queue_path_grant "${grant%%$'\t'*}" "${grant#*$'\t'}" '' || return 1
+  done
 }
 
 _render_configured_path_grants() {
-  local access raw grant
-  for access in ro rw; do
-    if [[ "$access" == ro ]]; then
-      set -- "${EXTRA_RO_PATHS[@]}"
-    else
-      set -- "${EXTRA_RW_PATHS[@]}"
+  local i access logical canonical
+  for i in "${!GRANT_ACCESS[@]}"; do
+    access="${GRANT_ACCESS[i]}" logical="${GRANT_LOGICAL[i]}" canonical="${GRANT_CANONICAL[i]}"
+    printf '\n;; Explicit %s grant\n' "$access" || return 1
+    _render_path_grant "$access" "$logical" || return 1
+    if [[ "$canonical" != "$logical" ]]; then
+      _render_path_grant "$access" "$canonical" || return 1
     fi
-    for raw in "$@"; do
-      _render_one_path_grant "$access" "$raw" || return 1
+  done
+}
+
+build_mount_notes() {
+  local i later pin canonical fragment notes=""
+  for i in "${!GRANT_NOTES[@]}"; do
+    [[ -n "${GRANT_NOTES[i]}" ]] || continue
+    canonical="${GRANT_CANONICAL[i]}"
+    for ((later = i + 1; later < ${#GRANT_NOTES[@]}; later++)); do
+      # An additive read grant does not replace an earlier write grant.
+      [[ "${GRANT_ACCESS[i]}" != rw || "${GRANT_ACCESS[later]}" == rw ]] || continue
+      mount_covers "${GRANT_CANONICAL[later]}" "$canonical" && continue 2
     done
+    for pin in "$CLIP_ORIGIN_SOCKET" "$CLIP_PROXY_DIR" "$PODMAN_SOCKET"; do
+      [[ -n "$pin" ]] && mount_covers "$pin" "$canonical" && continue 2
+    done
+    fragment="$(mount_instruction "${GRANT_ACCESS[i]}" "${GRANT_LOGICAL[i]}" "${GRANT_NOTES[i]}")" || return 1
+    notes+="${notes:+$'\n\n'}$fragment"
   done
-  for grant in "${CLI_PATH_GRANTS[@]}"; do
-    _render_one_path_grant "${grant%%$'\t'*}" "${grant#*$'\t'}" || return 1
-  done
+  printf '%s' "$notes"
 }
 
 _render_pinned_path() {
@@ -1034,8 +1054,8 @@ run_prestart_hooks() {
   [[ -z "${YOLO_PREHOOKS_JSON:-}" ]] && return 0
   local disabled hook
   # shellcheck disable=SC2016
-  local disabled_filter='$ARGS.positional' hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\u0000"'
-  disabled="$("$YOLO_JQ" -nc "$disabled_filter" --args "${DISABLE_TAGS[@]}")"
+  local hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\u0000"'
+  disabled="$(disabled_tags_json)" || return 1
   while IFS= read -r -d '' hook; do
     [[ -z "$hook" ]] && continue
     bash -c "$hook" || echo "warning: yolo pre-start hook failed (continuing)" >&2
@@ -1096,7 +1116,7 @@ compose_credentials() {
     done <<< "$YOLO_SECRET_VARS"
   fi
   for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
-    [[ "${TOKEN_SANDBOX_VARS[i]}" == *_FILE ]] && EXTRA_RO_PATHS+=("${TOKEN_VALUES[i]}")
+    [[ "${TOKEN_SANDBOX_VARS[i]}" == *_FILE ]] && BUILTIN_RO_PATHS+=("${TOKEN_VALUES[i]}")
     secret_line "${TOKEN_SANDBOX_VARS[i]}" "${TOKEN_VALUES[i]%$'\n'}"
   done
   unset TOKEN_VALUES
@@ -1105,31 +1125,35 @@ compose_credentials() {
 
 yolo_exec_agent() {
   local subcmd="$1"; shift
+  compose_credentials
+  prepare_socket_policy
+  if ! prepare_path_grants; then
+    echo 'Error: could not resolve yolo filesystem grants; not launching' >&2
+    return 1
+  fi
+
   # cmd supplies its executable through "$@"; other modes prepend fixed argv.
-  local agent_prompt=""
+  local agent_prompt="" mount_notes
   local agent_argv=()
   case "$subcmd" in
-    claude)
-      agent_prompt="$(compose_prompt claude)"
-      agent_argv=(claude --permission-mode bypassPermissions --dangerously-skip-permissions --disallowed-tools AskUserQuestion)
-      [[ -n "$agent_prompt" ]] && agent_argv+=(--append-system-prompt "$agent_prompt")
-      ;;
+    claude) agent_argv=(claude --permission-mode bypassPermissions --dangerously-skip-permissions --disallowed-tools AskUserQuestion) ;;
     codex)  agent_argv=(codex --dangerously-bypass-approvals-and-sandbox --search "${CODEX_LAUNCH_ARGS[@]}") ;;
-    pi)
-      agent_prompt="$(compose_prompt pi)"
-      agent_argv=(pi)
-      [[ -n "$agent_prompt" ]] && agent_argv+=(--append-system-prompt "$agent_prompt")
-      ;;
+    pi)     agent_argv=(pi) ;;
     shell)  agent_argv=("${SHELL:-/bin/sh}") ;;
     cmd)    agent_argv=() ;;
   esac
+  if [[ "$subcmd" == claude || "$subcmd" == pi ]]; then
+    agent_prompt="$(compose_prompt "$subcmd")" || return 1
+    mount_notes="$(build_mount_notes)" || return 1
+    [[ -z "$mount_notes" ]] || agent_prompt+="${agent_prompt:+$'\n\n'}$mount_notes"
+    [[ -z "$agent_prompt" ]] || agent_argv+=(--append-system-prompt "$agent_prompt")
+  fi
 
   local secret_tmpfile="" sandbox_hooks_tmpfile=""
   local disabled_hooks composed_hooks
   # shellcheck disable=SC2016
-  local disabled_filter='$ARGS.positional' sandbox_hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\n"'
+  local sandbox_hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\n"'
   local -a entrypoint_env=()
-  compose_credentials
   secret_tmpfile="$SECRET_TMPFILE"
   [[ -z "$secret_tmpfile" ]] || entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
 
@@ -1140,7 +1164,7 @@ yolo_exec_agent() {
     cmd) selected_sandbox_hooks_json="${YOLO_CMD_HOOKS_JSON:-}" ;;
   esac
   if [[ -n "$selected_sandbox_hooks_json" ]]; then
-    disabled_hooks="$("$YOLO_JQ" -nc "$disabled_filter" --args "${DISABLE_TAGS[@]}")"
+    disabled_hooks="$(disabled_tags_json)" || return 1
     composed_hooks="$(
       printf '%s' "$selected_sandbox_hooks_json" \
         | "$YOLO_JQ" -j --arg target "$SUBCMD" --argjson dis "$disabled_hooks" "$sandbox_hook_filter"
@@ -1156,7 +1180,6 @@ yolo_exec_agent() {
 
   # Keep the generated policy private and remove it after the confined process.
   local yolo_sb_profile status sandbox_entrypoint bash_executable rendered_profile
-  prepare_socket_policy
   yolo_sb_profile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-sb.XXXXXXXX")" || return 1
   CLEANUP_FILES+=("$yolo_sb_profile")
   if ! chmod 600 "$yolo_sb_profile" || ! rendered_profile="$(render_sandbox_profile "$PROFILE" "$_pwd_real")" ||

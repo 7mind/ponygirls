@@ -73,8 +73,8 @@ export function journalIn(t, directory, project) {
 
 /**
  * A clock that a test moves. Each reading advances it by `step` milliseconds, so one `find`, which reads the clock
- * once when it begins to bring the index up to date and once before each episode, looks at `episodesACall(step)`
- * episodes; a step of 0 never ends that work.
+ * once when it begins to bring the index up to date and once before each episode that it is to put, puts
+ * `episodesACall(step)` episodes; a step of 0 never ends that work.
  */
 export function steppingClock(step) {
   const clock = { time: 0, step, now: () => { const time = clock.time; clock.time += clock.step; return time; } };

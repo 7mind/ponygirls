@@ -62,7 +62,7 @@ in
     };
 
     home.packages = [ run ];
-    smind.hm.dev.llm.yolo.extraReadOnlyPaths = [ (toString cfg.tokenFile) ];
+    smind.hm.dev.llm.yolo.mounts = [{ path = toString cfg.tokenFile; access = "ro"; }];
     smind.hm.dev.llm.yolo.hooks.pre-start.sandbox = [
       { command = loadAuthorization; tags = [ ]; }
     ];
