@@ -32,7 +32,7 @@ function everyHit(search: Search, index: SearchIndex, query: string, scope: Scop
   while (hits.length < first.total) {
     const next = search(index, query, scope, { limit, offset: hits.length });
     assert.equal(next.total, first.total, 'every page states the same total');
-    assert.ok(next.hits.length > 0 && next.hits.length <= limit);
+    assert.equal(next.hits.length, Math.min(limit, first.total - hits.length), 'a page is full unless it is the last');
     hits.push(...next.hits);
   }
   assert.equal(first.hits.length, Math.min(limit, first.total), 'a page is full unless it is the last');
@@ -105,7 +105,10 @@ for (const place of places()) {
     for (const literal of LITERALS) {
       const everywhere = index.literalCandidates(literal, EVERYWHERE);
       for (const [scopeName, groups] of SCOPES) {
-        const expected: Candidates = everywhere.kind === 'unnarrowed' ? everywhere : { kind: 'narrowed', keys: new Set([...everywhere.keys].filter((key) => inScope(key, groups))) };
+        // A literal that the index cannot narrow excludes no document of the groups: only groups without a document do.
+        const anyInScope = documents.some((document) => inScope(document.key, groups));
+        const expected: Candidates = everywhere.kind === 'unnarrowed' ? (anyInScope ? everywhere : { kind: 'narrowed', keys: new Set() })
+          : { kind: 'narrowed', keys: new Set([...everywhere.keys].filter((key) => inScope(key, groups))) };
         assert.deepEqual(index.literalCandidates(literal, groupsOf(...groups)), expected, `literalCandidates of ${JSON.stringify(literal)} in ${scopeName}`);
         narrowedCandidates += expected.kind === 'narrowed' ? expected.keys.size : 0;
       }
@@ -120,10 +123,13 @@ for (const place of places()) {
       assert.deepEqual(index.words('alpha', scope, FIRST_PAGE), { hits: [], total: 0 });
       assert.deepEqual(index.anyWords('alpha omega', scope, FIRST_PAGE), { hits: [], total: 0 });
       assert.deepEqual(index.literalCandidates('Needle', scope), { kind: 'narrowed', keys: new Set() });
-      assert.deepEqual(index.literalCandidates('Ne', scope), { kind: 'unnarrowed' }, 'a literal the index cannot narrow stays so under a scope');
+      for (const literal of ['Ne', '', 'N\ud800eedle']) assert.deepEqual(index.literalCandidates(literal, scope), { kind: 'narrowed', keys: new Set() }, 'also for a literal that the index cannot narrow');
       assert.throws(() => index.words('alpha', scope, { limit: 10, offset: 1 }), (error) => error instanceof SearchRefusal && error.reason.kind === 'offset-beyond-total');
     }
     assert.deepEqual(index.words('alpha', groupsOf('held'), FIRST_PAGE).hits.map((hit) => hit.key), ['one']);
+    for (const scope of [groupsOf('held'), groupsOf('unknown', 'held'), EVERYWHERE, { kind: 'keys', keys: new Set<string>() } as const]) {
+      assert.deepEqual(index.literalCandidates('Ne', scope), { kind: 'unnarrowed' }, 'where a document is in scope, and under a scope of keys as ever, such a literal is unnarrowed');
+    }
     assert.deepEqual(index.words('alpha', EVERYWHERE, FIRST_PAGE).hits.map((hit) => hit.key), ['one', 'two']);
   }));
 

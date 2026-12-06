@@ -1,15 +1,16 @@
-// The store as landed before a document could name a group (tests/landed-3ff457ff8) and the present one, on one
-// index: what each does with an index the other wrote.
+// The package as landed before a document could name a group and the present sources, on one index: what each
+// does with an index the other wrote. The landed package is the one the flake builds from `tests/landed-3ff457ff8`
+// (the package's sources at that commit, with its own package.nix), used through its entry point.
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { MAX_PAGE_LIMIT, MAX_VECTOR_BATCH, openSearchIndex, openVectors, type Scope, type SearchIndex } from '../src/index.ts';
 import { DATABASE_FILE_NAME } from '../src/search-index.ts';
-import { INDEX_VERSIONS as LANDED_VERSIONS, openSearchIndexOfVersions as openLandedOfVersions, type Scope as LandedScope, type SearchIndex as LandedIndex } from './landed-3ff457ff8/src/search-index.ts';
-import { openVectors as openLandedVectors } from './landed-3ff457ff8/src/vectors/vectors.ts';
+import type { Scope as LandedScope, SearchIndex as LandedIndex } from './landed-3ff457ff8/src/index.ts';
 import { Random } from './support.ts';
 import { chunkRefs, randomVector, textOfChunks } from './vector-support.ts';
 
@@ -22,7 +23,13 @@ const TEXTS: ReadonlyMap<string, string> = new Map([
   ['four', 'see ArchiveIndex.scala for the http server'], ['five', ''],
 ]);
 const groupsOf = (...groups: string[]): Scope => ({ kind: 'groups', groups: new Set(groups) });
-const openLanded = (directory: string): LandedIndex => openLandedOfVersions(directory, LANDED_VERSIONS);
+
+/** The directory of the built landed package: the flake's check gives it. */
+const LANDED_PACKAGE = process.env['PI_SEARCH_LANDED'];
+assert.ok(LANDED_PACKAGE !== undefined && LANDED_PACKAGE !== '', 'PI_SEARCH_LANDED is not set: it is the package that the flake builds from tests/landed-3ff457ff8');
+const landedPackage: typeof import('./landed-3ff457ff8/src/index.ts') = await import(pathToFileURL(join(LANDED_PACKAGE, 'dist', 'index.js')).href);
+const openLanded = (directory: string): LandedIndex => landedPackage.openSearchIndex({ directory });
+const openLandedVectors = landedPackage.openVectors;
 
 /** What both stores answer in the same words: the calls that the landed one has. */
 type Answering = Pick<LandedIndex, 'counts' | 'digestOf' | 'words' | 'anyWords' | 'literalCandidates'>;
