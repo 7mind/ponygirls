@@ -426,16 +426,20 @@ const PLACE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)(?::(0|[1-9][0-9]*))?$/;
  *  pass the bound. The first entry of each way is shown whatever its size, so reading on always moves. */
 export function read(index: SessionIndex, redaction: Redaction, question: Extract<Question, { kind: 'read' }>): ReadOut | Refused {
   const state = stateOf(index, question.setting);
-  const ofSession = index.catalogue.files().filter((candidate) => candidate.session === question.session).sort(byLastEntryDescending);
-  let file: SessionFile | undefined = ofSession[0];
+  let file: SessionFile | undefined;
   let offset = 0;
   let direction: Direction = question.direction;
   if (question.place !== null) {
     const match = PLACE.exec(question.place);
     if (match === null) return { kind: 'refused', reason: 'a place is what a hit of find gives, or what read gives to read on' };
-    file = ofSession.find((candidate) => candidate.id === Number(match[1]));
+    // A place names its file: one row of the catalogue is read, not all.
+    const named = index.catalogue.file(Number(match[1]));
+    file = named !== null && named.session === question.session ? named : undefined;
     offset = Number(match[2]);
-  } else if (direction === 'around') direction = 'after';
+  } else {
+    file = index.catalogue.files().filter((candidate) => candidate.session === question.session).sort(byLastEntryDescending)[0];
+    if (direction === 'around') direction = 'after';
+  }
   if (file === undefined) return { kind: 'refused', reason: question.place === null ? 'the index holds no session of this id' : 'the place is not in a session of this id that the index holds' };
   const held = file;
 
