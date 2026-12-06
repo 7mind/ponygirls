@@ -62,9 +62,22 @@ Three levels, each with one command from the repository root:
   with its log under `chronicle/target/test-runs/`. For one runner: `bash chronicle/scripts/test-postgres.sh`
   (complete backend suite in parallel groups, one owned cluster each; `CHRONICLE_TEST_GROUPS=1` runs it
   serially), `scripts/sbt.sh 'testOnly chronicle.SuiteName'` from `chronicle/` for one suite (without
-  `CHRONICLE_TEST_JDBC` its PostgreSQL cases are skipped), or from `chronicle/`
+  `CHRONICLE_TEST_JDBC` its PostgreSQL cases are skipped; with it, the next paragraph), or from `chronicle/`
   `TSC="$PWD/web/node_modules/.bin/tsc" ./scripts/test-codecs.sh` for the protocol fixtures. The inner loop
   does not replace full verification.
+
+  With `CHRONICLE_TEST_JDBC` set, the fixtures open the database only when the file `.owned-test-only` of the
+  directory that `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT` names holds the line
+  `ponygirls-owned-chronicle-postgres-test-v1 <that URL>` (the URL without parameters from `?` on), which
+  `scripts/test-postgres.sh` writes for the clusters it makes. Without that line each case that builds the fixtures'
+  configuration fails with `java.lang.IllegalStateException: refused: no database of this run's own: …`, and nothing
+  is opened or written. For one suite on a cluster of one's own in `$base` whose database has the JDBC URL `$url`,
+  from `chronicle/` inside `nix develop .#chronicle`:
+
+  ```bash
+  printf 'ponygirls-owned-chronicle-postgres-test-v1 %s\n' "$url" > "$base/.owned-test-only"
+  CHRONICLE_TEST_JDBC="$url" PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" scripts/sbt.sh 'testOnly chronicle.SuiteName'
+  ```
 
 Individual checks are built with `nix build .#checks.x86_64-linux.<name>` (for example `chronicle-backend`,
 the fast subset, or `chronicle-protocol`); `nix build .#chronicle-native-dev` is compile-only and implies no
