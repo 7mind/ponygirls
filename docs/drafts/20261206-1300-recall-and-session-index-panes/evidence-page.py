@@ -39,7 +39,7 @@ STEPS = [
 
 DIFFERENCES = [
     "<b>No column ACTIVE.</b> The statistics that the tool records are written when a call ends; nothing is recorded of a call in flight, and "
-    "the pane shows only what is recorded. So at 60 columns TIMEOUT has room, and only what does not fit is dropped.",
+    "the pane shows only what is recorded. A table drops only what does not fit, so at 60 columns TIMEOUT has room here.",
     "<b>A line under the Sources table for every source that would not be called</b>, with the reason in the words of the tool's answer "
     "(step 1). The mockup had the reasons in the legend only, as fixed text. The pane asks the call's own code, which also gives the reason.",
     "<b>LAST can read <em>unavailable</em> or <em>not installed</em></b> (step 3). The tool records such a call as the last one of the source; "
@@ -50,6 +50,8 @@ DIFFERENCES = [
     "declared to the model only). No source has such a tool; the tests cover it.",
     "<b>Two sources, not seven</b>: the extension's list has the Historian and the context archive now. The pane draws whatever the list "
     "holds; the tests draw sources with the long names of tools of MCP servers, and at 60 columns those become records as in the mockup.",
+    "<b>The line under an empty Stats table</b> reads <em>No call of recall has run in this session yet.</em> A call that the tool refuses for "
+    "its arguments has not run and is recorded nowhere, so the mockup's words, that the model has not called it, could be untrue.",
     "<b>Keys</b>: <code>q</code> closes as Esc does, and a click on a tab shows it, as in the other read-only panes. The mockup's view had "
     "neither.",
     "<b>Not driven here</b>: a source that runs into its bound (TIMEOUT), a source that is not installed, a tool that is registered and not "

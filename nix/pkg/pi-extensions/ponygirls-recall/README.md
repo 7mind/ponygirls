@@ -160,7 +160,7 @@ that the tool's `read` takes. An answer in another form, or in another mode than
 
 ## Statistics
 
-For a later pane the extension counts, in memory, for each source: how many calls of `recall` came to which
+For its pane the extension counts, in memory, for each source: how many calls of `recall` came to which
 status, how many hits the source returned, and the time, status and duration of the last. No query, no reason
 and no result is kept. They live as long as the extension instance; the pane `/recall` shows them.
 
@@ -182,7 +182,8 @@ gives a pane).
 - **Stats**: what the calls of this session came to for each source, from the statistics above: CALLS (the calls
   that asked it: OK + EMPTY + FAILED + TIMEOUT), N/A (it could not apply the mode, the dates or the query), LAST
   with WHEN and LATENCY. A call at which the source was unavailable or not installed is in no counter; LAST
-  names it. A zero is a dim dot, and LAST is `never` before the first call.
+  names it. A zero is a dim dot, and LAST is `never` before the first call. A call refused for its arguments has
+  not run and is nowhere.
 - **Width**: a table drops whole columns that do not fit (EXPOSURE; then LATENCY, WHEN, N/A, EMPTY, TIMEOUT) and
   names them on a line `hidden at this width: …`. Below the narrowest table each source is a wrapped record.
 - **The legend** says what the words mean, when each source's extension offers its tool, and the bounds of a
@@ -195,7 +196,7 @@ fails while the pane is open is said in the pane.
 
 Outside the terminal interface (print and RPC mode) the command gives the same facts as one notification of
 plain text, as `/context-archive` and `/historian` give their status. The `/pony` overview lists the pane as
-`Recall`, with how many sources are available and how many calls the session has made.
+`Recall`, with how many sources are available and how many times a source was asked in this session.
 
 ## Tests
 
@@ -208,7 +209,7 @@ plain text, as `/context-archive` and `/historian` give their status. The `/pony
 - `statistics.test.mjs`, `tool.test.mjs`: the counts; the arguments and what the model reads of the tool.
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
-- `session.test.mjs`: real Pi with the three real extensions and a scripted model.
 - `pane.test.mjs`: the pane on a scripted pi: each state of a row; generated sets of tools judged by the pane and
   by a call; every column after calls with each outcome; every key; faults; what is released; and real Pi for the
-  two real sources.
+  two local sources.
+- `session.test.mjs`: real Pi with the three real extensions and a scripted model.

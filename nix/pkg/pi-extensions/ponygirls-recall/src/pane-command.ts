@@ -27,10 +27,13 @@ export function registerRecallPane(pi: ExtensionAPI, parts: RecallParts): void {
     const close = (): void => { shown.dispose(); if (pane === shown) pane = new CustomViewToggle(); };
     const release = [pi.on('session_shutdown', close), pi.on('session_start', close)];
     try {
-      // A reading that fails before there is a pane is the command's failure, said as a notification.
-      read();
-      await shown.toggle(ctx.ui, (tui, theme, keys, done) => new RecallView({ read, sources: parts.sources, bounds: parts.bounds, theme, keys,
-        rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
+      await shown.toggle(ctx.ui, (tui, theme, keys, done) => {
+        // Read here, so that the command given again closes the pane whatever a reading would do. A reading that
+        // fails before there is a pane is the command's failure, said as a notification.
+        read();
+        return new RecallView({ read, sources: parts.sources, bounds: parts.bounds, theme, keys,
+          rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done });
+      });
     } finally {
       for (const unsubscribe of release) unsubscribe();
     }

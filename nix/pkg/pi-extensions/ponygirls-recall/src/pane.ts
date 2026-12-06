@@ -132,7 +132,8 @@ export function recallOverview(model: RecallPaneModel): PonySummary {
     state: { text: availabilityText(model), state: available ? 'settled' : 'attention' },
     facts: [[
       { label: 'Sources', value: sources.length === 0 ? [{ text: 'none' }] : sources },
-      { label: 'Calls', value: calls === 0 ? [{ text: 'none in this session yet' }]
+      // A call in which no source was asked has still happened: the Stats tab names it as the last one.
+      { label: 'Calls', value: calls === 0 ? [{ text: model.stats.some(row => row.last !== null) ? 'no source asked in this session yet' : 'none in this session yet' }]
         : [{ text: `${formatCount(calls)} of a source in this session` }, ...(failed === 0 ? [] : [{ text: `${formatCount(failed)} failed or timed out`, state: 'attention' as const }])] },
     ]],
   };

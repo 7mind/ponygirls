@@ -150,7 +150,7 @@ for width in 100 60; do
   account
   start "$width" "$ROWS"
   # 1. Before any call. The Historian is off and the project's journal has no episode: its tool is withdrawn.
-  both 01-before 'historian_recall is withdrawn' 'has not called recall'
+  both 01-before 'historian_recall is withdrawn' 'No call of recall has run'
   command '/recall' 'next tab'; key '?'; expect 'legend'; shot "02-legend-$width"; key Escape; key Escape
   # 2. A call with the Historian withdrawn: the archive is asked and finds nothing, the Historian is not asked.
   turn '{"query":"kestrel gateway"}'
@@ -159,7 +159,7 @@ for width in 100 60; do
   #    begin again with the reload. A call then reaches both sources.
   episode
   reload
-  both 04-reloaded '2 of 2 installed sources available' 'has not called recall'
+  both 04-reloaded '2 of 2 installed sources available' 'No call of recall has run'
   turn '{"query":"kestrel gateway"}'
   both 05-both '2 of 2 installed sources available' 'ok'
   # 4. A source that fails: a hook of another extension refuses the archive's nested call.

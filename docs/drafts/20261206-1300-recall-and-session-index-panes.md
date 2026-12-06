@@ -132,8 +132,8 @@ the section "The pane `/recall`") differs from the above in these points:
 1. **No column ACTIVE.** The extension records a call when it ends and nothing of a source being asked, and the
    pane is drawn when it is opened and does not follow a call. A count of calls in flight would read `·` nearly
    always, and recording it needs a change of the call itself. The coordinator amended the brief on this day and
-   reports it to the owner as a deviation; the owner can ask for the column. At 60 columns TIMEOUT therefore
-   fits: the table drops only what does not fit, in the order LATENCY, WHEN, N/A, EMPTY, TIMEOUT.
+   reports it to the owner as a deviation; the owner can ask for the column. A table drops only what does not
+   fit, in the order LATENCY, WHEN, N/A, EMPTY, TIMEOUT; with the two titles of today TIMEOUT fits at 60 columns.
 2. **A source that would not be called says why under the Sources table**, in the words of the tool's answer,
    since the pane asks the code that a call uses and that code gives the reason. The legend takes when each
    source is offered from the extension's list of sources, not from fixed text.
@@ -148,6 +148,9 @@ the section "The pane `/recall`") differs from the above in these points:
 7. **Outside the terminal interface** the command gives the facts as one notification of plain text, after
    `/context-archive` and `/historian`. The `/pony` overview has the entry `Recall`.
 8. **Where the title cannot hold the tabs and the count**, the count has a line of its own under it.
+9. **The line under an empty Stats table** reads `No call of recall has run in this session yet.` A call that
+   the tool refuses for its arguments has not run and is recorded nowhere, so "the model has not called" could
+   be untrue.
 
 Evidence, the real pane driven in a fixture account: Manure artifact `EVIDENCE_ID`.
 
