@@ -91,11 +91,7 @@ final class TextVectorRetentionTest extends munit.FunSuite {
       val replaced=f.published("a",session)
       // The process of another embedding space, registered in the other form, embeds the session again.
       val next=IdentityCases.revised(store.config,"text-vector-retention")
-      if(later!=SpaceForm.registered(next)) store.db.transaction { c =>
-        val descriptor=EmbeddingSpaceDescriptor.from(next.embedding)
-        Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,?)",descriptor.id,descriptor.json.noSpaces,later.toString.toLowerCase); ()
-      }
-      val g=new Archive(store.under(next))
+      val g=new Archive(store.under(next,later))
       drain(g.switching)
       val replacing=g.published("a",session)
       assertNotEquals(replacing,replaced)
