@@ -493,3 +493,39 @@ What these numbers do not show:
   generated files only.
 - The longest delays of the host's event loop (38 to 109 ms, once in several hundred seconds) were not traced to
   a cause; the host's process read the catalogue while the worker wrote to it, and the host was loaded.
+
+## The tool (unit X3, measured)
+
+The questions of `session_recall` on an index of this host's real sessions
+(`scripts/experiments/session-index/recall-trial.mjs`, the extension at commit `499b179c0`). The index was built
+once by the extension's worker with the default setting, in 1,579 s, in a private root under `$XDG_RUNTIME_DIR`
+that was removed at the end: 13,237 session files in 30 projects; the largest project has 7,738 of them
+(15.3 GB of files). Every question went the tool's own way: a thread of its own (`ask`), ended at the bound of
+4,000 ms. Queries were built with a fixed seed from indexed passages (a chunk of a part, as the engine cuts it)
+and never printed. Run on 2026-12-06 at nice 10; load average 55 to 67. Times in ms: median / 90th percentile /
+longest.
+
+| Questions | n | ms | Ran into the bound | "At least" | Page cut | Hits; unreadable |
+|---|---:|---:|---:|---:|---:|---:|
+| `find` by 2 or 3 words of one passage, the largest project | 30 | 277 / 427 / 621 | 0 | 0 | 0 | 240; 0 |
+| the same, scope `all` | 30 | 385 / 567 / 592 | 0 | 0 | 0 | 218; 0 |
+| `find` by a literal of 12 to 24 characters, the largest project | 30 | 1,693 / 3,038 / 3,135 | 0 | 12 | 12 | 66; 0 |
+| the same, scope `all` | 30 | 3,011 / 3,097 / 3,170 | 0 | 21 | 17 | 87; 0 |
+| `find` the two most frequent words, pages 1 to 5, both scopes | 10 | 2,564 / 2,991 / 2,991 | 0 | 0 | 0 | 100; 0 |
+| `list`, pages 1 to 5, both scopes | 10 | 348 / 367 / 367 | 0 | | | |
+| `read` around a hit | 20 | 172 / 201 / 223 | 0 | | | 170 entries |
+
+- **No question ran into the bound, and no hit's text failed to read back.** Every answer by words was whole:
+  the count of sessions exact, the page full.
+- **A literal is where the bound decides.** After three quarters of the bound a question stops comparing
+  candidates: 33 of 60 literal questions were answered with "at least" and the number of candidates not
+  compared, and 29 of them with a page that says it was cut (6 of those with no hit yet). Each candidate costs
+  one line of a session file read, parsed and redacted; a literal of this length has hundreds to thousands of
+  candidates.
+- **A question's fixed cost is about 0.3 s on this loaded host**: a question that only opens the index and reads
+  one row took 270 to 310 ms, of which loading the modules in the new thread is about 150 ms; reading the
+  catalogue's 13,237 rows for a filter is about another 150 ms.
+- The two most frequent words: 2.6 s at the median for a full page with an exact count, close to the bound.
+
+Not shown: an idle host; a disk (the index was in memory-backed storage); questions while the worker writes;
+whether what is found is what was sought; pages beyond the fifth.
