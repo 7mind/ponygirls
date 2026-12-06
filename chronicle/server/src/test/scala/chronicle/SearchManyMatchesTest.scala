@@ -1289,14 +1289,17 @@ final class SearchManyMatchesTest extends munit.FunSuite {
 
   /** A generated archive whose matching rows hold further words, for texts of two and of three words: every
     * matching row of `exact`, `long` and `private` holds both (so that for each text `exact` is finished below the
-    * window and has matches beyond it), three of four of the others the second word, and half of those the third. */
+    * window and has matches beyond it), three of four of the others the second word, and half of those the third.
+    * And `beyond`, which the first step does not finish, has a matching piece of a profile of another space from
+    * the window on, the one that holds the word most often but one. */
   private def worded(archive: Archive): Archive = {
     val random=new scala.util.Random(archive.seed+1)
     archive.copy(planned=archive.planned.map { planned =>
       val every=Set("exact","long","private")(planned.name)
       planned.copy(rows=planned.rows.map { row =>
         if(row.count==0) row else { val also=every || random.nextInt(4)>0; row.copy(also=also,third=also && (every || random.nextBoolean())) }
-      })
+      // `beyond` has no match below the window: the second step reads it. Its best piece is of another space.
+      }.map(row => if(planned.name=="beyond" && row.ordinal==archive.window+3) row.copy(compatible=false) else row))
     })
   }
   /** The texts of one, two and three words, each with the number of its words. */
@@ -1331,6 +1334,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       assert(archive("private").owner=="c" && archive("private").matching(false).nonEmpty,clue)
       assert(archive("profile").rows.exists(row => !row.compatible && row.count>0 && row.ordinal<window) && archive("profile").matching(false).count(_.ordinal<window)==pieces && archive("profile").matching(true).count(_.ordinal<window)==pieces-1,clue)
       assert(matches("long",SearchPolicy.rankedWindow-1,Kept.Own) && matches("long",SearchPolicy.rankedWindow,Kept.Own),clue)
+      // A matching piece of a profile of another space from the window on, in a session without a match below it.
+      assert(below("beyond")==0 && archive("beyond").rows.exists(row => !row.compatible && row.count>0 && row.ordinal>=window) && archive("beyond").matching(true).size<archive("beyond").matching(false).size,clue)
       // And for the texts of two and three words: rows that hold the word without the second, and the second without
       // the third; `exact` finished below the window with matches beyond it, for each text.
       val every=archive.planned.flatMap(_.rows)
@@ -2214,5 +2219,43 @@ final class SearchManyMatchesTest extends munit.FunSuite {
       assertEquals(reads(executed(store,through,generic),"below"),intersection(s.below),clue)
       assertEquals(searches.answered(through),every,clue)
     }
+  }}
+
+  test("specified: a piece of a profile that is not compatible is no candidate of Hybrid's lexical leg where the second step through the index reads it: in a session that the first step does not finish, from the window on") { database { (store,searches) =>
+    // Two pieces a session, a window of three ordinals, no piece ranked whole. `near` is finished below the window.
+    // `far` has no match below it: the second step reads its rows from the window on. The first of them holds the
+    // word most often and is of a profile of another space; the next two are its first two pieces for a hybrid search.
+    val near=session(store,"a","second-near",List(holding(1,"near 0"),holding(1,"near 1")),piece=place => new UUID(6L,place.toLong))
+    val far=session(store,"a","second-far",List("nothing 0","nothing 1","nothing 2",holding(4,"far 3"),holding(1,"far 4"),holding(2,"far 5"),holding(3,"far 6")),piece=place => new UUID(7L,place.toLong))
+    incompatible(store,List(new UUID(7L,3L)))
+    val ranking=LexicalRanking(0,2,-1,3,dense=0)
+    val index=searches.index(ranking)
+    val q=hybrid(word)
+    // Meant to catch a second step that reads the lists without hybrid's profile test (found by the campaign's
+    // deliberate faults on 2026-12-06: with the test taken out of the second step's fence every case passed).
+    // The pieces picked: read from the statement the search sends, cut after `picked`.
+    val statement=index.pageStatement(index.statement("a",q,Some(east),LegPass.Index,None,Ranked.Placed),q)
+    val (result,sent)=searches.sent(index.search("a",q,Some(east)))
+    assertEquals(sent.tail.head,statement.sql)
+    val cut=statement.sql.indexOf(",lexical AS MATERIALIZED(")
+    assert(cut>0 && statement.sql.substring(0,cut).contains("picked AS MATERIALIZED("),statement.sql)
+    val picked=store.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      Sql.rows(c,statement.sql.substring(0,cut)+" SELECT id FROM picked",statement.args.take(statement.sql.substring(0,cut).count(_=='?'))*)(_.getObject(1,classOf[UUID])).toSet
+    }
+    assertEquals(picked,Set(new UUID(6L,0L),new UUID(6L,1L),new UUID(7L,4L),new UUID(7L,5L)))
+    // Both steps were made, and the second read `far`'s rows: the plan of the statement as sent.
+    val made=RankedSearches.placed(executed(store,statement,false)).collect { case (relation,node) if Set("beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.contains("ch_search_words") => relation -> node.hcursor.get[Double]("Actual Loops").toOption.get }
+    assertEquals(made.toMap,Map("beyond" -> 1.0,"matched" -> 0.0))
+    // The answer is the one with the forms withheld and the one of the statement before the two steps. `far` is
+    // represented by its best compatible piece, which the semantic leg brings (every compatible piece of this
+    // fixture is among the nearest, and the rerank credits each candidate for its own list); the piece of the
+    // other space holds the word more often and would represent the session were it a candidate, which it can be
+    // through the lexical leg alone.
+    assertEquals((result.hits.map(_.session.id).toSet,pieces(result)(far)),(Set(near,far),holding(3,"far 6")))
+    assertEquals(searches.through("a",q,SessionScope.none,Some(east))(ranking).map(searches.shown),Right(searches.shown(result)))
+    assertEquals(searches.shown(result),searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,Some(east),None,LexicalRanking(0,2,-1,RankedSearches.wide)),q)))
+    // Lexical mode ranks the piece as any other: it is `far`'s first matching piece.
+    assertEquals(pieces(searches.index(ranking).search("a",lexical(word),None))(far),holding(4,"far 3"))
   }}
 }
