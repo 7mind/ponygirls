@@ -255,6 +255,24 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     assertEquals(intercept[NotBuilt](other.windowDecision(foreign, decision(foreign, 0), true)).getMessage, notBuilt)
   }}
 
+  test("the lease of a claim is judged by the server at the commit of the unit that records a decision's reference: a claim whose lease ends inside that unit is answered as one that is no longer current, its one block is sent and refused, and no reference exists; the same call afterwards is refused at its read and sends no block") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val gate = new UnitGate
+    val gated = fixture.storage(engine, config, fixture.limits, gate); gated.start(declared(), _ => ())
+    val scene = new Scene(gated, nextLease = 6); import scene.{storage, next, second, view}
+    val leased = jobOf(storage, second.jobId)
+    val entered = new AtomicBoolean(false)
+    // The unit has read: the lease was valid at its stamp. It goes on once the store's clock has passed the lease's end.
+    gate.inside = name => if (name == Units.WindowDecision && entered.compareAndSet(false, true)) while (!view.now.isAfter(java.time.Instant.ofEpochMilli(leased.until.get))) Thread.sleep(50)
+    val blocks = slots(fixture)
+    var answer = ""
+    val statements = sent(wire) { answer = try storage.windowDecision(next, decision(next, 0), true).toString catch { case refused: DomainError => refused.code } finally gate.inside = _ => () }
+    assert(entered.get, "the unit that records the reference ran")
+    assertEquals((answer, statements.count(_ == "block"), slots(fixture), references(storage, next.jobId), taken(fixture)), ("stale-claim", 1, blocks, Vector.empty[StoredReference], 0), statements.toString)
+    val late = sent(wire) { assertEquals(code(storage.windowDecision(next, decision(next, 0), true))._1, "stale-claim") }
+    assert(!late.contains("block") && references(storage, next.jobId).isEmpty, late.toString)
+  }}
+
   test("a worker's attempt of a job whose annotation identity has a second embedding space registered ends at the read of its first window's decision: the refusal reaches the worker as the storage raised it, no model is called, nothing is authorized and no reference recorded, and the attempt is recorded as the worker's own fault") { ClickHouseFixture { fixture =>
     val storage = started(fixture); val view = store(storage)
     val job = storage.ingest("a", request(messages(0, 3))).jobId
