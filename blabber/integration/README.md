@@ -14,6 +14,7 @@ blabber/integration/run.sh sessions                     # every scenario of part
 blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement, the Models view)
 blabber/integration/run.sh full                         # every scenario of the unit
 blabber/integration/run.sh page-through-proxy retention-leaves-no-index-row   # named scenarios
+blabber/integration/run.sh models-view                  # the check of the Models view's mounting, alone
 ```
 
 `run.sh` refuses to start while the first number of `/proc/loadavg` is 60 or more. It prints one line per scenario,
@@ -29,7 +30,11 @@ counts), never the page's text, and an action that types a secret fails with a f
 driver prints how long after its teardown it exited (nothing it started is left to keep it alive). A run takes
 about three minutes for `browser`, of which the heartbeat scenario takes 95 s of real time (the server's 30 s heartbeat
 is its subject), and about 70 s for `sessions`, of which pi-sessions waits about 25 s for the revoked session's long
-poll (the extension's 25 s `waitMs` is its subject), and about a minute for `part-c` (two thirds of it the measurement).
+poll (the extension's 25 s `waitMs` is its subject), and about a minute for `part-c` (two thirds of it the measurement)
+before its last scenario. That one, `models-view`, waits for a minute boundary of the server's clock and so takes
+from about a quarter of a minute to a minute and a quarter, by where in a minute it begins; run alone, as the check
+of the Models view's mounting (`run.sh models-view`), it took 49, 26 and 26 s on 2026-12-06 at loads of 32 to 58,
+and the command as a whole 68, 52 and 43 s with the tools built.
 
 ## What it starts
 
