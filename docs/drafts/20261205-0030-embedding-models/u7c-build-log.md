@@ -901,16 +901,188 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
 | `20261206T163221Z-mut-N15-unjudged.log` | a mutation of this unit's own for CC.N15, which 10.3 names none for: `Main` does not judge the candidates before it reads its configuration (`mutations-s10.py`; made and put back byte for byte) | `EmbeddingChangeCountTest`: 20 cases, 1 failed, CC.N15, as it must |
 | `20261206T165027Z-lane-backend.log` (the runner's line), `20261206T165027Z-lane-backend.part.log` (the part's whole log) | **the whole lane, once, on the coordinator's word of 16:49 UTC: `chronicle/scripts/test.sh backend` at `42d8ac906`, the tree clean**, `main` merged at `b96d03b19` (no merge of landing 12, as the word says). Started 16:50:27 UTC at a 1-minute load of 50.98, after 90 s of waiting for the load to fall below 60; no other checkout's `test-postgres.sh` was running. Ended 16:58:38 UTC at 59.46 | **`backend PASS 486s`: 260 suites, 2,920 cases, none failed, none ignored; status 0** |
 
+## Corrections after the review (2026-12-06, from `1df946952`)
+
+The build was read once by a second model family (`review-1.md` in the evidence directory: revise, eight blocking
+findings); the coordinator took all eight (`classification-review-1.md`, `campaign/unit-U7c-corrections.md`) and
+amended the specification on the campaign's line (its section 16, E1 to E15), which this branch does not hold: it
+arrives with the merge of `main` before the unit lands. A correction is K1 to K7 below, each with its case first,
+seen to fail for its own reason on the code before it; the logs are in the evidence directory's `corrections/`.
+Each run of suites below is on this unit's own cluster with the runner's marker.
+
+### K1 (finding 1; E12): the measurement's tool opens only a database of its run's own (`901ff0fe3`)
+
+- **The case**, in `PostgresAdapterInterlockTest` (the fixtures' interlock's suite, which needs no PostgreSQL): every
+  mode of `EmbeddingChangeCountMeasurement` (`generate`, `walk`, `jobs`, `space`), given a database that the
+  runner's marker does not name (a marker that names another database, and no runner at all), is refused by the
+  interlock, an `IllegalStateException` of `PostgresAdapter.unowned`, and has written nothing into the directory it
+  was given; the URL is of a port where nothing listens. A database that the marker names is admitted (the mode
+  `space`, which asks for no connection, writes its file).
+- **What it failed with first** (`20261206T173523Z-k1-red.log`, on the object with its modes behind a function
+  `run(arguments, environment)` and no check): `intercept failed, exception 'chronicle.StorageFailure' is not a
+  subtype of 'java.lang.IllegalStateException'`, with `connection-unavailable` raised from `Database.initialize` in
+  `generate`: the mode had asked for a connection and would have started the server.
+- **The change**: `EmbeddingChangeCountMeasurement.run` (`:310-321`) asks `PostgresAdapter.owned(environment)`, the
+  fixtures' own rule, for the URL of every mode before anything else, and raises the fixtures' refusal; `main`
+  gives it the process's environment and prints that refusal as its one line. The object's comment says how its
+  cluster gets the marker (the file `.owned-test-only` in a root directory of the run's own, named in
+  `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`). No line of `PostgresAdapter.scala` changed.
+- **Run**: `20261206T173658Z-k1-green.log`, `PostgresAdapterInterlockTest`, 6 cases, none failed. By hand, on this
+  unit's cluster: `walk` without the root named is refused with the fixtures' line and status 1
+  (`20261206T173734Z-k1-unmarked.log`), and `generate` with it generates (`20261206T173742Z-k1-generate.log`).
+
+### K3 (finding 3; E8): an owner's id in a line (`30c5c16f6`)
+
+- **The case**, in `EmbeddingChangeCountTest`: owners whose ids hold a line feed, a space, a double quote, a
+  backslash, U+007F, a character outside ASCII and one outside the Basic Multilingual Plane, and one of printable
+  ASCII with punctuation; what standard output would hold is the lines and nothing else (no line is split, every
+  character is printable ASCII), each id is read back from its line exactly (`ownerOf`), each odd id's line is the
+  expected text, and the lines of `a`, `b` and `c` are as before.
+- **What it failed with first** (`20261206T174003Z-k3-red.log`): "every line is one line": the owner `team`, line
+  feed, `ops` wrote `embedding change count owner=team` and, as a second line, `ops indexing=on sessions=1 …`.
+- **The change**: `Lines.ownerId` (`EmbeddingChangeCount.scala:461-468`), one function, used by the owner's line
+  and by K6's two kinds: the id as it is where each character is printable ASCII other than the space, `"` and
+  `\`; otherwise a JSON string, `\"` and `\\` for those two and `\u` with four lower-case hexadecimal digits for
+  every character outside printable ASCII, a character outside the Basic Multilingual Plane as its two surrogates.
+- **Runs**: `20261206T174057Z-k3-green.log` (the case), `20261206T174117Z-k3-count-pins.log`:
+  `EmbeddingChangeCountTest` 21 cases, `EmbeddingSpaceStartPostgresTest` 28, `EmbeddingSpaceJobTest` 19,
+  `PublishedDecisionPostgresTest` 18, none failed.
+
+### K4 (finding 4; E6): no last line after a stop (`ed02b38cd`)
+
+- **The case**, as the review gives it, in `EmbeddingChangeCountTest` ("CC.N4, a stop while the totals are
+  written"): the print of the first total blocks, the count is cancelled, the block is released: the lines of that
+  step are written (both totals), no line `complete` or `incomplete` is, and the count ends cancelled.
+- **What it failed with first** (`20261206T174843Z-k4-red.log`): `a last line after the stop: embedding change
+  count complete: 1 of 1 sessions walked in 0 s`. (In the case's first form the cancellation was asserted before
+  the lines, and that failed too: `expected exception of type 'java.util.concurrent.CancellationException' but body
+  evaluated successfully`: the stopped count had ended as a completed one.)
+- **How the boundary is made.** `EmbeddingChangeCount.step` (`:231`) is `IO.blocking(work) <* IO.cede`, and `run`
+  (`:241-261`) is made of steps: the list's unit, the lines that follow the list, each session's unit, each
+  owner's line, the totals with the lines that follow them (`Lines.tail`), and the last line (`Lines.last`), which
+  was the end of `tail` before.
+- **Why a stop is observed at it** (cats-effect 3.7.1; read in `cats-effect_2.13-3.7.1-sources.jar` from Maven
+  Central, SHA-256 `204134e018e6e9745246e4f25fd4f23cd4ffde430ddda4a868a162b72f14f5d1`):
+  - `IO.blocking` cannot be interrupted: "Note that the created effect will be uncancelable; if you need
+    cancelation, then you should use [[IO.interruptible]] or [[IO.interruptibleMany]]" (`IO.scala:2110-2111`). So a
+    stop waits for the section in hand.
+  - The fiber's loop ends a canceled, unmasked fiber before its next node: `if (shouldFinalize()) { val fin =
+    prepareFiberForCancelation(null); runLoop(fin, …) }` at the head of each iteration (`IOFiber.scala:242-244`;
+    `shouldFinalize` is `canceled && isUnmasked()`, `:1172-1173`).
+  - `canceled` is a plain field (`:102`) that another thread sets (`:143`). The loop is promised to see it only
+    after a read barrier, which the runtime makes when a fiber resumes ("insert a read barrier after every async
+    boundary", `IOFiber.run`, `:113-115`) and otherwise every `cancelationCheckThreshold` iterations ("Ensure that
+    we see cancelation", `:226-229`). A blocking section can run on the worker thread itself and go on in the
+    same loop without a barrier (`:1013-1033`).
+  - `IO.cede` is an async boundary: it sets `resumeTag = CedeR` and schedules the fiber again (`:885-888`), which
+    resumes through `run` and its barrier. So after a step a stop that arrived during it is seen, and the loop's
+    test ends the fiber before the next step.
+  - **Tried without the boundary** (`20261206T174929Z-k4-experiment-plain-split.log`: two blocking sections in a
+    row): no last line was written in that run either. That is the visibility one gets in practice after a
+    blocking call, not the runtime's promise; the boundary is kept. On the code before, the answer was mapped
+    after the one section inside `succeeded`, with no node between, so the loop's test never came.
+- **A stop while the last line itself is written** writes that line and ends the count cancelled: the step in
+  hand ends.
+- **Runs**: `20261206T175113Z-k4-green.log` (the case), `20261206T175129Z-k4-count-pins.log`: 22, 28, 19 and 18
+  cases, none failed; the two cases of a stop five times over (`…-k4-repeat-1.log` to `-5.log`), none failed.
+
+### K5 (finding 5; E14): the script's diagnostics (`7fbc36905`)
+
+- **The case**, in `EmbeddingProfileIdsTest`: the review's input (the annotation endpoint's option misspelt, with an
+  address that holds a credential and a `=` of its own), in both forms of an option; a colon where the `=`
+  belongs; a bare address; an option without a value; an option given twice; two members missing. For each the
+  status is 2, standard output is empty, standard error is the one expected line, and no part of the address is in
+  either output. The same members with the option spelt right print the four ids, in both forms.
+- **What it failed with first** (`20261206T175558Z-k5-red.log`): `the address is in an output`, argparse's
+  `embedding-profile-ids.py: error: unrecognized arguments:
+  --annotation-endpoin=https://user:secret@annotation.invalid/v1/chat/completions?key=value` after its usage.
+- **The change**: the script reads its arguments itself (`options`, `chronicle/scripts/embedding-profile-ids.py:95-121`;
+  argparse is gone). A refusal names an option or an argument's place: `--NAME: no option of this script`,
+  `--NAME: no value`, `--NAME: given twice`, `missing: --A, --B`, `argument N: no option (--NAME=VALUE)`.
+- **Differs from the correction's letter, on the safe side.** "For an unknown option, the text before its first
+  `=`" would write an address where the `=` was mistyped (`--annotation-endpoint:https://…?key=value`): of an
+  option that the script does not have, it writes the lower-case letters and hyphens that the name begins with,
+  and says `is written so` where that is not the whole name.
+- **Changed behaviour for input that argparse took**: an option given twice is refused (the last one won); `--help`
+  and `-h` alone print one usage line. The four ids for the operations text's example are the same.
+- **Run**: `20261206T175704Z-k5-green.log`, `EmbeddingProfileIdsTest`, 4 cases, none failed.
+
+### K6 (the build's open point; the review's point D; E7): the faulty and the notWalked sessions are named (`2c7708678`)
+
+- **The cases**, in `EmbeddingChangeCountTest`: a new one (two owners, one of them `two words`, each with a session
+  whose decision does not hash to its output hash, one beyond the budget, one whose unit waits out a lock and one
+  that is walked): after the lines of the codes, the four `faulty` sessions' lines in the order of the owners and
+  then of the sessions' ids, then the two `notWalked` ones, then the last line; the owner's id in K3's form.
+  CC.N10's case gains its three `faulty` lines and that no line holds a part of a failure's detail; CC.N4's case
+  of a session's unit gains its two `notWalked` lines.
+- **What they failed with first** (`20261206T175937Z-k6-red.log`, 3 of 23 failed): the expected lines were
+  missing, for example `embedding change count faulty session=15a568b0-… owner=a code=internal` and `embedding
+  change count notWalked session=287e98ae-… owner=a reason=lock`.
+- **The change**: `Lines.tail` (`EmbeddingChangeCount.scala:480-493`) adds, after the lines `faulty code=`, a line
+  for each `faulty` session and then one for each `notWalked` session, in the list's order, which is the owners'
+  ids' and then the sessions' ids' as PostgreSQL orders them. A line holds the outcome's code, which is all that a
+  `Faulty` keeps of its failure.
+- **Run**: `20261206T180149Z-k6-count-pins.log`: 23, 28, 19 and 18 cases, none failed.
+
+### K7 (finding 8; E15): CC.N10's third state has no case
+
+No stored row that decodes reaches a refusal of `ProblemPassages.accept` in the count's walk; the coordinator
+narrowed CC.N10 (E15) and nothing was added. The mapping in `EmbeddingChangeCount.applied` stays as the worker has
+it (`Models.scala:647`). The checks read (`ProblemPassages.scala`, lines at `1df946952`), each with why it is not
+reached:
+
+1. `accept` `:195`, "out-of-order passage window" (`!state.finished && state.nextSource==window.start`): of the
+   walk's own state and window, not of a decision. The window is cut at `state.nextSource` (`Source.next`, `:122`,
+   `:156`), and `finished` is set by `finish` alone (`:284`).
+2. `:196`, `validate(window, state.open.nonEmpty, decision)`: the same function with the same three values that
+   `decode` ran just before (`:390-392`; the count passes `state.carry.nonEmpty`, and `carry` is
+   `open.map(_.carry)`, `:179`). What decoded passes it: the coverage, the coordinates, the metadata's bounds and
+   its Unicode (`:293-318`, `:476-490`).
+3. `applied` `:201-235`:
+   - `window.slices(part)` `:78-86` and `ranges.head` `:213`, `:219`: for a part that `coverage` passed (canonical
+     points, `end` after `start`, `:300-307`) every fragment index is inside the window and every slice holds at
+     least one scalar, so no index fails and `source` is not empty.
+   - `:217`, "passage ordinal exhausted" (`nextPassage<Int.MaxValue`): the walk starts at `State.start`
+     (`EmbeddingChangeCount.walk`; it reads no stored cut) and the ordinal grows by one for each new passage, so it
+     needs 2,147,483,647 Problem parts in the windows before: more than 2 GiB of source text in one head and as
+     many stored parts. **Reachable in principle, by no fixture.**
+   - `boundedTail` `:533`, "source context cannot fit policy bound" (`tail.size>1` while the tail's JSON is above
+     16,384 bytes): it needs one excerpt above that. An excerpt is a slice of one fragment of at most 2,048 bytes
+     (`:136`), with a message id of at most 256 units and a role of at most 64 (`:103`): at most 12,288 + 1,536 +
+     384 and about 70 bytes of JSON.
+   - `Passage`, `SpanUpdate`, `RetrievalPiece`, `Chunk`, `Span` (`chronicle/generated/scala/chronicle/api/`):
+     constructors without a check.
+4. At the next window `input` calls `carryJson` `:462-465`: `metadata` of a summary and tags that `validate` passed
+   at their own windows, and the bounds that `boundedTail` just made.
+
+### Every existing assertion changed by K1 to K6
+
+None outside this unit's own suites, and none of a case that existed before the unit. In this unit's suites:
+
+| Case | The assertion | The amendment |
+|---|---|---|
+| CC.N10 (`EmbeddingChangeCountTest`) | the lines after the list's two, but the last, are the owners' lines, the totals and the two lines `faulty code=` | they are those and then the three lines `faulty session=… owner=a code=…` (E7) |
+| `EmbeddingProfileIdsTest`, the helper `run` | (no assertion) the arguments were built in `run` | `run` builds them and calls `ran`, which takes them as they are |
+
+Added to existing cases, nothing taken away: CC.N4's case of a session's unit (the two `notWalked` lines), CC.N10
+(no part of a failure's detail in a line).
+
+### The fast list after K1 to K6
+
+`20261206T180437Z-k1-k6-fast.log` at `2c7708678`: 86 suites, 1,012 cases, none failed.
+
 ## Where the build stands (kept current at every commit)
 
-- **The build has ended.** S0 to S10 are committed and run; the whole lane passed once on `42d8ac906`
-  (`chronicle/scripts/test.sh backend`: 260 suites, 2,920 cases, none failed). What follows `42d8ac906` is this
-  log alone.
-- `main` is merged at `b96d03b19`. Landing 12 (on `main` since, at `82c22c325`), landing 13 and the correction of
-  the start's read of the saved adoption are not in this branch: the coordinator merges `main` once more before
-  the unit's landing, and the command's calls then follow what that correction left.
-- No cluster of this unit runs: the scratch cluster of the measurement was removed at 15:53 UTC, the `/tmp`
-  cluster of the suites at the build's end. The native executable of the head is the one built at S9 (the store
-  path is unchanged).
-- Next: the review by a second model family, and the independent run of the mutations X1 to X31 (the edits that
-  made each by hand are in the evidence directory's `mutations-s4.py` to `mutations-s8.py`).
+- The build ended at `1df946952` (S0 to S10; the whole lane passed on `42d8ac906`). **The corrections after the
+  review are in hand**: K1, K3, K4, K5 and K6 are committed with their cases (`901ff0fe3`, `30c5c16f6`, `ed02b38cd`,
+  `7fbc36905`, `2c7708678`), K7 needs no case (E15), and the section above has each.
+- **Still to do: K2, the texts**, on the code as it now is: `chronicle/docs/operations.md` (what a complete count
+  says, narrowed for the indexing budget outside the walk; `noJob`; standard error as the native runs print it; a
+  count beside a start; the two new kinds of lines and the owner's id's form, each from a run; the inferred longest
+  native unit goes) and `chronicle/README.md:881`. They need the corrected native executable: one line to the
+  coordinator for the word for the native build, then the runs on a trial database, then the texts; then one line
+  for the word for `chronicle/scripts/test.sh backend`, once; then the report.
+- `main` is not merged again (the corrections' brief). The specification's section 16 is on the campaign's line
+  and not in this branch.
+- This unit's `/tmp` cluster is `/tmp/u7c-pg.ur3meA` (the evidence directory's `cluster.sh stop` removes it); it
+  holds the suites' database and a trial's (`u7c_trial`, named in the cluster's marker file).
