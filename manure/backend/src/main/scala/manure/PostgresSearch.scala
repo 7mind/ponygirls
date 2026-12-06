@@ -6,14 +6,17 @@ import java.time.Instant
 import manure.{api => wire}
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
-import ponygirls.retrieval.postgres.{PostgresManifestLedger,PostgresRetrieval,RetrievalTransactions,SemanticScan}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,CandidatePolicy,IndexProbe,ModelReadingsStore,ModelReadingsWriter,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger,PostgresModelReadings,PostgresRetrieval,RetrievalTransactions,SemanticScan}
 
 object PostgresSearch:
   /** The namespace of the index of the artifacts and of the ledger of its manifests. */
   val Namespace = "manure"
   /** The ledger of the manifests the index was built with: the adapter's own table, in the index's namespace. */
   def ledger: PostgresManifestLedger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable,Namespace)
+  /** The models' readings of the index: the adapter's own three tables (its fifth migration, which the unit that
+    * opens the index applies), in the index's namespace. */
+  private[manure] val modelReadings: PostgresModelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables,Namespace)
   private[manure] def retrieval(policy: IndexingPolicy,profile: Option[RetrievalProfile]): PostgresRetrieval =
     new PostgresRetrieval(Namespace,profile,IndexingService.Manure,policy,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
 
@@ -81,6 +84,13 @@ final class PostgresSearch(ledger: PostgresManifestLedger,policy: IndexingPolicy
     def read[A](work: RetrievalReads => A): IO[A] = IO.defer(store.read(work))
     def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO.defer(store.claim(leaseSeconds,now))
     def failureCode(error: Throwable): Option[String] = store.failureCode(error)
+  /** The opened index's own probe (`PostgresRetrieval.probe`): each state is one statement in a transaction of
+    * `transactions` that only reads, whose statement timeout is the wait of the loop that asks
+    * (`ModelReadingsWriter.ProbeDeadline`). It is handed on when the service is wired, as [[units]] is, so the index
+    * is looked for at each call; `config` for an index opened without a profile. */
+  private[manure] def probe(transactions: RetrievalTransactions,clock: IO[Instant]): IndexProbe = new IndexProbe:
+    private lazy val opened = engine.probe(transactions,clock,ModelReadingsWriter.ProbeDeadline)
+    def state: IO[Option[ponygirls.retrieval.IndexState]] = IO.defer(opened.state)
 
 private[manure] sealed abstract class PostgresSearchView(c: Connection) extends SearchReads:
   def snapshot(id: String,version: String): Option[String] =
@@ -108,13 +118,24 @@ private[manure] final class PostgresSearchTxn(c: Connection,engine: PostgresRetr
   * has no call that writes; a unit of the worker is one transaction of the background admission (restart-robustness spec §5)
   * under the root lease; a step of `reproject` is one transaction of up to [[PostgresSearchStore.ReprojectBatch]]
   * artifacts, which also recomputes the catalogue's matching columns and tag rows.
+  *
+  * It is also the store's [[ModelMeasurements]]: the view's reads of the readings and of the ledger are transactions
+  * of the request admission, the loop's write and its probe transactions of the background admission, as a unit of
+  * the worker is.
   */
-final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,search: PostgresSearch) extends SearchStore:
+final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,search: PostgresSearch) extends SearchStore,ModelMeasurements:
   def transaction[A](body: SearchTxn => A): IO[A] = database.transaction(c => body(search.on(c)))
   override def read[A](body: SearchReads => A): IO[A] = database.transaction(c => body(search.reading(c)))
   private val background = new RetrievalTransactions:
     def transaction[A](f: Connection => A): IO[A] = database.background.transaction(c => root.run(f(c)))
   val indexing: RetrievalStore = search.units(background)
+  private val requests = new RetrievalTransactions:
+    def transaction[A](f: Connection => A): IO[A] = database.transaction(f)
+  val readings: ModelReadingsStore = PostgresSearch.modelReadings.units(requests)
+  val recording: ModelReadingsStore = PostgresSearch.modelReadings.units(background)
+  val adoptions: AdoptionHistory = new AdoptionHistory:
+    def last(limit: Int): IO[List[AdoptedManifest]] = database.transaction(c => PostgresSearch.ledger.on(c).history(limit))
+  def probe(clock: IO[Instant]): IndexProbe = search.probe(background,clock)
   def adopted(): IO[Option[AdoptedManifest]] = database.transaction(search.adopted)
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(search.opening(opening))
   def reproject(): IO[Unit] =
