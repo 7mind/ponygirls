@@ -804,8 +804,9 @@ to twenty seconds.** A deployment's processor and a cold cache change the figure
   - step 2 of "The order of a change" (the count, and before the first start where that start would retarget);
   - one sentence of "The two job errors of a change" ("Which sessions": the numbers that count the class).
 - **Every printed line in the texts is copied from a run of the native executable** (the one of S9), on the
-  trial's database of 22 sessions on this unit's `/tmp` cluster; the script `/tmp/u7c-scratch/texts.py` read the
-  lines from the runs' files and wrote them into the text. The runs are in the evidence directory's `texts/`:
+  trial's database of 22 sessions on this unit's `/tmp` cluster; the script `texts/texts.py` of the evidence
+  directory read the lines from the runs' files and wrote them into the text. The runs are in that directory's
+  `texts/`:
 
   | Files (`texts/`) | The run | What it gave |
   |---|---|---|
