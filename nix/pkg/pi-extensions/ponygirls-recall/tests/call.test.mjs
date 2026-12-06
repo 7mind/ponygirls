@@ -30,7 +30,7 @@ test('only the sources that are installed and available are called; a hidden too
   assert.deepEqual(statuses(results), { there: 'answered', hidden: 'unavailable', missing: 'not-installed', inactive: 'unavailable', deferred: 'answered', model: 'unavailable' });
   assert.deepEqual(host.calls.map(call => call.tool), ['there_tool', 'deferred_tool'], 'nothing else was called');
   const reason = id => results.find(result => result.id === id).reason;
-  assert.equal(reason('hidden'), 'its tool hidden_tool is withdrawn: hidden is switched off', "the reason is the one the source's extension documents");
+  assert.equal(reason('hidden'), 'its tool hidden_tool is withdrawn: hidden offers it while it is switched on', "the reason is the one the source's extension documents");
   assert.equal(reason('missing'), 'its tool missing_tool is not registered in this session');
   assert.equal(reason('inactive'), 'its tool inactive_tool is registered but not active in this session, so no tool can call it');
   assert.equal(reason('model'), 'its tool model_tool is declared to the model only, so no tool can call it');

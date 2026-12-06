@@ -46,8 +46,8 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   const [withdrawn] = await f.turn([recallCall('withdrawn', { query: 'kestrel gateway', limit: 1 })]);
   assert.deepEqual(withdrawn.details.groups.map(group => group.id), ['archive'], 'the archive still answers');
   assert.deepEqual(withdrawn.details.silent, [{ id: 'historian', title: 'Historian', status: 'unavailable',
-    reason: "its tool historian_recall is withdrawn: the Historian is off for this session and this project's journal has no episode" }]);
-  assert.ok(withdrawn.content[0].text.endsWith("\nSources without hits:\n- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian is off for this session and this project's journal has no episode\n"));
+    reason: "its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode" }]);
+  assert.ok(withdrawn.content[0].text.endsWith("\nSources without hits:\n- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode\n"));
   assert.deepEqual(f.seen.filter(call => call.parent === 'withdrawn').map(call => call.tool), [ARCHIVE_TOOL]);
   assert.deepEqual(f.errors, []);
 
@@ -58,7 +58,7 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   assert.equal(nothing.isError, false, 'a call that reaches no source is still an answer');
   assert.equal(nothing.content[0].text, `${RECALL_FIRST_LINE}\n\nSources without hits:\n` +
     '- Historian (historian): not installed; its tool historian_recall is not registered in this session\n' +
-    '- Context archive (archive): unavailable; its tool context_recall is withdrawn: the context archive is off for this session and this branch has no archives\n');
+    '- Context archive (archive): unavailable; its tool context_recall is withdrawn: the context archive offers it while it is on for this session or this branch has archives\n');
   assert.deepEqual(bare.seen.filter(call => call.parent !== undefined), [], 'nothing was called');
   assert.equal(nothing.nestedCalls, undefined);
   assert.deepEqual(bare.errors, []);
@@ -97,5 +97,19 @@ test('real Pi: in a session that never calls recall the extension has registered
   const kept = readdirSync(f.agentDir).sort();
   assert.ok(kept.every(name => !name.includes('recall')), kept.join(', '));
   assert.equal(existsSync(join(f.directory, 'project', '.pi')), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test('real Pi: no tool can call recall, so a call of it can never reach itself', { timeout: 60000 }, async t => {
+  // A tool of another extension that tries, as a codemode script would.
+  const prober = pi => pi.registerTool({ name: 'probe', label: 'Probe', description: 'Calls recall from a tool', parameters: { type: 'object', properties: {} },
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      const outcome = await ctx.executeTool(RECALL_TOOL, { query: 'kestrel gateway' });
+      return { content: [{ type: 'text', text: JSON.stringify({ isError: outcome.isError, callable: ctx.tools.some(tool => tool.name === RECALL_TOOL) }) }], details: undefined };
+    } });
+  const f = await realSession(t, { prepare: journalWithAnEpisode(t), beside: [prober] });
+  const [probe] = await f.turn([{ id: 'probe', name: 'probe', arguments: {} }]);
+  assert.deepEqual(JSON.parse(probe.content[0].text), { isError: true, callable: false });
+  assert.deepEqual(f.seen.filter(call => call.tool === HISTORIAN_TOOL || call.tool === ARCHIVE_TOOL), [], 'and no source was asked');
   assert.deepEqual(f.errors, []);
 });

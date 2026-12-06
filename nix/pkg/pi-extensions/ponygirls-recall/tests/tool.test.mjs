@@ -78,7 +78,7 @@ test('the tool is declared to the model only, reads only, and names the tools a 
 test('the texts a model reads name every source, every status and every mode that the code has', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   for (const source of SOURCES) assert.ok(tool.description.includes(`${source.id} (${source.holds})`), source.id);
-  assert.ok(tool.description.includes('empty, failed, timed out, unavailable, not installed, or not applicable to this query'));
+  for (const status of ['"empty"', 'failed', 'timed out', 'unavailable', 'not installed', 'not applicable to this query']) assert.ok(tool.description.includes(status), status);
   const { properties } = tool.parameters;
   assert.equal(properties.sources.description, 'Ask only these sources, of: historian, archive (default: every one)');
   // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.

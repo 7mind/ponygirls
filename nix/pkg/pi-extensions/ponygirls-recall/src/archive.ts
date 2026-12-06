@@ -43,7 +43,7 @@ export const ARCHIVE: RecallSource = {
   holds: "the context archive of this session: tool output and input that was moved out of the context on this branch",
   place: 'local',
   tools: [ARCHIVE_TOOL],
-  withdrawn: 'the context archive is off for this session and this branch has no archives',
+  offered: 'the context archive offers it while it is on for this session or this branch has archives',
   abilities: { modes: { lexical: 'words', literal: LITERAL, hybrid: null, semantic: null }, project: false, dates: false, longestQuery: ARCHIVE_LONGEST_QUERY },
   ownMode: 'words',
   plan: query => ({

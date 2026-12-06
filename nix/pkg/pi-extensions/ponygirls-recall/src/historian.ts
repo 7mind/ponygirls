@@ -52,7 +52,7 @@ export const HISTORIAN: RecallSource = {
   holds: "the Historian's journal of this project: episodes that a model wrote up from earlier sessions",
   place: 'local',
   tools: [HISTORIAN_TOOL],
-  withdrawn: "the Historian is off for this session and this project's journal has no episode",
+  offered: "the Historian offers it while it is on for this session or this project's journal has an episode",
   abilities: { modes: { lexical: 'words', literal: 'literal', hybrid: HYBRID, semantic: null }, project: false, dates: false, longestQuery: null },
   ownMode: 'words',
   plan: query => ({
