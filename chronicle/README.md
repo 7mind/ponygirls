@@ -68,7 +68,9 @@ Three levels, each with one command from the repository root:
 
   With `CHRONICLE_TEST_JDBC` set, the fixtures open the database only when the file `.owned-test-only` of the
   directory that `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT` names holds the line
-  `ponygirls-owned-chronicle-postgres-test-v1 <that URL>` (the URL without parameters from `?` on), which
+  `ponygirls-owned-chronicle-postgres-test-v1 <that URL>` (the plain URL, `jdbc:postgresql://host:port/database`,
+  which the variable is given: a parameter of another name than the four that the fixtures append, `currentSchema`,
+  `options`, `ApplicationName` and `assumeMinServerVersion`, refuses the variable's URL whatever the file holds), which
   `scripts/test-postgres.sh` writes for the clusters it makes. Without that line each case that builds the fixtures'
   configuration fails with `java.lang.IllegalStateException: refused: no database of this run's own: …`, and nothing
   is opened or written. For one suite on a cluster of one's own in `$base` whose database has the JDBC URL `$url`,
@@ -760,14 +762,14 @@ written as a sum is of a contract that has two legs on that store.
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Publications 1 |
-| `IndexCheckpointsContract` | 7 | 8 | 4 | 3: Accounts 1, Publications 3 |
+| `IndexCheckpointsContract` | 11 | 16 | 4 | 5: Accounts 1, Publications 5 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
 | `MessageContextContract` | 15 | 16 | 12 | 3: Accounts 2, Publications 1 |
 | `SessionMessageSearchContract` | 15 | 20 | 9 | 6: Accounts 3, Publications 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
 | `SessionReadsContract` | 33 | 34 | 9 | 24: Accounts 11, Publications 21 |
 | `StoreFailureContract` | 33 | 33 | 5 | 25: Accounts 4, Publications 25 |
-| `WindowReuseContract` | 6 | 12 | 1 | 4: Accounts 3, Publications 4 |
+| `WindowReuseContract` | 6 | 16 | 1 | 4: Accounts 3, Publications 4 |
 
 | Suite of the ClickHouse storage alone | Cases |
 |---|---|
@@ -784,8 +786,8 @@ written as a sum is of a contract that has two legs on that store.
 | `ReadBudgetClickHouseTest` | 3 |
 
 The ClickHouse lane: 34 suites, 248 cases: 23 legs of 22 contracts with 148 cases, and 11 suites of the storage alone with 100.
-The ClickHouse storage has the parts Content, Context, Find, Jobs. Registrations that wait, by part (one that waits for two counts for each): Accounts 57, Publications 82.
-Contract suites without a leg on ClickHouse: `AnnotationContinuationContract`, `ArchiveIndexContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`, `ContextWorkerRecoveryContract`, `EmbeddingPartRetirementContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `ProviderHoldContract`, `PublicationContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `StorageMaintenanceContract`, `TransientRecordContract`, `UploadStoreContract`.
+The ClickHouse storage has the parts Content, Context, Find, Jobs. Registrations that wait, by part (one that waits for two counts for each): Accounts 57, Publications 84.
+Contract suites without a leg on ClickHouse: `AnnotationContinuationContract`, `ArchiveIndexContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`, `ContextWorkerRecoveryContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `ProviderHoldContract`, `PublicationContract`, `PublishedDecisionContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `StorageMaintenanceContract`, `TransientRecordContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
