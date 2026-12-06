@@ -289,9 +289,11 @@ object SearchPolicy {
     * keeps what it has, and the session's own value is back when the transaction ends. For a lexical search with a
     * text only. A hybrid search keeps the session's value: there `work_mem` is also what the vector scan's memory is
     * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change; a hybrid search for a
-    * text of very many matches therefore needs the memory from the role or the database it runs as. */
+    * text of very many matches therefore needs the memory from the role or the database it runs as. The statement's
+    * one row is read to its end and nothing of it is taken: a read under a budget admits nothing while a result of
+    * its transaction is open or was left unread. */
   def configureLists(c: Connection): Unit = {
-    Sql.exec(c,"SELECT set_config('work_mem',greatest(pg_size_bytes(current_setting('work_mem')),pg_size_bytes(?))::text||'B',true)",minimumListWorkMemory)
+    Sql.rows(c,"SELECT set_config('work_mem',greatest(pg_size_bytes(current_setting('work_mem')),pg_size_bytes(?))::text||'B',true)",minimumListWorkMemory)(_ => ())
     ()
   }
 }
