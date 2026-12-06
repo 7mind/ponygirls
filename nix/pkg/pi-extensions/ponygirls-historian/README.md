@@ -390,7 +390,24 @@ with this mode.
   `mode: "hybrid"` is refused with the reason that no embedding service is
   configured. A faulty file is no service: the refusal is the same, and the status
   line of the index ends with `Search by meaning: no embedding service (…)` and the
-  reader's reason. There is no setting, command or pane for the mode.
+  reader's reason. There is no setting, switch or command for the mode. The status
+  pane says how it stands in the session (the fact `Hybrid`, below).
+- **The fact `Hybrid` of the status pane.** `/historian` shows it last, after
+  `Attempts`, once the session has read the host's settings. It is display only: it
+  shows what the session already holds, and opening the pane reads no file, asks no
+  service and changes nothing. It reads `unavailable · no embedding service is
+  configured (programs.pi.search.embedding)`, or `unavailable · the search settings
+  are refused: …` with the reader's reason; `available · <host> · not used in this
+  session`; `available · <host> · the last find was ranked`, with `· N passages
+  pending` and `· N episodes unindexed` where N is above 0; `available · <host> ·
+  the last find was refused (…)`; or `failed · … · refused until the next session`.
+  The last also stands where the text index failed in the session (`failed · the
+  search index failed in this session (…) · …`), since the mode needs that index.
+  Between the opening of the engine's half and the end of the first find it reads
+  `available · <host> · opened`. `<host>` is the host name of the service's
+  address, kept from the session's one reading of the settings; nothing else of the
+  service's configuration is shown, neither its key file nor the rest of its
+  address. A pane that shows a fault of the Historian shows that fault alone.
 - **What is sent, and where.** To the service the settings name, and nowhere else:
   titles and claims of this project's journal, a claim longer than a chunk of the
   index in its chunks, and the queries of the mode. No evidence text. A text is
