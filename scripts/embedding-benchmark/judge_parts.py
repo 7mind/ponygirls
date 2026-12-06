@@ -13,7 +13,8 @@ shown first: `grade` the same part twice and compare with `same`).
     same   counts the pairs of two part files and those with the same grade and with the same answer.
     merge  appends the parts to the store in the list's order and one record of the run to judge/runs.jsonl.
            Refused unless the files, in the order of their parts, are every part of the list as it is now, each
-           whole, of one prompt, model and options. Needs no GPU.
+           whole, of one prompt, model and options, and that model and those options are the store's
+           (judge.checked_judge, which `grade` passes too before it loads the model). Needs no GPU.
 
 Everything written is private; standard output holds counts.
 """
@@ -75,6 +76,7 @@ def opened(arguments):
 
 def grade(arguments):
     options = local_llm.read_options(arguments.options)
+    judge.checked_judge(store.require_data_dir(arguments.data_dir), local_llm.identity(arguments.model_dir), options)
     _, _, prompt, graded, todo = opened(arguments)
     pairs = part_of(todo, arguments.part, arguments.of)
     if os.path.exists(arguments.out) or os.path.exists(arguments.out + ".json"):
@@ -110,6 +112,7 @@ def merge(arguments):
             raise SystemExit("refused: the files are not the parts 1 to %d in their order" % len(files))
         if any(record[name] != first[name] for name in ("run", "slices", "prompt", "sampling", "model", "options", "vllm", "list")) or record["prompt"] != prompt:
             raise SystemExit("refused: the parts are not of one run, prompt, model, options and list")
+    judge.checked_judge(data, first["model"], first["options"])
     if first["list"] != digest_of(keys_of(todo)) or (first["run"], first["slices"]) != (arguments.run, arguments.slices):
         raise SystemExit("refused: the parts were graded of another list than the pairs the store lacks now")
     for place, part in enumerate(lines, start=1):

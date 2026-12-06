@@ -54,6 +54,7 @@ def pooled(run, slices):
 
 
 def again(arguments):
+    import judge
     import local_llm
     student = store.require_data_dir(arguments.student_dir)
     view = student_judge.checked_view(student, arguments.model_dir)
@@ -67,6 +68,7 @@ def again(arguments):
     if not os.path.exists(student_judge.options_path(view)):
         raise SystemExit("refused: the judge's view has no loading options (give them with student_judge.py options)")
     options = local_llm.read_options(student_judge.options_path(view))
+    judge.checked_judge(view, local_llm.identity(arguments.model_dir), options)
     record = {"run": arguments.run, "slices": arguments.slices, "prompt": prompt, "sampling": benchmark_eval.JUDGE_SAMPLING, "model": local_llm.identity(arguments.model_dir),
               "options": options, "asked_again": True, "pairs_without_grade": len(todo), "most_further_requests": FURTHER_REQUESTS, "requests": 0, "pairs_graded_now": 0}
     if todo:

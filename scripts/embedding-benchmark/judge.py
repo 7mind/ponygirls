@@ -8,7 +8,8 @@ one export of the corpora (judge/exports.json, written with the first grade): a 
 its piece, which for a Haystack chunk holds nothing of the content, so a run made of another export is refused.
 
 The judge model is loaded by its loading options (--options, a file: local_llm), which the record of the run holds
-beside the model's identity. What the judge is asked and how its answer is read are no options: the prompt, the
+beside the model's identity. A store takes the grades of one model loaded one way: a writer whose model or options
+are not those the directory and the store's log name is refused (checked_judge). What the judge is asked and how its answer is read are no options: the prompt, the
 sampling and the parsing of benchmark_eval, the same for every judge.
 
 Needs vLLM and the GPUs the options ask for (never GPU 0 of this host). Everything written is private.
@@ -40,6 +41,38 @@ def checked_store(data, run, earlier):
     if not os.path.exists(exports_path) or store.read_json(exports_path) != exports:
         raise SystemExit("refused: the store of grades was made on other exports than this run's")
     return prompt
+
+
+def checked_judge(data, identity, options):
+    """Refuses a writer of a store of grades that is not the store's judge: every writer passes this before it
+    appends (this script's grading, judge_parts.py's parts and their merge, student_regrade.py's further
+    answers). A store holds the grades of one model loaded one way; its readers see a pair's grade, not who gave
+    it. `identity`, `options`: the writer's model (local_llm.identity) and loading options. They are compared
+    with what the directory says already, and nothing is written:
+
+    - a judge's view (a directory with identity.json: student_judge.py) names its model there and its loading
+      options in options.json, without which it takes no grade;
+    - every record of the store's own log, judge/runs.jsonl, names the model that graded and, since judges have
+      loading options, the options. A record without options is of the plain loading (local_llm.PLAIN_OPTIONS):
+      before the member existed the harness loaded every model so and no other way. An option that a record
+      does not hold did not exist when it was written and was not stated.
+
+    An empty store in a directory that is no view is bound by the record of its first grading, as it is bound to
+    its exports."""
+    def refuse(what):
+        raise SystemExit("refused: the store of grades %s is of %s than this writer's" % (data, what))
+    said = []
+    if os.path.exists(os.path.join(data, "identity.json")):
+        if not os.path.exists(os.path.join(data, "options.json")):
+            raise SystemExit("refused: the judge's view %s has no loading options" % data)
+        said.append((store.read_json(os.path.join(data, "identity.json")), store.read_json(os.path.join(data, "options.json"))))
+    for record in store.read_lines(os.path.join(data, "judge", "runs.jsonl")):
+        said.append((record["model"], record["options"] if "options" in record else local_llm.PLAIN_OPTIONS))
+    for model, loaded in said:
+        if model != identity:
+            refuse("another model")
+        if {name: loaded.get(name) for name in local_llm.OPTION_KEYS} != options:
+            refuse("other loading options")
 
 
 def lacking(run, slices, earlier):
@@ -84,6 +117,7 @@ def main():
     options = local_llm.read_options(arguments.options)
     data = store.require_data_dir(arguments.data_dir)
     run = os.path.join(data, "runs", arguments.run)
+    checked_judge(data, local_llm.identity(arguments.model_dir), options)
     os.makedirs(os.path.join(data, "judge"), mode=0o700, exist_ok=True)
     earlier, grades = store.open_appended(os.path.join(data, "judge", "grades.jsonl"))
     prompt = checked_store(data, run, earlier)
