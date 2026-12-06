@@ -427,7 +427,22 @@ if (options.groups && performance.now() < deadline && perFile.size > 0) {
   }
   const bySize = [...perFile.entries()].sort((a, b) => a[1].length - b[1].length);
   const [medianFile] = bySize[Math.floor(bySize.length / 2)];
-  reportScope('one session of median size', new Set([String(medianFile)]), keysOfFile(medianFile), (without) => without, 'the call without a scope');
+  reportScope('one session of median size', new Set([String(medianFile)]), keysOfFile(medianFile), (without) => without, 'for words the call without a scope; for literalCandidates that plus the larger of 10 % and 2 ms, which the line does not work out');
+
+  // For information, under no criterion: the literal of the most candidates among the frequent words, narrowed to
+  // that one session. Every candidate is found first and then asked for its group.
+  const oneSession = { kind: 'groups', groups: new Set([String(medianFile)]) };
+  const frequentWords = [...frequency].sort((a, b) => b[1] - a[1]).map(([word]) => word).filter((word) => Array.from(word).length >= 3 && word.isWellFormed()).slice(0, 2 * FREQUENT_WORDS);
+  let widest = null;
+  for (const word of frequentWords) {
+    const answer = index.literalCandidates(word, EVERYWHERE);
+    if (answer.kind === 'narrowed' && (widest === null || answer.keys.size > widest.candidates)) widest = { word, candidates: answer.keys.size };
+  }
+  if (widest !== null) {
+    const told = compared([widest.word], oneSession, literalCall);
+    const inScope = told.counted.length === 0 ? 0 : told.counted[0];
+    console.log(`   a literal that most documents hold (the frequent word of the most candidates: ${widest.candidates} documents, ${(100 * widest.candidates / state.documents).toFixed(1)} % of the index), narrowed to that session, ${COMPARISON_ROUNDS} times: without a scope ms ${spread(told.everywhere)}; narrowed ms ${spread(told.narrowed)}; candidates in the session ${inScope}, passed over ${widest.candidates - inScope}`);
+  }
 
   // Every group of the index: the same documents as without a scope, so what is measured is the set of the names.
   const everyGroup = { kind: 'groups', groups: new Set([...perFile.keys()].map(String)) };
