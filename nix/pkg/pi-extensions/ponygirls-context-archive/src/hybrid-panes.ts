@@ -119,7 +119,7 @@ export function hybridFacts(state: HybridPaneState): Fact[] {
   if (embedding === null) return facts;
   const service: FactSegment[] = embedding.kind === "configured" ? [{ text: embedding.host }]
     : embedding.kind === "none" ? [{ text: "not configured", state: "attention" }, { text: `${SERVICE_OPTION} names one` }]
-    : [{ text: embedding.reason, state: "attention" }];
+    : [{ text: "settings refused", state: "attention" }, { text: embedding.reason, state: "attention" }];
   if (session !== null && session.kind === "embedding" && session.lastFailure !== null) service.push({ text: `the last request failed (${session.lastFailure})`, state: "attention" });
   facts.push({ label: "Embedding", value: service });
   return facts;
@@ -131,7 +131,7 @@ export function hybridDescription(place: HybridSwitchPlace, embedding: Embedding
     : place.read.kind === "faulty" ? `Off: ${HYBRID_SWITCH_FILENAME} is faulty (${place.read.reason}). ` : "";
   const service = embedding.kind === "configured" ? ` (${embedding.host}).`
     : embedding.kind === "none" ? `. None is configured: ${SERVICE_OPTION} names one; until then mode hybrid is refused.`
-    : `. Its settings cannot be used (${embedding.reason}); until they can, mode hybrid is refused.`;
+    : `. Its settings are refused (${embedding.reason}); until they are sound mode hybrid is refused.`;
   return `${faulty}Experiment: find gains mode=hybrid, which ranks archived passages by words and by meaning. While on, archived tool results and ` +
     `commands and each hybrid query are sent to the embedding service${service} Read when a session starts: a change applies after /reload and in new sessions.`;
 }

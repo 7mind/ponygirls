@@ -12,10 +12,10 @@ import { SEARCH_SETTINGS_FILE, VectorGraphUnavailable } from "@ponygirls/pi-sear
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
 import { registerContextArchiveOf, registerContextArchiveWithPanes } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
-import { HYBRID_SWITCH_FILENAME, NO_HYBRID, readHybridSwitch, systemHybrid } from "../src/hybrid.ts";
+import { HYBRID_SWITCH_FILENAME, NO_HYBRID, readHybridSwitch, systemHybrid, systemHybridPorts } from "../src/hybrid.ts";
 import { hybridFacts, hybridNote, systemHybridPanes, writeHybridSwitch } from "../src/hybrid-panes.ts";
 import { apply, eventBus, frozen, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
-import { BASE_DESCRIPTION, BASE_PARAMETERS, HYBRID_DESCRIPTION, SECOND_MANIFEST, SWITCHED_ON, ScriptedService, hybridInstance, settled, watchedHybridPorts } from "./hybrid-fixtures.mjs";
+import { BASE_DESCRIPTION, BASE_PARAMETERS, HYBRID_DESCRIPTION, SECOND_MANIFEST, SWITCHED_ON, ScriptedService, hybridInstance, settled, switchedBy, watchedHybridPorts } from "./hybrid-fixtures.mjs";
 import { archivedResult, steppingClock, watchedPorts } from "./search-fixtures.mjs";
 
 const unhandled = [];
@@ -75,6 +75,14 @@ const answered = async (run) => { try { return { value: await run() }; } catch (
 function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(steppingClock(0)).ports) {
   const handlers = new Map(); const commands = new Map(); const tools = new Map();
   const notifications = []; const calls = []; const views = []; let aborts = 0;
+  /** Told of each pane as it is opened. */
+  let viewOpened = () => {};
+  /** The pane that is opened next, or null where `ended` settles first: the command ended and opened none. */
+  const nextView = (begin) => {
+    const next = new Promise((resolve) => { viewOpened = resolve; });
+    const ended = begin();
+    return { ended, view: Promise.race([next, ended.then(() => null, () => null)]) };
+  };
   let active = ["bash"];
   const pi = {
     on: (name, handler) => handlers.set(name, handler), registerCommand: (name, command) => commands.set(name, command),
@@ -88,29 +96,34 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
       notify: (message, level) => notifications.push({ message, level }), setWidget() {},
       // As pi shows a custom component: the factory is called at once, a pane closed before it has its component gets none, and a closed one is disposed.
       custom: (factory) => new Promise((resolve, reject) => {
-        const record = { closed: false, component: null };
+        const record = { closed: false, component: null, mounted: null };
         views.push(record);
         const done = () => {
           if (record.closed) return;
           record.closed = true; resolve();
           if (record.component !== null && record.component.dispose !== undefined) record.component.dispose();
         };
-        Promise.resolve(factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, done))
+        /** Settles when the factory has: with the component, or with nothing where it failed or the pane was closed first. */
+        record.mounted = Promise.resolve(factory({ terminal: { rows: 40 }, requestRender() {} }, PLAIN_THEME, KEYS, done))
           .then((component) => { if (!record.closed) record.component = component; }, (error) => { if (!record.closed) reject(error); });
+        viewOpened(record);
       }),
     } };
   if (panes === undefined) registerContextArchiveOf(pi, new MemoryPreferences(), searchPorts, hybridSource);
   else registerContextArchiveWithPanes(pi, new MemoryPreferences(), searchPorts, hybridSource, panes);
   const boundary = (name) => handlers.get(name)({ entries: [], outcome: "completed", context: { contextEntries: manager.buildSessionProjection().entries } }, ctx);
   const command = (args, context = ctx) => commands.get("context-archive").handler(args, context);
+  /** Settles when the settings pane that was opened last has ended for good. */
+  let settingsShowing = Promise.resolve();
   /** Runs the command and answers the pane it opened, once the pane has its component. */
   const opened = async (args) => {
-    const before = views.length;
-    const showing = command(args);
-    for (let turn = 0; turn < 50 && (views.length === before || views.at(-1).component === null); turn++) await settled();
-    assert.equal(views.length, before + 1, `"/context-archive ${args}" opens one pane`);
-    views.at(-1).status = args === "status";
-    return { pane: views.at(-1).component, showing };
+    const { ended: showing, view } = nextView(() => command(args));
+    const record = await view;
+    assert.notEqual(record, null, `"/context-archive ${args}" opens a pane`);
+    record.status = args === "status";
+    await record.mounted;
+    assert.notEqual(record.component, null, `the pane of "/context-archive ${args}" has its component`);
+    return { pane: record.component, showing };
   };
   /** The settings pane as it stands: the view opens it anew after each save, and a status pane opened since is not it. */
   const settingsPane = () => {
@@ -135,6 +148,7 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
     /** The settings pane, with the row of the switch selected on `tab`. */
     settings: async (tab = "global") => {
       const { pane, showing } = await opened("settings");
+      settingsShowing = showing;
       for (const key of [DOWN, DOWN, ...(tab === "session" ? [] : tab === "project" ? [TAB] : [TAB, TAB])]) pane.handleInput(key);
       return { showing, pane: settingsPane, row: () => rowOf(settingsPane()), lines: () => settingsPane().render(WIDE).map((line) => line.trimEnd()),
         /** Everything the pane shows, as one text: a description that is longer than a line is whole in it. */
@@ -142,10 +156,9 @@ function tuiInstance(manager, hybridSource, panes, searchPorts = watchedPorts(st
     },
     /** Saves the selected tab and answers once the pane is open again, as the view opens it after an apply. */
     save: async () => {
-      const before = views.length;
-      settingsPane().handleInput(SAVE);
-      for (let turn = 0; turn < 50 && (views.length === before || views.at(-1).component === null); turn++) await settled();
-      assert.equal(views.length, before + 1, "the pane is open again after the save");
+      const record = await nextView(() => { settingsPane().handleInput(SAVE); return settingsShowing; }).view;
+      assert.notEqual(record, null, "the pane is open again after the save");
+      await record.mounted;
     },
     close: async (showing) => { settingsPane().handleInput(ESCAPE); await showing; },
     /** The facts of the status pane, by label, each value on one line; the pane is closed again. */
@@ -439,7 +452,7 @@ test("the note of the row is the one of its state, for every state of the switch
     const description = settings.text();
     assert.equal(description.includes(`are sent to the embedding service (${HOST}). Read when a session starts`), service === "configured", name);
     assert.equal(description.includes("None is configured: programs.pi.search.embedding names one; until then mode hybrid is refused."), service === "none", name);
-    assert.equal(description.includes(`Its settings cannot be used (${REFUSED}); until they can, mode hybrid is refused.`), service === "refused", name);
+    assert.equal(description.includes(`Its settings are refused (${REFUSED}); until they are sound mode hybrid is refused.`), service === "refused", name);
     assert.equal(description.includes("faulty"), file === "faulty", name);
     await instance.close(settings.showing); instance.shutdown();
     assert.deepEqual(listing(directory), before, `${name}: looking writes nothing`);
@@ -486,6 +499,9 @@ test("the facts of the status pane say what the switch, the session's half and t
   {
     const directory = agentDirectory(t, { [SEARCH_SETTINGS_FILE]: SERVICE, [HYBRID_SWITCH_FILENAME]: ON });
     const { service, semantic } = switchedPorts();
+    // One request holds four texts, as a service's bounds hold some and not all: the embedding takes several boundaries.
+    const bound = service.bound.bind(service);
+    service.bound = (manifest) => { const embedder = bound(manifest); return { ...embedder, documentsInOneRequest: (texts, signal) => embedder.documentsInOneRequest(texts.slice(0, 4), signal) }; };
     const instance = tuiInstance(archivedSession(), SWITCHED_ON(semantic.ports), systemHybridPanes(directory));
     assert.equal((await instance.facts()).Hybrid, "on · the embedding has not begun in this session");
     let partial = null;
@@ -508,28 +524,41 @@ test("the facts of the status pane say what the switch, the session's half and t
     instance.request(); instance.turnEnd(); await settled();
     assert.match(await instance.status(), /; the last request to the embedding service failed \(status\)\.$/);
     assert.equal((await instance.facts()).Embedding, `${HOST} · the last request failed (status)`);
-    // Held: the service answers under another identity than the adopted one, and the mode is refused for the session.
+    instance.shutdown();
+  }
+  // Held: the service answers under another identity than the adopted one, and the mode is refused for the session.
+  {
+    const directory = agentDirectory(t, { [SEARCH_SETTINGS_FILE]: SERVICE, [HYBRID_SWITCH_FILENAME]: ON });
+    const { service, semantic } = switchedPorts();
+    const instance = tuiInstance(archivedSession(), SWITCHED_ON(semantic.ports), systemHybridPanes(directory));
+    instance.request(); instance.turnEnd(); await settled();
     service.serving = SECOND_MANIFEST;
-    for (let boundary = 0; boundary < 4; boundary++) { instance.request(); instance.beforeSettle(); await settled(); }
+    await assert.rejects(instance.recall({ action: "find", mode: "hybrid", query: "passage of the fixture" }), /another identity than the adopted one$/);
     assert.match(await instance.status(), /; held for this session \(another-identity\): mode hybrid is refused\.$/);
-    assert.match((await instance.facts()).Hybrid, /^on · mode hybrid is refused: held for this session \(another-identity\) · \d+ of \d+ passages embedded · \d+ ready to rank$/);
+    const [withVector, chunks, inGraph] = embedded(await instance.status());
+    assert.equal((await instance.facts()).Hybrid, `on · mode hybrid is refused: held for this session (another-identity) · ${withVector} of ${chunks} passages embedded · ${inGraph} ready to rank`);
     instance.shutdown();
   }
   // On, without a service: refused, once the session has asked for one; the settings as the pane reads them.
   {
     const directory = agentDirectory(t, { [HYBRID_SWITCH_FILENAME]: ON });
-    const instance = tuiInstance(archivedSession(), systemHybrid(directory), systemHybridPanes(directory));
+    // The session's own ports, with its one reading of the host's settings held, so that the test can wait for it.
+    const system = systemHybridPorts(directory);
+    let read = Promise.resolve(null);
+    const ports = { ...system, service: () => { read = system.service(); return read; } };
+    const instance = tuiInstance(archivedSession(), switchedBy(join(directory, HYBRID_SWITCH_FILENAME), ports), systemHybridPanes(directory));
+    const boundary = async () => { instance.request(); instance.turnEnd(); await read.catch(() => null); await settled(); };
     assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]),
       ["on · the embedding has not begun in this session", "not configured · programs.pi.search.embedding names one"]);
-    instance.request(); instance.turnEnd(); await settled();
+    await boundary();
     assert.match(await instance.status(), /\nHybrid search: on, but no embedding service is configured; mode hybrid is refused\.$/);
     assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), ["on · mode hybrid is refused", "not configured · programs.pi.search.embedding names one"]);
     // Settings that the reader refuses: the half of the session fails on them, and the pane says why they cannot be used.
     writeFileSync(join(directory, SEARCH_SETTINGS_FILE), '{"version":1,"embedding":');
-    assert.equal((await instance.facts()).Embedding, REFUSED);
+    assert.equal((await instance.facts()).Embedding, `settings refused · ${REFUSED}`);
     instance.start();
-    instance.request(); instance.turnEnd(); await settled();
-    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), [`failed · ${REFUSED} · mode hybrid is refused in this session`, REFUSED]);
+    await boundary();
+    assert.deepEqual(await instance.facts().then(({ Hybrid, Embedding }) => [Hybrid, Embedding]), [`failed · ${REFUSED} · mode hybrid is refused in this session`, `settings refused · ${REFUSED}`]);
     instance.shutdown();
   }
   // A semantic half that fails when it is opened.
@@ -560,7 +589,7 @@ test("the state of each fact is what its colour says: ok while it works, attenti
   assert.deepEqual(states({ place: on, session: { ...counts, lastFailure: "timeout" }, embedding: service }), [["Hybrid", ["ok", "plain", "plain", "plain"]], ["Embedding", ["plain", "attention"]]]);
   assert.deepEqual(states({ place: on, session: { ...counts, hold: "another-identity" }, embedding: service })[0], ["Hybrid", ["attention", "attention", "plain", "plain", "plain"]]);
   assert.deepEqual(states({ place: on, session: { kind: "unconfigured" }, embedding: { kind: "none" } }), [["Hybrid", ["attention", "attention"]], ["Embedding", ["attention", "plain"]]]);
-  assert.deepEqual(states({ place: on, session: { kind: "failed", reason: "broken" }, embedding: { kind: "refused", reason: REFUSED } }), [["Hybrid", ["error", "error", "plain"]], ["Embedding", ["attention"]]]);
+  assert.deepEqual(states({ place: on, session: { kind: "failed", reason: "broken" }, embedding: { kind: "refused", reason: REFUSED } }), [["Hybrid", ["error", "error", "plain"]], ["Embedding", ["attention", "attention"]]]);
   // Counts are written as the panes write counts.
   assert.equal(hybridFacts({ place: on, session: { ...counts, chunks: 12345, withVector: 12345, inGraph: 12345, unavailable: 0 }, embedding: service })[0].value[1].text, "12,345 passages embedded and ready to rank");
 });
@@ -611,7 +640,7 @@ test("a fault of the new pane code stays in the pane: a reading or a write that 
   let settings = await instance.settings();
   settings.pane().handleInput(SPACE);
   assert.equal(settings.row().note, "search settings refused");
-  assert.ok(settings.lines().join("\n").includes("Its settings cannot be used (the settings port is broken); until they can, mode hybrid is refused."));
+  assert.ok(settings.lines().join("\n").includes("Its settings are refused (the settings port is broken); until they are sound mode hybrid is refused."));
   await instance.close(settings.showing);
   assert.deepEqual(errors(), []);
   await works("after a reading of the search settings that throws");
