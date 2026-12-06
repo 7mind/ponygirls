@@ -138,6 +138,13 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
     assert.equal(result.content[0].text.split('\n')[0], RECALL_FIRST_LINE);
   }
   assert.equal(found.details.kind, 'found');
+  // Pi writes a tool result into the session file with the tool's name and the details that the tool gave: the
+  // file is where the index reads from, and where it must find what a tool says of its own result.
+  const written = readFileSync(f.manager.getSessionFile(), 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line))
+    .filter(entry => entry.type === 'message' && entry.message.role === 'toolResult');
+  assert.equal(written.length, 3);
+  assert.deepEqual(written.map(entry => [entry.message.toolName, entry.message.details]), [found, inProject, listed].map(result => [RECALL_TOOL, result.details]));
+  assert.deepEqual(written[0].message.details, JSON.parse(JSON.stringify(found.details)));
   assert.equal(found.details.hits.length, 3);
   assert.ok(found.details.exact && found.details.sessions > 3);
   assert.deepEqual(inProject.details.hits.map(hit => hit.session.session), ['in-this-project'], 'by default the sessions of this session\'s project only');
