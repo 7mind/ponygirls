@@ -41,14 +41,16 @@ the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1
 1. **Which sources are there is read at each call** from `pi.getAllTools()` and `pi.getActiveTools()`. A source
    whose tool is not registered is *not installed*. One whose tool is registered with exposure `hidden` is
    *unavailable*, with the reason its extension documents for withdrawing the tool. One whose tool pi lets no
-   tool call (a `direct` tool that is not active, as after `--tools` without it) is *unavailable* too.
+   tool call (a `direct` tool that is not active, as after `--tools` without it; a `model-only` tool) is
+   *unavailable* too.
 2. **A mode or a date that was chosen is never dropped.** A source that does not have the chosen mode, cannot
    apply a date, or takes no query that long is not called: it is *not applicable to this query*, with the
    reason. A mode that was not chosen is the source's own, and its heading says so.
 3. **Every source that is left is called at once, each once**, under its bound of time: 5 s for a local source,
    15 s for a remote one, 20 s for the whole call (`LOCAL_SOURCE_BOUND_MS`, `REMOTE_SOURCE_BOUND_MS`,
-   `CALL_BOUND_MS`). At a bound the source is *timed out* and its nested call's signal is aborted. Nothing is
-   retried, and what completed is kept.
+   `CALL_BOUND_MS`). A source's time counts from the start of the call, also where pi runs tools one after
+   another. At a bound the source is *timed out* and its nested call's signal is aborted. Nothing is retried,
+   and what completed is kept.
 4. **A source's failure is that source's status**: an error result of its tool (a refusal, a call that a hook
    blocked), an error thrown on the way, and an answer that the adapter does not know, which is reported with
    the beginning of the raw answer and not guessed at. A reason is one line of at most 300 characters.

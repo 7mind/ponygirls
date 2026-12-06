@@ -33,7 +33,7 @@ test('only the sources that are installed and available are called; a hidden too
   assert.equal(reason('hidden'), 'its tool hidden_tool is withdrawn: hidden is switched off', "the reason is the one the source's extension documents");
   assert.equal(reason('missing'), 'its tool missing_tool is not registered in this session');
   assert.equal(reason('inactive'), 'its tool inactive_tool is registered but not active in this session, so no tool can call it');
-  assert.equal(reason('model'), reason('inactive').replace('inactive_tool', 'model_tool'));
+  assert.equal(reason('model'), 'its tool model_tool is declared to the model only, so no tool can call it');
 });
 
 test('what is there is read at each call: a tool withdrawn between two calls is not called by the second', async () => {
