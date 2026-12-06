@@ -1,0 +1,591 @@
+package chronicle
+
+import cats.effect.unsafe.implicits.global
+import chronicle.api.*
+import io.circe.Json
+import java.util.UUID
+import java.util.concurrent.{ConcurrentHashMap,ConcurrentLinkedQueue}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import EmbeddingChangeCount.{Moment,Outcome,Reason}
+
+/** What the cases of the count before a change of the embedding space share
+  * (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, section 10): a run of the count as the
+  * process of a configuration makes it, read from the function that the command prints from; what its lines say,
+  * field by field; and an archive in which every source's class is known, with what a start and the jobs then do
+  * to each source. */
+object EmbeddingChangeCountCases extends munit.Assertions {
+  import ArchiveStateFixtures.claim
+  import EmbeddingSpaceCases.{annotated,jobs,kept}
+  import EmbeddingSpaceJobCases.{Lane,failedUnmatched,unmatchedCode}
+  import PublishedDecisionCases.{Session,decisionOf,inputs,lease,lineage,plain}
+  import WindowReuseFixtures.{message,request}
+  import IndexCheckpoints.annotation
+  private val prefix="embedding change count"
+  /** The fields `name=value` of a line. */
+  def fields(line: String): Map[String,String] = line.split(' ').toList.collect { case s"$name=$value" => name->value }.toMap
+  /** The numbers of an owner's line and of a total's, in the line's order. */
+  val numbers=List("sessions","verified","nothingExpected","unmatched","unmatchedChain","unmatchedAbsent","unmatchedOwn","unmatchedOwnKeyed","unmatchedOwnCandidate","unmatchedOwnCandidateUnfinished",
+    "unmatchedReference","faulty","carriedFailed","carriedFailedPublished","noJob","noJobEmbedded","noJobPublished","unregistered","notWalked","notWalkedTimeout","notWalkedLock")
+  /** The numbers of a line as a case states them: every number that it does not name is 0. */
+  def stated(named: (String,Int)*): String = { val of=named.toMap; assert(of.keySet.subsetOf(numbers.toSet),of.keySet--numbers); numbers.map(name => s"$name=${of.getOrElse(name,0)}").mkString(" ") }
+  /** One run of the count: its lines in their order, the class that the walk told its observer of each session, and
+    * what the run answered (whether the count is complete). */
+  final case class Counted(lines: List[String],classes: Map[UUID,Outcome],complete: Boolean) {
+    private def one(start: String)(using munit.Location): String = lines.filter(_.startsWith(start)) match {
+      case List(line) => line
+      case found => fail(s"one line was to begin with '$start': $found of $lines")
+    }
+    def first(using munit.Location): String = one(s"$prefix: ")
+    def unselected(using munit.Location): String = one(s"$prefix unselected ")
+    def notClassified: List[String] = lines.filter(_.startsWith(s"$prefix not classified"))
+    /** The owners' lines, in their order. */
+    def owners: List[String] = lines.filter(_.startsWith(s"$prefix owner="))
+    def owner(id: String)(using munit.Location): String = one(s"$prefix owner=$id ")
+    def totals: List[String] = lines.filter(_.startsWith(s"$prefix total "))
+    def last: String = lines.last
+    /** The sums that every owner's line and every total's holds (CC.R12), and each total against its owners' lines. */
+    def summed()(using munit.Location): Unit = {
+      (owners++totals).foreach { line =>
+        val of=fields(line).view.filterKeys(numbers.toSet).mapValues(_.toInt).toMap
+        assertEquals(of.keySet,numbers.toSet,line)
+        assertEquals(of("sessions"),List("verified","nothingExpected","unmatched","faulty","carriedFailed","noJob","unregistered","notWalked").map(of).sum,line)
+        assertEquals(of("unmatched"),List("unmatchedChain","unmatchedAbsent","unmatchedOwn","unmatchedReference").map(of).sum,line)
+        assertEquals(of("notWalked"),of("notWalkedTimeout")+of("notWalkedLock"),line)
+      }
+      assertEquals(totals.map(fields(_)("indexing")),List("on","off"),"both totals, `on` first")
+      totals.foreach { total =>
+        val (of,theirs)=(fields(total),owners.map(fields).filter(_("indexing")==fields(total)("indexing")))
+        assertEquals(of("owners").toInt,theirs.size,total)
+        numbers.foreach(name => assertEquals(of(name).toInt,theirs.map(_(name).toInt).sum,s"$name of $total"))
+      }
+      assertEquals(fields(first)("owners").toInt,owners.size)
+      assertEquals(fields(first)("sessions").toInt,owners.map(fields(_)("sessions").toInt).sum)
+    }
+  }
+  /** The count on `db`, the pool of a process of `config`, under the identity that the configuration declares,
+    * decided on the adoption that the ledger holds: what `migrate` and a start of that configuration resolve. */
+  def on(db: Database,config: Config,observe: Moment => Unit = _ => (),reading: PublishedDecisions.Reader => PublishedDecisions.Reader = EmbeddingChangeCount.once): Counted = {
+    val resolution=EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
+    val (lines,classes)=(new ConcurrentLinkedQueue[String](),new ConcurrentHashMap[UUID,Outcome]())
+    val complete=new EmbeddingChangeCount(db,config,resolution,reading).run({ moment =>
+      moment match { case Moment.Classed(session,outcome) => assert(classes.put(session,outcome)==null,s"$session was classed twice"); case _ => () }
+      observe(moment)
+    },line => { lines.add(line); () }).unsafeRunSync()
+    Counted(lines.asScala.toList,classes.asScala.toMap,complete)
+  }
+  /** The same on a pool of its own on the database of `s`, closed when the count has ended: the count of a process
+    * of `config`, which need not be the configuration of any process that started there. */
+  def counted(s: PostgresStore,config: Config,observe: Moment => Unit = _ => (),reading: PublishedDecisions.Reader => PublishedDecisions.Reader = EmbeddingChangeCount.once): Counted = {
+    Check(config.jdbcUrl==s.config.jdbcUrl,"test","the count is of the store's database")
+    scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(on(_,config,observe,reading))
+  }
+  /** `config` with five users beyond the fixture's three. */
+  def wide(config: Config): Config = ClaimOrderFixtures.withUsers(config,"d","e","f","g","h")
+  /** A terminal code (FailureRecord.terminal): a job that fails with it is Failed at once, whatever its attempts. */
+  val failure=IndexingBudget.exceededCode
+  /** A session of one message `id`, whose one window's first message it is. */
+  def one(id: String): List[Message] = List(message(id,0,s"the one message of $id"))
+  /** A session of `owner` with `values`, published at its head by the process of `s` with the decision that
+    * WindowReuseFixtures.Annotator gives its first window under `goal`: a session of one window takes that decision
+    * when it is embedded again. */
+  def publishedBy(s: PostgresStore,owner: String,values: List[Message]): UUID = {
+    val receipt=s.archive.ingest(owner,request(values)); val taken=claim(s,owner,lease)
+    assertEquals((taken.jobId,taken.profile),(receipt.jobId,s.config.profile))
+    val (window,input)=inputs(values,"goal").head
+    s.archive.checkpoint(taken,annotation(taken,0,input),decisionOf(window,"goal")); s.storePublication(taken,Nil)
+    receipt.sessionId
+  }
+  /** A process of `declared` on the database of `s` that has made no start, as a release that does not retarget
+    * runs one: its ports and hooks, on a pool of its own. `ended` is given what ends it. */
+  def unstarted(s: PostgresStore,declared: Config,ended: (() => Unit) => Unit): PostgresStore = {
+    Check(declared.jdbcUrl==s.config.jdbcUrl,"test","a process beside a store is one on the store's database")
+    val catalog=IndexProfileCatalog.current(declared); val pool=new Database(declared,catalog)
+    val process=new PostgresStore(declared,catalog,pool)
+    ended(() => try process.close() finally pool.close())
+    process
+  }
+  /** A source of the archive with the class that the count is to give it (`outcome`) and what a start under the
+    * counted destination and the jobs are then to make of it (`after`). */
+  final case class Source(name: String,session: UUID,outcome: Outcome,after: After)
+  /** What a start and the worker make of a source. `Nothing`: no row of ch_jobs under the destination's profile is
+    * inserted or written for it. `Carried`: its head's job is Failed with the earlier job's code. `Completed`: its
+    * head's job ends Complete. `Unmatched`: its head's job is Failed `annotation-decision-unmatched` at window 0 of
+    * `windows`, and the worker's line says `compared` of the decision's place. */
+  enum After {
+    case Nothing
+    case Carried
+    case Completed
+    case Unmatched(windows: Int,compared: String)
+  }
+  /** The archive of CC.N1. `base`: the process of the fixture's configuration with eight users. `sources`: the
+    * sources of owner `a`, whose target is the base profile, each with its class. `unselected`: the line of the
+    * owners that are not selected, as a case states it. `asked`: the first message of every window that the annotation
+    * model may be asked for after a start, which are the windows that are not expected. `returning`: whether the
+    * destination `next` is registered and the archive holds what a return to it finds. */
+  final class Archive(val base: PostgresStore,val next: Config,val sources: List[Source],val unselected: String,val asked: Set[String],val returning: Boolean) {
+    def session(name: String): UUID = sources.find(_.name==name).getOrElse(fail(s"no source $name")).session
+  }
+  /** Builds the archive of CC.N1 on the store `first` of the fixture's configuration, for a change to `next`, another
+    * embedding space of that configuration's annotation identity.
+    *
+    * Owner `a` targets the base profile and holds a source of each class but `unregistered`, `faulty` and
+    * `notWalked`. Owners `d` and `e` target a profile of another descriptor, `e` with its indexing off; `f` targets a
+    * registered profile of a policy that is not executable; `g` a profile that no row registers; each has one
+    * session published under the base profile. `b`, `c` and `h` target the base profile and have no source.
+    *
+    * With `returning`, the profile of `next` is registered without a start (ContractStore.register), and beside the
+    * above: `h` targets it after a rebuild under it, with two sessions published under the base profile, the job of
+    * the one's head under it Queued and of the other's Failed; `d` has a second session, published under it; and `a`
+    * has three sources published under it, one at its head, one below its head with a Failed job of the base profile
+    * at the head, and one below its head whose head has no job of the base profile. `ended` is given what ends each
+    * process that the fixture runs beside the store. */
+  def archive(first: PostgresStore,next: Config,returning: Boolean,ended: (() => Unit) => Unit): Archive = {
+    val s=first.under(wide(first.config))
+    val other=annotated(s.config,"another-annotation-model")
+    val (window,x)=inputs(Fixtures.snapshot().messages,"goal").head
+    val good=decisionOf(window,"goal")
+    val otherSource=inputs(Fixtures.snapshot().messages.map(m => m.copy(text=m.text.dropRight(1)+"f")),"goal").head._2
+    assert(x!=otherSource)
+    def content(label: String): Option[String] = Some(IndexCheckpoints.hash(Json.fromString(label)))
+    def decided(of: PostgresStore,taken: Claim): Unit = { of.archive.checkpoint(taken,annotation(taken,0,x),good); of.storePublication(taken,Nil) }
+    /** A session of the fixture's one message whose published run holds what `held` writes under its claim. */
+    def scene(held: Claim => Unit): UUID = { val session=new Session; val q=session.next(s); held(q); s.storePublication(q,Nil); session.id }
+    val sources=List.newBuilder[Source]
+    def source(name: String,session: UUID,outcome: Outcome,after: After): Unit = sources+=Source(name,session,outcome,after)
+
+    // The process of another annotation identity, whose start retargets nobody, and the owner's rebuild under it: the
+    // one session that the owner has then is published under that identity at its head, where its job of the base
+    // profile is Complete. A second session is ingested while the owner targets that identity: its head has a job of
+    // that identity alone, which fails there. Then the owner switches back, without backfill.
+    val identity=s.under(other)
+    val rebuilt=new Session; decided(s,rebuilt.next(s))
+    identity.rebuild("a")
+    val again=claim(identity,"a",lease); assertEquals((again.sessionId,again.profile),(rebuilt.id,other.profile)); identity.storePublication(again,Nil)
+    val foreign=new Session; identity.archive.fail(foreign.next(identity),failure,IndexingStage.Annotation)
+    s.retarget("a",s.config.profile)
+    source("noJob, a Complete job whose head is published under another annotation identity",rebuilt.id,Outcome.NoJob(false,true),After.Nothing)
+    source("noJob, a head without a job of the earlier target",foreign.id,Outcome.NoJob(false,false),After.Nothing)
+
+    // What a worker of the base profile published, while no other job of that profile can be claimed: two lineages
+    // of three versions and four windows, one of which then loses its place in its chain, and a session of two
+    // windows that is appended to at the end of the fixture.
+    val (whole,gapped)=(lineage(s),lineage(s))
+    assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_generations g SET lineage_version=5 FROM ch_sources s WHERE s.published=g.id AND s.id=?",gapped.session)),1)
+    source("verified, a lineage of three versions with a reference",whole.session,Outcome.Verified,After.Completed)
+    source("unmatched, a chain with a gap",gapped.session,Outcome.Unmatched(Reason.Chain,false),After.Unmatched(4,"governingVersion=none stored=none verified=none contentKey=false"))
+    def ahead(until: Int): List[Message] = (0 until until).map(i => message(s"ahead$i",i,s"ahead message $i about topic ${i%7}")).toList
+    val appended=s.archive.ingest("a",request(ahead(128)))
+    assert(ModelFixtures.worker(s.archive,new WindowReuseFixtures.Annotator("goal"),new WindowReuseFixtures.Vectors,s.config,new WorkerLog().logger).once.unsafeRunSync())
+    assertEquals(s.job(appended.jobId).state,JobState.Complete)
+    source("verified, a head ahead of its publication",appended.sessionId,Outcome.Verified,After.Completed)
+
+    // One window each, published by the ports: the published run holds a decision for the window's input, a decision
+    // for another input with a content hash and without one, nothing, and a reference recorded for another input.
+    source("verified, one window",scene(q => s.archive.checkpoint(q,annotation(q,0,x),good)),Outcome.Verified,After.Completed)
+    source("unmatched, an own decision for another input, with a content hash",scene(q => s.archive.checkpoint(q,annotation(q,0,otherSource),good)),Outcome.Unmatched(Reason.Own,true),
+      After.Unmatched(1,"governingVersion=0 stored=own verified=none contentKey=true"))
+    source("unmatched, an own decision for another input, without a content hash",scene(q => s.archive.checkpoint(q,plain(q,0,otherSource),good)),Outcome.Unmatched(Reason.Own,false),
+      After.Unmatched(1,"governingVersion=0 stored=own verified=none contentKey=false"))
+    source("unmatched, nothing at the window",scene(_ => ()),Outcome.Unmatched(Reason.Absent,false),After.Unmatched(1,"governingVersion=0 stored=none verified=none contentKey=false"))
+    val referring=new Session
+    val named=referring.next(s); s.archive.checkpoint(named,plain(named,0,x).copy(contentHash=content("named")),good); s.storePublication(named,Nil)
+    val holder=referring.next(s)
+    assertEquals(s.archive.windowWork(holder,plain(holder,0,otherSource).copy(contentHash=content("named"))),Some(WindowWork.Reused(good)))
+    s.storePublication(holder,Nil)
+    source("unmatched, a reference recorded for another input",referring.id,Outcome.Unmatched(Reason.Reference,true),After.Unmatched(1,"governingVersion=0 stored=reference verified=none contentKey=true"))
+
+    // Failures at the head: of a session that was never published, and of one that is published below its head.
+    val never=new Session; s.archive.fail(never.next(s),failure,IndexingStage.Annotation)
+    source("carriedFailed, never published",never.id,Outcome.CarriedFailed(false),After.Carried)
+    val above=new Session; decided(s,above.next(s)); s.archive.fail(above.next(s),failure,IndexingStage.Annotation)
+    source("carriedFailed, published under the earlier space below its head",above.id,Outcome.CarriedFailed(true),After.Carried)
+
+    // The owners that are not selected, each with a session published under the base profile.
+    List("d","e","f","g").foreach(owner => publishedBy(s,owner,one(s"of-$owner")))
+    s.retarget("d",other.profile); s.retarget("e",other.profile); s.chooseIndexing("e",false)
+    val retired="a-profile-of-a-policy-that-is-not-executable"
+    s.db.transaction(c => Sql.exec(c,"INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) VALUES(?,?,'LegacyV4','[]'::jsonb)",retired,EmbeddingSpaceDescriptor.from(s.config.embedding).id))
+    s.retarget("f",retired); s.retarget("g","a-profile-that-no-row-registers")
+
+    val pendingOfDestination=if(!returning) None else {
+      s.register(next)
+      val there=unstarted(s,next,ended)
+      // An owner at the destination: two sessions published under the base profile, then the owner's rebuild under
+      // the destination, which moves the target and queues a job for each head; one of the two then fails.
+      val ofH=List("h-0","h-1").map(id => publishedBy(s,"h",one(id))->id).toMap
+      there.rebuild("h")
+      assertEquals(EmbeddingSpaceCases.target(there,"h")._1,next.profile)
+      val failed=claim(there,"h",lease); there.archive.fail(failed,failure,IndexingStage.Annotation)
+      assertEquals(ofH.keys.map(session => there.job(EmbeddingSpaceCases.headJob(there,session,next.profile).get).state).toSet,Set(JobState.Failed,JobState.Queued))
+      // A session of the first owner of another descriptor, published under the destination's profile.
+      s.retarget("d",next.profile); publishedBy(there,"d",one("of-d-there")); s.retarget("d",other.profile)
+      // What a return finds of owner a: three sessions published under the destination's profile. One stays at its
+      // head. One's head then moves under the base profile, and that job fails. One's head moves while the owner
+      // targets the other annotation identity, so that it has no job of the base profile.
+      s.retarget("a",next.profile)
+      val (atHead,failedAbove,noneAbove)=(new Session,new Session,new Session)
+      List(atHead,failedAbove,noneAbove).foreach(session => decided(there,session.next(there)))
+      s.retarget("a",s.config.profile)
+      s.archive.fail(failedAbove.next(s),failure,IndexingStage.Annotation)
+      s.retarget("a",other.profile); noneAbove.next(identity); s.retarget("a",s.config.profile)
+      source("noJob, published under the destination's profile at its head",atHead.id,Outcome.NoJob(true,false),After.Nothing)
+      source("carriedFailed, published under the destination's profile below its head",failedAbove.id,Outcome.CarriedFailed(false),After.Carried)
+      source("noJob, published under the destination's profile below its head, the head without a job of the earlier target",noneAbove.id,Outcome.NoJob(false,false),After.Nothing)
+      // The rebuild's job that is still queued asks the annotation model: a rebuild's run takes no decision.
+      ofH.collectFirst { case (session,id) if session!=failed.sessionId => id }
+    }
+
+    // What stays queued under the base profile, last: no job of that profile is claimed after this. A session that
+    // was never published; a head whose first window has a message beyond its publication; and the append to the
+    // session of two windows, whose third window is beyond its publication.
+    def grown(until: Int): List[Message] = (0 until until).map(i => message(s"grown$i",i,s"grown message $i")).toList
+    val growing=publishedBy(s,"a",grown(10))
+    s.archive.ingest("a",request(grown(20),Some(s.headSnapshot("a",growing).source),1))
+    source("nothingExpected, the first window has a message beyond the publication",growing,Outcome.NothingExpected,After.Completed)
+    val pending=s.archive.ingest("a",request(one("pending")))
+    source("nothingExpected, never published",pending.sessionId,Outcome.NothingExpected,After.Completed)
+    s.archive.ingest("a",request(ahead(138),Some(s.headSnapshot("a",appended.sessionId).source),1))
+    val unselected=if(returning) "atDestinationOwners=1 atDestinationPublished=2 otherIdentityOwners=2 otherIdentityPublished=1 unknownOwners=2 unknownPublished=2"
+      else "atDestinationOwners=0 atDestinationPublished=0 otherIdentityOwners=2 otherIdentityPublished=1 unknownOwners=2 unknownPublished=2"
+    new Archive(s,next,sources.result(),s"$prefix unselected $unselected",Set("pending","grown0","ahead128")++pendingOfDestination,returning)
+  }
+  /** The numbers of the line of owner `a` of [[archive]], as CC.N1 states them, by hand from the fixture. */
+  def ofA(returning: Boolean): String =
+    if(returning) stated("sessions"->17,"verified"->3,"nothingExpected"->2,"unmatched"->5,"unmatchedChain"->1,"unmatchedAbsent"->1,"unmatchedOwn"->2,"unmatchedOwnKeyed"->1,"unmatchedReference"->1,
+      "carriedFailed"->3,"carriedFailedPublished"->1,"noJob"->4,"noJobEmbedded"->1,"noJobPublished"->1)
+    else stated("sessions"->14,"verified"->3,"nothingExpected"->2,"unmatched"->5,"unmatchedChain"->1,"unmatchedAbsent"->1,"unmatchedOwn"->2,"unmatchedOwnKeyed"->1,"unmatchedReference"->1,
+      "carriedFailed"->2,"carriedFailedPublished"->1,"noJob"->2,"noJobPublished"->1)
+  /** What the count said of [[archive]] (`counted`, as `word` and under `identity`), and then the start under the
+    * destination and the worker over every job: each source's class is what the start and its job do (CC.N1). */
+  def held(made: Archive,counted: Counted,word: String,identity: String)(using munit.Location): Unit = {
+    val (s,next)=(made.base,made.next)
+    val selected=if(made.returning) List("a","b","c") else List("a","b","c","h")
+    // The lines.
+    assert(counted.complete)
+    assertEquals(counted.first,s"$prefix: counted=$word profile=${if(word=="pending") next.profile else s.config.profile} identity=$identity candidates=0 owners=${selected.size} sessions=${made.sources.size}")
+    assertEquals(counted.unselected,made.unselected)
+    assertEquals(counted.owners,selected.map(owner => s"$prefix owner=$owner indexing=on ${if(owner=="a") ofA(made.returning) else stated()}"))
+    assertEquals(counted.totals,List(s"$prefix total indexing=on owners=${selected.size} ${ofA(made.returning)}",s"$prefix total indexing=off owners=0 ${stated()}"))
+    assert(counted.last.matches(s"$prefix complete: ${made.sources.size} of ${made.sources.size} sessions walked in \\d+ s"),counted.last)
+    val notClassified=if(made.returning) List(s"$prefix not classified: of the atDestinationPublished sources, those that wait today (published under another embedding space, no job of their head under the destination's profile queued or running) are in none of unmatched, carriedFailedPublished, noJobPublished and otherIdentityPublished, and are counted `waiting` by the read of a reader's progress (U7.R23)") else Nil
+    assertEquals(counted.lines,List(counted.first,counted.unselected)++notClassified++counted.owners++counted.totals:+counted.last,"the lines, and their order")
+    counted.summed()
+    // The classes, each against the fixture.
+    assertEquals(counted.classes.keySet,made.sources.map(_.session).toSet,"the sessions that were classed are the listed ones")
+    made.sources.foreach(source => assertEquals(counted.classes(source.session),source.outcome,source.name))
+    assertEquals(started(s,next,made.sources,made.asked).record.owners,selected.size,"the owners counted are the owners retargeted")
+  }
+  /** What [[started]] made: the record of the retargeting, the process of the destination, and its worker's lane. */
+  final case class Started(record: EmbeddingSpaceChange.Record,changed: PostgresStore,lane: Lane)
+  /** The start under `next` on the database of `s`, whose process is of another embedding space, and then the worker
+    * of that process over every job that it can claim: what they make of each of `sources`, which are of owner `a`
+    * and were classed before the start (CC.N1). The annotation model is asked for the windows whose first messages
+    * are `asked`, and for no other: no expected window reaches it. */
+  def started(s: PostgresStore,next: Config,sources: List[Source],asked: Set[String])(using munit.Location): Started = {
+    def under(session: UUID): Map[(Int,String),UUID] = jobs(s,session).filter(_._1._2==next.profile)
+    val before=sources.map(source => source.session -> under(source.session).values.toList.sorted.map(job => job->kept(s,job))).toMap
+    val published=sources.map(source => source.session -> s.archive.session("a",source.session).view.generationId).toMap
+    val changed=s.under(next)
+    val record=changed.spaceChanges.lastOption.getOrElse(fail("the start retargeted nobody"))
+    def classed(of: Outcome => Boolean): Int = sources.count(source => of(source.outcome))
+    assertEquals(record.jobsQueued,classed(outcome => outcome==Outcome.Verified || outcome==Outcome.NothingExpected || outcome.isInstanceOf[Outcome.Unmatched]),"jobsQueued is the sum of verified, nothingExpected and unmatched")
+    assertEquals(record.failuresCarried,classed(_.isInstanceOf[Outcome.CarriedFailed]),"failuresCarried is carriedFailed")
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.drained()._1.toSet,asked,"the annotation model is asked for no expected window")
+    sources.foreach { source =>
+      def head: UUID = EmbeddingSpaceCases.headJob(changed,source.session,next.profile).getOrElse(fail(s"${source.name}: no job of the head under the destination's profile"))
+      source.after match {
+        case After.Nothing => assertEquals(under(source.session).values.toList.sorted.map(job => job->kept(changed,job)),before(source.session),s"${source.name}: no job under the destination's profile is inserted or written")
+        case After.Carried => assertEquals((changed.job(head).state,changed.job(head).error,changed.job(head).stage),(JobState.Failed,Some(failure),Some(IndexingStage.Annotation)),source.name)
+        case After.Completed => assertEquals((changed.job(head).state,changed.job(head).error),(JobState.Complete,None),source.name)
+        case After.Unmatched(windows,compared) =>
+          failedUnmatched(changed,lane,head,0,windows,s"publishedGeneration=${published(source.session).getOrElse(fail(s"${source.name}: not published"))} $compared",source.name)
+      }
+    }
+    assert(!changed.queue.rows.exists(row => row.job.profile==next.profile && row.job.state==JobState.Failed && changed.job(row.job.id).error.contains(unmatchedCode) && !sources.exists(source => source.session==row.job.source && source.after.isInstanceOf[After.Unmatched])),
+      "no job but an unmatched source's fails annotation-decision-unmatched")
+    Started(record,changed,lane)
+  }
+  /** A reference of `holder`'s run at window 0, as that run records one for `input`: its own input hash for the
+    * input, and the coordinates and the output hash of the decision of `named`'s run at window 0 (the fixture of
+    * U7's N20, EmbeddingSpaceJobTest). */
+  def refer(db: Database,holder: Claim,input: Json,named: Claim): Unit = db.transaction { c =>
+    assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
+      SELECT ?,?,'Annotation',0,0,?,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k
+      WHERE k.job_id=? AND k.run_id=? AND k.stage='Annotation' AND k.window_ordinal=0 AND k.part=0""",holder.jobId,holder.runId,annotation(holder,0,input).inputHash,named.jobId,named.runId),1)
+  }
+  /** The pool's connections whose statements a case reads, and the count on a pool over them (CC.N17): the count's
+    * answer, and what each of its units sent, in the order of the units. A unit begins with the statement that
+    * checks its transaction; what the pool sent before the first (the read of the ledger) is no unit's. */
+  val unitCheck="SELECT current_setting('transaction_read_only'),current_setting('transaction_isolation')"
+  def recorded(config: Config,reading: PublishedDecisions.Reader => PublishedDecisions.Reader): (Counted,List[List[SentStatements.Sent]]) = {
+    val recorder=new SentStatements
+    scala.util.Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),recorder)) { db =>
+      val counted=on(db,config,reading=reading)
+      val units=recorder.taken().foldLeft(List.empty[List[SentStatements.Sent]]) {
+        case (found,sent) if sent.sql==unitCheck => List(sent)::found
+        case (unit::earlier,sent) => (sent::unit)::earlier
+        case (Nil,_) => Nil
+      }.map(_.reverse).reverse
+      (counted,units)
+    }
+  }
+  /** What a unit read of a publication's decisions, in the order of its statements: the chain of a generation
+    * (`chain`), the values of a decision's job (`values`), the row of a decision (`decision`) and the row of a
+    * reference (`reference`), each with its bound parameters. The four statements are PublishedDecisions'. */
+  def decisionsRead(unit: List[SentStatements.Sent]): List[(String,List[String])] = unit.flatMap { sent =>
+    List("chain"->"SELECT g.id,coalesce(g.lineage_version,0),l.parent,pl.last_window,","values"->"SELECT j.profile,r.binding_id,coalesce(r.envelope->>'digest',r.snapshot->>'digest') FROM ch_jobs j",
+      "decision"->"SELECT input_hash,output_hash,value,content_hash IS NOT NULL AS keyed FROM ch_index_checkpoints WHERE job_id=? AND run_id=?","reference"->"SELECT r.input_hash,r.output_hash AS accepted,")
+      .collectFirst { case (name,start) if sent.sql.startsWith(start) => name->sent.bound.map(_.value) }
+  }
+}
+
+/** The count before a change of the embedding space, on PostgreSQL
+  * (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, section 10; the cases are named as there). */
+final class EmbeddingChangeCountTest extends munit.FunSuite {
+  override val munitTimeout=4.minutes
+  import ArchiveStateFixtures.claim
+  import EmbeddingChangeCountCases.*
+  import EmbeddingSpaceCases.space
+  import IndexCheckpoints.annotation
+  import PublishedDecisionCases.{Session,decisionOf,inputs,lease}
+  import WindowReuseFixtures.{message,request}
+  private val processes=scala.collection.mutable.ListBuffer.empty[() => Unit]
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { s =>
+    try run(s) finally { val open=processes.toList; processes.clear(); open.foreach(end => end()) }
+  }
+  private def ended(end: () => Unit): Unit = { processes+=end; () }
+
+  test("CC.N1, an unknown destination: with the configuration unchanged the count is of a change to a space that no row names (counted=new-space), and what it said of each source is what a start under another space and the jobs then do") { database { first =>
+    val made=archive(first,space(wide(first.config),"space-2"),false,ended)
+    held(made,counted(made.base,made.base.config),"new-space","kept")
+  }}
+
+  test("CC.N1, a known registered destination: owners left on another space by a registration without a start are counted for that profile (counted=pending), with what a return finds published under it; an owner at the destination is in the line `unselected` alone, and the line `not classified` follows it") { database { first =>
+    val made=archive(first,space(wide(first.config),"space-2"),true,ended)
+    held(made,counted(made.base,made.next),"pending","adopted")
+  }}
+
+  test("CC.N1, a known destination that no row registers: the next space's configuration, counted before its start, selects by its four values (counted=pending)") { database { first =>
+    val made=archive(first,space(wide(first.config),"space-2"),false,ended)
+    held(made,counted(made.base,made.next),"pending","adopted")
+  }}
+
+  test("CC.N3: only a verified published decision is taken: a session whose window has a decision for its input in the run of a replaced generation (U7's N4), behind a reference of the published run that names a decision of another input (N20), under a content hash in a superseded job's run (N27), or in the run that the job would continue (the last part of N29) is unmatched under the reason of what the published run holds, and none is verified; the same classes with the reader that asks at each window; and each job then fails with that reason in its line") { database { s =>
+    import ProblemPassages.{Decision,Part,Point}
+    val (window,x)=inputs(Fixtures.snapshot().messages,"goal").head
+    val good=decisionOf(window,"goal")
+    val otherSource=inputs(Fixtures.snapshot().messages.map(m => m.copy(text=m.text.dropRight(1)+"f")),"goal").head._2
+    /** A session whose published run holds nothing, after an earlier revision whose job decided the window's input
+      * and then was published and replaced (`replaced`), or superseded. */
+    def later(replaced: Boolean): UUID = {
+      val session=new Session; val a=session.next(s); s.archive.checkpoint(a,annotation(a,0,x),good); if(replaced) s.storePublication(a,Nil)
+      s.storePublication(session.next(s),Nil); session.id
+    }
+    val (n4,n27)=(later(true),later(false))
+    // N20: the published run's reference carries the input hash of the window's input, and names a genuine decision
+    // of another input with the same fragment geometry.
+    def texts(word: String): List[Message] = (0 until 3).map(position => message(s"s$position",position,s"$word $position about topic $position")).toList
+    val ((geometry,ofOne),(_,ofAnother))=(inputs(texts("message"),"goal").head,inputs(texts("massage"),"goal").head)
+    val receipt=s.archive.ingest("a",request(texts("massage")))
+    val earlier=claim(s,"a",lease)
+    s.archive.checkpoint(earlier,annotation(earlier,0,ofAnother),CheckpointJson.decision(Decision(Vector(Part(Point(0,0),Point(1,0),false,"the first message",List("first")),Part.context(Point(1,0),geometry.terminal)))))
+    s.advance((lease+1).seconds)
+    s.archive.ingest("a",request(texts("message"),Some(s.headSnapshot("a",receipt.sessionId).source),1))
+    val q=claim(s,"a",lease); refer(s.db,q,ofOne,earlier); s.storePublication(q,Nil)
+    // N29, last: the published decision is for another input, and the job that is unfinished at the change, whose
+    // run the new job continues, holds a decision for the input.
+    val kept=new Session
+    val published=kept.next(s); s.archive.checkpoint(published,annotation(published,0,otherSource),good); s.storePublication(published,Nil)
+    val unfinished=kept.next(s); s.archive.checkpoint(unfinished,annotation(unfinished,0,x),decisionOf(window,"continued"))
+    val sources=List(
+      Source("N4, a decision of the run of a generation that the published one replaced",n4,Outcome.Unmatched(Reason.Absent,false),After.Unmatched(1,"governingVersion=0 stored=none verified=none contentKey=false")),
+      Source("N27, a decision of a superseded job's run under a content hash",n27,Outcome.Unmatched(Reason.Absent,false),After.Unmatched(1,"governingVersion=0 stored=none verified=none contentKey=false")),
+      Source("N20, a reference with the input's hash to a decision of another input",receipt.sessionId,Outcome.Unmatched(Reason.Reference,true),After.Unmatched(1,"governingVersion=0 stored=reference verified=input contentKey=true")),
+      Source("N29, the run that the job continues holds a decision for the input",kept.id,Outcome.Unmatched(Reason.Own,true),After.Unmatched(1,"governingVersion=0 stored=own verified=none contentKey=true")))
+    val made=counted(s,s.config)
+    sources.foreach(source => assertEquals(made.classes(source.session),source.outcome,source.name))
+    assertEquals(made.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->4,"unmatched"->4,"unmatchedAbsent"->2,"unmatchedOwn"->1,"unmatchedOwnKeyed"->1,"unmatchedReference"->1)}")
+    made.summed()
+    assertEquals(counted(s,s.config,reading=identity).classes,made.classes,"the reader that asks at each window gives the same classes")
+    started(s,space(s.config,"space-2"),sources,Set.empty)
+  }}
+
+  test("CC.N5: a source that is purged, one whose head moves and one whose owner switches to another annotation identity, each between the list and its own unit, is classed as its unit finds it: noJob, the new head's class, noJob; a source that is ingested after the list is in no line") { database { s =>
+    val (window,x)=inputs(Fixtures.snapshot().messages,"goal").head
+    val purged=publishedBy(s,"a",one("purged"))
+    val moving=new Session; val q=moving.next(s); s.archive.checkpoint(q,annotation(q,0,x),decisionOf(window,"goal")); s.storePublication(q,Nil)
+    val switching=publishedBy(s,"b",one("switching"))
+    val other=EmbeddingSpaceCases.annotated(s.config,"another-annotation-model"); s.register(other)
+    val arrived=new java.util.concurrent.atomic.AtomicReference[UUID]()
+    val made=counted(s,s.config,{
+      case Moment.Listed => arrived.set(s.archive.ingest("c",request(one("arrived"))).sessionId)
+      case Moment.Before(session) if session==purged => s.purge(purged)
+      case Moment.Before(session) if session==moving.id => s.archive.fail(moving.next(s),failure,IndexingStage.Annotation)
+      case Moment.Before(session) if session==switching => s.retarget("b",other.profile)
+      case _ => ()
+    })
+    assert(arrived.get!=null)
+    assertEquals(made.classes,Map(purged->Outcome.NoJob(false,false),moving.id->Outcome.CarriedFailed(true),switching->Outcome.NoJob(false,true)),"each as its own unit finds it; the source that arrived after the list is not classed")
+    assertEquals(made.lines.init,List(
+      s"embedding change count: counted=new-space profile=${s.config.profile} identity=kept candidates=0 owners=3 sessions=3",
+      "embedding change count unselected atDestinationOwners=0 atDestinationPublished=0 otherIdentityOwners=0 otherIdentityPublished=0 unknownOwners=0 unknownPublished=0",
+      s"embedding change count owner=a indexing=on ${stated("sessions"->2,"carriedFailed"->1,"carriedFailedPublished"->1,"noJob"->1)}",
+      s"embedding change count owner=b indexing=on ${stated("sessions"->1,"noJob"->1,"noJobPublished"->1)}",
+      s"embedding change count owner=c indexing=on ${stated()}",
+      s"embedding change count total indexing=on owners=3 ${stated("sessions"->3,"carriedFailed"->1,"carriedFailedPublished"->1,"noJob"->2,"noJobPublished"->1)}",
+      s"embedding change count total indexing=off owners=0 ${stated()}"))
+    assert(made.last.matches("embedding change count complete: 3 of 3 sessions walked in \\d+ s"),made.last)
+  }}
+
+  test("CC.N6: one snapshot for a session, and a read's settings and lock for the read alone: a purge that commits between two reads of the session's unit leaves its class as the unit's snapshot has it; after each read the unit's enable_sort and enable_incremental_sort are what they were before it; an exclusive lock on ch_jobs is refused from another connection during a unit and granted between two; one on the relation of the session's messages is granted once a read has ended, and is given back before the next read") { database { s =>
+    def texts(word: String): List[Message] = (0 until 128).map(i => message(s"$word$i",i,s"$word message $i about topic ${i%7}")).toList
+    val worker=ModelFixtures.worker(s.archive,new WindowReuseFixtures.Annotator("goal"),new WindowReuseFixtures.Vectors,s.config,new WorkerLog().logger)
+    // A head without an epoch, whose messages are rows of its own that a purge deletes, and a head on an epoch,
+    // whose reads set the planner. Two windows each, so two reads at least.
+    val legacy=new PostgresArchive(s.db,s.config,RevisionLayoutPolicy.Legacy).ingest("a",request(texts("legacy"))); assert(worker.once.unsafeRunSync())
+    val epoch=s.archive.ingest("a",request(texts("epoch"))); assert(worker.once.unsafeRunSync())
+    val relation=s.db.transaction(c => List(legacy,epoch).map(receipt => receipt.sessionId -> (RevisionContent.resolve(c,receipt.sessionId,receipt.revision) match {
+      case Some(_: RevisionContent.Legacy) => "ch_messages"
+      case Some(_: RevisionContent.Epoch) => "ch_epoch_messages"
+      case None => fail("a revision without content")
+    })).toMap)
+    assertEquals(relation,Map(legacy.sessionId->"ch_messages",epoch.sessionId->"ch_epoch_messages"))
+    /** Whether another connection is given an exclusive lock on `table` at once; it gives the lock back. */
+    def exclusive(table: String): Boolean =
+      try { s.db.transaction { c => Sql.exec(c,s"LOCK TABLE $table IN ACCESS EXCLUSIVE MODE NOWAIT"); () }; true }
+      catch { case refused: StorageFailure if refused.failureClass==StorageFailureClass.LockTimeout => false }
+    def planner(c: java.sql.Connection): (String,String) = (Sql.one(c,"SHOW enable_sort")(_.getString(1)).get,Sql.one(c,"SHOW enable_incremental_sort")(_.getString(1)).get)
+    val before=new java.util.concurrent.ConcurrentHashMap[UUID,(String,String)]()
+    val reads=new java.util.concurrent.ConcurrentLinkedQueue[(UUID,(String,String),Boolean,Boolean)]()
+    val between=new java.util.concurrent.ConcurrentLinkedQueue[Boolean]()
+    val made=counted(s,s.config,{
+      case Moment.Begun(session,c) => before.put(session,planner(c)); ()
+      case Moment.Read(session,c) =>
+        // The purge, between the first read of the session's unit and its second.
+        if(session==legacy.sessionId && !reads.asScala.exists(_._1==session)) s.purge(session)
+        reads.add((session,planner(c),exclusive("ch_jobs"),exclusive(relation(session)))); ()
+      case Moment.Classed(_,_) => between.add(exclusive("ch_jobs")); ()
+      case _ => ()
+    })
+    assertEquals(before.asScala.toMap,Map(legacy.sessionId->("on","on"),epoch.sessionId->("on","on")))
+    val read=reads.asScala.toList
+    List(legacy,epoch).foreach(receipt => assert(read.count(_._1==receipt.sessionId)>=2,s"two reads at least of ${relation(receipt.sessionId)}: $read"))
+    read.foreach { (session,planned,jobs,messages) =>
+      assertEquals(planned,("on","on"),s"the planner's settings after a read of ${relation(session)}")
+      assert(!jobs,s"ch_jobs was locked exclusively beside a unit that read it (${relation(session)})")
+      assert(messages,s"${relation(session)} was not locked exclusively once a read had ended")
+    }
+    assertEquals(between.asScala.toList,List(true,true),"ch_jobs is locked exclusively between two units")
+    assertEquals(made.classes,Map(legacy.sessionId->Outcome.Verified,epoch.sessionId->Outcome.Verified),"the purged session is classed as its unit's snapshot has it")
+    assert(s.db.transaction(c => Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=?",legacy.sessionId)(_.getBoolean(1))).contains(true),"the purge committed")
+  }}
+
+  /** Two sources of owner `a`, published at their heads by generations of `profile`, which no row registers: the
+    * head's job of the first is Failed, of the second Queued (the owner's retry of each, and the failure of one). */
+  private def unregistered(s: PostgresStore,profile: String): (UUID,UUID) = {
+    val (window,x)=inputs(Fixtures.snapshot().messages,"goal").head
+    def scene(): (UUID,UUID) = { val session=new Session; val q=session.next(s); s.archive.checkpoint(q,annotation(q,0,x),decisionOf(window,"goal")); s.storePublication(q,Nil); (session.id,q.jobId) }
+    val (failedSource,failedJob)=scene()
+    s.retry(failedJob); val again=claim(s,"a",lease); assertEquals(again.jobId,failedJob); s.archive.fail(again,failure,IndexingStage.Annotation)
+    val (queuedSource,queuedJob)=scene()
+    s.retry(queuedJob)
+    assertEquals((s.job(failedJob).state,s.job(queuedJob).state),(JobState.Failed,JobState.Queued))
+    assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_generations SET profile=? WHERE session_id IN(?,?)",profile,failedSource,queuedSource)),2)
+    val made=counted(s,s.config)
+    assertEquals(made.classes,Map(failedSource->Outcome.Unregistered,queuedSource->Outcome.Unregistered),"with an unknown destination what a start does depends on which profile the destination is")
+    assertEquals(made.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->2,"unregistered"->2)}")
+    made.summed()
+    (failedSource,queuedSource)
+  }
+
+  test("CC.N7, where the unregistered profile is the destination: two sources published at their heads under a profile that no row registers, the head's job Failed and Queued, are unregistered with an unknown destination; counted for that profile both are noJob and noJobEmbedded and neither is noJobPublished, and the start under it makes no job for either") { database { s =>
+    val next=space(s.config,"space-2")
+    val (failedSource,queuedSource)=unregistered(s,next.profile)
+    val made=counted(s,next)
+    assertEquals(made.classes,Map(failedSource->Outcome.NoJob(true,false),queuedSource->Outcome.NoJob(true,false)))
+    assertEquals(made.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->2,"noJob"->2,"noJobEmbedded"->2)}")
+    made.summed()
+    val record=started(s,next,List(Source("the head's job Failed",failedSource,made.classes(failedSource),After.Nothing),Source("the head's job Queued",queuedSource,made.classes(queuedSource),After.Nothing)),Set.empty).record
+    assertEquals((record.owners,record.jobsQueued,record.failuresCarried),(3,0,0))
+  }}
+
+  test("CC.N7, where another profile is the destination: of the two sources published under a profile that no row registers, the one whose head's job is Failed is carriedFailed and not carriedFailedPublished, and the start carries its failure; the other is nothingExpected, and the start queues its job, which runs without an expected window") { database { s =>
+    val (failedSource,queuedSource)=unregistered(s,space(s.config,"space-2").profile)
+    val next=space(s.config,"space-3")
+    val made=counted(s,next)
+    assertEquals(made.classes,Map(failedSource->Outcome.CarriedFailed(false),queuedSource->Outcome.NothingExpected))
+    assertEquals(made.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->2,"nothingExpected"->1,"carriedFailed"->1)}")
+    made.summed()
+    // The queued job has no expected window: the worker says of its one window that it is not of published content,
+    // and the read takes, as it would without the change, the session's own earlier decision under its content hash.
+    val after=started(s,next,List(Source("the head's job Failed",failedSource,made.classes(failedSource),After.Carried),Source("the head's job Queued",queuedSource,made.classes(queuedSource),After.Completed)),Set.empty)
+    assertEquals((after.record.owners,after.record.jobsQueued,after.record.failuresCarried),(3,1,1))
+    assertEquals(after.lane.published(EmbeddingSpaceJobCases.job(after.changed,queuedSource)),List(0->false),"the job's one window is not expected")
+  }}
+
+  test("CC.N8: an owner whose user is disabled and one whose user is enabled with indexing off each have a line with indexing=off and their classes, and their sessions are in the second total alone; after the start no claim takes their jobs") { database { s =>
+    val of=List("a","b","c").map(owner => owner->publishedBy(s,owner,one(s"of-$owner"))).toMap
+    s.disable("b"); s.chooseIndexing("c",false)
+    val made=counted(s,s.config)
+    assertEquals(made.classes,of.values.map(_->Outcome.Verified).toMap)
+    assertEquals(made.owners,List("a"->"on","b"->"off","c"->"off").map((owner,indexing) => s"embedding change count owner=$owner indexing=$indexing ${stated("sessions"->1,"verified"->1)}"))
+    assertEquals(made.totals,List(s"embedding change count total indexing=on owners=1 ${stated("sessions"->1,"verified"->1)}",s"embedding change count total indexing=off owners=2 ${stated("sessions"->2,"verified"->2)}"))
+    made.summed()
+    // The start declares the users as they are: it projects the declared users before it retargets.
+    val next=space(s.config,"space-2")
+    val changed=s.under(next.copy(users=next.users.map(user => if(user.id=="b") user.copy(enabled=false) else user)))
+    assertEquals(changed.spaceChanges.map(record => (record.owners,record.jobsQueued)),List((3,3)),"every owner is retargeted, and each session gets its job")
+    List("b","c").foreach(owner => assertEquals(changed.archive.claim(Set(next.profile),ClaimScope.Owner(owner),lease),None,s"no claim takes a job of $owner"))
+    val lane=new EmbeddingSpaceJobCases.Lane(changed,"asked")
+    assertEquals(lane.drained()._1,Nil)
+    assertEquals(of.map((owner,session) => owner->changed.job(EmbeddingSpaceJobCases.job(changed,session)).state),Map("a"->JobState.Complete,"b"->JobState.Queued,"c"->JobState.Queued))
+  }}
+
+  test("CC.N17: what a unit reads once, and what at each reference: for a head without an epoch with three windows of own decisions, the chain once, the values of its one job once, and the row of a decision at each window; for a chain of four members of which one governs no window, the chain once and the values of each of the three governing jobs once, at the first window that it governs, and never those of the fourth; for a session that a change embedded again, the chain once, at each window the row of a decision, which is none, and then the row of the reference, and the values of the named job once, after the first reference; the classes are those of the reader that asks at each window") { database { s =>
+    import WindowReuseFixtures.{Annotator,Vectors}
+    def texts(word: String,until: Int): List[Message] = (0 until until).map(i => message(s"$word$i",i,s"$word message $i about topic ${i%7}")).toList
+    def worker(of: PostgresStore): Worker = ModelFixtures.worker(of.archive,new Annotator("goal"),new Vectors,of.config,new WorkerLog().logger)
+    // (c) first: two windows published under the first space, then the change, and its job, which takes both
+    // decisions by a reference to the decisions of the job of the earlier profile.
+    val embeddedAgain=s.archive.ingest("a",request(texts("again",128))); assert(worker(s).once.unsafeRunSync())
+    val changed=s.under(space(s.config,"space-2"))
+    assertEquals(new EmbeddingSpaceJobCases.Lane(changed,"asked").drained()._1,Nil)
+    val again=EmbeddingSpaceJobCases.job(changed,embeddedAgain.sessionId)
+    assertEquals(changed.references(again).view.mapValues(_._1).toMap,Map((IndexingStage.Annotation,0,0)->embeddedAgain.jobId,(IndexingStage.Annotation,1,0)->embeddedAgain.jobId))
+    // (a) a head without an epoch: three windows, decided by its job's run under the second space.
+    val lane=worker(changed)
+    val whole=new PostgresArchive(changed.db,changed.config,RevisionLayoutPolicy.Legacy).ingest("a",request(texts("whole",192))); assert(lane.once.unsafeRunSync())
+    // (b) four versions on an epoch. Version 1 begins at window 1, versions 2 and 3 at window 2: version 2 governs none.
+    val first=changed.archive.ingest("a",request(texts("chain",100))); assert(lane.once.unsafeRunSync())
+    val versions=first.jobId::List(140,150,160).zipWithIndex.map { (until,index) =>
+      val receipt=changed.archive.ingest("a",request(texts("chain",until),Some(changed.headSnapshot("a",first.sessionId).source),index+1)); assert(lane.once.unsafeRunSync()); receipt.jobId
+    }
+    def chain(session: UUID): List[PublishedDecisions.Version] = changed.db.transaction(c => PublishedDecisions.chained(c,PublishedDecisionCases.published(changed,session)))
+    assertEquals(chain(first.sessionId).map(version => (version.version,version.first,version.job)),List((0,Some(0),Some(versions(0))),(1,Some(1),Some(versions(1))),(2,Some(2),Some(versions(2))),(3,Some(2),Some(versions(3)))))
+    assertEquals(changed.db.transaction(c => List(whole,first).map(receipt => RevisionContent.resolve(c,receipt.sessionId,receipt.revision).map(_.getClass.getSimpleName))),List(Some("Legacy"),Some("Legacy")).take(1):+Some("Epoch"))
+    val profile=changed.config.profile
+    val (made,units)=recorded(changed.config,EmbeddingChangeCount.once)
+    assertEquals(made.classes,Map(embeddedAgain.sessionId->Outcome.Verified,whole.sessionId->Outcome.Verified,first.sessionId->Outcome.Verified))
+    def unit(session: UUID): List[(String,List[String])] = units.filter(_.exists(_.bound.exists(_.value==session.toString))) match {
+      case List(one) => decisionsRead(one)
+      case found => fail(s"one unit was to read $session: ${found.size}")
+    }
+    def run(session: UUID,version: Int): String = chain(session)(version).run.get.toString
+    def generation(session: UUID): String = PublishedDecisionCases.published(changed,session).toString
+    def decision(job: UUID,run: String,window: Int): (String,List[String]) = "decision"->List(job.toString,run,window.toString)
+    def values(job: UUID,session: UUID): (String,List[String]) = "values"->List(profile,job.toString,session.toString)
+    assertEquals(unit(whole.sessionId),List("chain"->List(generation(whole.sessionId)),
+      decision(whole.jobId,run(whole.sessionId,0),0),values(whole.jobId,whole.sessionId),decision(whole.jobId,run(whole.sessionId,0),1),decision(whole.jobId,run(whole.sessionId,0),2)),"(a) a head without an epoch")
+    assertEquals(unit(first.sessionId),List("chain"->List(generation(first.sessionId)),
+      decision(versions(0),run(first.sessionId,0),0),values(versions(0),first.sessionId),
+      decision(versions(1),run(first.sessionId,1),1),values(versions(1),first.sessionId),
+      decision(versions(3),run(first.sessionId,3),2),values(versions(3),first.sessionId)),"(b) a chain of four members, the third of which governs no window")
+    val root=run(embeddedAgain.sessionId,0)
+    def reference(window: Int): (String,List[String]) = "reference"->List(again.toString,root,window.toString)
+    assertEquals(unit(embeddedAgain.sessionId),List("chain"->List(generation(embeddedAgain.sessionId)),
+      decision(again,root,0),reference(0),values(embeddedAgain.jobId,embeddedAgain.sessionId),decision(again,root,1),reference(1)),"(c) a session that a change embedded again")
+    assertEquals(counted(changed,changed.config,reading=identity).classes,made.classes,"the reader that asks at each window gives the same classes")
+  }}
+}

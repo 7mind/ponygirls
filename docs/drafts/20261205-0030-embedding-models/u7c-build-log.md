@@ -261,3 +261,112 @@ each borrow before every read, and it is unchanged.
 |---|---|---|
 | `20261206T093501Z-s3.log` | the three pins, `OversizeGuardTest`, `SessionReadsPostgresTest`, the two legs of `PassageWorkerContract`: 7 suites, 128 cases, none failed | 11.31, – |
 | `20261206T093826Z-s3-fast.log` | `test-fast.sh`: 85 suites, 1,007 cases, none failed or ignored | 12.29, – |
+
+## Slice S4: the count (CC.R2 to CC.R6, CC.R8 to CC.R10, CC.R12, CC.R21; CC.N1, N3, N5 to N8, N17)
+
+The module and its suite, without what ends a unit (S5), candidates (S6) and the command (S7). A line of the count
+has every field of CC.R12 from this slice on; the fields of the later slices are 0 until then.
+
+### What was built, and where
+
+- `chronicle/server/src/main/scala/chronicle/EmbeddingChangeCount.scala`, new. The class takes the pool, the
+  configuration, the embedding resolution and how a unit's reader is made from the one that asks at each call;
+  `run(observe,print)` is the count, one blocking section a unit (D9). Its parts, in the file's order:
+
+  | Part | What it is |
+  |---|---|
+  | `unit` | a transaction of the pool, set REPEATABLE READ and read-only before its first statement, which is the check of both (`internal` otherwise) (CC.R8) |
+  | `asked(owner)` | whether a claim would ask an owner: `ch_users.enabled` and `ChronicleIndexing.allowsOwnerSql` with the deployment's default, the claim's own two conditions (`Database.scala:484-485`) (CC.R3) |
+  | `selected` | the list: `EmbeddingSpaceChange.selection(Destination.values)` with the live sources, by owner and source id |
+  | `unselected` | the three kinds of CC.R12 in one statement over the same selection |
+  | `listed` | the list's unit: the selection for the resolved profile's four values; where it selects nobody, an unknown destination (the ids `count-embedding-change:profile:<uuid>` and `count-embedding-change:space:<uuid>`, made for the run) and the selection for it (CC.R2) |
+  | `row`, `rowStatement` | a source's row: `heads(" AND s.id=?")`, `rowState` and `rowHeads` of the retargeting over `Destination.values`, with the selection evaluated again for the source's owner (CC.R4) |
+  | `within` | the reads of a session's messages: the unit's connection inside a savepoint that is rolled back and released; a read that fails keeps its own failure (CC.R9) |
+  | `walk` | CC.R5: `RevisionContent.resolve` and `claimed`, `PublishedDecisions.published` for a job and a run that no row names, the publication's space by `publicationSpace` over `PublishedDecisions.publicationJoins`, then `ProblemPassages.Source.next`, `PublishedContent.covers`, `ProblemPassages.input`, `PublishedDecisions.publishedDecision` with `noCandidates`, `ProblemPassages.decode` and `accept` |
+  | `classed`, `session` | the class in CC.R4's order, and the session's unit |
+  | `once` | CC.R21's reader: the chain once a unit, a job's values once a unit for each job |
+  | `ofAnotherSpace` | CC.R12's "of another space", one text for `noJobPublished`, `carriedFailedPublished` and `otherIdentityPublished` |
+  | `Outcome`, `Reason`, `Field`, `counted`, `Lines` | the classes, and the lines from them |
+  | `Moment` | what the walk tells its observer: the hooks of CC.N4 to CC.N6 |
+
+- `IndexProfiles.scala:64`: `executablePolicies` is `private[chronicle]` (D4). No other line of that file.
+- `chronicle/server/src/test/scala/chronicle/EmbeddingChangeCountTest.scala`, new: `EmbeddingChangeCountCases` (a
+  run of the count read from `run`, the lines field by field, the archive of CC.N1, what a start and the worker
+  make of each source) and the suite, ten cases: CC.N1 three times, CC.N3, CC.N5, CC.N6, CC.N7 twice, CC.N8, CC.N17.
+
+### What differs from the plan, and from the specification's letter
+
+- **The job's count pass is not in the walk.** A job reads every window of its head once before phase W
+  (`Models.scala:592-602`, `count`), through the same reader, so a failure of the reader or of the cut anywhere in
+  the head ends the job there. CC.R5 defines the walk as phase W over the expected windows, and CC.R13 says that the
+  count says nothing of content beyond a publication; the walk follows that. So a head whose message beyond its
+  publication is over the indexing budget is classed by its expected windows, and its job fails
+  `index-budget-exceeded` in the count pass. CC.R11's "that the session's job meets at the same place" holds for the
+  code, not for the place: the job meets a reader's failure of an expected window in its count pass, before phase W.
+- **CC.N7, the queued job under another profile.** The specification's "which runs without an expected window" is
+  asserted by what the worker said of the window (not of published content). The annotation model is not asked for
+  it: the read takes the session's own earlier decision under its content hash, as it would without the change.
+- **CC.N1's owner at the destination.** Its queued job is a rebuild's (the specification's own sequence: a rebuild
+  under the destination). A rebuild's run takes no decision, so after the start the annotation model is asked for
+  that window; the case counts it among the windows that are not expected.
+- **The fixtures' processes without a start.** CC.N1's second run needs sources published under the destination's
+  profile and an owner's rebuild under it while no start under it has retargeted. `EmbeddingChangeCountCases.unstarted`
+  is a `PostgresStore` of the destination's configuration on a pool of its own, with no start made: what a release
+  that does not retarget runs. `PostgresStore`'s public constructor is used; no line of `PostgresAdapter.scala`
+  changes.
+- **CC.N6 has two sessions.** A purge deletes the message rows of a head without an epoch (`ch_messages`, by the
+  cascade of `ch_revisions`) and leaves an epoch's rows to the maintenance. So the snapshot is held by a head
+  without an epoch (a read in a transaction of its own would fail `stale-claim` after the purge), and the
+  planner's settings by a head on an epoch (only its reads set them, `RevisionContent.scala:140`). The locks are
+  asserted for both.
+
+### What failed first
+
+Each mutation of 10.3 that this slice's cases must catch, made by hand in `EmbeddingChangeCount.scala`, run, and
+put back byte for byte (`mutate.py` and `mutations-s4.py` in the evidence directory hold each edit; the file was
+compared with its text before the mutation after each run). All 19 failed the case that the specification names:
+
+| | The mutation as made | Cases failed | Log |
+|---|---|---|---|
+| X2 | at a window without a published decision the walk takes a verified decision of the run of the head's job under the earlier target | CC.N3 | `20261206T102834Z-mut-X2.log` |
+| X3 | the source's row is evaluated for the resolved profile's own values | CC.N1 and six more | `20261206T102938Z-mut-X3.log` |
+| X5 | every session is classed in the list's unit, and its own unit answers that class | CC.N5, CC.N17 | `20261206T103009Z-mut-X5.log` |
+| X6 | a read runs in `db.transaction` | CC.N6 | `20261206T103042Z-mut-X6.log` |
+| X7 | the savepoint is released without the rollback | CC.N6 | `20261206T103116Z-mut-X7.log` |
+| X8 | the line that classes `unregistered` removed | CC.N7, both | `20261206T103150Z-mut-X8.log` |
+| X9 | the first total holds every owner | CC.N8 | `20261206T103225Z-mut-X9.log` |
+| X10 | `asked` is `ch_users.enabled` alone | CC.N8, CC.N1 | `20261206T103259Z-mut-X10.log` |
+| X15 | the list selects for a known destination by `Destination.registered` | CC.N1 third, CC.N7 both | `20261206T103331Z-mut-X15.log` |
+| X16 | the row's state without `rowHeads`' condition | CC.N1, all three | `20261206T103403Z-mut-X16.log` |
+| X18 | every `noJob` source is counted in `noJobPublished` | CC.N1, CC.N5, CC.N7 | `20261206T103433Z-mut-X18.log` |
+| X21 | at a window without a published decision the walk takes a verified decision that the session's jobs hold under the input's content hash | CC.N3, CC.N1 | `20261206T102908Z-mut-X21.log` |
+| X23 | `noJobPublished` also counts `noJobEmbedded` | CC.N1 second, CC.N7 | `20261206T103503Z-mut-X23.log` |
+| X24 | "of another space" without the comparison of the spaces | CC.N1 second | `20261206T103536Z-mut-X24.log` |
+| X26 | `unselected` joins the target's profile whatever its policy | CC.N1, all three | `20261206T103610Z-mut-X26.log` |
+| X28 | "of another space" also for a generation whose profile no row registers | CC.N7, both | `20261206T103644Z-mut-X28.log` |
+| X29 | `once` asks the chain at each call | CC.N17 | `20261206T103719Z-mut-X29.log` |
+| X30 | `once` asks a job's values at each call | CC.N17 | `20261206T103755Z-mut-X30.log` |
+| X31 | `otherIdentityPublished` without the owner's `indexing` | CC.N1, all three | `20261206T103832Z-mut-X31.log` |
+
+Before that, of the suite's own first runs: `publishedBy` claimed another job than the one it had ingested, where the
+fixture had left a queued job of the same owner before it (the fixture's order was changed: what stays queued is
+made last); and CC.N7's second case expected an annotation request that the read's content hash makes unnecessary
+(above).
+
+### What the next slice must know
+
+- `session` is the place for what ends a unit: a `DomainError` of `classed` is the walk's own; a `StorageFailure`
+  leaves `unit` classified by `PostgresFailures.boundary`. The unit's own check is outside `classed`.
+- `Field` has the fields of S5 and S6 already; `counted` gives them no session yet.
+- A hook is given the unit's connection (`Moment.Listing`, `Begun`, `Read`): a case that ends a unit by a timeout
+  sets the limit on that connection with `SET LOCAL`, inside the unit.
+- The fixtures of U7 that this suite calls claim "the owner's one claimable job": a fixture that leaves a queued or
+  a leased job of an owner makes it last, or fails it at once with a terminal code (`EmbeddingChangeCountCases.failure`).
+
+### Runs
+
+| Log | Result | Load before |
+|---|---|---|
+| `20261206T101035Z-s4-n1.log` | CC.N1, three runs, the first time all three passed | 12.40 |
+| `20261206T103925Z-s4-count-u7.log` | `EmbeddingChangeCountTest` 10, U7's twelve suites 163, `EmbeddingIdentityStartTest` 15: 14 suites, 188 cases, none failed | 28.72 |
+| `20261206T104306Z-s4-fast.log` | `test-fast.sh`: 85 suites, none failed | 29.68 |
