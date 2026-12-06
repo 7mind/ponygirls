@@ -17,7 +17,7 @@ export interface Redaction {
 type Json = Parameters<ReturnType<typeof privacyPolicy>['redact']>[0];
 
 /** The sources whose bytes decide what the text of a part is, beside the collector's, whose digest its package carries. */
-export const OWN_RULE_SOURCES = ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts', './guarded.ts'];
+export const OWN_RULE_SOURCES = ['../../ponygirls-historian/src/evidence.ts', './redaction.ts', './parts.ts'];
 
 /** The identity of the rules: one digest of the collector's sources' digest and of the bytes of the other sources. */
 export function identityOf(collectorSources: string, sources: readonly Uint8Array[]): string {

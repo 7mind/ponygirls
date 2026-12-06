@@ -7,7 +7,7 @@ import { addressOf, groupOf, keyOf, type PartAddress } from './keys.ts';
 import { LINE_FEED, linesOf, type Line } from './lines.ts';
 import { readEntry, type Body, type PartKind } from './parts.ts';
 import {
-  ANCHOR_LEAD_SHARE, EXCERPT_CHARACTERS, TOOL_NAME_CHARACTERS, WITHHELD_BYTES, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
+  ANCHOR_LEAD_SHARE, EXCERPT_CHARACTERS, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
   type Answer, type Direction, type EntryShown, type Filter, type Found, type Hit, type IndexState, type Listed, type PartShown, type Question, type ReadOut, type Refused, type SessionShown,
 } from './question.ts';
 import type { Redaction } from './redaction.ts';
@@ -336,10 +336,7 @@ export function find(asking: Asking, question: Extract<Question, { kind: 'find' 
   // the catalogue that it read so far. So what the first read says was read is in what the later reads find;
   // where the worker goes on meanwhile, the question may find more than it says is there, never less.
   const state = stateOf(index, question.setting);
-  // An index that is not built (its texts were made under other rules than this reader's, or the engine emptied
-  // it) is not searched: its documents may be of texts that the rules of now leave out, and a search would say
-  // of each such text whether it holds the words asked for. The answer says that the index is not built.
-  const eligible = state.built ? sessionsOf(index, question.filter) : [];
+  const eligible = sessionsOf(index, question.filter);
   return index.conversation.read(() => index.activity.read(() => {
     // A read transaction reads the state that its first statement finds: both are begun here, before anything is searched.
     for (const body of [index.conversation, index.activity]) body.digestOf(NO_KEY);
@@ -518,13 +515,6 @@ interface Anchor { readonly part: number; readonly at: number }
  *  there whatever stands before it; then the parts after it, then those before it. Null for an entry without a part. */
 function entryShown(file: SessionFile, line: Line, redaction: Redaction, entryAsked: boolean, anchor: Anchor | null, bytes: number): { entry: EntryShown; bytes: number } | null {
   const read = readEntry(line.bytes, redaction);
-  const place = [file.id, line.offset].join(SEPARATOR);
-  const timestamp = read.timestamp === undefined ? null : read.timestamp;
-  if (read.withheld !== null) {
-    // A tool result that its tool guards: its place in the session is shown, and of its text nothing. The name is a text of the file as any other.
-    const tool = (redaction.text(read.withheld) ?? '').slice(0, TOOL_NAME_CHARACTERS);
-    return { entry: { place, timestamp, parts: [], partsLeftOut: 0, asked: entryAsked, withheld: tool }, bytes: WITHHELD_BYTES };
-  }
   if (read.parts.length === 0) return null;
   const asked = anchor === null ? -1 : read.parts.findIndex((part) => part.place === anchor.part);
   const order = asked < 0 ? read.parts.map((_part, at) => at)
@@ -543,7 +533,7 @@ function entryShown(file: SessionFile, line: Line, redaction: Redaction, entryAs
   }
   const parts = [...taken].sort(([a], [b]) => a - b).map(([, part]) => part);
   return {
-    entry: { place, timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: entryAsked, withheld: null },
+    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: entryAsked },
     bytes: bytes - left,
   };
 }

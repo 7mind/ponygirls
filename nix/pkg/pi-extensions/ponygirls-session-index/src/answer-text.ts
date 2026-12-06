@@ -77,7 +77,6 @@ function partLine(part: PartShown): string {
 
 function entryLines(entry: EntryShown): string[] {
   const lines = [`${entry.asked ? '>> ' : ''}place ${quoted(entry.place)}${entry.timestamp === null ? '' : `, ${entry.timestamp}`}`];
-  if (entry.withheld !== null) lines.push(`   tool result${entry.withheld === '' ? '' : ` of ${quoted(entry.withheld)}`}: withheld, because this tool guards the text of its results`);
   for (const part of entry.parts) lines.push(partLine(part));
   if (entry.partsLeftOut > 0) lines.push(`   (${count(entry.partsLeftOut, 'more part', 'more parts')} of this entry not shown)`);
   return lines;
