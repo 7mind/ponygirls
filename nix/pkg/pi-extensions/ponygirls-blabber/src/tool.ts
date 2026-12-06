@@ -287,6 +287,31 @@ export function parseSearchMark(details: unknown): SearchMark | null {
   return { v: STATE_VERSION, endpoint: value.endpoint, owner: value.owner, room: value.room };
 }
 
+/**
+ * A part of another tool's result that says it is text of a result of this tool: one member of that result's
+ * `details.forwarded` (README, "Search results that another tool forwards"). `details` are this tool's own, as the
+ * search returned them; `block` is the index of the content block that holds the text.
+ */
+export interface ForwardedSearch {
+  /** The membership the search was made under; null where the details are not those of a search of this version. */
+  mark: SearchMark | null;
+  /** Null where the part names no whole number. */
+  block: number | null;
+}
+
+/** The parts of a result's details that forward text of this tool; none for details of any other shape. */
+export function parseForwardedSearches(details: unknown): ForwardedSearch[] {
+  if (typeof details !== "object" || details === null || Array.isArray(details)) return [];
+  const forwarded = (details as Record<string, unknown>).forwarded;
+  if (!Array.isArray(forwarded)) return [];
+  return forwarded.flatMap((part: unknown): ForwardedSearch[] => {
+    if (typeof part !== "object" || part === null || Array.isArray(part)) return [];
+    const value = part as Record<string, unknown>;
+    if (value.tool !== TOOL_NAME) return [];
+    return [{ mark: parseSearchMark(value.details), block: typeof value.block === "number" && Number.isInteger(value.block) ? value.block : null }];
+  });
+}
+
 /** What the model is given in place of a search's result made under another membership than the session's now. */
 export const SEARCH_WITHHELD = "[blabber] Withheld: this search ran under an earlier Blabber membership of this session (another account, room or endpoint, or before Blabber was disabled), and what it found is not knowledge of the current one. Search again if you need it.";
 
