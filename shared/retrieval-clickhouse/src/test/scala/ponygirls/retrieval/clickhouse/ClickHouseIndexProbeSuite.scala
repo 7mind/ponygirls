@@ -23,6 +23,8 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
   private def statement(request: WireRequest): String = request.query.toMap.getOrElse("query", new String(request.body, UTF_8))
   private def kinds(request: WireRequest): List[String] = request.query.collect { case (name, kind) if name.startsWith("param_snapshot_kind_") => kind }
   private def opening(request: WireRequest): Boolean = statement(request).startsWith("SELECT ifNull((SELECT seq FROM control")
+  /** The engine's own statement, which it sends after every statement of an adapter: its read of the recorded floor of collection. */
+  private def floor(request: WireRequest): Boolean = statement(request).startsWith("SELECT (SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String})")
   /** The setting a statement's own time bound travels as, in seconds. */
   private val Bound = "max_execution_time"
 
@@ -55,10 +57,11 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
         (untold, unowned) <- sent(plain.probe(engine, IO.pure(At), 250.millis))
       } yield {
         assertEquals((told, untold), (Some(IndexState(3, 0, 3, 0)), Some(IndexState(3, 0, 3, 0))))
-        assertEquals((requests.map(opening), unowned.map(opening)), (List(true, false), List(true, false)))
-        assertEquals(kinds(requests.last), List(Names.Source, Names.Publication, Names.Job, TestPreferences.Kind))
-        assertEquals(kinds(unowned.last), List(Names.Source, Names.Publication, Names.Job))
-        assertEquals((requests.last.query.filter(_._1 == Bound), unowned.last.query.filter(_._1 == Bound)), (List(Bound -> "1.500"), List(Bound -> "0.250")))
+        assertEquals((requests.map(opening), unowned.map(opening)), (List(true, false, false), List(true, false, false)))
+        assertEquals((requests.map(floor), unowned.map(floor)), (List(false, false, true), List(false, false, true)), "after the probe's statement the engine reads the recorded floor")
+        assertEquals(kinds(requests(1)), List(Names.Source, Names.Publication, Names.Job, TestPreferences.Kind))
+        assertEquals(kinds(unowned(1)), List(Names.Source, Names.Publication, Names.Job))
+        assertEquals((requests(1).query.filter(_._1 == Bound), unowned(1).query.filter(_._1 == Bound)), (List(Bound -> "1.500"), List(Bound -> "0.250")))
         assertEquals(wire.commits.size, commits)
       }
     })
@@ -116,7 +119,7 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
         unread <- engine.read(view => unprofiled.indexState(view, At)).attempt
         before <- IO(wire.requests.size)
         _ <- index.probe(engine, IO.pure(At), 1.milli + 1.nano).state.attempt
-        sent <- IO(wire.requests.drop(before).last.query.filter(_._1 == Bound))
+        sent <- IO(wire.requests.drop(before).filter(request => kinds(request).contains(Names.Source)).last.query.filter(_._1 == Bound))
         beyond <- index.probe(engine, IO.pure(At), ServerSuite.Statements.serverSeconds.seconds + 1.milli).state.attempt
       } yield {
         assertEquals(unread.left.map(refusal), Left("config"))
