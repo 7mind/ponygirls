@@ -42,7 +42,11 @@ mutation 'a link at the path of the setting is written through' src/settings.ts 
 mutation 'a failure of an earlier holder still stands' src/panes.ts \
   's.replace("(reading.lease === null || reading.failure.at >= reading.lease.acquired)", "true")' tests/panes.test.mjs
 mutation 'a reading is not ended at its bound' src/asking.ts \
-  's.replace("const timer = setTimeout(() => settle({ kind: \x27timed-out\x27, bound }), bound);", "const timer = setTimeout(() => {}, bound);")' tests/panes.test.mjs
+  's.replace("const forget = clock(bound, () => settle({ kind: \x27timed-out\x27, bound }));", "const forget = clock(bound, () => {});")' tests/panes.test.mjs
+mutation 'a pane gives its reading twice the bound' src/pane-command.ts \
+  's.replace("bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });", "bound: PANE_READ_BOUND_MILLISECONDS * 2, clock: WALL_CLOCK, signal });")' tests/panes.test.mjs
+mutation 'the reason why no value has a figure is said with each value' src/panes.ts \
+  's.replace("measure.kind === \x27counted\x27 ? ` · ${formatBytes(measure.bytes[setting])} of text` : \x27\x27}` }));", "measure.kind === \x27counted\x27 ? ` · ${formatBytes(measure.bytes[setting])} of text` : ` · ${unmeasured(measure)}`}` }));")' tests/pane-settings.test.mjs
 mutation 'the value list waits for a file read in full' src/panes.ts \
   's.replace("index.reading.withText === 0) return", "filesRead(index.reading) === 0) return")' tests/panes.test.mjs
 mutation 'the size on disk leaves the directories of the two indices out' src/pane-reading.ts \

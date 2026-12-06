@@ -24,6 +24,12 @@ export type SessionId = string;
 
 export const PROTOCOL_VERSION = 1;
 
+/**
+ * The Pi SDK version this extension was last verified against: the one statement of it. The suite holds itself
+ * to it (`tests/verified-sdk.ts`), and the worker's errors about a missing part of the SDK name it.
+ */
+export const VERIFIED_SDK_VERSION = "1.8.0";
+
 /** Provisioned capability profile. Fixed and inspectable. */
 export type AgentProfile = "reader" | "writer";
 

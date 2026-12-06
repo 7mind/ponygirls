@@ -1,11 +1,13 @@
 /**
  * ponygirls-subagents — governing-session runtime adapter (pinned).
  *
- * Pinned to pi 1.1.0 (`@earendil-works/*`). The public `AgentTool` type has
+ * Pinned to the Pi SDK the extension is verified against (`VERIFIED_SDK_VERSION`
+ * in `types.ts`; `@earendil-works/*`). The public `AgentTool` type has
  * only a 4-arg `execute`, but the runtime wrapper
- * (`dist/core/tools/tool-definition-wrapper.js`) accepts a 5th
- * `ExtensionToolContext` and invokes
- * `definition.execute(id, params, signal, onUpdate, ctx ?? ctxFactory(id, signal))`.
+ * (`dist/core/tools/tool-definition-wrapper.js`; pinned at 1.1.0, read again
+ * in 1.8.0)
+ * accepts a 5th `ExtensionToolContext` and invokes
+ * `definition.execute(id, params, signal, onUpdate, ctx ?? ctxFactory?.(id, signal))`.
  * This module names that runtime signature narrowly (no `any`, no private
  * session field access) so the supervisor can dispatch approved external
  * tools after the originating spawn result finalizes, with broker-owned
@@ -20,8 +22,6 @@
  * journaling (same model as the existing file/shell broker). Documented as
  * a limitation, never claimed as hook equivalence.
  */
-
-export const GOVERNING_RUNTIME_PI_VERSION = "1.1.0";
 
 export interface GoverningResultContent {
   type: string;

@@ -65,8 +65,22 @@ test('the pane as it opens: two rows, three tabs, at 100 and 60 columns; the row
     // The row of the setting on the three tabs.
     h.keys(DOWN);
     const description = 'The conversation of every session is always indexed. This sets whose activity is indexed too: thinking, tool calls and tool results. ' +
-      'On this host: main sessions (default) · not read: the session index is off in this session; every session · not read: the session index is off in this session; ' +
-      'none · not read: the session index is off in this session. A change is carried out by the worker of the session that keeps the index.';
+      'On this host the text of each value is not read: the session index is off in this session. A change is carried out by the worker of the session that keeps the index.';
+    // The same at both widths, as the pane draws it: the reason stands once.
+    assert.deepEqual(drawn(h).slice(5, 9), [
+      'The conversation of every session is always indexed. This sets whose activity is indexed too:',
+      'thinking, tool calls and tool results. On this host the text of each value is not read: the session',
+      'index is off in this session. A change is carried out by the worker of the session that keeps the',
+      'index.']);
+    assert.deepEqual(drawn(h, NARROW).slice(5, 12), [
+      'The conversation of every session is always indexed. This',
+      'sets whose activity is indexed too: thinking, tool calls and',
+      'tool results. On this host the text of each value is not',
+      'read: the session index is off in this session. A change is',
+      'carried out by the worker of the session that keeps the',
+      'index.',
+      'Now: main sessions (default)']);
+    for (const width of [WIDE, NARROW]) assert.equal(drawn(h, width).join(' ').split('not read').length, 2, 'the reason is said once');
     for (const scope of ['session', 'project']) {
       assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: '·', effective: 'main sessions · default', note: '' }, scope);
       assert.equal(below(h), `${description} Now: main sessions (default) ${ACCOUNT_ONLY} ↑↓ select  tab scope  esc close`, scope);
@@ -139,12 +153,11 @@ test('Activity indexed: the value list sets it, a save writes the account\'s fil
     const { h, indexedFile, switchFile, agentDir } = fixture(scratch);
     const { showing } = await h.settings();
     h.keys(...tab.global, DOWN);
-    const OFF_LINES = ['main sessions (default) · not read: the session index is off in this session', 'every session · not read: the session index is off in this session',
-      'none · not read: the session index is off in this session'];
+    const OFF_LINES = ['main sessions (default)', 'every session', 'none'];
     for (const [choice, setting, words] of [[1, EVERY, 'every session'], [2, NONE, 'none'], [0, MAIN, 'main sessions']]) {
       h.state.choose = choice;
       await h.act(ENTER);
-      assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed', options: OFF_LINES });
+      assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed · not read: the session index is off in this session', options: OFF_LINES });
       assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: `${words} •`, effective: `${words} · global`, note: '' });
       await h.act(SAVE);
       assert.equal(readFileSync(indexedFile, 'utf8'), `{"version":1,"indexed":"${setting}"}\n`);
@@ -395,7 +408,8 @@ test('a faulty file of the setting, outside the terminal interface and on the sw
       assert.equal(lines[2], 'Activity indexed: main sessions (default); session closed (One index for the whole account: set it on the global tab.); ' +
         'project closed (One index for the whole account: set it on the global tab.); global inherit; settings file faulty');
       assert.equal(lines[3], fault);
-      assert.equal(lines[4], 'Values of Activity indexed:');
+      assert.equal(lines[4], 'Values of Activity indexed (not read: the session index is off in this session):');
+      assert.deepEqual(lines.slice(5), ['- main sessions (default)', '- every session', '- none']);
     }
     // In the pane, the switch's row does not say that a saved change applies at once.
     const { showing } = await h.settings();

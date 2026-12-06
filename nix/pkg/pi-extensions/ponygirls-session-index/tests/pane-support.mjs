@@ -98,13 +98,13 @@ export const size = formatBytes;
  * The two panes on a scripted pi in the terminal interface, over an agent directory and a project of a test.
  * `half` is this session's half and may be changed by a test at any time; `index` is how the index is read: by
  * default in this process, by the function the reading's process runs, with the clock of the fixture. `asked`
- * lists every reading that was asked for, `reconciled` counts the calls of the one function that carries a saved
+ * lists what every reading asked, `readings` every reading as the panes asked for it, `reconciled` counts the calls of the one function that carries a saved
  * change out; any member of pi that is not scripted here throws. `home` is the user's home as the panes are given
  * it: by default one that holds nothing of a test, so that a pane shows the paths of the test whole.
  */
 export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME }) {
   const manager = SessionManager.inMemory();
-  const commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [], asked = [], entriesAppended = [], selections = [];
+  const commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [], asked = [], readings = [], entriesAppended = [], selections = [];
   const bus = new EventEmitter();
   const state = { half: { offered: false, setting: DEFAULT_SETTING, worker: null, ended: null }, found: { on: false, source: 'default' }, reconciled: 0, choose: null, trusted };
   const scripted = {
@@ -128,7 +128,7 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
     configuration: sessionIndexSwitch(pi, agentDir), agentDirectory: agentDir, root, home,
     half: () => state.half, found: () => state.found,
     reconcile: () => { state.reconciled += 1; },
-    readIndex: (request, signal) => { asked.push(request); return index === null ? Promise.resolve({ kind: 'answered', answer: readIndex(request, clock) }) : index(request, signal); },
+    readIndex: (reading) => { asked.push(reading.asked); readings.push(reading); return index === null ? Promise.resolve({ kind: 'answered', answer: readIndex(reading.asked, clock) }) : index(reading.asked, reading.signal); },
     write: text => { written.push(text); },
   });
   let opened = () => {};
@@ -162,7 +162,7 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
     return { showing, record, pane: record.component };
   };
   const h = {
-    agentDir, cwd, root, manager, scripted, commands, handlers, notices, panes, written, asked, entriesAppended, selections, state, ctx, bus, used, command, open,
+    agentDir, cwd, root, manager, scripted, commands, handlers, notices, panes, written, asked, readings, entriesAppended, selections, state, ctx, bus, used, command, open,
     /** The status pane's lines at a width, then the pane is closed and its command awaited. */
     status: async (widths = [WIDE]) => {
       const { showing, pane } = await open('');

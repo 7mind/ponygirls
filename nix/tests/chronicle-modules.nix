@@ -227,6 +227,8 @@ assert ownAssertions (waitingWith { annotationSessions = 3; bulkLanes = 1; }) ==
 assert ownAssertions (waitingWith { annotationSessions = 2; bulkLanes = 1; }) != [ ];
 assert ownAssertions (waitingWith { annotationSessions = 4; bulkLanes = 3; }) != [ ];
 assert ownAssertions (waitingWith { annotationSessions = 2; bulkLanes = 1; claimOrder = "source-id"; }) == [ ];
+assert builtins.elem "network-online.target" enabledServer.systemd.services.chronicle.after;
+assert enabledServer.systemd.services.chronicle.wants == [ "network-online.target" ];
 assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate.service" ];
 assert enabledServer.systemd.services.chronicle-migrate.requires == [ "ponygirls-database-chronicle.service" ];
 assert !enabledServer.smind.services.chronicle.embedding.sendDimensions;

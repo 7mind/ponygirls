@@ -277,8 +277,7 @@ test('real Pi, print runs: both commands say their rows on the standard error; o
   assert.deepEqual(from(await print('/session-index settings'), 'Session index settings').slice(0, 7), ['Session index settings',
     'Session index: off (default); session inherit; project inherit; global inherit',
     'Activity indexed: main sessions (default); session closed (One index for the whole account: set it on the global tab.); project closed (One index for the whole account: set it on the global tab.); global inherit',
-    'Values of Activity indexed:', '- main sessions (default) · not read: the session index is off in this session', '- every session · not read: the session index is off in this session',
-    '- none · not read: the session index is off in this session']);
+    'Values of Activity indexed (not read: the session index is off in this session):', '- main sessions (default)', '- every session', '- none']);
   assert.equal(readdirSync(agentDir).some(name => name.startsWith(ROOT_NAME)), false, 'off: neither the index\'s directory nor a file of its settings was made');
   // On for the account: the run's own session has the tool, and says what it finds of the index.
   writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));

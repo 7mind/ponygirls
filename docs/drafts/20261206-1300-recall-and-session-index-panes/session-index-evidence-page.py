@@ -25,7 +25,8 @@ STEPS = [
     ("04-settings-global", None, "Tab <em>global</em>: the account's file of the switch."),
     ("05-setting-global", None, "The row <em>Activity indexed</em> on the global tab, where it is open. While the session has the index off, "
      "the description says that the figures were not read."),
-    ("06-value-list-off", "Activity indexed", "Enter: Pi's selection dialog with the three values. Off, no figure is read."),
+    ("06-value-list-off", "Activity indexed", "Enter: Pi's selection dialog with the three values. Off, no figure is read, which the "
+     "dialog's first line says once for the three."),
     ("07-setting-closed", None, "The same row on the session tab: closed, with the reason in place of the storage line."),
     ("08-saved-on", None, "The switch set on the global tab and saved with <code>^S</code>. The session follows at once: the tool is offered "
      "and its worker runs. (The script holds the worker still from here, so that the next state stays for its capture.)"),

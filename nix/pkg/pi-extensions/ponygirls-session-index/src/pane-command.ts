@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { ScopedSettingsOrigin, SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
 import { CustomViewToggle, FactsView, PONY_ENTER, PONY_ORDER, ScopedSettingsView, completeArgument, providePonyEntry, type ArgumentChoice, type InlinePane } from '@ponygirls/pi-ui';
-import { inProcess, type ProcessOutcome } from './asking.ts';
+import { WALL_CLOCK, inProcess, type BoundClock, type ProcessOutcome } from './asking.ts';
 import type { IndexRead, ReadingAsked } from './pane-reading.ts';
 import { SETTINGS_TITLE, sessionIndexSettingsController, settingsText, type SettingsPorts } from './pane-settings.ts';
 import { overview, statusFacts, statusText, type IndexSeen, type PaneState, type SessionHalf } from './panes.ts';
@@ -27,9 +27,22 @@ export const PANE_THREAD = new URL('./pane-thread.ts', import.meta.url);
 /** After this many milliseconds a pane's reading of the index is ended, and the pane says that it was not read in time. */
 export const PANE_READ_BOUND_MILLISECONDS = 2_000;
 
+/** One reading of the index for a pane, as a pane asks for it. */
+export interface PaneReading {
+  readonly asked: ReadingAsked;
+  /** The module that reads, in a thread of the reading's process: `PANE_THREAD`. */
+  readonly thread: URL;
+  /** After this many milliseconds the reading's process is ended, whatever it is doing. */
+  readonly bound: number;
+  /** The clock that brings the bound: `WALL_CLOCK` in a session; a test's is one that the test moves itself. */
+  readonly clock: BoundClock;
+  /** Ends the reading when its pane is closed. */
+  readonly signal: AbortSignal;
+}
+
 /** Reads the index as the panes do: in a process of its own, ended at the bound. */
-export function readInProcess(asked: ReadingAsked, signal: AbortSignal): Promise<ProcessOutcome<IndexRead>> {
-  return inProcess<ReadingAsked, IndexRead>(asked, PANE_THREAD, PANE_READ_BOUND_MILLISECONDS, signal);
+export function readInProcess(reading: PaneReading): Promise<ProcessOutcome<IndexRead>> {
+  return inProcess<ReadingAsked, IndexRead>(reading.asked, reading.thread, reading.bound, reading.clock, reading.signal);
 }
 
 /** What the panes take from the session's half of the extension. */
@@ -45,7 +58,7 @@ export interface PaneParts {
   found(): { readonly on: boolean; readonly source: ScopedSettingsOrigin };
   /** Brings this session's tool and worker to what the settings say now. */
   reconcile(ctx: ExtensionContext): void;
-  readIndex(asked: ReadingAsked, signal: AbortSignal): Promise<ProcessOutcome<IndexRead>>;
+  readIndex(reading: PaneReading): Promise<ProcessOutcome<IndexRead>>;
   /** Puts text on the process output, for a run in which nobody is notified. In a print or JSON run pi keeps the
    *  standard output for the model's answer and sends what is written here to the standard error. */
   write(text: string): void;
@@ -69,7 +82,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     const setting = place.read.kind === 'set' ? place.read.value : place.read.kind === 'absent' ? DEFAULT_SETTING : half.setting;
     const base = { enabled: snapshot.values.enabled, source: snapshot.sources.enabled, place, setting, half, root: parts.root, home: parts.home };
     if (!base.enabled) return { ...base, index: { kind: 'off' } };
-    const outcome = await parts.readIndex({ root: parts.root, setting }, signal);
+    const outcome = await parts.readIndex({ asked: { root: parts.root, setting }, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });
     const index: IndexSeen = outcome.kind === 'timed-out' ? { kind: 'late', bound: outcome.bound }
       : outcome.kind === 'failed' ? { kind: 'failed', reason: outcome.reason }
       : outcome.answer.kind === 'none' ? { kind: 'none' } : { kind: 'read', reading: outcome.answer.reading };

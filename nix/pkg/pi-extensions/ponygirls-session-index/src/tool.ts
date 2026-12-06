@@ -1,7 +1,7 @@
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type, type Static } from 'typebox';
 import { answerText } from './answer-text.ts';
-import { ask, type Asking, type Outcome } from './asking.ts';
+import { WALL_CLOCK, ask, type Asking, type Outcome } from './asking.ts';
 import { DATE_FORMS, instantOf, type Instant } from './dates.ts';
 import { DEFAULT_LIMIT, DIRECTIONS, MAX_LIMIT, MODES, QUESTION_BOUND_MILLISECONDS, type Direction, type Filter, type Mode, type Question } from './question.ts';
 import type { Setting } from './setting.ts';
@@ -100,7 +100,7 @@ export function recallTool(asker: Asker) {
       const ownFile = ctx.sessionManager.getSessionFile();
       let request: Request;
       try { request = requestOf(params, { setting: asker.setting(), ownFile: ownFile === undefined ? null : ownFile }); } catch (error) { return refuse({ kind: 'failed', reason: error instanceof Error ? error.message : String(error) }); }
-      const outcome = await asker.ask({ root, question: request.question, projectOf: request.scope === 'project' ? ctx.cwd : null, bound: QUESTION_BOUND_MILLISECONDS, thread: asker.thread, signal });
+      const outcome = await asker.ask({ root, question: request.question, projectOf: request.scope === 'project' ? ctx.cwd : null, bound: QUESTION_BOUND_MILLISECONDS, thread: asker.thread, signal, clock: WALL_CLOCK });
       if (outcome.kind !== 'answered' || outcome.answer.kind === 'refused') return refuse(outcome);
       return { content: [{ type: 'text', text: answerText(outcome, request.offset, QUESTION_BOUND_MILLISECONDS) }], details: outcome.answer };
     },

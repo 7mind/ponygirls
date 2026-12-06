@@ -25,7 +25,14 @@ export interface Asking {
   readonly thread: URL;
   /** Ends the question when the call that asked is cancelled. */
   readonly signal: AbortSignal;
+  /** The clock that brings the bound: `WALL_CLOCK` in a session; a test's is one that the test moves itself. */
+  readonly clock: BoundClock;
 }
+
+/** A clock for one bound: calls `come` after so many milliseconds, unless what it returns was called before. */
+export type BoundClock = (milliseconds: number, come: () => void) => () => void;
+/** The host's clock. */
+export const WALL_CLOCK: BoundClock = (milliseconds, come) => { const timer = setTimeout(come, milliseconds); return () => clearTimeout(timer); };
 
 export const QUESTION_THREAD = new URL('./question-thread.ts', import.meta.url);
 const QUESTION_PROCESS = fileURLToPath(new URL('./question-process.ts', import.meta.url));
@@ -40,13 +47,13 @@ const KILL = 'SIGKILL';
  *  question is left running when this returns. */
 export function ask(asking: Asking): Promise<Outcome> {
   const asked: Asked = { root: asking.root, question: asking.question, projectOf: asking.projectOf, checkUntil: Date.now() + asking.bound * CHECKING_SHARE };
-  return inProcess<Asked, Answer>(asked, asking.thread, asking.bound, asking.signal);
+  return inProcess<Asked, Answer>(asked, asking.thread, asking.bound, asking.clock, asking.signal);
 }
 
 /** Has the module `thread` answer `given` in a thread of a process of its own, which is ended, with what it
  *  started, when it has answered, at the bound and when `signal` aborts: the way of a question, for anything
- *  that reads the index and must not hold the process that asks. */
-export function inProcess<Given, Reply>(given: Given, thread: URL, bound: number, signal: AbortSignal): Promise<ProcessOutcome<Reply>> {
+ *  that reads the index and must not hold the process that asks. `clock` brings the bound, as `Asking.clock` does. */
+export function inProcess<Given, Reply>(given: Given, thread: URL, bound: number, clock: BoundClock, signal: AbortSignal): Promise<ProcessOutcome<Reply>> {
   return new Promise((resolve) => {
     // A group of its own, so that the process and the Git it may have started are ended together; Git's variables
     // and nothing else of this process's environment.
@@ -59,7 +66,7 @@ export function inProcess<Given, Reply>(given: Given, thread: URL, bound: number
     const settle = (outcome: ProcessOutcome<Reply>): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      forget();
       signal.removeEventListener('abort', cancelled);
       // An answer came, or none will: either way nothing of the question has anything left to do. A process that
       // has ended already is not signalled: its number may be another's by now.
@@ -67,7 +74,7 @@ export function inProcess<Given, Reply>(given: Given, thread: URL, bound: number
       resolve(outcome);
     };
     const cancelled = (): void => settle({ kind: 'failed', reason: 'the call was cancelled' });
-    const timer = setTimeout(() => settle({ kind: 'timed-out', bound }), bound);
+    const forget = clock(bound, () => settle({ kind: 'timed-out', bound }));
     signal.addEventListener('abort', cancelled);
     child.once('message', (reply: ProcessReply<Reply>) => settle('answer' in reply ? { kind: 'answered', answer: reply.answer } : { kind: 'failed', reason: reply.failure }));
     child.once('error', (error) => settle({ kind: 'failed', reason: error.message }));

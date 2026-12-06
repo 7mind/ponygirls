@@ -2,7 +2,10 @@
 # Drives the real panes /session-index and /session-index settings of the built extensions as a user, in a fixture
 # account with a real worker over fixture session files, and captures each step.
 #
-# usage: session-index-evidence.sh HELPERS OUT_DIR        (from the root of the repository)
+# usage: session-index-evidence.sh HELPERS OUT_DIR [off]        (from the root of the repository)
+#
+# With `off`, only the steps of an account that has the index off (01 to 07) are driven again, into an OUT_DIR
+# that holds the captures of a whole run: their files are replaced, and provenance.txt gains a line.
 #
 # HELPERS holds ansi2png.py and fake_openai.py, written out of the appendix of the skill tui-visual-review.
 # OUT_DIR gains NAME.ansi, NAME.txt, NAME.png (the screen) and NAME.pane.png (the pane or the dialog alone) for each
@@ -17,7 +20,8 @@
 # capture, and lets it go on with SIGCONT. Only the worker of the fixture's own Pi is signalled.
 set -euo pipefail
 
-[ $# -eq 2 ] || { echo "usage: session-index-evidence.sh HELPERS OUT_DIR" >&2; exit 2; }
+[ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = off ]; } || { echo "usage: session-index-evidence.sh HELPERS OUT_DIR [off]" >&2; exit 2; }
+steps=${3:-all}
 helpers=$(realpath "$1"); out=$(realpath -m "$2"); here=$(dirname "$(realpath "$0")")
 mkdir -p "$out"
 umask 077
@@ -139,15 +143,22 @@ tm set-option -g extended-keys on
 tm set-option -g extended-keys-format csi-u
 tm set-option -g remain-on-exit on
 tm set-option -g history-limit 20000
-{ echo "tmux: $(tm -V)"; echo "pi: $pi"; echo "extensions: $extensions"; echo "commit: $(git rev-parse HEAD)$(git diff --quiet HEAD -- nix flake.nix flake.lock || echo ' (with uncommitted changes)')";
-  echo "date: $(date -u +%Y-%m-%dT%H:%MZ)"; echo "load: $(cut -d' ' -f1-3 /proc/loadavg)"; } > "$out/provenance.txt"
+commit="$(git rev-parse HEAD)$(git diff --quiet HEAD -- nix flake.nix flake.lock || echo ' (with uncommitted changes)')"
+if [ "$steps" = off ]; then
+  echo "steps 01 to 07 driven again: commit $commit; extensions $extensions; date $(date -u +%Y-%m-%dT%H:%MZ)" >> "$out/provenance.txt"
+else
+  { echo "tmux: $(tm -V)"; echo "pi: $pi"; echo "extensions: $extensions"; echo "commit: $commit";
+    echo "date: $(date -u +%Y-%m-%dT%H:%MZ)"; echo "load: $(cut -d' ' -f1-3 /proc/loadavg)"; } > "$out/provenance.txt"
+fi
 
 ROWS=44
 account
-# Which copies of the extensions the running Pi loaded: the paths it lists itself.
-width=100; start 100 "$ROWS"
-key C-o; tm capture-pane -p -t "$pane" | grep -F -e "$extensions/" | sed 's/^ *//' >> "$out/provenance.txt"
-stop
+if [ "$steps" = all ]; then
+  # Which copies of the extensions the running Pi loaded: the paths it lists itself.
+  width=100; start 100 "$ROWS"
+  key C-o; tm capture-pane -p -t "$pane" | grep -F -e "$extensions/" | sed 's/^ *//' >> "$out/provenance.txt"
+  stop
+fi
 
 for width in 100 60; do
   account
@@ -161,6 +172,7 @@ for width in 100 60; do
   key Enter; expect 'not read: the session index is off'; shot 06-value-list-off 'Activity indexed'
   key Escape; expect 'Session index settings'
   key Tab; expect 'One index for the whole account'; shot 07-setting-closed
+  if [ "$steps" = off ]; then key Escape; stop; continue; fi
   # 2. On for the account: saved, and the worker runs at once. It is held in its first file.
   key Tab; key Tab; key Up; key Space; expect 'unsaved change'
   key C-s; expect 'Saved global'
@@ -223,6 +235,8 @@ for width in 100 60; do
   command '/pony' 'Session index'; shot 24-overview; key Escape
   stop
 done
+
+[ "$steps" = all ] || { echo "captured steps 01 to 07 again in $out"; exit 0; }
 
 # Without a terminal interface the commands say their rows as text. RPC mode, in a new session of the account of the
 # last run, where a notification reaches the client.

@@ -114,11 +114,9 @@ export function measured(index: IndexSeen): Measured {
   return { kind: 'counted', bytes, withText: reading.withText, waiting: reading.progress.unread.files, files: reading.files };
 }
 
-function figureOf(measure: Measured, setting: Setting): string {
-  if (measure.kind === 'off') return NOT_READ_OFF;
-  if (measure.kind === 'unread') return measure.why;
-  if (measure.kind === 'not-yet') return NOT_MEASURED;
-  return `${formatBytes(measure.bytes[setting])} of text`;
+/** Why no value has a figure, said once for all three; empty where the figures are counted. */
+export function unmeasured(measure: Measured): string {
+  return measure.kind === 'off' ? NOT_READ_OFF : measure.kind === 'unread' ? measure.why : measure.kind === 'not-yet' ? NOT_MEASURED : '';
 }
 
 /** Of how many files the figures are, and how many files have more to read, where files still wait; empty
@@ -128,9 +126,11 @@ export function countedIn(measure: Measured): string {
   return `counted in ${sessionFiles(measure.withText)}; ${formatCount(measure.waiting)} of ${formatCount(measure.files)} ${measure.waiting === 1 ? 'has' : 'have'} more to read`;
 }
 
-/** The lines of the value list, in the order of `SETTINGS`: the value, and the text it indexes on this host. */
+/** The lines of the value list, in the order of `SETTINGS`: the value, and the text it indexes on this host
+ *  where that is counted. Where it is not, the lines have no figure, and `unmeasured` says why for all of them. */
 export function valueLines(measure: Measured): readonly { readonly setting: Setting; readonly line: string }[] {
-  return SETTINGS.map((setting) => ({ setting, line: `${VALUE_WORDS[setting]}${setting === DEFAULT_SETTING ? ' (default)' : ''} · ${figureOf(measure, setting)}` }));
+  return SETTINGS.map((setting) => ({ setting, line: `${VALUE_WORDS[setting]}${setting === DEFAULT_SETTING ? ' (default)' : ''}${
+    measure.kind === 'counted' ? ` · ${formatBytes(measure.bytes[setting])} of text` : ''}` }));
 }
 
 // ------------------------------------------------------------------------------------------- what is left to do

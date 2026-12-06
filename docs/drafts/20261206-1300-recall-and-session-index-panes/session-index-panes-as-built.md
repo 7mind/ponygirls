@@ -64,7 +64,8 @@ The catalogue that units X2 and X3 built holds less than the mockup assumed; the
    `sessions`: two files can carry one session id.
 6. **The value list** has no time to build and no size on disk: nothing on the host measures either for a
    value that is not the current one. Its figures are the worker's counts; with the switch off for the session
-   it reads `not read: the session index is off in this session`, since off reads nothing. Where files wait
+   it reads `not read: the session index is off in this session`, since off reads nothing; a reason why no
+   value has a figure is said once for the three. Where files wait
    its title reads `counted in 3,180 session files; 9,875 of 13,055 have more to read`, not `counted in 3,180
    of 13,055 session files`: a file is in the figures from its first text on, also while more of it waits.
 7. **`Indexed`** reads `N of M session files in full · … of text counted for this setting`: the count is of the

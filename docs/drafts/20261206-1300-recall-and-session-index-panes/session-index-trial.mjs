@@ -76,7 +76,8 @@ if (mode === 'build') {
 
 if (mode === 'measure') {
   if (options.root === null) throw new Error(USAGE);
-  const { readInProcess, PANE_READ_BOUND_MILLISECONDS } = await moduleOf('pane-command.ts');
+  const { readInProcess, PANE_READ_BOUND_MILLISECONDS, PANE_THREAD } = await moduleOf('pane-command.ts');
+  const { WALL_CLOCK } = await moduleOf('asking.ts');
   const { readIndex } = await moduleOf('pane-reading.ts');
   const { SYSTEM_CLOCK } = await moduleOf('indexer.ts');
   const { measured, statusFacts, statusText, valueLines, countedIn } = await moduleOf('panes.ts');
@@ -102,7 +103,7 @@ if (mode === 'measure') {
     const began = performance.now();
     const switchOn = configuration.read(context).values.enabled;
     const place = indexedPlace(account);
-    const reading = readInProcess(asked, new AbortController().signal);
+    const reading = readInProcess({ asked, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal: new AbortController().signal });
     const started = performance.now();
     const outcome = await reading;
     const answered = performance.now();

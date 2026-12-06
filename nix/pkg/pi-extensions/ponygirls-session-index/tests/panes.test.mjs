@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { collectPonyEntries } from '@ponygirls/pi-ui';
-import { inProcess } from '../src/asking.ts';
+import { WALL_CLOCK, inProcess } from '../src/asking.ts';
 import { LEASE_EXPIRY_MILLISECONDS } from '../src/indexer.ts';
-import { COMMAND, PANE_READ_BOUND_MILLISECONDS, PANE_THREAD } from '../src/pane-command.ts';
+import { COMMAND, PANE_READ_BOUND_MILLISECONDS, PANE_THREAD, readInProcess } from '../src/pane-command.ts';
 import { readIndex } from '../src/pane-reading.ts';
 import { INDEXED_FILE, SWITCH_FILE } from '../src/settings.ts';
 import { Corpus, append, bench, entries, header, holdingBench, lineOf, Random, user, withScratch, write } from './support.ts';
@@ -25,10 +25,14 @@ const LATER_MILLISECONDS = 2_000;
 /** The rows a worker gives in its first look before it hears a stop for the first time. */
 const HEARD_AFTER_ROWS = 255;
 const SLOW_THREAD = new URL('./slow-pane-thread.ts', import.meta.url);
-/** The reading's own process as the panes start it, under a bound that a host which stands still for seconds does
- *  not reach: for the tests whose subject is what the process reads, not when it is given up. */
-const UNHURRIED_MILLISECONDS = 60_000;
-const unhurried = (asked, signal) => inProcess(asked, PANE_THREAD, UNHURRIED_MILLISECONDS, signal);
+/** A clock whose bound comes when a test brings it: `come` is null until a bound was set, and after it was forgotten. */
+function movedClock() {
+  const moved = { come: null, set: [], clock: (milliseconds, come) => { moved.set.push(milliseconds); moved.come = come; return () => { moved.come = null; }; } };
+  return moved;
+}
+/** The reading's own process as the panes start it, by a clock that no test moves: for the tests whose subject is
+ *  what the process reads. How long a host takes to start it is the host's matter. */
+const inOwnProcess = (asked, signal) => readInProcess({ asked, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: movedClock().clock, signal });
 /** Waits, within a bound, for what follows an event of another process: the end of a child that was killed. */
 async function settled(what, holds) {
   const deadline = Date.now() + 10_000;
@@ -125,7 +129,7 @@ test('on before any catalogue: the pane says so, read by the reading\'s own proc
     const cwd = join(scratch, 'project');
     mkdirSync(cwd);
     writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
-    const h = harness({ agentDir: corpus.agentDirectory, cwd, index: unhurried });
+    const h = harness({ agentDir: corpus.agentDirectory, cwd, index: inOwnProcess });
     const before = listing(scratch);
     const shown = await facts(h);
     assert.deepEqual(shown.facts, {
@@ -146,7 +150,7 @@ test('on before any catalogue: the pane says so, read by the reading\'s own proc
     h.keys('\t', '\t', '\x1b[B');
     h.state.choose = null;
     await h.act('\r');
-    assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed', options: ['main sessions (default) · not measured yet', 'every session · not measured yet', 'none · not measured yet'] });
+    assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed · not measured yet', options: ['main sessions (default)', 'every session', 'none'] });
     await h.close(showing);
     assert.deepEqual(listing(scratch), made, 'nothing was made beside what the test put there');
     rmSync(h.root, { recursive: true });
@@ -425,31 +429,57 @@ test('a worker of this session that ended by itself is the first fact, with whet
   });
 });
 
-test('a reading that is late or fails stands in place of the facts, in both panes; the reading\'s process is ended at the bound', async () => {
+test('a reading that is late or fails stands in place of the facts, in both panes; the pane waits for its reading up to the bound, and the reading\'s process is ended there', async () => {
   await withScratch(async (scratch) => {
     const { corpus, cwd, h: first, workerOf } = fixture(scratch, 1, 1, 5);
     const made = workerOf({});
     assert.equal(made.indexer.acquire(), true);
     await made.pass(MAIN);
     made.close();
+    // What the panes ask for: the reading's own thread, the production bound, and the host's clock.
+    await first.status();
+    assert.equal(first.readings.length, 1);
+    const { asked, thread, bound, clock, signal } = first.readings[0];
+    assert.deepEqual(asked, { root: first.root, setting: MAIN });
+    assert.equal(thread, PANE_THREAD);
+    assert.equal(bound, PANE_READ_BOUND_MILLISECONDS);
     assert.equal(PANE_READ_BOUND_MILLISECONDS, 2_000);
-    assert.ok(first.root);
-    // A reading whose thread stands still for 3 s, under a bound of 300 ms.
-    const slow = harness({ agentDir: corpus.agentDirectory, cwd, index: (asked, signal) => inProcess(asked, SLOW_THREAD, 300, signal) });
-    const late = await facts(slow);
-    assert.deepEqual(late.facts, {
+    assert.equal(clock, WALL_CLOCK, 'the clock of a session is the host\'s');
+    assert.ok(signal instanceof AbortSignal);
+    // A reading whose thread stands still, asked as the panes ask it but by a clock that the test moves: the
+    // pane is not shown while the bound has not come, however long that is, and when it comes the pane says so.
+    const moved = movedClock();
+    const slow = harness({ agentDir: corpus.agentDirectory, cwd, index: (asked, signal) => readInProcess({ asked, thread: SLOW_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: moved.clock, signal }) });
+    const opening = slow.open('');
+    await settled('the reading\'s process to run, with its bound set', () => moved.come !== null && children() === NO_READING + 1);
+    assert.deepEqual(moved.set, [PANE_READ_BOUND_MILLISECONDS]);
+    assert.equal(slow.panes.at(-1).component, null, 'just before the bound the pane still waits for its reading');
+    moved.come();
+    const { showing, pane } = await opening;
+    const late = factsOf(pane.render(WIDE).map(line => line.trimEnd()));
+    assert.deepEqual(late, {
       State: 'on (global setting) · session_recall is offered from the end of this session\'s next turn',
       Indexes: 'the conversation of every session · the activity of main sessions',
       Worker: 'this session runs no worker',
-      Index: `not read in time · the catalogue gave nothing within 0.3 s · ${slow.root}`,
+      Index: `not read in time · the catalogue gave nothing within 2 s · ${slow.root}`,
     });
+    const unspaced = text => text.replace(/\s+/g, '');
+    assert.equal(unspaced(factsOf(pane.render(NARROW).map(line => line.trimEnd())).Index), unspaced(late.Index));
+    pane.handleInput('\x1b');
+    await ended(showing, 'the command of the status pane ends when the pane is closed');
     await settled('the process of the reading that was ended at the bound is gone', () => children() === NO_READING);
-    const { showing } = await slow.settings();
+    // The settings pane the same.
+    const settings = slow.open('settings');
+    await settled('the second reading\'s process to run, with its bound set', () => moved.set.length === 2 && moved.come !== null && children() === NO_READING + 1);
+    assert.equal(slow.panes.length, 1, 'just before the bound the settings pane is not shown');
+    moved.come();
+    const shownSettings = await settings;
     slow.keys('\t', '\t', '\x1b[B');
     assert.ok(slow.settingsPane().render(WIDE).some(line => line.trimEnd().endsWith('main sessions · default  index not read in time')));
+    assert.ok(slow.settingsPane().render(WIDE).map(line => line.trim()).join(' ').includes('On this host the text of each value is not read in time. A change is carried out'));
     await slow.act('\r');
-    assert.deepEqual(slow.selections.at(-1).options, ['main sessions (default) · not read in time', 'every session · not read in time', 'none · not read in time']);
-    await slow.close(showing);
+    assert.deepEqual(slow.selections.at(-1), { title: 'Activity indexed · not read in time', options: ['main sessions (default)', 'every session', 'none'] });
+    await slow.close(shownSettings.showing);
     await settled('the process of the settings pane\'s reading is gone too', () => children() === NO_READING);
     // A catalogue of another form is refused by the reader, and the pane says what the reader said.
     const failing = harness({ agentDir: corpus.agentDirectory, cwd, index: async () => ({ kind: 'failed', reason: 'the session index\'s catalogue has format 9' }) });
@@ -466,7 +496,7 @@ test('the reading\'s own process reads what the reader reads, of a catalogue tha
     try {
       assert.equal(made.indexer.acquire(), true);
       await made.pass(MAIN);
-      const outcome = await unhurried({ root: h.root, setting: EVERY }, new AbortController().signal);
+      const outcome = await inOwnProcess({ root: h.root, setting: EVERY }, new AbortController().signal);
       assert.equal(outcome.kind, 'answered');
       const { at: _at, leaseExpired: _expired, ...read } = outcome.answer.reading;
       const { at: _other, leaseExpired: _stale, ...direct } = readIndex({ root: h.root, setting: EVERY }, { now: () => 0 }).reading;
@@ -476,7 +506,7 @@ test('the reading\'s own process reads what the reader reads, of a catalogue tha
       await settled('the process of the reading is gone', () => children() === NO_READING);
       // A reading whose asker gives up is ended with its process.
       const abort = new AbortController();
-      const cancelled = inProcess({ root: h.root, setting: MAIN }, SLOW_THREAD, 10_000, abort.signal);
+      const cancelled = inProcess({ root: h.root, setting: MAIN }, SLOW_THREAD, PANE_READ_BOUND_MILLISECONDS, movedClock().clock, abort.signal);
       abort.abort();
       assert.deepEqual(await cancelled, { kind: 'failed', reason: 'the call was cancelled' });
       await settled('the process of the cancelled reading is gone', () => children() === NO_READING);
@@ -705,7 +735,7 @@ test('a catalogue\'s file that a worker made and was kept from writing, in the m
     const { showing } = await h.settings();
     h.keys('\t', '\t', '\x1b[B');
     await h.act('\r');
-    assert.deepEqual(h.selections.at(-1).options, ['main sessions (default) · not measured yet', 'every session · not measured yet', 'none · not measured yet']);
+    assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed · not measured yet', options: ['main sessions (default)', 'every session', 'none'] });
     await h.close(showing);
     assert.deepEqual(listing(scratch), before, 'the settings pane made nothing');
     assert.equal(h.asked.length, 2);
