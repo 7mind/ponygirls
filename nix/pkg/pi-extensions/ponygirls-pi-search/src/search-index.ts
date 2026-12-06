@@ -253,11 +253,16 @@ export function privateDirectory(directory: string): string {
   const bytes = realpathSync.native(directory, BYTES);
   const real = bytes.toString(UTF8);
   if (!Buffer.from(real, UTF8).equals(bytes)) throw new IndexDirectoryNotNameable(directory);
-  const status = statSync(real);
-  if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
-  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(real, 'not-owned');
-  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(real, 'accessible-to-others');
+  requirePrivate(real);
   return real;
+}
+
+/** Refuses a directory that is not the user's own, or whose mode lets its group or others read, write or enter it. */
+export function requirePrivate(directory: string): void {
+  const status = statSync(directory);
+  if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
+  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(directory, 'not-owned');
+  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(directory, 'accessible-to-others');
 }
 
 /** Opens the index of `directory` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
