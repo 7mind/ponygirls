@@ -27,6 +27,14 @@ exposes credentials or data. Everything else is an advisory and does not block.
 - Tests: say whether a test would fail if the code it guards were removed. A test made to pass by a forced
   exit, a skip, a removed case, a retry or a lengthened timeout is a finding (the repository's rule forbids it).
 
+## Decided by the owner: not a finding
+
+On 6 December 2026 the owner removed the rule that kept "guarded" tool results (a Blabber search, an answer
+that carries one) out of other stores, in these words: "I guess we should drop all these fucking guards.
+Bullshit." That a text of a Blabber result, or any text a tool might withhold from a model later, stands in an
+answer of `recall`, in the context archive, in the session index or in Chronicle is therefore not a finding
+and is not reported. Briefs and READMEs written before that day may still name the rule: they are history.
+
 ## Rounds
 
 At most two. In the second round, check your own findings and the diff of the corrections only. A new blocker
