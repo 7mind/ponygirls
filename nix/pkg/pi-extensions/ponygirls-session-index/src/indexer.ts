@@ -305,9 +305,9 @@ export class Indexer {
   }
 
   #removeFrom(index: SearchIndex, id: number): void {
-    for (let left = 1; left > 0;) {
+    for (let more = true; more;) {
       this.#beat('removing');
-      left = this.#step('removed', () => this.#inIndex(index, () => removeSomeOf(index, id)));
+      more = this.#step('removed', () => this.#inIndex(index, () => removeSomeOf(index, id)));
     }
   }
 

@@ -11,9 +11,9 @@ export function putPart(index: SearchIndex, address: PartAddress, text: string):
   index.put({ key: keyOf(address), digest: digestOf(text), text, group: groupOf(address.file) });
 }
 
-/** Removes documents of a file, as many as the engine removes in one write transaction; how many are left. */
-export function removeSomeOf(index: SearchIndex, file: number): number {
-  return index.removeGroup(groupOf(file)).left;
+/** Removes documents of a file, as many as the engine removes in one write transaction; whether more are left. */
+export function removeSomeOf(index: SearchIndex, file: number): boolean {
+  return index.removeGroup(groupOf(file)).more;
 }
 
 // The lease is a row of the catalogue, and an index is another database: a worker that lost the lease while it
