@@ -22,10 +22,10 @@ names: no instruction file of the repository, no conversation.
 
 S0 landed as merge `5f4b86a08`; what it established about the addon is `usearch-addon-facts.md`. Landed since: S1
 (`ac10c5280`), S2b1 (`cfb0b212a`), S2a (`c69ef43e6`), S6b (`e398f46fe`), S4 (`bce3ccfc6`), S2b2 (`207c358bb`), S2c
-(with the merge before this note's commit). Still to be briefed, in this order of dependence: S3b the Historian's
-search by meaning (after S3 and S6a); S5b the comparison of agents that decides whether archived output
-is embedded (only if S5a says proceed; it needs a hybrid mode of the archive behind a switch that is off); a status
-pane, after a mockup the owner confirms.
+(`6841767b3`), S6a (`7e4f06a8a`), S3 (with the merge after this note's commit). Still to be briefed, in this order
+of dependence: S3b the Historian's search by meaning; S5b the comparison of agents that decides whether archived
+output is embedded (only if S5a says proceed; it needs a hybrid mode of the archive behind a switch that is off); a
+status pane, after a mockup the owner confirms.
 
 Known limits of what has landed, each to be removed before the unit named with it:
 
@@ -38,6 +38,11 @@ Known limits of what has landed, each to be removed before the unit named with i
   sd-switch waits two unless `systemd.user.servicesStartTimeoutMs` says more: an activation that starts the unit
   then fails (seen on the first deployment; the host's configuration now sets the option). S6a gives the module
   `embeddingServer` a default of its own for that option.
+- **The engine's only transaction is a write transaction** (S3): a consumer that wants several reads of one state
+  (the Historian's `find` asks what the index holds, a digest per document, and then its question) takes the
+  index's write lock for that time, and another process on the same index waits, up to the engine's busy timeout
+  of 5 s, after which that process gives its index up for the session and reads the journal. A read transaction
+  in the engine removes this; it is wanted before the Historian's search by meaning (S3b).
 - **The context archive's index has no switch of its own** (S4): it is on wherever the extension is loaded, and
   turns itself off for a session after a second failure. No setting is planned: nobody has asked for one.
 

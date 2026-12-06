@@ -12,6 +12,27 @@ search index".
 **Base:** the commit your worktree starts from. Work only in that worktree; commit there (one commit per finished
 part); do not push.
 
+
+**Amended by the coordinator on 2026-12-06, after two review rounds** (the second reviewer approved both rounds;
+the first kept two findings). The text below is the contract as amended:
+
+- **Hits are in the journal's order, in both modes: the episode revised last first, its title before its claims.**
+  Nothing is ranked. "Best first" was a sentence of the brief without a need behind it: a journal's claims are
+  short, and an order that depends only on the journal keeps the pages of a `find` complete while the index
+  catches up between them, which a ranking did not (the first round's finding). A ranking comes with the search
+  by meaning, in the unit after this one.
+- **An excerpt stands around the first word or part that the query asks for** in any of the forms the query can
+  be met by. It is a pointer for reading; it need not be the place that makes the claim hold the query (a query
+  `fooBar` is met by `foobar`, or by `foo` and `bar`; a claim with a lone `foo` before its `foobar` has its
+  excerpt at that `foo`). The context archive's word mode has the same rule.
+- **The sentence that says what a journal is** now also says that it is not an instruction, and it is one
+  constant of the extension: summaries uploaded to Chronicle from now on begin with the new wording too. That
+  is accepted: nothing reads that line by its text.
+- Recorded, not changed: a `find` asks the index what it holds inside one of the engine's transactions, which
+  are write transactions, and reads a digest per document; another session of the project that searches at the
+  same moment waits for it (`campaign.md`, known limits). Deciding whether the tool is offered reads the
+  configuration once more where the journal has no episode.
+
 ## Purpose
 
 The Historian writes a project journal: episodes, each a series of revisions, each revision a title, a kind, a
@@ -74,11 +95,11 @@ the same shape for the same reason):
   section, its basis, its text and the description of its evidence (above). An episode or a revision that does
   not exist is refused with a reason, not answered with an empty object. The answer is bounded like the other
   tools' (a named number of characters); a revision beyond the bound is returned in pages by `offset`.
-- **`find`, mode `words`** (the default): the claims of latest revisions that hold every word of the query, by the
-  engine's word rule, best first; each hit with the episode id, its title and status, the revision, the claim's
-  section and basis, and an excerpt around the first word the query asks for, with the position that `read` needs
-  to show the whole claim. `total` as the engine gives it. The engine's refusals reach the model with their
-  reason.
+- **`find`, mode `words`** (the default): the titles and claims of latest revisions that hold every word of the
+  query, by the engine's word rule, in the journal's order (the episode revised last first); each hit with the
+  episode id, its title and status, the revision, the claim's section and basis, and an excerpt around the first
+  word or part the query asks for, with the position that `read` needs to show the whole claim. `total` is the
+  number of texts that hold the query. The engine's refusals reach the model with their reason.
 - **`find`, mode `literal`**: the claims of latest revisions that contain the query exactly (case-sensitive); the
   engine names the candidates, the claim's text is read from the journal and searched, so an answer never rests
   on the index alone.
