@@ -740,11 +740,14 @@ whatever character makes it, is followed by the indentation (an empty line stays
 a title, a time, an actor or a key it becomes a blank. The journal's identities (episode ids,
 revision numbers, evidence refs and digests, native session and entry ids) are not shown.
 
-Two kinds of event are shown instead as their JSON text on one line, with JSON's escapes, after
-the name `message as JSON:`. One is an event whose text was cut at capture because it was longer
-than 48,000 characters; its gap says so. The other is a message that nests arrays and objects
-deeper than 16 levels, whose indentation would otherwise grow with every level. Of 12,304 events
-of real sessions looked at on 6 December 2026, 8 had been cut and the deepest had 8 levels.
+Two kinds of event are shown instead as their JSON text, with JSON's escapes, after the name
+`message as JSON, escaped:`. One is an event whose text was cut at capture for its length; its
+gap says so. The other is a message that nests arrays and objects deeper than 16 levels, whose
+indentation would otherwise grow with every level. Of 12,304 events of real sessions looked at on
+6 December 2026, 8 had been cut and the deepest had 8 levels; the text shown for an event was at
+most 1.66 times its stored JSON, and 1.08 times over all of them. That factor has a bound but not
+a small one: a message made of very short values nested 16 levels deep takes up to 18 times its
+stored size, since every value is a line of its own behind its indentation.
 
 **What the model writes.** One item on a line:
 
@@ -765,7 +768,7 @@ to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `O
 `OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
 colon and a statement of one line. `STATUS` is required. `TITLE` and `KIND` are required for a
 new episode; an update that omits them keeps the episode's (a stored title that redaction made
-longer than the bound is kept as far as the bound). An answer without entries is the word
+longer than the bound is kept as far as the bound, without a split character). An answer without entries is the word
 `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters in a title and 8,000
 in a statement. A line of the answer ends at every character that ends a line for some reader:
 line feed, carriage return, vertical tab, form feed, next line, line and paragraph separator.
