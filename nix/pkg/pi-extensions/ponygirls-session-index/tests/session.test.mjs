@@ -202,8 +202,16 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   const second = index.catalogue.lease().pid;
   f.replies.push('Another.'); await f.session.prompt('And now?');
   assert.equal(f.offered(), true);
-  await f.end();
+  // The session ends: its worker goes, and the tool is withdrawn with it. A model that this process asked once more
+  // (as a next session of the same process would) is not offered the tool by a session that is over.
+  await f.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
   await until('the second worker to end', () => !alive(second));
+  f.replies.push('After the end.'); await f.session.prompt('Anything?');
+  assert.equal(f.offered(), false, 'the tool is hidden again at the session\'s end');
+  const [late] = await f.turn([{ action: 'list' }]);
+  assert.equal(late.isError, true, 'and a call of it is not answered');
+  assert.ok(!late.content[0].text.includes('newest first'));
+  await f.end();
   assert.equal(index.catalogue.lease(), null);
   assert.deepEqual(f.errors, []);
 });
