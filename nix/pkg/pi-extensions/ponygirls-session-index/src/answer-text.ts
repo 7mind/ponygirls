@@ -80,7 +80,7 @@ function rankedText(ranked: Ranked, offset: number): string[] {
   const { complete, unembedded, countedAgo } = ranked.embedding;
   const counted = unembedded === null || countedAgo === null ? null : `${count(unembedded, 'passage', 'passages')} of the whole conversation, of every session and not only of those asked about, had no vector ${ageWords(countedAgo)} ago`;
   if (!complete) lines.push(`The embedding of the conversation is not complete: ${counted ?? 'how many passages have no vector has not been counted yet'}. A passage without a vector is ranked by its words only.`);
-  else if (unembedded !== null && unembedded > 0 && counted !== null) lines.push(`${counted}, and cannot be embedded: their text can no longer be read from the session files. They are ranked by their words only.`);
+  else if (unembedded !== null && unembedded > 0 && counted !== null) lines.push(`${counted}, and cannot be embedded: their text can no longer be read from the session files, or is more than the embedding service takes. They are ranked by their words only.`);
   ranked.hits.forEach((hit, at) => lines.push(...rankedHitLines(hit, offset + at + 1)));
   if (offset + ranked.hits.length < ranked.sessions) lines.push(`The next page: offset ${offset + ranked.hits.length} with view ${quoted(ranked.view)}.`);
   return lines;

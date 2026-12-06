@@ -26,9 +26,9 @@ const EXTENSION = process.env.PI_SESSION_INDEX_EXTENSION ?? resolve(import.meta.
 const WAIT_MILLISECONDS = 60_000;
 const POLL_MILLISECONDS = 50;
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-/** What a model reads of the tool besides its answers: the name, the description and the parameters, as they were
- *  before the panes existed (SHA-256 of their JSON at 408733cc1). */
-const TOOL_AS_DECLARED = '12288938b64739b738ba6a2eab05c303e56bbe08c74895086e13b7f1cebd9e1b';
+/** What a model reads of the tool besides its answers: the name, the description and the parameters, as they are
+ *  since the mode `hybrid` (SHA-256 of their JSON; 12288938b647… before it, at 408733cc1). The panes change none of it. */
+const TOOL_AS_DECLARED = 'fe7d91fbab14c3efdedd605bef0c58617fc0e726bc52c8a485b8ac0abbbf64db';
 
 async function until(what, holds) {
   const deadline = Date.now() + WAIT_MILLISECONDS;
