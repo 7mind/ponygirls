@@ -1261,3 +1261,167 @@ removed; outputs in the author's scratch directory (`/tmp/em-u7-s7.qUj2TS`). The
   in 450 s, 16 groups, 257 suites, 2,860 cases, none failed or ignored. No case was found that depended on a user
   of an earlier case. Its log is `chronicle/target/test-runs/20261206T030538Z.tuT4kD/backend.log` in the worktree
   (an ignored directory).
+
+## Group 3, slice S8: the texts (U7.R25, U7.R28, the comments of U7.R27)
+
+Author's task run `3b0e9fac`, 2026-12-06. Before the slice: `git merge task/embedding-models` (`7e18132bc`), which went
+by itself: `30a80c526`. The slice is `c0fc92431` (a case's title and one new case), `e9f3ecfff` (the texts) and the
+commit that holds this section. **No behaviour changes**: of the main tree the slice edits two comments of
+`EmbeddingSpaceChange.scala`. The specification's amendments B12 and B13 were made while the slice was written
+(`b6e874144` on the campaign's line) and are cited from there (`git show task/embedding-models:…`); the line was
+not merged again.
+
+### What was written, and where
+
+Lines are of the tree at `e9f3ecfff`. `operations.md` is `chronicle/docs/operations.md`.
+
+- **`operations.md`, the section "A change of the embedding model (migration 040)"** (`:1355-1845`), under "Models",
+  after "The embedding identity (migration 037)". Its headings: the preconditions of performing a change (`:1370`,
+  the list of U7.R28's seven points); the order of a change (`:1434`, the order of the specification's 8.5); what
+  the start does (`:1463`: migration 040, who is retargeted, the jobs with U7.R5's table, all of it or nothing, the
+  lines with the meaning of each number, the gate of the vector index with its two refusals, the build and the
+  drop); while the archive is embedded again (`:1577`: the job, a new revision, the claim order, what a reader is
+  answered with 6.3's table, how far the change is, a process of the earlier identity, an owner's selection from
+  before the start, how long, space); the two job errors (`:1694`); a declared identity (`:1734`); a change during
+  a change, and a return (`:1759`); two spaces of the same dimensions (`:1779`); the one-way step (`:1804`).
+- **`operations.md`, sentences that the unit made untrue.** "Claim order columns": what bulk work is and who writes
+  both values (`:411-417`), the third case of "Start fill" (`:429-433`), U7.R15's sentence in "Reseed" (`:436-438`).
+  The paragraph "A start beside a serving stand-by, after the first application" (`:591-597`). Under "Models": the
+  managed role's one new revision (`:1312`), the Nix modules' paragraph (`:1327`), "After a start that adopted
+  another manifest" (`:1344`, narrowed to owners of another annotation identity and of a target that is not
+  registered), the hold's last sentences (`:1348`). "Failure recovery": "Startup does not retarget existing owners"
+  (`:1927`).
+- **`chronicle/CONTRACT.md`**: which existing targets a start moves (`:128`); the refusal's text in the error
+  vocabulary (`:135`); the section "A change of the embedding space (no wire change, 1.9.0)" (`:157-165`: the
+  retargeting, the two job errors, what a job takes, the three states of a session for a reader); a switch's
+  selection from before a retargeting start (`:171`); `waitingSince` and `bulk` (`:321`).
+- **`chronicle/README.md`**: the hold's restart (`:860`); a change of the embedding identity is acted on by the
+  start, where the paragraph said that it requires an owner's rebuild (`:866`); the start's gate of the vector
+  index, where it said that a start creates the index (`:870`).
+- **`nix/nixos/chronicle.nix`**: the descriptions of `embedding.manifestUrl`, `embedding.revision` (ruling D15) and
+  `indexing.claimOrder` (point 3 below). No name, type or default changes.
+- **Comments** (U7.R27): `main/.../EmbeddingSpaceChange.scala`, the object's and `retarget`'s, which named the
+  specification alone for the operator's preconditions and for a start beside a serving process, name the
+  operations text beside it (S3 had left this open). Every other comment that U7.R27 names was read and stands as
+  the slices before left it: `IndexCheckpoints` (`windowDecision`, `publishedContent`, "What is kept"),
+  `ArchiveLifecycle.start`'s first-phase list, `FailureRecord.terminal`, `SearchIndex.search` and
+  `embeddingProgress`.
+- **Tests.** `test/.../SearchIndexTest.scala:455`: the title of the contract's case is "a semantic leg is refused
+  while the reader's own target, or the target of an owner of a session of the reader's corpus, is a profile that
+  is not registered; lexical search and the tag catalog are not refused" (S6's point 11); no assertion changes.
+  `test/.../OwnerProfileSwitchHttpTest.scala`: one case, below.
+
+### What each text was read from
+
+| The text says | Requirement | Read in (main tree, `chronicle/server/src/main/scala/chronicle/`) |
+|---|---|---|
+| who is retargeted, at every start, where in the start; nothing written without an owner | U7.R1, U7.R2 | `EmbeddingSpaceChange.scala:60-62` (`selection`), `:158-169` (`retarget`); `PostgresLifecycle.scala:244-322` (the first transaction: `:281` the ledger, `:283` the profiles, `:311` the targets, `:315` the retargeting) |
+| the jobs of the retargeted owners' sessions; U7.R5's table; the run that a job continues | U7.R4, U7.R5, U7.R30 | `EmbeddingSpaceChange.scala:92-136` (`statement`: `ended` `:104`, `chains` `:108`, `closed` `:112`, `made` `:116`, `continued` `:130`) |
+| all of it or nothing; a start that fails later | U7.R2, U7.R8 | `PostgresLifecycle.scala:49-61` (the header), `:316`, `:337-339` |
+| the three lines, when each is logged, the meaning of each number; the first claim comes after | U7.R8, U7.R25 | `EmbeddingSpaceChange.scala:33-45` (`Record`, `line`), `:53` (`latest`); `EmbeddingIdentity.scala:66-78`, `:96-97` (`stranded`); `PostgresLifecycle.scala:318-322`; `Main.scala:25-31` (`migrate`), `:176-182` (the start's lines, then the worker) |
+| the gate of the vector index: the bound, the two refusals, asked twice, a refused start leaves nothing; the build | U7.R7, B7 | `PostgresLifecycle.scala:147-183` (`requireSearchIndex` and its comment), `:249`, `:278-279`; `Database.scala:92`; `StoredVector.scala:22-29` |
+| no start drops an index | U7.R7 | `PostgresLifecycle.scala` (no statement drops one) |
+| migration 040 | U7.R31 | `chronicle/migrations/040_embedding_space_change.sql`; `PostgresLifecycle.scala:271` |
+| the job that embeds again: no parent, every piece embedded, the published decision or the failure, no reservation and no request | U7.R11, U7.R13, U7.R14, U7.R16 | `Models.scala:292-302` (`decided`), `:625-653`; `IndexCheckpoints.scala:174-235` (`windowDecision`, `publishedContent`), `:85` (`covers`); `Database.scala:764-775` (`publicationParent`: `p.profile=?`) |
+| a new revision meanwhile | spec 4.1 | `Database.scala:252-267` (`switched`), `:282-285` (`successorOrder`) |
+| the claim order; the reseed's class; `source-id` gives no precedence | U7.R15, spec 4.1 | `ClaimOrderSeed.scala:9-36`; `ClaimOrder.scala:36-57`; `Core.scala:519` (`LargeJobs.windows`) |
+| embedded, pending, waiting; who is refused, with which text; `unknown` first | U7.R19, U7.R20, U7.R22, B9 | `IndexProfiles.scala:90-103` (`visible`), `:104-119` (`semantic`: `:117` before `:118`); `Application.scala:149-154`; `Search.scala:79-86`, `:128-143`; `Database.scala:298-301` (`indexVisible`) |
+| a waiting session in each mode | U7.R20, U7.R21, spec 6.3 | `Search.scala:429-463` (the lexical statements have no test of the profile, `:436`, `:439`; the hybrid's text leg has, `:458`, `:463`; the semantic leg `:447`); `ArchiveIndex.scala:322` (word lists in the Hybrid mode alone), `:377-412`, `:414-419` (`membership`), `:514-519` |
+| no client falls back | U7.R22 | `chronicle/cli/src/errors.ts:15-25` |
+| no operation and no view delivers the counts | U7.R23 | `Search.scala:143`, `:573` are the only definitions; no caller in the main tree, none in `chronicle/web/src` (searched) |
+| a process of the earlier identity: what it refuses the retargeted owners | spec 3.2 | `Database.scala:27-31` (`ingestTarget`); `IndexProfiles.scala:16` (`resolve`); `Activity.scala:232-236`; `Auth.scala:392`, `:513`, `:519`; `Database.scala:1079-1082`; `Application.scala:129-134` (the hold's code) |
+| …and that it still applies a switch for an owner that the start did not retarget | S3's inference | `OwnerProfileSwitch.scala:38-46` (`plan`), `:50-63` (`apply`); **observed**: the new case |
+| an owner's selection from before the start | U7.R6, B3 | `OwnerProfileSwitch.scala:40-42`, `:55-57`; `ReindexCohort.scala:37-42`, `:59-61`, `:80-87` |
+| the two job errors; what an owner can do | U7.R4, U7.R13 | `EmbeddingSpaceChange.scala:32`; `IndexCheckpoints.scala:60`; `FailureRecord.scala:16-18`; `Database.scala:235-246` (`Jobs.retry`); `RetryFailedJobs.scala:13-14`; `ReindexCohort.scala:91-104`; `Models.scala:300-301`, `:708-715`, `:987` |
+| a declared identity: every value, no check, what goes wrong | U7.R25, spec 7.3 | `IndexProfiles.scala:9-12` (`EmbeddingSpaceDescriptor.from`); `EmbeddingIdentity.scala:127-130` (`declared`: no guard), `:115-118` (`held`); `Models.scala:169-187` (`OpenAIEmbedder`) |
+| a third manifest; a return | U7.R24, spec 7.1, 7.2 | the statement above; the cases of S3 and S7 (`EmbeddingSpaceStartContract`, `EmbeddingSpaceJobContract`), by their titles |
+| two spaces of the same dimensions | U7.R21, B13, spec 6.4 | `IndexProfiles.scala:122`; `Search.scala:447`, `:450`, `:490-494`; `ArchiveIndex.scala:363`, `:406`, `:409`; `SemanticLeg.scala:27-28`, `:50-64` |
+| the one-way step: the first of the three points | spec 3.2 | the release before the unit, `git show 3cc4aac6f:…/IndexCheckpoints.scala`, `referenced` (`:116-123` there); `Models.scala:983` (`fatal`) |
+| whether a database has passed the step | spec 3.2 | `PublishedDecisions.scala:23-25` (`secondSpace`) |
+| ClickHouse retargets nobody | U7.R27 | `ArchiveLifecycle.scala` (the first-phase list's last sentence) |
+
+### What is observed, what is read, what is inferred
+
+- **Observed by a run of this slice**: a process that was not started again applies a switch's selection for an
+  owner whom another process's start under another embedding space did not retarget (an owner of another annotation
+  identity); the owner then targets that process's profile, and the next start under the other space retargets it.
+  The new case of `OwnerProfileSwitchHttpTest` (the browser's process is of the fixture's second annotation model;
+  the other process is `EmbeddingSpaceCases.space` of it). S3's author had inferred it. The case passes on the code
+  as it is: it is a case of what the unit built, and nothing was changed to make it pass.
+- **Read in the code, as the table says, and asserted by cases of the slices before** (their titles read, not run
+  again here): everything else that the texts say of this release.
+- **Read in the specification and not in code of this tree**: what a process of a release before the unit does
+  with the jobs that a retargeting queued (3.2's second and third point; the first was read in that release's
+  code); which sessions fail `annotation-decision-unmatched` (4.9: model identity v1; the text says that it was
+  counted on no database); the cost of a published head without an epoch (B12; the text says "not measured on a
+  server"); the estimates of space (8.4, cited and not copied).
+- **Inferred, and said so where the text has it**: a start made while the operator's concurrent build of the vector
+  index runs is refused with the message of an interrupted build (the gate's check reads `pg_index.indisvalid`,
+  which PostgreSQL leaves false until a concurrent build has ended; no case starts beside a build). That a switch's
+  selection of a retargeted owner, confirmed through a process whose own profile the owner now targets, is refused
+  `conflict` is read from `OwnerProfileSwitch.apply` (`:55-57`); S3's case observes `unavailable` while the spaces
+  differ and `conflict` after a return. Which units of a serving process can hold an owner's target row and then
+  wait for a table that a start holds: not established (the text says so).
+
+### What differs from the plan, and from the specification's letter
+
+1. **One section under "Models"**, with headings of the fourth level. U7.R25 asks for paragraphs "under Models" and
+   U7.R28 for a section that holds them; one place is both. The document had no heading below the third level.
+2. **U7.R28's last clause is not written** ("two later spaces of equal dimensions, both stored so, share one
+   again"): the specification of the later unit gives every space registered from it on an index of its own. Told
+   to the coordinator; withdrawn by amendment B13. Of that unit the text says that it is not built and that a new
+   space's vectors will then have an index of their own.
+3. **A third option description** beyond ruling D15's two: `indexing.claimOrder` said "bulk retry-failed and
+   rebuilds versus everything else", and since S3 a published session that is embedded again is bulk work too.
+4. **A third precondition is not met on this tree, beside the two that the brief names**: the dashboard's progress
+   (U7.R28, point 3). `SearchIndex.embeddingProgress` has no caller and Chronicle's dashboard has no view; the text
+   says that the view is not built for Chronicle and that the refusal alone shows the progress.
+5. **More sentences were untrue than the plan's D15 lists**: `operations.md`'s "Startup does not retarget existing
+   owners" (Failure recovery), "A restart adopts the reported manifest instead, with the consequences above" (the
+   hold), the first bullet of "Claim order columns"; `CONTRACT.md:128` ("Existing targets require a fresh confirmed
+   owner rebuild, not automatic startup retargeting"), `:321` (`bulk`); `README.md:870` ("Startup creates the
+   configured dimension's … index"). Each is corrected in its place. Not touched: `README.md:864` ("no startup
+   retry or retarget occurs"), which is of the deployment of the reservation-aware worker, and `CONTRACT.md`'s
+   `ProfileNotRun`, which stays true of an owner whom a start does not move.
+6. **B3 in the process's terms.** The switch's refusal is `unavailable` "while the owner's target is of another
+   embedding space than the profile of the process that is asked": `plan` compares the registered space of the
+   owner's target with that of the asked process's preferred profile. The specification's "than the selection's"
+   is the same space in the case that S3 observed.
+7. **The backup's place in the order.** 8.5 lists it second. The text keeps that place and says what it must
+   precede: the start that adopts, and where the model was changed under an earlier release the first start of
+   this release.
+8. **Figures of the team's database are not copied** into the operations text (space, counts, the index's size):
+   the text names the specification's sections 4.9 and 8.4 and amendment B12 for them.
+9. **Size.** The plan estimated 300 lines of text; the section is 490, the other edits about 40.
+10. **The README's leg tables are not made in these commits.** Their script reads the reports of the two lanes
+    (`test.sh backend`, then `test.sh clickhouse`), which by the coordinator's word run after the corrections of the
+    group's review are merged into this worktree; the tables are made once, then.
+
+### What the next author must know
+
+- The texts state as **not built**: the count before a change, the stored form of a new space's vectors, the
+  dashboard's view of the progress; as **not made**: the measurement of U7.R26. The unit that builds one of them
+  changes these places of `operations.md`: precondition 1, 3, 5 or 6 and the order's step of the same matter;
+  "How far the change is" and the sentence under 6.3's table (the view); "Two spaces of the same dimensions", the
+  last paragraph, and the gate's bullet (the stored form: the specification of that unit lists what it changes of
+  U7's sentences); `chronicle/README.md:866` names the two that the brief names.
+- The command-line client's fallback during a change (unit U7b, part 2) changes "No client falls back to word
+  search on this refusal" (`operations.md`, "What a reader is answered") and `CONTRACT.md:135`.
+- A title of a contract's case changed: a list of cases by name, if a later tool keeps one, has the new title.
+
+### Open
+
+- U7.R26, the measurement (D16).
+- The runs of the slice's end and the README's leg tables: after the merge of the review's corrections (point 10).
+
+### Runs
+
+Inside `nix develop .#chronicle`, one sbt at a time, on one PostgreSQL cluster that the run made and removed; the
+output is in the author's scratch directory (`/tmp/em-u7-s8.UCWV15`).
+
+- `testOnly chronicle.OwnerProfileSwitchHttpTest chronicle.SearchIndexDummyTest`, on the tree of `c0fc92431` before
+  its commit, 03:50:06 to 03:50:42 UTC, the 1-minute load 37 and 41: `OwnerProfileSwitchHttpTest` 6 cases (5 before
+  the slice), `SearchIndexDummyTest` 44; none failed or ignored. The new case and the case with the new title are in
+  the reports by their names.
+- Not run for these commits: `test.sh backend`, `test.sh clickhouse`, the Nix checks, the native build,
+  `scripts/verify`.
