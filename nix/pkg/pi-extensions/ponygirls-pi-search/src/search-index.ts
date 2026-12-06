@@ -9,7 +9,7 @@ import {
   SELECT_HIGHEST_VECTOR_ID, SELECT_VECTORS_OF_DOCUMENT, SELECT_VECTOR_VERSION,
   VECTOR_FORM_VERSION, VECTOR_SCHEMA, VECTOR_TABLE_PREFIX,
 } from './vectors/schema.ts';
-import { indexBody, wordExpression } from './word-tokens.ts';
+import { anyWordExpression, indexBody, wordExpression } from './word-tokens.ts';
 
 export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string }
 export type Scope = { readonly kind: 'all' } | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> };
@@ -31,8 +31,14 @@ export interface SearchIndex {
   literalCandidates(literal: string, scope: Scope): Candidates;
   /** The chunks in scope that hold every run of word characters of `query`, best first. */
   words(query: string, scope: Scope, page: Page): WordPage;
+  /** The chunks in scope that hold at least one of the words the query asks for, best first. */
+  anyWords(query: string, scope: Scope, page: Page): WordPage;
   /** Runs `body` in one transaction: all of its calls take effect, or none. */
   transaction<T>(body: () => T): T;
+  /** Runs `body` in one read transaction: its calls read one state of the index, and no writer waits for it. A
+   *  call that writes is refused inside it (`WriteInsideRead`). The transaction ends when `body` returns, so `body`
+   *  is synchronous: one that returns a promise is not accepted by the type, and is refused (`ReadBodyNotSynchronous`). */
+  read<T>(body: () => Synchronous<T>): T;
   close(): void;
 }
 
@@ -75,6 +81,28 @@ const WORD_MATCHES = 'FROM words CROSS JOIN chunk c ON c.id = words.rowid JOIN d
 // bm25() is smaller for a better match.
 const WORD_PAGE = 'ORDER BY bm25, d.key, c.start LIMIT ? OFFSET ?';
 
+/** What a body of `SearchIndex.read` may return: anything but a promise. A body that returns one would go on after
+ *  its read transaction has ended. */
+export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
+
+/** The body of a `SearchIndex.read` returned a promise. The read transaction ends when its body returns: what the
+ *  body does after that is no part of it. */
+export class ReadBodyNotSynchronous extends Error {
+  constructor() {
+    super('the body of a read transaction of the search index returned a promise; a read transaction ends when its body returns');
+    this.name = 'ReadBodyNotSynchronous';
+  }
+}
+
+/** A call that writes was made inside `SearchIndex.read`. A read transaction is not turned into a writing one:
+ *  it would have to wait for other writers, and could fail where another connection wrote meanwhile. */
+export class WriteInsideRead extends Error {
+  constructor() {
+    super('a call that writes the search index was made inside a read transaction of it');
+    this.name = 'WriteInsideRead';
+  }
+}
+
 export type Row = Record<string, SQLOutputValue>;
 
 export function integer(row: Row, column: string): number {
@@ -91,6 +119,11 @@ export function text(row: Row, column: string): string {
   const value = row[column];
   if (typeof value !== 'string') throw new TypeError(`column ${column} is not a text`);
   return value;
+}
+
+/** What the language takes for a promise when a value is awaited: an object or a function with a callable `then`. */
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function') && value !== null && 'then' in value && typeof value.then === 'function';
 }
 
 /** Why a key or a digest cannot be stored as it is, or null. SQLite would store an unpaired surrogate as U+FFFD,
@@ -226,6 +259,9 @@ export interface Store {
   writing<T>(body: () => T): T;
   /** Runs `body` so that its statements read one state of the database. */
   reading<T>(body: () => T): T;
+  /** Throws `WriteInsideRead` inside a consumer's read transaction: a member that writes calls it before it looks
+   *  at what it was given. */
+  refuseInsideRead(): void;
 }
 
 /** The store of an index that `openSearchIndex` returned. */
@@ -260,6 +296,8 @@ class SqliteSearchIndex implements SearchIndex, Store {
   private readonly wordCountScoped: StatementSync;
   private readonly wordPageAll: StatementSync;
   private readonly wordPageScoped: StatementSync;
+  /** How many bodies of `read` are running, one inside the other: a call that writes is refused while any is. */
+  private readers = 0;
 
   constructor(database: DatabaseSync, versions: IndexVersions) {
     this.database = database;
@@ -291,6 +329,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   put(document: SearchDocument): void {
+    this.refuseInsideRead();
     requireStorable('key', document.key);
     requireStorable('digest', document.digest);
     this.writing(() => {
@@ -327,6 +366,7 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   remove(key: string): boolean {
+    this.refuseInsideRead();
     if (unstorable(key) !== null) return false;
     return this.writing(() => {
       this.deleteVectorsOfKey.run(key);
@@ -349,11 +389,20 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   words(query: string, scope: Scope, page: Page): WordPage {
+    return this.wordPage(wordExpression, query, scope, page);
+  }
+
+  anyWords(query: string, scope: Scope, page: Page): WordPage {
+    return this.wordPage(anyWordExpression, query, scope, page);
+  }
+
+  /** A page of the chunks in scope that match the expression of the query, ranked by BM25, then key, then start. */
+  private wordPage(expressionOf: (query: string) => string, query: string, scope: Scope, page: Page): WordPage {
     if (!Number.isSafeInteger(page.limit) || page.limit < MIN_PAGE_LIMIT || page.limit > MAX_PAGE_LIMIT) {
       throw new SearchRefusal({ kind: 'limit-out-of-range', limit: page.limit, minimum: MIN_PAGE_LIMIT, maximum: MAX_PAGE_LIMIT });
     }
     if (!Number.isSafeInteger(page.offset) || page.offset < 0) throw new SearchRefusal({ kind: 'offset-out-of-range', offset: page.offset });
-    const expression = wordExpression(query);
+    const expression = expressionOf(query);
     return this.reading(() => {
       const keys = scope.kind === 'all' ? null : scopeJson(scope.keys);
       const total = keys === null ? this.count(this.wordCountAll, expression) : this.count(this.wordCountScoped, expression, keys);
@@ -367,6 +416,23 @@ class SqliteSearchIndex implements SearchIndex, Store {
 
   transaction<T>(body: () => T): T {
     return this.writing(body);
+  }
+
+  read<T>(body: () => Synchronous<T>): T {
+    return this.reading(() => {
+      this.readers += 1;
+      try {
+        const result: unknown = body();
+        if (isPromiseLike(result)) {
+          // The promise is nobody's any more: what it comes to is not to end the process as an unhandled failure.
+          Promise.resolve(result).then(undefined, () => undefined);
+          throw new ReadBodyNotSynchronous();
+        }
+        return result as T;
+      } finally {
+        this.readers -= 1;
+      }
+    });
   }
 
   close(): void {
@@ -387,7 +453,12 @@ class SqliteSearchIndex implements SearchIndex, Store {
   }
 
   writing<T>(body: () => T): T {
+    this.refuseInsideRead();
     return this.within('IMMEDIATE', body);
+  }
+
+  refuseInsideRead(): void {
+    if (this.readers > 0) throw new WriteInsideRead();
   }
 
   /** Several statements of one answer read one state of the file. */
