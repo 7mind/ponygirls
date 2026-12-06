@@ -257,10 +257,11 @@ private[clickhouse] trait StorageUnits {
   * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
   * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
   * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
-  * under another embedding space retargets nobody here yet, so after such a start every job of that annotation
-  * identity ends at the read of its first window's decision, until that slice. Beside it one member of those ports
-  * raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the two counts of
-  * imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
+  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
+  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
+  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
+  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the
+  * two counts of imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
