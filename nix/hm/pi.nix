@@ -1178,6 +1178,9 @@ in
             # One `recall` tool over the recall sources of a session (the Historian's journal, the context
             # archive): it calls their own tools and answers with each source's hits under its own heading.
             "${piExtensions}/ponygirls-recall"
+            # A local index of this host's Pi sessions and the tool `session_recall` over it; default off:
+            # a session without its switch on gets no tool, no worker and no file.
+            "${piExtensions}/ponygirls-session-index"
             # The local Chronicle collector daemon in /pony and /chronicle: its
             # state, pause/resume of uploads, exclusion of the current project.
             # It runs `chronicle-collector` from PATH, which reads
