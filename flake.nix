@@ -439,11 +439,15 @@
           ponygirls-session-index = pkgs.runCommand "ponygirls-session-index-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 pkgs.git ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions/ponygirls-session-index} ponygirls-session-index
-            # The project identity of the inbox and the Historian's redaction, at the places they have in the bundle.
-            mkdir -p ponygirls-inbox/src ponygirls-historian/src
+            # The project identity of the inbox, the Historian's redaction and the first line of recall's answers, at
+            # the places they have in the bundle.
+            mkdir -p ponygirls-inbox/src ponygirls-historian/src ponygirls-recall
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-recall/src} ponygirls-recall/src
             cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
             for source in evidence model validation chronicle-model; do
               cp ${./nix/pkg/pi-extensions/ponygirls-historian/src}/$source.ts ponygirls-historian/src/$source.ts
@@ -452,6 +456,15 @@
             mkdir -p node_modules/@ponygirls ponygirls-session-index/node_modules
             ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-privacy node_modules/@ponygirls/chronicle-privacy
+            # What the tool and the sessions of Pi in its tests need: the shared settings and the SDK.
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            mkdir -p node_modules/@earendil-works
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/typebox" node_modules/typebox
             ln -s "$PI_SDK_ROOT/node_modules/@types" ponygirls-session-index/node_modules/@types
             cd ponygirls-session-index
             tsc -p tsconfig.json
@@ -461,7 +474,7 @@
             # without a test, which a bare node --test does not all do.
             NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
               --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-session-index.xml" \
-              tests/*.test.ts || status=$?
+              tests/*.test.ts tests/*.test.mjs || status=$?
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
             test "$status" -eq 0
           '';
