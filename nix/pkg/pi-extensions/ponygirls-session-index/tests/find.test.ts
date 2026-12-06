@@ -1,6 +1,6 @@
 // `find` against a plain scan of the files: every combination of mode, scope, session and bounds of time returns
-// exactly the sessions the scan finds, one hit a session, conversation before activity, on pages that neither
-// repeat nor skip a session; and the order is that of the sessions' best passages.
+// exactly the session files the scan finds, one hit a file, conversation before activity, on pages that neither
+// repeat nor skip a file; and the order is that of the sessions' best passages.
 import assert from 'node:assert/strict';
 import { closeSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,43 +11,57 @@ import type { Filter, Found, Hit, Mode } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import type { SessionIndex } from '../src/session-index.ts';
 import type { Setting } from '../src/setting.ts';
-import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, FIRST_START, at, fixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
+import { ACTIVITY_WORD, CONVERSATION_WORD, DECOY, FIRST_PAGE, FIRST_START, UNENDED_WORD, at, fixtures, jointFixtures, keyOfPlace, scanned, type Fixture } from './recall-support.ts';
 import { Corpus, NO_REDACTION, assistant, holdingBench, text, toolCall, toolResult, user, withScratch, write, type Bench } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
 const DAY = 24 * 3600 * 1000;
 const PAGE = 3;
-const WORD_QUERIES = ['alpha', 'alpha bravo', 'golf hotel echo', ACTIVITY_WORD, CONVERSATION_WORD, `${ACTIVITY_WORD} alpha`, 'nowhere'];
-const LITERALS = ['alpha bravo', 'bravo alpha', ACTIVITY_WORD, CONVERSATION_WORD, 'golf hotel', 'nowhere', 'ha b a'];
+const WORD_QUERIES = ['alpha', 'alpha bravo', 'golf hotel echo', ACTIVITY_WORD, CONVERSATION_WORD, `${ACTIVITY_WORD} alpha`, 'nowhere', UNENDED_WORD];
+const LITERALS = ['alpha bravo', 'bravo alpha', ACTIVITY_WORD, CONVERSATION_WORD, 'golf hotel', 'nowhere', 'ha b a', UNENDED_WORD];
+/** The file that a hit is of: a session id may be that of two files. */
+const pathOf = (index: SessionIndex, hit: Hit): string => index.catalogue.file(addressOf(keyOfPlace(hit.place))!.file)!.path;
 
-async function withIndex(setting: Setting, body: (scene: { files: Fixture[]; index: SessionIndex; bench: Bench; scratch: string; corpus: Corpus }) => void | Promise<void>): Promise<void> {
+async function withIndex(setting: Setting, body: (scene: { files: Fixture[]; index: SessionIndex; bench: Bench; scratch: string; corpus: Corpus; unendedBytes: number }) => void | Promise<void>, joint = false): Promise<void> {
   await withScratch(async (scratch) => {
     const corpus = new Corpus(scratch);
-    const files = fixtures(corpus, scratch, 71);
+    const { files, unendedBytes } = joint ? jointFixtures(corpus, scratch, 71) : { files: fixtures(corpus, scratch, 71), unendedBytes: 0 };
     const bench = holdingBench({ root: join(scratch, 'index'), agentDirectory: corpus.agentDirectory });
     try {
       await bench.pass(setting);
-      await body({ files, index: bench.index, bench, scratch, corpus });
+      await body({ files, index: bench.index, bench, scratch, corpus, unendedBytes });
     } finally {
       bench.close();
     }
   });
 }
 
+/** The filters alone and together: each of project, session, after and before with each other, over the files
+ *  that a filter can get wrong. */
 function filters(files: readonly Fixture[]): Array<{ name: string; filter: Filter }> {
-  const projects = [...new Set(files.map((file) => file.project))];
+  const projects = [...new Set(files.map((file) => file.project))].sort();
   const all: Filter = { project: null, session: null, after: null, before: null };
+  const day = (n: number) => at(FIRST_START + n * DAY);
   return [
     { name: 'every project', filter: all },
     ...projects.map((project, at) => ({ name: `project ${at}`, filter: { ...all, project } })),
-    { name: 'one session', filter: { ...all, session: 'session-3' } },
-    { name: 'one session of another project', filter: { ...all, project: projects[1]!, session: 'session-3' } },
+    { name: 'one session id, which two files have', filter: { ...all, session: 'session-3' } },
+    ...projects.map((project, at) => ({ name: `that session id in project ${at}`, filter: { ...all, project, session: 'session-3' } })),
+    { name: 'that session id from the fifth day', filter: { ...all, session: 'session-3', after: day(4) } },
+    { name: 'that session id before the fifth day', filter: { ...all, session: 'session-3', before: day(4) } },
+    { name: 'that session id in a span that holds neither file', filter: { ...all, session: 'session-3', after: day(4), before: day(20) } },
+    { name: 'that session id in a span that holds both', filter: { ...all, session: 'session-3', after: day(3), before: day(21) } },
+    { name: 'that session id, one project, one span', filter: { ...all, project: projects[1]!, session: 'session-3', after: day(20), before: day(21) } },
+    { name: 'the subagent whose directory is of another project, in its governing project', filter: { ...all, project: projects[0]!, session: 'sub-elsewhere' } },
+    { name: 'the same in the project of its directory', filter: { ...all, project: projects[1]!, session: 'sub-elsewhere' } },
+    { name: 'the session whose directory is gone', filter: { ...all, session: 'removed-cwd', after: day(6), before: day(7) } },
+    { name: 'the file that is being written', filter: { ...all, session: 'being-written' } },
     { name: 'a session that is none', filter: { ...all, session: 'no-such-session' } },
     { name: 'a project that is none', filter: { ...all, project: '/no/such/project' } },
-    { name: 'from the fifth day', filter: { ...all, after: at(FIRST_START + 4 * DAY) } },
-    { name: 'before the fifth day', filter: { ...all, before: at(FIRST_START + 4 * DAY) } },
-    { name: 'days three to nine of one project', filter: { ...all, project: projects[0]!, after: at(FIRST_START + 2 * DAY), before: at(FIRST_START + 9 * DAY) } },
-    { name: 'a span that holds nothing', filter: { ...all, after: at(FIRST_START + 5 * DAY), before: at(FIRST_START + 5 * DAY) } },
+    { name: 'from the fifth day', filter: { ...all, after: day(4) } },
+    { name: 'before the fifth day', filter: { ...all, before: day(4) } },
+    ...projects.map((project, at) => ({ name: `days three to nine of project ${at}`, filter: { ...all, project, after: day(2), before: day(9) } })),
+    { name: 'a span that holds nothing', filter: { ...all, after: day(5), before: day(5) } },
   ];
 }
 
@@ -73,35 +87,48 @@ function pages(index: SessionIndex, mode: Mode, query: string, filter: Filter, s
 }
 
 for (const setting of ['everything', 'conversation-and-main-activity'] as const) {
-  test(`${setting}: every question finds exactly the sessions that a scan of the files finds`, async () => {
-    await withIndex(setting, ({ files, index }) => {
-      let nonEmpty = 0, withActivityOnly = 0;
+  test(`${setting}: every question, by words and by an exact text, under every filter alone and joined, finds exactly the session files that a scan of the files finds`, async () => {
+    await withIndex(setting, ({ files, index, unendedBytes }) => {
+      // What the fixture is made for: the catalogue places each file as the scan expects.
+      const placed = Object.fromEntries(index.catalogue.files().map((file) => [file.path, { project: file.project, session: file.session, started: file.started }]));
+      assert.deepEqual(placed, Object.fromEntries(files.map((file) => [file.path, { project: file.project, session: file.session, started: new Date(file.started).toISOString() }])));
+      assert.equal(files.filter((file) => file.session === 'session-3').length, 2);
+      let nonEmpty = 0, withActivityOnly = 0, twoOfOneId = 0;
       for (const [mode, queries] of [['words', WORD_QUERIES], ['literal', LITERALS]] as const) {
         for (const query of queries) {
           for (const { name, filter } of filters(files)) {
             const expected = scanned(files, NO_REDACTION, setting, mode, query, filter);
             const { hits, answers } = pages(index, mode, query, filter, setting);
             const label = `${mode} "${query}", ${name}`;
-            const sessions = hits.map((hit) => hit.session.session);
-            assert.equal(new Set(sessions).size, sessions.length, `${label}: no session twice`);
-            const conversation = hits.filter((hit) => hit.body === 'conversation').map((hit) => hit.session.session);
-            assert.deepEqual(sessions.slice(0, conversation.length), conversation, `${label}: conversation before activity`);
-            assert.deepEqual([...conversation].sort(), expected.conversation, `${label}: the sessions that match in the conversation`);
-            assert.deepEqual(sessions.slice(conversation.length).sort(), expected.activity, `${label}: the sessions that match in the activity only`);
-            for (const answer of answers) assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, undecided: answer.undecided, unreadable: answer.unreadable }, { sessions: sessions.length, exact: true, cut: false, undecided: 0, unreadable: 0 }, label);
+            const found = hits.map((hit) => pathOf(index, hit));
+            assert.equal(new Set(found).size, found.length, `${label}: no file twice`);
+            const conversation = hits.filter((hit) => hit.body === 'conversation').map((hit) => pathOf(index, hit));
+            assert.deepEqual(found.slice(0, conversation.length), conversation, `${label}: conversation before activity`);
+            assert.deepEqual([...conversation].sort(), expected.conversation, `${label}: the files that match in the conversation`);
+            assert.deepEqual(found.slice(conversation.length).sort(), expected.activity, `${label}: the files that match in the activity only`);
+            for (const answer of answers) {
+              assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut, undecided: answer.undecided, unreadable: answer.unreadable }, { sessions: found.length, exact: true, cut: false, undecided: 0, unreadable: 0 }, label);
+              // The line that is not ended is said to be unread, whatever is asked: it is nothing a filter narrows.
+              assert.deepEqual(answer.state.unread, { files: 1, bytes: unendedBytes }, `${label}: what the index has not read`);
+            }
             for (const hit of hits) {
               assert.ok(hit.excerpt !== null && hit.kind !== null && hit.more !== null, `${label}: the passage is read back`);
               const asked = mode === 'literal' ? [query] : query.split(' ');
               assert.ok(asked.some((word) => hit.excerpt!.includes(word)), `${label}: the excerpt holds what was asked`);
               assert.equal((['user', 'assistant', 'summary'] as const).some((kind) => kind === hit.kind), hit.body === 'conversation');
+              const file = files.find((candidate) => candidate.path === pathOf(index, hit))!;
+              assert.deepEqual({ session: hit.session.session, project: hit.session.project, origin: hit.session.origin, governing: hit.session.governing, started: hit.session.started },
+                { session: file.session, project: file.project, origin: file.origin, governing: file.governing, started: new Date(file.started).toISOString() }, `${label}: the hit says whose it is`);
             }
-            if (sessions.length > 0) nonEmpty += 1;
+            if (found.length > 0) nonEmpty += 1;
             if (expected.activity.length > 0) withActivityOnly += 1;
+            if (hits.filter((hit) => hit.session.session === 'session-3').length === 2) twoOfOneId += 1;
+            if (query === UNENDED_WORD) assert.equal(found.length, 0, `${label}: a line that is not ended is not found`);
           }
         }
       }
-      assert.ok(nonEmpty > 40 && withActivityOnly > 10, 'the questions are not all empty, and many have sessions that match in the activity only');
-    });
+      assert.ok(nonEmpty > 120 && withActivityOnly > 20 && twoOfOneId > 10, `the questions are not all empty (${nonEmpty}), many have files that match in the activity only (${withActivityOnly}), and many find both files of one id (${twoOfOneId})`);
+    }, true);
   });
 }
 
