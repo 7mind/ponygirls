@@ -1113,3 +1113,47 @@ and the captures, `ea5613d2e` asked once also across a reconnection, `aa2b773a0`
 `14bd0ada0` slice 6 as written, `76e2d016c` its runs on the JVM; `fb6bad1e7` the merge of `f308fe531`; `31a3cf20b`
 slice 7's texts as first written (the head of the native check's build), and this commit, which completes them.
 Nothing was pushed; `main` was not merged.
+
+## Corrections after the review of group 2
+
+The review (`E2/review-1.md`, revise, 8 blocking) and the coordinator's classification
+(`E2/classification-review-1.md`) are answered by the corrections R1 to R6 of
+`campaign/unit-V3-group2-corrections.md`, on `agent/em-v3-g2` from `9ecfcb7ce`; a commit a correction. Logs are under
+`E2/corrections/` (`C2/` below). Nothing of the page's contract, of the router or of the server's main code changes
+but one comment (R6).
+
+### R1 (finding 1): the native script opens only the wrapper's own database
+
+**The case**, `chronicle/scripts/models-e2e-interlock.sh` (new), which one line of the check's build phase runs
+before the wrapper's run (`nix/tests/chronicle-models-e2e.nix:31-32`; no new check). It gives the script a fixture
+root with the wrapper's marker, a descriptor whose password file is outside that root and whose URL is of port 9
+of 127.0.0.1, where nothing listens, and in the place of the server a stand-in that records that it was run. It
+asserts that the stand-in was not run, that the script exited non-zero, and that its output has the interlock's
+message of the password file.
+
+**Failed first** (`C2/r1-interlock-failfirst.log`, the script of `9ecfcb7ce`): the script went on to its start,
+"Error: Chronicle did not become ready:", and the case ended "interlock: the script ran its server on a database
+that is not the wrapper's own", exit 1.
+
+**The change**, `chronicle/scripts/models-e2e.mjs`: `ownedDatabase` (`:134-143`), called before anything else
+(`:236`), with the three conditions of `chronicle/cli/scripts/test-server.py:23-26` and no others: the fixture root
+of `PONYGIRLS_OWNED_FIXTURE_ROOT` resolved and carrying `.owned-test-only` with `ponygirls-owned-test-v1`; the
+descriptor's password file resolved and inside that root; a URL that begins `jdbc:postgresql://127.0.0.1:`. It
+refuses before the script writes a file, starts its stub or spawns the server, with the condition's name and no
+value of the descriptor: "the database is not the fixture wrapper's own: the descriptor's password file is not
+inside the owned fixture root; nothing was started". `chronicle/scripts/account-e2e.mjs` has the same gap and was
+not touched.
+
+**Runs.** The case on the changed script (`C2/r1-interlock-pass.log`): the refusal above, "ok - the interlock: a
+database that is not the wrapper's own is refused, and the server was not run", exit 0. Seven descriptors by hand
+(`C2/r1-conditions.sh`, no part of the repository; `C2/r1-conditions.log`): a root without the marker and a root
+that does not exist are refused for the marker; a password file outside the root, one that does not exist and one
+inside the root that is a link to a file outside it for the password file; a URL of another address and of
+`localhost` for the URL; each exit 1, the stand-in not run, and no path in the output. The whole script under the
+wrapper, on the JVM (the assembly jar built again from the merged server, `C2/r1-jvm-assembly.out`):
+`C2/r1-jvm-run.log`, 3 checks passed, the new point listed 1.3 s after the boundary, load 29.8. The flake
+evaluates with the line (`nix eval` of the check's build phase).
+
+**Not verified here:** the line as the check's build phase runs it; that is the check's own build, on the
+coordinator's word.
+
