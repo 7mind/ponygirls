@@ -101,7 +101,7 @@ for (const setting of ['everything', 'conversation-and-main-activity'] as const)
   });
 }
 
-test('words: the sessions come in the order of their best passages as the engine ranks them, and the count of further passages is the engine\'s', async () => {
+test('words: the sessions come in the order of their best passages as the engine ranks them, and the count of further parts is the engine\'s', async () => {
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
     for (const query of ['alpha', 'alpha bravo', ACTIVITY_WORD]) {
@@ -113,7 +113,7 @@ test('words: the sessions come in the order of their best passages as the engine
           const best = index[body].words(query, { kind: 'groups', groups: group }, { limit: 1, offset: 0 });
           assert.equal(best.hits[0]!.key, hit.place, 'the passage shown is the session\'s best');
           const other = body === 'conversation' ? 'activity' : 'conversation';
-          assert.deepEqual(hit.more, { [body]: best.total - 1, [other]: index[other].words(query, { kind: 'groups', groups: group }, { limit: 1, offset: 0 }).total });
+          assert.deepEqual(hit.more, { [body]: index[body].wordKeys(query, { kind: 'groups', groups: group }).size - 1, [other]: index[other].wordKeys(query, { kind: 'groups', groups: group }).size });
           return best.hits[0]!;
         });
         const ordered = [...ranked].sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : a.key > b.key ? 1 : a.start - b.start));
@@ -171,7 +171,7 @@ test('literal: where the budget ends the comparing, the hits are the first of th
   });
 });
 
-test('words: where the budget ends the search, the hits are the first of their order, and the count says at least', async () => {
+test('words: where the budget ends the ranking, the hits are the first of their order, and the count of sessions is whole all the same', async () => {
   await withIndex('everything', ({ index }) => {
     const all: Filter = { project: null, session: null, after: null, before: null };
     const question = { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit: 20, offset: 0, setting: 'everything' } as const;
@@ -182,10 +182,44 @@ test('words: where the budget ends the search, the hits are the first of their o
       const answer = find(index, NO_REDACTION, question, { over: () => { asked += 1; return asked > allowed; } });
       assert.ok(answer.kind === 'found');
       assert.deepEqual(answer.hits.map((hit) => hit.place), whole.hits.slice(0, answer.hits.length).map((hit) => hit.place));
-      assert.ok(answer.sessions <= whole.sessions);
-      if (!answer.exact) assert.ok(answer.sessions === answer.hits.length || answer.hits.length === 20);
-      if (allowed === 0) assert.deepEqual({ hits: answer.hits.length, exact: answer.exact, cut: answer.cut }, { hits: 0, exact: false, cut: true });
+      assert.deepEqual({ sessions: answer.sessions, exact: answer.exact, cut: answer.cut }, { sessions: whole.sessions, exact: true, cut: answer.hits.length < whole.hits.length });
+      if (allowed === 0) assert.equal(answer.hits.length, 0);
     }
+  });
+});
+
+test('words: the engine ranks only for the sessions of the page: one statement an index names the sessions, and an index whose sessions all stand before the page is not ranked', async () => {
+  await withIndex('everything', ({ index }) => {
+    const all: Filter = { project: null, session: null, after: null, before: null };
+    const calls = { conversation: { words: 0, wordKeys: 0 }, activity: { words: 0, wordKeys: 0 } };
+    const counted = (body: 'conversation' | 'activity') => ({
+      ...index[body],
+      words: (...given: Parameters<SessionIndex['conversation']['words']>) => { calls[body].words += 1; return index[body].words(...given); },
+      wordKeys: (...given: Parameters<SessionIndex['conversation']['wordKeys']>) => { calls[body].wordKeys += 1; return index[body].wordKeys(...given); },
+    });
+    const counting: SessionIndex = { ...index, conversation: counted('conversation'), activity: counted('activity') };
+    const ask = (offset: number, limit: number) => {
+      for (const body of ['conversation', 'activity'] as const) calls[body] = { words: 0, wordKeys: 0 };
+      const answer = find(counting, NO_REDACTION, { kind: 'find', query: 'alpha', mode: 'words', filter: all, limit, offset, setting: 'everything' }, UNBOUNDED);
+      assert.ok(answer.kind === 'found');
+      return answer;
+    };
+    const whole = ask(0, 20);
+    const inConversation = whole.hits.filter((hit) => hit.body === 'conversation').length;
+    assert.ok(inConversation > 5 && whole.sessions > inConversation, 'the query has sessions of both kinds');
+    assert.deepEqual([calls.conversation.wordKeys, calls.activity.wordKeys], [1, 1]);
+    assert.ok(calls.conversation.words <= inConversation && calls.activity.words <= whole.sessions - inConversation, 'at most a call a session');
+
+    const first = ask(0, 2);
+    assert.deepEqual({ sessions: first.sessions, exact: first.exact, hits: first.hits.map((hit) => hit.place) }, { sessions: whole.sessions, exact: true, hits: whole.hits.slice(0, 2).map((hit) => hit.place) });
+    assert.ok(calls.conversation.words <= 2, 'a page of two asks for two sessions at most');
+    assert.equal(calls.activity.words, 0, 'and the activity is not ranked for a page that the conversation fills');
+
+    const beyond = ask(inConversation, 2);
+    assert.deepEqual(beyond.hits.map((hit) => hit.place), whole.hits.slice(inConversation, inConversation + 2).map((hit) => hit.place));
+    assert.equal(calls.conversation.words, 0, 'the conversation is not ranked for a page that begins after its sessions');
+    assert.deepEqual(ask(whole.sessions, 5).hits, []);
+    assert.deepEqual([calls.conversation.words, calls.activity.words], [0, 0]);
   });
 });
 

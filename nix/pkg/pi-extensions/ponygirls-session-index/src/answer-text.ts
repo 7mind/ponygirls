@@ -29,8 +29,8 @@ function sessionLine(session: SessionShown, own: string | null): string {
 function hitLines(hit: Hit, at: number, own: string | null): string[] {
   const where = hit.body === 'conversation' ? 'in the conversation' : 'in the activity only';
   const passage = hit.excerpt === null ? 'its text can no longer be read from the session file' : `${hit.kind === null ? '' : `${KIND_NAMES[hit.kind]}: `}${quoted(hit.excerpt)}`;
-  const more = hit.more === null ? 'more passages of the session were not counted'
-    : `more passages of the session that match: ${hit.more.conversation} in the conversation, ${hit.more.activity} in the activity`;
+  const more = hit.more === null ? 'more parts of the session that match were not counted'
+    : `more parts of the session that match: ${hit.more.conversation} in the conversation, ${hit.more.activity} in the activity`;
   return [`${at}. ${sessionLine(hit.session, own)}`, `   matches ${where}; ${passage}`, `   ${more}; read takes session ${quoted(hit.session.session)} and place ${quoted(hit.place)}`];
 }
 
