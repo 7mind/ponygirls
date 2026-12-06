@@ -522,6 +522,11 @@ one that its group or others can enter.
   becomes whole: after as many calls as its episodes divided by 64, where a call's
   time suffices for 64 (the tool as it first landed asked a digest for every text
   before it reached an episode to put, and above about 3,650 episodes never did).
+  The 100 ms are of the putting. Reading all digests, twice in such a call, and
+  reading the texts that are not indexed yet come on top: a filling call took 62 ms
+  at 1,700 synthetic episodes and 275 ms at 17,000. An episode that the call read as
+  not held is asked about once more before it is put, so what another session put
+  meanwhile is neither put again nor counted.
 - **An answer never depends on how much the index holds.** The question to the index
   and the check of which episodes it holds are one read transaction of the index, so a
   session that replaces an episode's documents meanwhile cannot change an answer.
@@ -549,8 +554,8 @@ one that its group or others can enter.
   which, and in the read transaction of its question), and asks the index one
   question. Its time grows in proportion to the journal and to the texts that the
   index names, each of which is read: on synthetic episodes of the shape of a real
-  journal a search for a word that 73% of the texts hold took 20 ms at 1,700 episodes
-  and about 250 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
+  journal a search for a word that 73% of the texts hold took 19 ms at 1,700 episodes
+  and about 230 ms at 17,000 (`scripts/experiments/local-search/journal-find-scaling.mjs`;
   the tool as it first landed read the ranking in pages of a hundred and took time
   with the square of the journal). Reading the journal itself
   (`JournalStore.latest`) is not in these times and grows with it too.

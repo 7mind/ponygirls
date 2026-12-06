@@ -37,9 +37,9 @@ H1 (`unit-h1-historian-find-scaling.md`, 6 December 2026): the engine has `wordK
 all pages of `words` name, unranked, one statement) and `digests()` (every key's digest, one statement), both read
 only. The Historian's `find` asks all digests once (twice in a call that puts episodes) and `wordKeys` once, puts
 the episodes that the index does not hold however many it holds, and checks the word rule on a text's words before
-it cuts its parts. A `find` for the widest word of a synthetic journal of 17,000 episodes takes about 250 ms (8 s
-on the base, with four fifths of the journal never indexed); on the largest real journal 54 ms where it took
-1.8 s. The measurements are in `journal-replay-results.md`, the sections of 6 December.
+it cuts its parts. A `find` for the widest word of a synthetic journal of 17,000 episodes takes about 230 ms (7 s
+on the base, with four fifths of the journal never indexed); on the largest real journal 63 ms where it took
+2.2 s. The measurements are in `journal-replay-results.md`, the sections of 6 December.
 
 Known limits of what has landed, each to be removed before the unit named with it:
 

@@ -174,66 +174,81 @@ uniform, and its times are of this host under a load of 35 to 60. The part of th
 not run: it still asks two finds for every episode's title, about ten minutes on journal 1 by these times. Why the
 journals grow at this rate was not looked into.
 
-## 6 December, 17:40 to 18:30 UTC: unit H1, a `find` in proportion to the journal
+## 6 December, 17:40 to 18:45 UTC: unit H1, a `find` in proportion to the journal
 
 Unit H1 (`unit-h1-historian-find-scaling.md`) on the base `0841f1775`. The engine gained `wordKeys` and `digests`;
 the Historian's `find` asks each once (the digests twice in a call that puts episodes), spends a call's time on the
 episodes it puts, and checks the word rule on a text's words before it cuts its parts. Numbers only left the
-processes. Host: 128 processors, load average 40 to 61; times are of single runs, the base and the unit side by side.
+processes. Host: 128 processors, load average 28 to 87; every figure is of one run, the base and the unit side by
+side, and times vary by tens of percent between runs.
 
-**Synthetic journals** (`journal-find-scaling.mjs`, now of the real journals' shape as measured at 17:48 UTC: 3.9
-texts an episode, 35 words and 217 characters a text, the most frequent word in 72 to 73% of the texts; the search
-alone, without reading a journal). Milliseconds, after the filling the median of five calls:
+**Synthetic journals** (`journal-find-scaling.mjs`, 18:37 UTC; now of the real journals' shape as measured at 17:48
+UTC: 3.9 texts an episode, 35 words and 217 characters a text, the most frequent word in 72 to 73% of the texts; the
+search alone, without reading a journal). Milliseconds, after the filling the median of five calls:
 
 | Episodes (texts) | 1,700 (6,800) | 3,400 (13,600) | 17,000 (68,000) |
 |---|---:|---:|---:|
-| Base: first call on an empty index | 132 | 244 | 1,013 |
-| Base: calls until the filling ended; episodes never indexed | 28; 0 | 83; 152 | 134; 13,395 |
-| Base: two rare words | 74 | 165 | 723 |
-| Hits of the widest word | 4,920 | 9,936 | 49,917 |
-| Base: the widest word, first page / a page in the middle | 1,472 / 1,435 | 5,605 / 6,098 | 8,059 / 6,766 |
-| Base: a literal | 69 | 139 | 173 |
-| Unit: first call on an empty index | 70 | 76 | 206 |
+| Hits of the widest word | 4,920 | 9,895 | 49,885 |
+| Base: first call on an empty index | 134 | 190 | 859 |
+| Base: calls until the filling ended; episodes never indexed | 27; 0 | 111; 0 | 143; 13,403 |
+| Base: a filling call, median / longest | 113 / 164 | 156 / 316 | 759 / 1,017 |
+| Base: two rare words | 75 | 157 | 754 |
+| Base: the widest word, first page / a page in the middle | 1,415 / 1,400 | 5,485 / 5,416 | 6,847 / 6,904 |
+| Base: a literal | 71 | 141 | 189 |
+| Unit: first call on an empty index | 70 | 69 | 182 |
 | Unit: calls until nothing is unindexed; episodes never indexed | 27; 0 | 54; 0 | 266; 0 |
-| Unit: two rare words | 9 | 21 | 120 |
-| Unit: the widest word, first page / a page in the middle | 20 / 20 | 97 / 42 | 240 / 256 |
-| Unit: a literal | 16 | 33 | 196 |
+| Unit: a filling call, median / longest | 62 / 90 | 82 / 119 | 275 / 450 |
+| Unit: two rare words | 8 | 17 | 109 |
+| Unit: the widest word, first page / a page in the middle | 19 / 19 | 39 / 38 | 227 / 233 |
+| Unit: a literal | 15 | 34 | 175 |
 
-The two requirements of the brief at 17,000 episodes hold: the widest word's `find` takes 240 to 256 ms (under
+The two requirements of the brief at 17,000 episodes hold: the widest word's `find` takes 227 to 233 ms (under
 500), and the index is whole after 266 calls (17,000 divided by 64 is 265.6; the bound was that plus one). On the
-base the filling stopped with 152 of 3,400 and 13,395 of 17,000 episodes never indexed, and its times at 17,000 are
-of that index: a fifth of the journal through the index, the rest read. The base's literal is not faster with
-fewer documents in the index because it asks a digest for every text twice.
+base the filling stopped with 13,403 of 17,000 episodes never indexed, and its times at 17,000 are of that index: a
+fifth of the journal through the index, the rest read. Where the base's filling stops depends on the host's speed:
+at 3,400 episodes it ended whole after 111 calls in this run and stopped with 152 episodes left in the run before
+it. A filling call of the unit takes more than the 100 ms of its bound at 17,000 episodes (275 ms, the longest
+450): the bound is of the putting, and the two readings of all digests and the reading of the texts that are not
+yet indexed come on top. The filling of 17,000 episodes took 74 s of calls in all.
 
-**The real journals, the tool's own calls** (a probe that drives `recallTool` as the replay does, each journal in
-a process of its own under a bound of 280 s, the base and the unit at the same time, 18:05 UTC; the probe is a
-scratch file and is not kept). Milliseconds, before / after; the last three with a full index, the median of five:
+**The real journals, the tool's own calls** (`journal-replay.mjs`, which now makes them on an index of their own:
+18:34 UTC, the base with `--extension` and its engine, the unit beside it; seven journals by then). Milliseconds,
+before / after; the last four rows with every episode held, the median of five calls:
 
-| Journal | 1 | 2 | 3 | 4 to 6 |
+| Journal | 1 | 2 | 3 | 4 to 7 |
 |---|---:|---:|---:|---:|
-| File, MB | 271.1 | 219.2 | 55.6 | at most 1.3 |
-| Episodes / revisions | 1,808 / 6,546 | 805 / 3,732 | 137 / 1,014 | at most 3 / 17 |
-| `list` | 21 / 27 | 12 / 16 | 5 / 4 | 1 / 1 |
-| `read` of the newest episode | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
-| First `find` by two words (fills) | 190 / 127 | 96 / 68 | 63 / 53 | 8 to 9 / 8 to 9 |
-| Second `find` by two words | 180 / 109 | 92 / 64 | 51 / 53 | 1 / 1 |
-| `find` by a literal | 77 / 73 | 55 / 54 | 21 / 17 | 1 / 1 |
-| Calls until nothing is unindexed; the longest | 30; 195 / 29; 159 | 13; 117 / 13; 80 | 3 / 3 | 3 / 3 |
-| Two words, full index | 115 / 38 | 47 / 15 | 11 / 5 | 1 / 1 |
-| A literal, full index | 101 / 42 | 48 / 18 | 11 / 6 | 0 to 1 / 0 to 1 |
-| Hits of the most frequent word, of the texts | 5,163 of 7,085 | 1,992 of 2,774 | 393 of 553 | 3 of 3 to 11 of 16 |
-| The most frequent word, first page | 1,838 / 54 | 330 / 26 | 27 / 6 | 1 to 2 / 0 to 1 |
-| The same, a page in the middle | 1,929 / 50 | 308 / 23 | 27 / 7 | 1 / 0 to 1 |
+| File, MB | 285.7 | 222.5 | 59.2 | at most 1.3 |
+| Episodes / revisions | 1,900 / 6,937 | 836 / 3,861 | 163 / 1,175 | at most 3 / 17 |
+| `list` | 26 / 25 | 11 / 13 | 3 / 3 | 0 / 0 |
+| `read` of the newest episode | 1 / 1 | 0 / 0 | 0 / 0 | at most 1 / 0 |
+| First `find` by two words (fills) | 262 / 144 | 91 / 86 | 46 / 40 | 4 to 6 / 3 to 5 |
+| Second `find` by two words | 243 / 127 | 87 / 76 | 51 / 46 | 1 / at most 1 |
+| `find` by a literal | 75 / 74 | 49 / 59 | 43 / 39 | at most 1 / at most 1 |
+| Calls until nothing is unindexed; the longest | 34; 280 / 30; 150 | 14; 128 / 14; 136 | 3; 51 / 3; 46 | 3 / 3 |
+| Two words, every episode held | 118 / 34 | 47 / 27 | 11 / 5 | at most 1 / at most 1 |
+| A literal, the same | 121 / 44 | 44 / 25 | 11 / 5 | at most 1 / at most 1 |
+| Hits of the most frequent word, of the texts | 5,374 of 7,392 | 2,071 of 2,873 | 441 of 637 | 2 of 2 to 11 of 16 |
+| The most frequent word, first page | 2,233 / 63 | 335 / 24 | 33 / 6 | at most 2 / at most 1 |
+| The same, a page in the middle | 2,197 / 93 | 334 / 23 | 33 / 7 | at most 2 / at most 1 |
 
-`list` does not use the index; its difference is the noise of the host. Of the 38 ms of a `find` by two words on
-journal 1, about 25 are `JournalStore.latest`, which reads and parses every latest revision at every call: it is
-not part of this unit and grows with the journal too (23 ms at 1,700 episodes, so about a quarter of a second at
-17,000).
+`list` and `read` do not use the index; their differences are the noise of the host. Of the 34 ms of a `find` by
+two words on journal 1, about 25 are `JournalStore.latest`, which reads and parses every latest revision at every
+call: it is not part of this unit and grows with the journal too (23 ms at 1,700 episodes, so about a quarter of a
+second at 17,000). A probe that was not kept gave the same picture at 18:05 UTC (the most frequent word on journal
+1: 1,838 ms before, 54 after).
 
-**The replay on the real journals with the unit** (18:06 UTC, 31 s; journal 1 then 1,813 episodes and 7,096 texts):
-276 of 276 whole indexed answers equal to the scanned ones, the tool's pages equal in all 276 cases, no call threw,
-`list` joined, every read-back of a claim hit began with its claim (766 of 766). Filling journal 1 took 29 calls
-and 3.0 s (12.1 s at 17:31); the longest first page of a word case took 55 ms (1,696 ms at 17:31, another draw).
+**The replay's comparison on the real journals**, the same two runs: with the unit 322 of 322 whole indexed answers
+equal to the scanned ones (seven journals, 46 cases each), the tool's pages compared and equal in all 322 (none
+unsettled), no call threw, `list` joined, every read-back of a claim hit began with its claim (857 of 857); 38 s.
+With the base 322 of 322 too, one case's pages not compared (the journal changed each time), 151 s. Filling journal
+1 by the replay's own query took 30 calls and 3.5 s with the unit and 32 calls and 14.8 s with the base; the
+longest first page of a word case 60 ms against 2,018 ms.
+
+The first run of the base, three minutes earlier, counted one case of journal 2 as differing ("pages: not those of the
+whole answer"). That was the replay's own fault and is repaired: it read the whole answer before the moment from
+which it watched the journal for a change, so a revision committed in between parted the two. The whole answer is
+now read inside that window.
 
 **Not measured**: the mode `hybrid` on the real journals (it needs the embedding service); a session of Pi; two
-sessions of one project at one time on a real journal (the tests do that on generated ones).
+sessions of one project at one time on a real journal (the tests do that on generated ones, and the second
+reviewer filled a synthetic index of 3,400 episodes from two processes at once: both ended whole).
