@@ -546,8 +546,9 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           lead.state.open.filter(_.passage.ordinal==ordinal).fold(stored.passage(ordinal))(open => ProblemRows.Final(open.passage.summary,open.passage.tags))
         }
       // The parent's pieces of B in the windows before the cut whose horizon reaches the re-done windows: a window whose
-      // pieces' metadata changes is written again (its pieces under this run's ids, their texts, spans and vectors), one
-      // whose metadata stays keeps its rows. A window's pieces of B were written together with one metadata (as a window
+      // pieces' metadata changes is written again (its pieces under this run's ids, their texts and spans, and what
+      // each has of its parent's chunk for its vector: ProblemRows.Embedded.Rewritten), one whose metadata stays keeps
+      // its rows. A window's pieces of B were written together with one metadata (as a window
       // of a version's tail or of its rewrite region), so its first one is compared, a probe per window.
       for(value <- cut; b <- value.state.open) {
         val bFirst=value.state.nextPieceOrdinal-b.passage.pieceCount
@@ -579,7 +580,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
             val ordinal=ordinals.getOrElse(piece.passageId,throw DomainError("internal","publication piece without its passage"))
             val value=metadata(ordinal,index)
             Check(piece.ordinal<=Int.MaxValue,"internal","publication piece ordinal exceeds the chunk ordinal range")
-            ProblemRows.Piece(ordinal,piece.ordinal.toInt,piece.chunk.copy(summary=value.summary,tags=value.tags),vector,piece.sourceSpan)
+            ProblemRows.Piece(ordinal,piece.ordinal.toInt,piece.chunk.copy(summary=value.summary,tags=value.tags),ProblemRows.Embedded.Accepted(vector),piece.sourceSpan)
           })
         }
       }

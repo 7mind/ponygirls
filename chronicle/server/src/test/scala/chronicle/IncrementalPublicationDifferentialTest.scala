@@ -439,7 +439,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     val runs=f.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_lineage_segments WHERE lineage=? AND kind='piece' AND since IS NOT NULL AND until IS NULL",parentLineage.lineage)(_.getLong(1))).get
     def examined(query: ReadSources.Query): Long = rowsExamined(f,query,Set("ch_lineage_segments"))
     val revision=f.incremental.session("a",session).view.revision
-    val members=ranges.map((lo,until) => examined(PassageStorage.membersQuery(parentLineage.lineage,session,revision,lo,until))).sum
+    val members=ranges.map((lo,until) => examined(PassageStorage.membersQuery(parentLineage.lineage,session,revision,lo,until,StoredVector.Piece))).sum
     val replaced=ranges.map((lo,until) => examined(PassageStorage.replacedQuery(parentLineage.lineage,lo,until))).sum
     val carried=examined(PassageStorage.carriedQuery(parentLineage.lineage,ranges.map(_._1)))
     assert(ranges.size>=16 && runs>4*ranges.size,s"${ranges.size} windows, $runs runs")
@@ -511,7 +511,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     val cutValue=cut(f,version)
     val parentLineage=lineage(f,version).lineage
     def examined(): Long = (GenerationRows.Kind.values.toList.map(kind => PassageStorage.tailSegments(parentLineage,kind,(0,cutValue.firstPieces.head))):+
-      PassageStorage.membersQuery(parentLineage,session,2,cutValue.firstPieces.head,cutValue.state.nextPieceOrdinal)).map(rowsExamined(f,_,Set("ch_lineage_segments"))).sum
+      PassageStorage.membersQuery(parentLineage,session,2,cutValue.firstPieces.head,cutValue.state.nextPieceOrdinal,StoredVector.Piece)).map(rowsExamined(f,_,Set("ch_lineage_segments"))).sum
     val before=examined()
     val base=f.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_lineage_segments WHERE lineage=?",parentLineage)(_.getLong(1))).get
     // A long history: rows of earlier versions (closed) and runs of earlier origins before the tail (open), neither

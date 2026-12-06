@@ -31,8 +31,20 @@ private[chronicle] object PublicationRules {
   /** The measure of a part of passages, source spans and Context spans. */
   def passageBytes(row: ProblemRows.Passages): Long = 64+(row.opened++row.closed).map(p => 256+text(p.initialSummary)+2*text(p.summary)+p.tags.map(text).sum).sum+
     row.spans.map(span => 64+text(span.span.messageId)).sum+row.context.map((_,span) => 64+text(span.messageId)).sum
-  /** The measure of a part of pieces. */
-  def pieceBytes(piece: ProblemRows.Piece): Long = 256+6L*piece.chunk.text.length+4L*(piece.chunk.summary.length+piece.chunk.tags.map(_.length).sum)+24L*piece.vector.size
+  /** The measure of a part of pieces: of a piece's vector where it carries one. */
+  def pieceBytes(piece: ProblemRows.Piece): Long = 256+6L*piece.chunk.text.length+4L*(piece.chunk.summary.length+piece.chunk.tags.map(_.length).sum)+24L*piece.vector.fold(0)(_.size)
+  /** The check of a batch's piece before it is written to a space whose vectors are stored as `stored` says
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R4): the vector that it carries has
+    * `dimensions` components; and a newly accepted vector of a space of the form `text` is one that the stored type
+    * takes and the space's index holds ([[StoredVector.Text.storable]]). A piece written again carries a vector
+    * exactly where the form stores one in a chunk's row. */
+  def embedded(piece: ProblemRows.Piece,dimensions: Int,stored: StoredVector): Boolean = (piece.embedded,stored) match {
+    case (ProblemRows.Embedded.Accepted(vector),StoredVector.Piece) => vector.size==dimensions
+    case (ProblemRows.Embedded.Accepted(vector),text: StoredVector.Text) => vector.size==dimensions && text.storable(vector)
+    case (ProblemRows.Embedded.Rewritten(_,Some(vector)),StoredVector.Piece) => vector.size==dimensions
+    case (ProblemRows.Embedded.Rewritten(_,None),_: StoredVector.Text) => true
+    case (ProblemRows.Embedded.Rewritten(_,_),_) => false
+  }
 
   /** The last phase writes the search entries of the staged pieces in ranges of PostgresArchive.searchRowsPerStatement
     * piece ordinals, from the first staged piece `first` to `pieces`. The range that is written alone, before every other

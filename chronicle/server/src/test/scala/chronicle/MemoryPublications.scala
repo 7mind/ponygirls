@@ -384,7 +384,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   }
   /** The pieces of a switched generation by ordinal, as a publication stages them. */
   private def pieces(content: ProblemsPublication): Vector[ProblemRows.Piece] =
-    content.chunks.toVector.zip(content.links).zipWithIndex.map { case ((indexed,link),ordinal) => ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,indexed.vector,link.source) }
+    content.chunks.toVector.zip(content.links).zipWithIndex.map { case ((indexed,link),ordinal) => ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,ProblemRows.Embedded.Rewritten(indexed.chunk.id,Some(indexed.vector)),link.source) }
   /** The parent's rows, read while it is its lineage's latest version. */
   private def held(parent: PublicationParent): ProblemsPublication = {
     latest(parent)
@@ -411,7 +411,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       owned(claim,staging)
-      Check(batch.forall(_.vector.size==archive.dimensions),"invalid","publication embedding")
+      Check(batch.forall(_.vector.forall(_.size==archive.dimensions)),"invalid","publication embedding")
       archive.refuse { case StoreOperation.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
       batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,piece))
       staging.point=staging.point.copy(step=step)
@@ -444,7 +444,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   private def content(passages: Vector[ProblemPassages.Passage],spans: Vector[(UUID,Long,ProblemPassages.SourceSpan)],context: Vector[(Long,ProblemPassages.SourceSpan)],pieces: Vector[ProblemRows.Piece],staging: Staging): ProblemsPublication = {
     val ordered=passages.sortBy(_.ordinal); val ordinals=ordered.map(passage => passage.id->passage.ordinal).toMap
     val members=pieces.sortBy(_.ordinal)
-    new ProblemsPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector)).toList,ordered,
+    new ProblemsPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector.getOrElse(throw DomainError("internal","a piece without its vector")))).toList,ordered,
       spans.map((passage,ordinal,span) => ProblemSourceSpan(ordinals.getOrElse(passage,throw DomainError("internal","a staged span without its passage")),ordinal,span)).sortBy(span => (span.passageOrdinal,span.ordinal)),
       members.map(piece => ProblemPieceLink(piece.chunk.id,piece.passageOrdinal,piece.source)),context.sortBy(_._1).map(_._2))
   }

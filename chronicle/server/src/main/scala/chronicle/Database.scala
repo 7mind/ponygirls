@@ -828,6 +828,9 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     next
   }
   private def writePieces(claim: Claim,staged: StagedGeneration,counts: ProblemRows.Counts,rows: ProblemRows): Unit = {
+    // The form of the space of the claim's profile, read from its row in each transaction that acts by it: the form
+    // of a registered space never changes (StoredVector).
+    def form(c: Connection): StoredVector = StoredVector.ofProfile(c,claim.profile).getOrElse(throw DomainError("internal","a publication under a profile that is not registered"))
     val stored=new ProblemRows.Stored {
       private var finals=(0,Vector.empty[ProblemRows.Final])
       // A passage's pieces are consecutive: one batch of final passages read at a time.
@@ -839,12 +842,13 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] =
         staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.carried(c,parent.generation,ordinals))
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] =
-        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until))
+        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until,form(c)))
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       staging(claim,staged.generation,StagedLock.Write) { c =>
-        Check(batch.forall(_.vector.size==config.embedding.dimensions),"invalid","publication embedding")
-        PassageStorage.writePieces(c,staged.generation,batch,rows.parent)
+        val vectors=form(c)
+        Check(batch.forall(PublicationRules.embedded(_,config.embedding.dimensions,vectors)),"invalid","publication embedding")
+        PassageStorage.writePieces(c,claim,staged.generation,batch,rows.parent,vectors)
         Check(PassageStorage.resume(c,claim,staged.copy(step=step)),"internal","staged generation resume point not recorded")
       }
       attemptOf(claim).advance()

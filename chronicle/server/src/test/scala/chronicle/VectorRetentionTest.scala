@@ -891,7 +891,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     }
     /** The parent's pieces as the earlier release's `members` read them: the statement, which this release has unchanged, and that release's reading of a row's vector. */
     def members(): List[(Int,Vector[Double])] = f.db.transaction { c =>
-      val query=PassageStorage.membersQuery(root,session,revision,0L,260L)
+      val query=PassageStorage.membersQuery(root,session,revision,0L,260L,StoredVector.Piece)
       Sql.rows(c,query.sql,query.args*)(r => (r.getInt(1),r.getString(3).stripPrefix("[").stripSuffix("]").split(',').toVector.map(_.toDouble)))
     }
     def exact(): List[String] = List(SearchMode.Semantic,SearchMode.Hybrid).map(mode =>

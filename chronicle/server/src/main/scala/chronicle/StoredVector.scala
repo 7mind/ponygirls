@@ -133,6 +133,11 @@ object StoredVector {
         }
       }
     }
+    /** Whether the space stores `vector`, a vector of the space's dimensions that phase W accepted (SV.R4): its
+      * 2-byte form, which the cast to the stored type gives, has a component other than zero and none that is not
+      * finite. The type refuses a component beyond its range, in the middle of a batch; and a vector of norm zero is
+      * one that the index leaves out without an error, so that its pieces would be served by no leg, silently. */
+    def storable(vector: Seq[Double]): Boolean = { val stored=vector.map(half); stored.forall(_.isFinite) && stored.exists(_!=0.0f) }
     /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
       * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
       * `invalid`, as `SearchPolicy.vector` refuses it); then the vector scaled to unit length, computed in 8-byte
@@ -155,13 +160,16 @@ object StoredVector {
   /** The form of the space `space` as its row has it, read in the caller's transaction; None for a space without a
     * row. */
   def of(c: Connection,space: String): Option[StoredVector] =
-    Sql.one(c,"SELECT vector_form,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=?",space) { r =>
-      r.getString(1) match {
-        case Piece.form => Piece
-        case Text.form => Text(space,r.getInt(2))
-        case other => throw DomainError("internal",s"an embedding space of an unknown form $other")
-      }
-    }
+    Sql.one(c,"SELECT vector_form,id,(descriptor->>3)::int FROM ch_embedding_spaces WHERE id=?",space)(read)
+  /** The form of the embedding space of the registered profile `profile`, read in the caller's transaction; None
+    * for a profile without a row. */
+  def ofProfile(c: Connection,profile: String): Option[StoredVector] =
+    Sql.one(c,"SELECT e.vector_form,e.id,(e.descriptor->>3)::int FROM ch_index_profiles p JOIN ch_embedding_spaces e ON e.id=p.embedding_space WHERE p.profile=?",profile)(read)
+  private def read(r: java.sql.ResultSet): StoredVector = r.getString(1) match {
+    case Piece.form => Piece
+    case Text.form => Text(r.getString(2),r.getInt(3))
+    case other => throw DomainError("internal",s"an embedding space of an unknown form $other")
+  }
   /** A text's key (SV.R3): the SHA-256 of the text's bytes as UTF-8, as 64 hexadecimal digits, which a statement
     * gives to PostgreSQL as `decode(?,'hex')`, 32 bytes. It is of `Chunk.text` alone: not of the space's document
     * prefix, nor of the piece's summary or tags. For every stored piece it equals
