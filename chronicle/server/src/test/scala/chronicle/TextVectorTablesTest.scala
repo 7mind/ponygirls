@@ -172,6 +172,30 @@ final class TextVectorTablesTest extends munit.FunSuite {
     counted(List("a vector row updated"))(c => { Sql.exec(c,s"UPDATE ${text.vectors} SET embedding=embedding"); () })
   }}
 
+  test("SV.R5: the helper of invariant I1T does not pass over a registered space of the form text of which a table is missing: under a published session it names the space with its vector table dropped and with its reference table dropped, and a case that ends so fails by the adapter's assertion of the invariant") {
+    var space=Option.empty[String]
+    val ended=intercept[AssertionError](text { (store,text) =>
+      space=Some(text.space)
+      store.archive.ingest("a",Fixtures.snapshot())
+      assert(ArchiveStateFixtures.switched(store,ArchiveStateFixtures.claim(store,"a")))
+      assert(store.searchRows.entries>0)
+      val missing=List(s"a registered space of the form text without its two tables: ${text.space}")
+      assertEquals(store.db.transaction(TextVectorInvariant.broken),Nil)
+      // The vector table, and with it the foreign key of the references; taken back once the helper has read it.
+      store.db.transaction { c =>
+        val planting=c.setSavepoint()
+        execute(c,s"DROP TABLE ${text.vectors} CASCADE")
+        assertEquals(TextVectorInvariant.broken(c),missing)
+        c.rollback(planting)
+      }
+      assertEquals(store.db.transaction(TextVectorInvariant.broken),Nil)
+      // The reference table stays dropped when the case ends: every served piece of the session is without a reference.
+      store.db.transaction(execute(_,s"DROP TABLE ${text.pieces}"))
+      assertEquals(store.db.transaction(TextVectorInvariant.broken),missing)
+    })
+    assertEquals(Option(ended.getMessage),space.map(id => s"the case ended with invariant I1T of a text space broken: a registered space of the form text without its two tables: $id"))
+  }
+
   test("SV.R3: a text's key is the SHA-256 of its bytes as UTF-8, 32 bytes as 64 hexadecimal digits: for generated texts it is the SQL hash of the text that a chunk's value holds") { connected { c =>
     assertEquals(StoredVector.key(""),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     assertEquals(StoredVector.key("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
