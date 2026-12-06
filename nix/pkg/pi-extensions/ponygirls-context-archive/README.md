@@ -278,18 +278,22 @@ panes are never opened reads, writes and asks nothing for them.
   and the pane says `One switch for the whole account: set it on the global tab.`
 - **A running session does not follow a change.** The switch is read when a session starts, so a change applies
   after `/reload` and in new sessions. Until then the row's note says `not in this session yet: /reload`, or
-  `this session keeps it until /reload` after it was switched off.
+  `this session keeps it until /reload` after it was switched off. It stands after any other note of the row,
+  joined with ` · `.
 - **What the mode needs.** The pane reads `search-defaults.json` when it opens, also while the switch is off; it
-  makes no request. The row's description names the embedding service by its host name and nothing else of its
-  configuration. With the switch on and no service configured the note is `needs an embedding service`; with
-  settings that the reader refuses it is `search settings refused`, and the description gives the reader's reason.
+  makes no request. The row's description says which host that file names now, by its host name and nothing else
+  of its configuration. That is not always where a running session sends: a session reads the file once, when it
+  first needs the service, and keeps that reading until `/reload`. With the switch on and no service in the file
+  the note is `needs an embedding service`; with settings that the reader refuses it is `search settings refused`,
+  and the description gives the reader's reason.
 - **A faulty file** leaves the mode off. The note is `switch file faulty`, the description gives the reason, and
   saving on or off replaces the file. There is no value to inherit away: remove such a file by hand, or save a
   value first.
 - **A symbolic link at the path** is the host's (Home Manager links files into the Nix store). It is read through
   and never replaced, removed or written through, whether its target exists or not. The row then shows the value
   as `managed`, is closed on the global tab too, and says that the host's configuration sets it. If a link
-  appears while a change is staged, the save is refused and says so.
+  appears while a change is staged, the save is refused and says so; the row then shows the link's value, and the
+  staged change stays, unused, until Esc discards it.
 
 `/context-archive` shows a second group of facts under the archive's own:
 
@@ -303,9 +307,12 @@ panes are never opened reads, writes and asks nothing for them.
   session` that the semantic half failed. Where the saved switch and the session differ it reads
   `off in this session · on after /reload and in new sessions`, or `on in this session · … · off after /reload and
   in new sessions`. `· set by the host's configuration` stands at the end where the path is a link.
-- `Embedding`, only while the switch is on in the file or in the session: the host name of the service, or
-  `not configured · programs.pi.search.embedding names one`, or `settings refused · <reason>`. After a request
-  that failed it ends with `· the last request failed (<kind>)` until one succeeds.
+- `Embedding`, only while the switch is on in the file or in the session: what `search-defaults.json` holds when
+  the pane opens. It reads `search-defaults.json names <host>`, or `not configured · programs.pi.search.embedding
+  names one`, or `settings refused · <reason>`. A session that has read the file already works with that reading,
+  whatever the file holds now: the fact then ends with `· this session keeps its earlier reading until /reload`,
+  and, after a request of the session that failed, with `· this session's last request failed (<kind>)` until one
+  succeeds.
 
 The switch file is read again when the status pane opens, and `search-defaults.json` is read then only while the
 switch is on in the file or in the session. A fault of these readings or of the write is shown in the pane or as
