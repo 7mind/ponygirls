@@ -37,6 +37,7 @@ again, without a service.
 | `show-targets.mjs` | Prints target chunks for whoever writes questions |
 | `run.mjs` | The runner |
 | `measure.mjs` | The measurer: recall with intervals, the controls, the rule |
+| `overlap.mjs` | A look after the run, no part of the protocol: missed targets whose lines another document on the page holds |
 | `results/` | The trace of each run: for each question the ten hits of each ranking, by key, start, length and score; no text |
 | `engine.mjs`, `arguments.mjs`, `random.mjs` | How the built package and the service are reached; argument reading; the seeded generator |
 
