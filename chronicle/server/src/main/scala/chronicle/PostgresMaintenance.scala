@@ -119,17 +119,24 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     final case class Counts(owners: Int,erased: Int,referred: Int,passedOver: Int)
     def logged(space: String,counts: Counts): IO[Unit] = IO.whenA(counts.erased>0 || counts.referred>0 || counts.passedOver>0)(
       IO(logger.info(s"text vectors erased space=$space owners=${counts.owners} erased=${counts.erased} referred=${counts.referred} passedOver=${counts.passedOver}")))
-    /** The units of one owner: what they erased, what they kept, and whether the owner was passed over. */
-    def units(space: String,owner: String,erased: Int,referred: Int): IO[(Int,Int,Boolean)] =
-      transaction(TextVectorErasure.unit(_,space,owner,vectorsPerStatement,vectorLockWait)).flatMap {
-        case TextVectorErasure.PassedOver => IO.pure((erased,referred,true))
-        case TextVectorErasure.Taken(queued,gone,kept) => if(queued==vectorsPerStatement) units(space,owner,erased+gone,referred+kept) else IO.pure((erased+gone,referred+kept,false))
-      }
+    /** The units of the owner `owner`, one after another, and the call's counts with that owner among them.
+      * `before` are the counts of the owners before it; `erased` and `referred` are what the units of this owner
+      * that have committed did, and `committed` whether one has. A unit that fails leaves the line of what the call
+      * did until then and fails the call: the line counts this owner, with its committed units' work, where a unit
+      * of it had committed, and counts neither where its first unit failed. */
+    def units(space: String,owner: String,before: Counts,committed: Boolean,erased: Int,referred: Int): IO[Counts] = {
+      def among(passedOver: Boolean): Counts = Counts(before.owners+1,before.erased+erased,before.referred+referred,before.passedOver+(if(passedOver) 1 else 0))
+      transaction(TextVectorErasure.unit(_,space,owner,vectorsPerStatement,vectorLockWait))
+        .handleErrorWith(failure => logged(space,if(committed) among(false) else before) *> IO.raiseError(failure)).flatMap {
+          case TextVectorErasure.PassedOver => IO.pure(among(true))
+          case TextVectorErasure.Taken(queued,gone,kept) =>
+            if(queued==vectorsPerStatement) units(space,owner,before,true,erased+gone,referred+kept)
+            else IO.pure(Counts(before.owners+1,before.erased+erased+gone,before.referred+referred+kept,before.passedOver))
+        }
+    }
     def owners(space: String,left: List[String],counts: Counts): IO[Unit] = left match {
       case Nil => logged(space,counts)
-      case owner::rest => units(space,owner,0,0).handleErrorWith(failure => logged(space,counts) *> IO.raiseError(failure)).flatMap { (erased,referred,passed) =>
-        owners(space,rest,Counts(counts.owners+1,counts.erased+erased,counts.referred+referred,counts.passedOver+(if(passed) 1 else 0)))
-      }
+      case owner::rest => units(space,owner,counts,false,0,0).flatMap(owners(space,rest,_))
     }
     transaction(TextVectorErasure.queued).flatMap { pairs =>
       pairs.map(_._1).distinct.traverse_(space => owners(space,pairs.collect { case (`space`,owner) => owner },Counts(0,0,0,0)))

@@ -519,6 +519,48 @@ final class TextVectorErasureTest extends munit.FunSuite {
     assertEquals((keys(f,space,"a"),queue(f),f.db.transaction(TextVectorInvariant.broken)),(findings(0 until 6),Nil,Nil))
   }}
 
+  test("SV.R19: a call's line has what every committed unit did, also when a later unit of the same owner fails: of an owner with more queued keys than a unit takes, the first unit commits and the second is made to fail; the step fails, and its line counts that owner and what its first unit erased and kept; an owner whose first unit fails is not among the line's owners") { text { (f,space) =>
+    // Owner a: five queued keys, two of them of texts that another session of a keeps. Owner b: three queued keys.
+    val one=published(f,"a",0 until 5)
+    published(f,"a",0 until 2)
+    val other=published(f,"b",0 until 3)
+    f.store.purge(one); f.store.purge(other)
+    val rows=queue(f)
+    val (mine,theirs)=(rows.filter(_._2=="a").map(_._3),rows.filter(_._2=="b").map(_._3))
+    assertEquals((mine.toSet,mine.size,theirs.toSet,rows.map(_._2).distinct),(findings(0 until 5),5,findings(0 until 3),List("a","b")))
+    val kept=findings(0 until 2)
+    /** While `body` runs, a unit that takes the queue's row of `owner` and `key` fails at its end: a deferred trigger
+      * of the fixture on the queue's deleted rows, which raises for that row alone. */
+    def failingAt(owner: String,key: String)(body: => Unit): Unit = {
+      f.db.transaction { c =>
+        Sql.exec(c,"CREATE FUNCTION text_vector_test_refuse_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.owner=TG_ARGV[0] AND encode(OLD.text_key,'hex')=TG_ARGV[1] THEN RAISE EXCEPTION 'the fixture refuses the unit that takes this row'; END IF; RETURN NULL; END $$")
+        Sql.exec(c,s"CREATE CONSTRAINT TRIGGER text_vector_test_refuse_row AFTER DELETE ON ch_text_erasures DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_vector_test_refuse_row('$owner','$key')"); ()
+      }
+      try body finally f.db.transaction { c => Sql.exec(c,"DROP TRIGGER text_vector_test_refuse_row ON ch_text_erasures"); Sql.exec(c,"DROP FUNCTION text_vector_test_refuse_row()"); () }
+    }
+    // A pass whose units take three queue rows: a small bound through the constructor.
+    val bound=3
+    val pass=new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,bound,TextVectorErasure.vectorLockWait)
+    /** The line of a call in which `owners` owners' committed units took the queue rows of the keys `taken`. */
+    def line(owners: Int,taken: List[String]): String = s"text vectors erased space=${space.space} owners=$owners erased=${taken.count(key => !kept(key))} referred=${taken.count(kept)} passedOver=0"
+    // Owner a's first unit takes its first three rows and commits; its second, which takes the fourth, fails.
+    failingAt("a",mine(bound)) {
+      intercept[StorageFailure](pass.deletePurged.unsafeRunSync())
+      assertEquals(erasures(f),List(line(1,mine.take(bound))),"the line of the call that failed has what the owner's committed unit did")
+      assertEquals((keys(f,space,"a"),queue(f)),(findings(0 until 5)--mine.take(bound).filterNot(kept),rows.filterNot(row => row._2=="a" && mine.take(bound).contains(row._3))),"the first unit's work stays, and nothing else changed")
+    }
+    // The next call: owner a's unit takes its last two rows and commits; owner b's first unit fails, and b is not
+    // among the line's owners.
+    failingAt("b",theirs.head) {
+      intercept[StorageFailure](pass.deletePurged.unsafeRunSync())
+      assertEquals(erasures(f).drop(1),List(line(1,mine.drop(bound))))
+      assertEquals((keys(f,space,"a"),keys(f,space,"b"),queue(f).map(_._2).distinct),(kept,findings(0 until 3),List("b")))
+    }
+    // Without the fault the call takes the rest.
+    pass.deletePurged.unsafeRunSync()
+    assertEquals(erasures(f).drop(2),List(s"text vectors erased space=${space.space} owners=1 erased=3 referred=0 passedOver=0"))
+    assertEquals((keys(f,space,"a"),keys(f,space,"b"),queue(f),f.db.transaction(TextVectorInvariant.broken)),(kept,Set.empty[String],Nil,Nil))
+  }}
 }
 object TextVectorErasureTest {
   /** The key of the advisory lock at which the suite's fixture holds a batch. */
