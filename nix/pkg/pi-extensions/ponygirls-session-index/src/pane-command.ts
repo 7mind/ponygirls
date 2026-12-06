@@ -1,7 +1,6 @@
 // The command /session-index: the status pane, `settings` for the settings pane, the same rows as text outside
 // the terminal interface, and the entry of the /pony overview. Nothing of this runs before the command or the
 // overview asks.
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { ScopedSettingsOrigin, SharedScopedToggleConfiguration } from '@ponygirls/pi-settings';
@@ -39,6 +38,8 @@ export interface PaneParts {
   readonly agentDirectory: string;
   /** The index's directory. The panes make nothing in it and do not make it. */
   readonly root: string;
+  /** The user's home, under which a pane shows a path as `~/…`. */
+  readonly home: string;
   half(): SessionHalf;
   /** The switch as the session last found it. */
   found(): { readonly on: boolean; readonly source: ScopedSettingsOrigin };
@@ -66,7 +67,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     const place = indexedPlace(parts.agentDirectory);
     const half = parts.half();
     const setting = place.read.kind === 'set' ? place.read.value : place.read.kind === 'absent' ? DEFAULT_SETTING : half.setting;
-    const base = { enabled: snapshot.values.enabled, source: snapshot.sources.enabled, place, setting, half, root: parts.root, home: homedir() };
+    const base = { enabled: snapshot.values.enabled, source: snapshot.sources.enabled, place, setting, half, root: parts.root, home: parts.home };
     if (!base.enabled) return { ...base, index: { kind: 'off' } };
     const outcome = await parts.readIndex({ root: parts.root, setting }, signal);
     const index: IndexSeen = outcome.kind === 'timed-out' ? { kind: 'late', bound: outcome.bound }

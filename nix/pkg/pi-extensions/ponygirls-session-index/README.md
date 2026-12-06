@@ -56,10 +56,10 @@ closed: the end of the session and a new session close an open pane, and are lis
 **How a pane reads.** The session's own process reads the two settings (small files, and the session's entries).
 The catalogue and the sizes of the index's files are read in a process of its own, as a question of the tool is
 (`inProcess` in `src/asking.ts`, with `src/pane-thread.ts`), under a bound of 2 s (`PANE_READ_BOUND_MILLISECONDS`):
-on the trial's host a catalogue of 13,315 session files took 188 ms to read inside one process (242 ms at the
+on the trial's host a catalogue of 13,338 session files took 199 ms to read inside one process (245 ms at the
 longest of 20), it grows with the session files, and a read waits up to 5 s for another connection's lock. So
-opening a pane keeps the session's process busy for about 1.4 ms (4.3 ms at the longest of 20, load 40), and
-the pane has its facts after about 0.4 s (0.7 s at the longest). A reading that is not there at the bound is
+opening a pane keeps the session's process busy for about 1.5 ms (4.6 ms at the longest of 20, load 55 to 70),
+and the pane has its facts after about 0.4 s (0.7 s at the longest). A reading that is not there at the bound is
 ended, and the pane says `not read in time` in place of the facts; one that fails says what the reader said.
 The reader opens the catalogue for reading only (`readCatalogue`) and makes nothing: where the directory, the
 file or its tables are not there, the pane says `no catalogue yet`. Beside a catalogue that no process has open,

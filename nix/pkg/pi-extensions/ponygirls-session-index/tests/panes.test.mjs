@@ -594,6 +594,10 @@ test('outside the terminal interface both commands give their rows as text: a no
       assert.equal(h.written.length, written);
       assert.equal(h.panes.length, 0, 'no pane was opened');
       assert.equal(h.state.reconciled, 0);
+      // Under the user's home the index's directory is shown from the home on.
+      const homed = harness({ agentDir: h.agentDir, cwd: h.cwd, home: scratch });
+      await homed.command('', { ...homed.ctx, mode: 'print', hasUI: false });
+      assert.match(homed.written.at(-1).split('\n').at(-2), /^Index: ~\/agent\/session-index · [0-9.]+ [KM]iB on disk$/);
     } finally {
       made.close();
     }
