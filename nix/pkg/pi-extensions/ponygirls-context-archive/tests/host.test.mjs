@@ -10,6 +10,7 @@ import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
 import { FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { assistant, manifests, productionHistory, recentTurns, toolGroup, usage } from "./fixtures.mjs";
+import { BASE_DESCRIPTION, BASE_PARAMETERS, HYBRID_DESCRIPTION } from "./hybrid-fixtures.mjs";
 import { documentsIn } from "./search-fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
@@ -471,5 +472,43 @@ test("real Pi: the search index appears beside the session file, and after a rel
     assert.equal(JSON.parse(`"${read.payload}"`), hit.excerpt);
   }
   assert.equal(documentsIn(directory), 2, "the index of before the reload, with nothing added");
+  assert.deepEqual(f.errors, []);
+});
+
+/** The recall tool as each request of a session declared it to the provider, and the answer to a tool call by its id. */
+const declaredRecall = (f) => f.contexts.flatMap((context) => context.messages.filter((m) => m.role === "system").flatMap((m) => m.toolsAdded ?? [])).filter((tool) => tool.name === RECALL_TOOL);
+const answerTo = (f, id) => f.manager.getBranch().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id).message;
+
+test("real Pi: without the hybrid switch file the tool is declared as before the hybrid mode existed, and a hybrid find is an unknown mode", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, 80000);
+  assert.equal(existsSync(join(f.dir, "context-archive-hybrid.json")), false);
+  f.replies.push("Archived."); await f.session.prompt("Continue");
+  f.replies.push([{ type: "toolCall", name: RECALL_TOOL, id: "hybrid", arguments: { action: "find", mode: "hybrid", query: "what was observed" } }], "Asked.");
+  await f.session.prompt("Ask the archive by meaning");
+  const declared = declaredRecall(f);
+  assert.ok(declared.length > 0);
+  for (const tool of declared) assert.deepEqual([tool.description, JSON.stringify(tool.parameters)], [BASE_DESCRIPTION, BASE_PARAMETERS]);
+  assert.equal(answerTo(f, "hybrid").isError, true);
+  assert.match(answerTo(f, "hybrid").content[0].text, /find mode must be one of: literal, words$/);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: with the hybrid switch file and no embedding service the tool names the mode and refuses it with the reason; the rest is as before", { timeout: 20000 }, async (t) => {
+  // Pi's agent directory is the fixture's directory, where the session is made: the switch is there before the session starts.
+  const switched = (manager) => { writeFileSync(join(manager.getSessionDir(), "context-archive-hybrid.json"), '{"version":1,"enabled":true}'); return productionHistory(manager); };
+  const f = await fixtureOf(t, 80000, [], "openai-completions", switched, []);
+  f.replies.push("Archived."); await f.session.prompt("Continue");
+  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
+  const call = (id, args) => ({ type: "toolCall", name: RECALL_TOOL, id, arguments: args });
+  f.replies.push([call("hybrid", { action: "find", mode: "hybrid", query: "what was observed" }), call("literal", { action: "find", query: "OLD_OBSERVATION" })], "Asked.");
+  await f.session.prompt("Ask the archive by meaning and by text");
+  const declared = declaredRecall(f);
+  assert.ok(declared.length > 0);
+  for (const tool of declared) assert.equal(tool.description, HYBRID_DESCRIPTION);
+  assert.equal(answerTo(f, "hybrid").isError, true);
+  assert.match(answerTo(f, "hybrid").content[0].text, /Context archive semantic search refused: no embedding service is configured$/);
+  assert.equal(answerTo(f, "literal").isError, false);
+  assert.equal(JSON.parse(answerTo(f, "literal").content[0].text).matches.length, 1);
+  await f.session.prompt("/context-archive status");
   assert.deepEqual(f.errors, []);
 });
