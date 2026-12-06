@@ -8,10 +8,11 @@ figures of the value list counted on the host. The code is `nix/pkg/pi-extension
 ## Evidence
 
 The real panes, driven as a user in a fixture account with a real worker over invented session files, at 100
-and 60 columns: the Manure artifact `38e8f301cf7831c750a212a822750b6f` (public, no expiry; tags `evidence` and
-`series=session-index-pane`; `manure info 38e8f301cf7831c750a212a822750b6f` prints its address). It was made at
-commit `dac055063`, after the first round of review, and supersedes `46e64bbd59a10782553ae32cf8fc21c2` (made at
-`46ba480e7`, with the words of before that round). The scripts:
+and 60 columns: the Manure artifact `d2c7185e11916397d9e0a0e1056d636b` (public, no expiry; tags `evidence` and
+`series=session-index-pane`; `manure info d2c7185e11916397d9e0a0e1056d636b` prints its address). It was made at
+commit `fb02a539a`, after the review and the coordinator's rulings, and supersedes
+`38e8f301cf7831c750a212a822750b6f` (at `dac055063`) and `46e64bbd59a10782553ae32cf8fc21c2` (at `46ba480e7`),
+which have the words of before. The scripts:
 
 - `session-index-evidence.sh HELPERS OUT` (with `session-index-evidence-fixture.mjs` and `crop.py`): 24 steps a
   width, each as a picture and as text, an RPC run and two print runs;
