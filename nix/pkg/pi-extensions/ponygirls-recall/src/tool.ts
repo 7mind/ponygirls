@@ -42,7 +42,7 @@ function descriptionOf(sources: readonly RecallSource[]): string {
   return 'Search the records of earlier work with one query, put at once to those of these sources that this session has: ' +
     `${sources.map(source => `${source.id} (${source.holds})`).join('; ')}. ` +
     'Each source is searched by its own tool and answers under its own heading, in its own order; nothing is ranked across sources. ' +
-    'Every source that gave no hits is listed after the groups with its status. Only "empty" means that it was searched and found nothing, in the mode and the place its line names; ' +
+    'A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, in the mode and the place its line names; ' +
     'failed, timed out, unavailable, not installed and not applicable to this query mean that nothing is known of what it holds. ' +
     'A hit has a line that says what it is, an excerpt where the source gave one, and a line "read:" with a tool and its arguments: call that tool with them to read the record from the hit on. ' +
     "recall gives each source's first hits and has no further page: to page, or to search one source more precisely, use that source's own tool. " +

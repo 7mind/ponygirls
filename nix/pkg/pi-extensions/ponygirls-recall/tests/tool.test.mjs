@@ -85,6 +85,8 @@ test('the texts a model reads name every source, every status and every mode tha
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   for (const source of SOURCES) assert.ok(tool.description.includes(`${source.id} (${source.holds})`), source.id);
   for (const status of ['"empty"', 'failed', 'timed out', 'unavailable', 'not installed', 'not applicable to this query']) assert.ok(tool.description.includes(status), status);
+  // Where an answer names a source without hits, as the layout has it.
+  assert.ok(tool.description.includes(' A source that failed or timed out is named first, before the groups; the others without hits are listed after the groups, each with its status. Only "empty" means that it was searched and found nothing, '));
   const { properties } = tool.parameters;
   assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, chronicle, archive, manure (default: every one)');
   // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
