@@ -359,8 +359,24 @@ def fabricate(arguments):
                                    "made_up_queries_of_the_dataset": len(dataset), "texts_taken_from_exclusion_tables": len(taken), "expected": expected})
 
 
+def made_up_tree(here):
+    """Refuses unless the rehearsal's tree of transcripts is the directory `tree` of the rehearsal's own directory
+    and holds no link. A rehearsal's scan takes no tree: it scans this one, every file of which `fabricate` wrote,
+    and so it cannot be given the host's transcripts; the final test's scan (final_prepare.py scan) takes no tree
+    either and reads the host's."""
+    tree = here["tree"]
+    if os.path.islink(tree) or os.path.realpath(tree) != os.path.join(os.path.realpath(here["to"]), "tree"):
+        raise SystemExit("refused: %s is not the tree of the rehearsal's own directory" % tree)
+    for directory, names, files in os.walk(tree):
+        for name in names + files:
+            if os.path.islink(os.path.join(directory, name)):
+                raise SystemExit("refused: %s is a link; a rehearsal scans the transcripts it made up and no others" % os.path.join(directory, name))
+    return tree
+
+
 def scan(arguments):
     here = places(arguments.to)
+    made_up_tree(here)
     done = subprocess.run([sys.executable, os.path.join(HERE, "scan_transcripts.py"), "--data-dir", here["scan"], "--main-root", os.path.join(here["tree"], "sessions"),
                            "--subagents-root", os.path.join(here["tree"], "subagents"), "--until", END, "--workers", str(arguments.workers), "--max-files", "100000",
                            "--max-line-bytes", str(64 * 1024 * 1024), "--deadline-seconds", "3600"], capture_output=True, text=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))

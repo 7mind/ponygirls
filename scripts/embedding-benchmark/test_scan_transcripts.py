@@ -65,5 +65,80 @@ class Scan(unittest.TestCase):
         self.assertEqual([call["asked_in"] for call in store.read_lines(os.path.join(directory, "calls.jsonl"))], ["root"])
 
 
+class Gate(Scan):
+    """A scan is made after its limit, and the final test's scan takes no limit of its own (the reviewer's check of
+    the final test's code, finding 5): started before the window's end, the scan read calls that nothing may read
+    yet, and only its output was refused afterwards."""
+
+    LIMIT = "2026-12-03T00:00:00Z"
+
+    def started(self, now, call):
+        """Calls a scan with the host's clock at `now`; returns (how it ended, whether it listed the transcripts)."""
+        listed, discover = [], scan_transcripts.discover
+
+        def recorded(*roots):
+            listed.append(roots)
+            return discover(*roots)
+
+        with mock.patch.object(scan_transcripts, "clock", lambda: benchmark_data.instant_ms(now) / 1000, create=True), mock.patch.object(scan_transcripts, "discover", recorded), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ended:
+            call()
+        return ended.exception.code, bool(listed)
+
+    def by_the_command(self):
+        argv = ["scan_transcripts.py", "--data-dir", self.data, "--main-root", self.main, "--subagents-root", self.subagents, "--until", self.LIMIT,
+                "--workers", "1", "--max-files", "10", "--max-line-bytes", "100000", "--deadline-seconds", "60"]
+        with mock.patch.object(sys, "argv", argv):
+            scan_transcripts.main()
+
+    def test_a_scan_whose_limit_is_still_to_come_lists_and_opens_nothing(self):
+        ended, listed = self.started("2026-12-02T23:59:59Z", self.by_the_command)
+        self.assertFalse(listed)
+        self.assertIn("is still to come", str(ended))
+        self.assertFalse(os.path.exists(os.path.join(self.data, "transcripts")))
+
+    def test_a_scan_at_or_after_its_limit_is_made(self):
+        self.assertEqual(self.started(self.LIMIT, self.by_the_command), (0, True))
+
+    def test_the_final_test_s_scan_takes_no_limit_and_lists_nothing_before_the_window_s_end(self):
+        import argparse
+        import final_prepare
+        student = os.path.join(self.temporary.name, "student")
+        os.makedirs(student, mode=0o700)
+        os.chmod(student, 0o700)
+        arguments = argparse.Namespace(student_dir=student, workers=1, max_files=10, max_line_bytes=100000, deadline_seconds=60)
+        with mock.patch.object(final_prepare, "TRANSCRIPT_ROOTS", (self.main, self.subagents), create=True):
+            ended, listed = self.started("2026-12-08T00:59:59Z", lambda: final_prepare.scan(arguments))
+            self.assertFalse(listed)
+            self.assertIn("2026-12-08T01:00:00Z", str(ended))
+            self.assertFalse(os.path.exists(os.path.join(student, "scans")))
+            self.assertEqual(self.started("2026-12-08T01:00:00Z", lambda: final_prepare.scan(arguments)), (0, True))
+        self.assertEqual(store.read_json(os.path.join(student, "scans", "final", "transcripts", "record.json"))["until"], final_prepare.WINDOW_END)
+        # Neither the limit nor the tree is an argument of the command.
+        for more in (["--until", "2026-12-07T00:00:00Z"], ["--main-root", self.main]):
+            argv = ["final_prepare.py", "scan", "--student-dir", student, "--workers", "1", "--max-files", "10", "--max-line-bytes", "100000", "--deadline-seconds", "60"] + more
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+                final_prepare.main()
+            self.assertEqual(refused.exception.code, 2)
+        self.assertEqual(final_prepare.TRANSCRIPT_ROOTS, ("~/.pi/agent/sessions", "~/.pi/agent/subagents"))
+
+    def test_a_rehearsal_s_scan_reads_the_tree_of_its_own_directory_and_no_link(self):
+        import student_rehearsal
+        here = {"to": self.temporary.name, "tree": os.path.join(self.temporary.name, "tree")}
+        os.makedirs(os.path.join(here["tree"], "sessions"))
+        self.assertEqual(student_rehearsal.made_up_tree(here), here["tree"])
+        os.symlink(self.sub, os.path.join(here["tree"], "sessions", "sub.jsonl"))
+        with self.assertRaises(SystemExit) as refused:
+            student_rehearsal.made_up_tree(here)
+        self.assertIn("is a link", str(refused.exception))
+        os.remove(os.path.join(here["tree"], "sessions", "sub.jsonl"))
+        os.rmdir(os.path.join(here["tree"], "sessions"))
+        os.rmdir(here["tree"])
+        os.symlink(self.main, here["tree"])
+        with self.assertRaises(SystemExit) as refused:
+            student_rehearsal.made_up_tree(here)
+        self.assertIn("is not the tree of the rehearsal's own directory", str(refused.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,9 +10,10 @@ Usage: stage3_jobs.py <out.json> final <instances of the judge of another family
 
 The steps, in the order the jobs' dependencies fix:
 
- 1. the scan of the transcripts with the window's end as its limit (it must begin after that instant: the list of
-    the final test is started after 2026-12-08T01:00:00Z and by the coordinator's word); a rehearsal makes up its
-    transcripts and scans those;
+ 1. the scan of the transcripts with the window's end as its limit (final_prepare.py scan: it takes no limit and,
+    while the host's clock is before 2026-12-08T01:00:00Z, lists and opens nothing; the list of the final test is
+    started after that instant and by the coordinator's word); a rehearsal makes up its transcripts in its own
+    directory and its driver scans those, and no others;
  2. the queries of the whole run; the draw of the two written slices; the slice S2; the reserved run (R, T and H
     by the reserve's restriction); the slice S2r, a table of its own; the audit of A2;
  3. the manifest, before anything is embedded, ranked or graded. No commit is made in the repository between the
@@ -92,12 +93,10 @@ def bound(step, arguments_of_the_final_test, arguments_of_a_rehearsal):
 
 # 1. The scan.
 if REHEARSAL is None:
-    scan_directory = "%s/scans/final" % S
     campaign = open("%s/env/campaign_root.txt" % S).read().split()[0]
-    made = job("scan-directory", 0, "plain", ["-c", "import os; os.makedirs(%r, mode=0o700, exist_ok=True); os.chmod(%r, 0o700)" % (scan_directory, scan_directory)], [])
-    # The bounds of the benchmark's own scan (benchmark-dataset.md).
-    scanned = job("scan", 0, "plain", [W + "/scan_transcripts.py", "--data-dir", scan_directory, "--main-root", "~/.pi/agent/sessions", "--subagents-root", "~/.pi/agent/subagents",
-                                       "--until", final_prepare.WINDOW_END, "--workers", "8", "--max-files", "50000", "--max-line-bytes", "268435456", "--deadline-seconds", "3600"], [made])
+    # The final test's scan takes no limit and no tree: the limit is the window's end, before which the scan lists
+    # and opens nothing, and the tree is the host's. The bounds are those of the benchmark's own scan.
+    scanned = job("scan", 0, "plain", [W + "/final_prepare.py", "scan", "--student-dir", S, "--workers", "8", "--max-files", "50000", "--max-line-bytes", "268435456", "--deadline-seconds", "3600"], [])
 else:
     fabricated = job("fabricate", 0, "plain", [W + "/student_rehearsal.py", "fabricate", "--to", REHEARSAL], [])
     scanned = job("scan", 0, "plain", [W + "/student_rehearsal.py", "scan", "--to", REHEARSAL, "--workers", "8"], [fabricated])
