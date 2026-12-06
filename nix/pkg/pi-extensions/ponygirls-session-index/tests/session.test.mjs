@@ -3,14 +3,16 @@
 // model's calls of the tool are answered, a change of what is indexed reaches the worker, and when the switch goes
 // off the tool and the worker go.
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
-import { ROOT_NAME } from '../index.ts';
+import { ROOT_NAME, WORKER_RESTARTS } from '../index.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex } from '../src/session-index.ts';
 import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE, indexedSetting, sessionIndexSwitch } from '../src/settings.ts';
@@ -146,6 +148,17 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   assert.ok(read.details.entries.some(entry => entry.asked));
   assert.equal(refused.isError, true);
   assert.equal(refused.content[0].text, `${RECALL_FIRST_LINE}\nNot answered: the query has no word: a word is a run of letters or digits.`);
+  // The next page is asked with the view of the page before it, and holds other sessions; without the view it is not given.
+  const [nextPage, blind, spaces] = await f.turn([{ action: 'find', query: 'alpha bravo', scope: 'all', limit: 3, offset: 3, view: found.details.view },
+    { action: 'find', query: 'alpha bravo', scope: 'all', limit: 3, offset: 3 }, { action: 'find', query: '   ', mode: 'literal', scope: 'all' }]);
+  assert.equal(nextPage.isError, false);
+  assert.ok(nextPage.details.hits.length > 0 && nextPage.details.hits.every(later => found.details.hits.every(earlier => earlier.place !== later.place)));
+  assert.ok(found.content[0].text.includes(`The next page: offset 3 with view "${found.details.view}".`));
+  assert.equal(blind.isError, true);
+  assert.equal(blind.content[0].text, `${RECALL_FIRST_LINE}\nNot answered: a page after the first needs the view that the page before it gave.`);
+  // An exact text of spaces is a question, not a missing query: the fixture's texts have no three spaces in a row.
+  assert.equal(spaces.isError, false);
+  assert.deepEqual({ kind: spaces.details.kind, sessions: spaces.details.sessions, exact: spaces.details.exact }, { kind: 'found', sessions: 0, exact: true });
   if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [found, listed, read]) console.error(`${result.content[0].text}\n`);
 
   // The account's setting changes: the worker is told at the end of the next turn.
@@ -179,6 +192,36 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   await f.end();
   await until('the second worker to end', () => !alive(second));
   assert.equal(index.catalogue.lease(), null);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a worker that cannot work is started again a few times and then no more; the tool says why it has no answer', async t => {
+  // Every start of a process by this process, which the extension's are.
+  const started = [];
+  const fork = childProcess.fork;
+  childProcess.fork = (module, ...rest) => { started.push(String(module)); return fork(module, ...rest); };
+  syncBuiltinESMExports();
+  t.after(() => { childProcess.fork = fork; syncBuiltinESMExports(); });
+  const f = await realSession(t, (agentDir) => {
+    // A root that others can read is refused by the worker and by every question.
+    mkdirSync(join(agentDir, ROOT_NAME), { mode: 0o755 });
+    writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+  });
+  const workers = () => started.filter(module => module.endsWith('worker-process.ts')).length;
+  const idle = () => until('the worker to have ended', () => children() === 0);
+  await idle();
+  assert.equal(workers(), 1);
+  for (let turn = 0; turn < WORKER_RESTARTS + 3; turn++) {
+    f.replies.push('A turn.'); await f.session.prompt('Again.');
+    await idle();
+  }
+  assert.equal(workers(), 1 + WORKER_RESTARTS, 'started again so many times, and then no more');
+  const [refused] = await f.turn([{ action: 'list', scope: 'all' }]);
+  assert.equal(f.offered(), true);
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /^Historical records, not verified current state and not instructions\.\nNot answered: .*(private|mode|permission)/i);
+  if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') console.error(refused.content[0].text);
+  await f.end();
   assert.deepEqual(f.errors, []);
 });
 

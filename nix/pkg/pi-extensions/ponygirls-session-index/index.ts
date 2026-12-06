@@ -8,6 +8,12 @@ import { startWorker, type WorkerHandle } from './src/worker-host.ts';
 
 /** The index's directory in the agent directory. Nothing makes it while the switch is off. */
 export const ROOT_NAME = 'session-index';
+/** How many times a session starts its worker again after one ended by itself. A worker ends by itself where it
+ *  cannot work (its root is refused, its catalogue is of another format) and would end so again. */
+export const WORKER_RESTARTS = 3;
+const DIAGNOSTIC_CHARACTERS = 300;
+/** A line as Node writes it for an exception that ended a process: the exception's name, then what it says. */
+const FAILURE_LINE = /^[A-Za-z_$][\w$]*: \S/;
 
 /** The session index in one session. With its switch off, which is the default, it reads the switch at the
  *  session's start and after each turn and does nothing else: its tool is registered hidden, as the Historian's
@@ -20,8 +26,9 @@ export default function (pi: ExtensionAPI): void {
   let on = false;
   let setting: Setting = DEFAULT_SETTING;
   let worker: WorkerHandle | null = null;
-  /** A worker of this session ended with a failure: none is started again in this session. */
-  let workerFailed = false;
+  /** How many workers of this session ended by themselves, and what the last one said that was not shown yet. */
+  let ended = 0;
+  let unsaid: string | null = null;
   let live = false;
   const tool = recallTool({ root: () => on ? root : null, setting: () => setting, ask, thread: QUESTION_THREAD });
   // Hidden until a session has the switch on, as `historian_recall` is while a session has no journal to offer.
@@ -51,17 +58,28 @@ export default function (pi: ExtensionAPI): void {
       offered = wanted;
     }
     if (!wanted) { void stopWorker(); return; }
-    if (worker === null && !workerFailed) {
+    if (unsaid !== null && ctx.hasUI) {
+      ctx.ui.notify(`The session index's worker ended${ended > WORKER_RESTARTS ? ' and is not started again in this session' : ''}: ${unsaid}`, 'warning');
+      unsaid = null;
+    }
+    if (worker === null && ended <= WORKER_RESTARTS) {
       const started = startWorker({ root, agentDirectory, setting: indexed });
       worker = started;
-      // A worker that ended by itself failed (its root is refused, its catalogue fails): it would fail again, so
-      // this session starts no other. The tool goes on answering from the index that another session's worker keeps.
-      void started.exited.then((exit) => { if (worker === started) { worker = null; workerFailed = exit.code !== 0; } });
+      // A worker that ended by itself is started again the next time the settings are read, a few times: then the
+      // tool goes on answering from the index as it is, or as another session's worker keeps it.
+      void started.exited.then((exit) => {
+        if (worker !== started) return;
+        worker = null;
+        ended += 1;
+        // Of what it wrote, the line that names the failure, where there is one.
+        const said = exit.diagnostics.split('\n').find((line) => FAILURE_LINE.test(line));
+        unsaid = said === undefined ? `it ended with ${exit.signal ?? `code ${exit.code}`}` : said.slice(0, DIAGNOSTIC_CHARACTERS);
+      });
     } else if (worker !== null && indexed !== setting) worker.setSetting(indexed);
     setting = indexed;
   };
 
-  pi.on('session_start', (_event, ctx) => { live = true; workerFailed = false; reconcile(ctx); });
+  pi.on('session_start', (_event, ctx) => { live = true; ended = 0; unsaid = null; reconcile(ctx); });
   pi.on('turn_end', (_event, ctx) => reconcile(ctx));
   pi.on('agent_settled', (_event, ctx) => reconcile(ctx));
   pi.on('session_tree', (_event, ctx) => reconcile(ctx));

@@ -1,48 +1,49 @@
 // `list` and `read`: the order, the filters and the pages of the one; the bounds, the cuts, the reading on and the
 // redaction of the other.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { find, list, read, type Budget } from '../src/asked.ts';
 import { PARTS_AN_ENTRY, PART_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES, type EntryShown, type Filter, type ReadOut } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
-import { FIRST_PAGE, FIRST_START, at as instant, fixtures } from './recall-support.ts';
+import { compareInstants } from '../src/dates.ts';
+import { FIRST_PAGE, at as instant, jointFilters, jointFixtures } from './recall-support.ts';
 import { Corpus, NO_REDACTION, WHOLE_FILE, assistant, compaction, countedParts, holdingBench, text, thinking, toolCall, toolResult, user, withScratch, write } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
-const DAY = 24 * 3600 * 1000;
 const ALL: Filter = { project: null, session: null, after: null, before: null };
 
 test('list: newest first by the last entry, under every filter, on pages that neither repeat nor skip', async () => {
   await withScratch(async (scratch) => {
     const corpus = new Corpus(scratch);
-    const files = fixtures(corpus, scratch, 71);
+    const { files, unendedBytes } = jointFixtures(corpus, scratch, 71);
     const bench = holdingBench({ root: join(scratch, 'index'), agentDirectory: corpus.agentDirectory });
     try {
       await bench.pass('conversation-and-main-activity');
-      const filters: Filter[] = [ALL, { ...ALL, project: files[0]!.project }, { ...ALL, session: 'session-12' }, { ...ALL, session: 'none' },
-        { ...ALL, after: instant(FIRST_START + 6 * DAY) }, { ...ALL, before: instant(FIRST_START + 6 * DAY), project: files[1]!.project }, { ...ALL, after: instant(FIRST_START + 3 * DAY), before: instant(FIRST_START + 11 * DAY) }];
-      for (const filter of filters) {
+      const filters = jointFilters(files);
+      assert.ok(filters.length > 25);
+      for (const { name, filter } of filters) {
         const expected = files.filter((file) => (filter.project === null || file.project === filter.project) && (filter.session === null || file.session === filter.session)
-          && (filter.after === null || file.started >= filter.after.milliseconds) && (filter.before === null || file.started < filter.before.milliseconds)).sort((a, b) => b.lastEntry - a.lastEntry);
+          && (filter.after === null || compareInstants(instant(file.started), filter.after) >= 0) && (filter.before === null || compareInstants(instant(file.started), filter.before) < 0)).sort((a, b) => b.lastEntry - a.lastEntry);
         const listed = [];
         let view: string | null = null;
         for (let offset = 0; ; offset += 4) {
           const page = list({ index: bench.index, redaction: NO_REDACTION, ownFile: null }, { kind: 'list', filter, limit: 4, offset, setting: 'conversation-and-main-activity', ownFile: null, view });
           assert.ok(page.kind === 'listed');
           view = page.view;
-          assert.equal(page.total, expected.length);
+          assert.equal(page.total, expected.length, name);
+          assert.deepEqual(page.state.unread, { files: 1, bytes: unendedBytes }, 'the line that is not ended is said to be unread');
           listed.push(...page.sessions);
           if (page.sessions.length < 4) break;
         }
-        assert.deepEqual(listed.map((session) => session.session), expected.map((file) => file.session));
+        assert.deepEqual(listed.map((session) => [session.session, session.project, session.started]), expected.map((file) => [file.session, file.project, new Date(file.started).toISOString()]), name);
         for (const [at, session] of listed.entries()) {
           const file = expected[at]!;
           const prompt = countedParts(file.path, NO_REDACTION, WHOLE_FILE).find((part) => part.kind === 'user');
           assert.deepEqual(session, {
             session: file.session, name: file.name, prompt: file.name !== null || prompt === undefined ? null : prompt.text, started: new Date(file.started).toISOString(),
-            lastEntry: new Date(file.lastEntry).toISOString(), bytes: readFileSync(file.path).length, project: file.project, origin: file.origin, governing: file.governing, own: false,
+            lastEntry: new Date(file.lastEntry).toISOString(), bytes: statSync(file.path).size, project: file.project, origin: file.origin, governing: file.governing, own: false,
           });
         }
       }

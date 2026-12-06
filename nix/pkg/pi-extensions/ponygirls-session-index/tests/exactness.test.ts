@@ -2,7 +2,7 @@
 // neither repeat nor skip, one state of each index a question, candidates that are neither hits nor misses, a
 // first prompt and a name that are only given as indexed and redacted, and the bounds of `read`.
 import assert from 'node:assert/strict';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { openSearchIndex } from '@ponygirls/pi-search';
@@ -32,41 +32,78 @@ const found = (index: SessionIndex, question: Partial<Extract<Question, { kind: 
   return answer;
 };
 
-test('pages of one view neither repeat nor skip: after the worker indexed more, a later page of the earlier view is refused, for find by words, by a literal, and for list', async () => {
+test('pages neither repeat nor skip while the worker indexes: a page goes on where what was written moved no session across its beginning, and is refused where it did, for find by words, by a literal, and for list', async () => {
   await withBench('none', async ({ scratch, corpus, bench, index }) => {
-    for (const [at, name] of ['a', 'b'].entries()) write(corpus.mainPath('--p--', name), [header(name, scratch, day(10 - at)), user(1, 'the needle lies here'), { type: 'custom', id: 'x', parentId: null, timestamp: day(20 - at), customType: 'x', data: {} }]);
+    const last = (n: number): Entry => ({ type: 'custom', id: 'x', parentId: null, timestamp: day(n), customType: 'x', data: {} });
+    for (const [at, name] of ['a', 'b', 'c'].entries()) write(corpus.mainPath('--p--', name), [header(name, scratch, day(10 - at)), user(1, 'the needle lies here'), last(20 - at)]);
     await bench.pass('everything');
     const asking = { index, redaction: NO_REDACTION, ownFile: null };
-    const page = (kind: 'words' | 'literal' | 'list', offset: number, view: string | null) => kind === 'list'
+    const kinds = ['words', 'literal', 'list'] as const;
+    const page = (kind: typeof kinds[number], offset: number, view: string | null) => kind === 'list'
       ? list(asking, { kind: 'list', filter: ALL, limit: 1, offset, setting: 'everything', ownFile: null, view })
       : find(asking, { kind: 'find', query: 'needle', mode: kind, filter: ALL, limit: 1, offset, setting: 'everything', ownFile: null, view }, UNBOUNDED);
+    const given = (kind: typeof kinds[number], offset: number, view: string | null): Found | Listed => {
+      const answer = page(kind, offset, view);
+      if (answer.kind === 'refused') throw new Error(`${kind}, offset ${offset}: ${answer.reason}`);
+      return answer;
+    };
     const sessionsOf = (answer: Found | Listed): string[] => answer.kind === 'found' ? answer.hits.map((hit) => hit.session.session) : answer.sessions.map((session) => session.session);
-    const first = new Map<string, Found | Listed>();
-    for (const kind of ['words', 'literal', 'list'] as const) {
-      const one = page(kind, 0, null);
-      assert.ok(one.kind !== 'refused');
-      first.set(kind, one);
-      // The index as it was: the second page of the same view goes on where the first ended.
-      const two = page(kind, 1, one.view);
-      assert.ok(two.kind !== 'refused');
-      assert.equal(two.view, one.view);
-      assert.deepEqual([...sessionsOf(one), ...sessionsOf(two)].sort(), ['a', 'b']);
-      // A later page without the view of the first is not given.
+    const first = new Map(kinds.map((kind) => [kind, given(kind, 0, null)]));
+    for (const kind of kinds) {
+      // A later page without the view of the page before, or with another, is not given.
       const blind = page(kind, 1, null);
       assert.ok(blind.kind === 'refused' && /needs the view/.test(blind.reason));
+      const wrong = page(kind, 1, 'ffffffffffffffff');
+      assert.ok(wrong.kind === 'refused' && /no longer the ones that the earlier pages gave/.test(wrong.reason));
     }
 
-    // The worker indexes a newer session that matches: it would stand first, and push the others a place on.
-    write(corpus.mainPath('--p--', 'c'), [header('c', scratch, day(12)), user(1, 'another needle'), { type: 'custom', id: 'x', parentId: null, timestamp: day(25), customType: 'x', data: {} }]);
+    // The worker indexes on: a session that does not match, more of a session that was shown, and (for the orders
+    // that time decides) an older session that matches, which stands after every page given so far.
+    write(corpus.mainPath('--p--', 'other'), [header('other', scratch, day(1)), user(1, 'nothing of the kind'), last(2)]);
+    write(corpus.mainPath('--p--', 'older'), [header('older', scratch, day(3)), user(1, 'an old needle'), last(4)]);
+    appendFileSync(corpus.mainPath('--p--', sessionsOf(first.get('list')!)[0]!), `${JSON.stringify({ ...user(5, 'and more was said'), timestamp: day(21) })}\n`);
     await bench.pass('everything');
-    for (const kind of ['words', 'literal', 'list'] as const) {
-      const stale = page(kind, 1, first.get(kind)!.view);
-      assert.ok(stale.kind === 'refused' && /the index changed since the first page of this view/.test(stale.reason), `${kind}: the earlier view's second page is refused`);
-      const again = page(kind, 0, null);
-      assert.ok(again.kind !== 'refused' && again.view !== first.get(kind)!.view);
-      const rest = [page(kind, 1, again.view), page(kind, 2, again.view)];
-      assert.deepEqual([again, ...rest].flatMap((answer) => answer.kind === 'refused' ? [] : sessionsOf(answer)).sort(), ['a', 'b', 'c'], `${kind}: the pages of the new view hold each session once`);
+    for (const kind of ['literal', 'list'] as const) {
+      const all = [...sessionsOf(first.get(kind)!)];
+      for (let answer = first.get(kind)!, offset = 1; offset < 10; offset += 1) {
+        answer = given(kind, offset, answer.view);
+        if (sessionsOf(answer).length === 0) break;
+        all.push(...sessionsOf(answer));
+      }
+      assert.deepEqual(all, kind === 'list' ? ['a', 'b', 'c', 'older', 'other'] : ['a', 'b', 'c', 'older'], `${kind}: the pages go on, each session once, the new ones in their places`);
     }
+    // By words the order is the ranking's, which a new document may change: the page is given or refused, and
+    // what is given repeats nothing.
+    const second = page('words', 1, first.get('words')!.view);
+    if (second.kind !== 'refused') assert.ok(!sessionsOf(second).includes(sessionsOf(first.get('words')!)[0]!));
+
+    // The worker indexes a newer session that matches: it stands first, before the second page's beginning.
+    write(corpus.mainPath('--p--', 'newest'), [header('newest', scratch, day(12)), user(1, 'another needle'), last(25)]);
+    await bench.pass('everything');
+    for (const kind of ['literal', 'list'] as const) {
+      const stale = page(kind, 1, first.get(kind)!.view);
+      assert.ok(stale.kind === 'refused' && /no longer the ones that the earlier pages gave/.test(stale.reason), `${kind}: the second page after the first that was given is refused`);
+      const all: string[] = [];
+      for (let answer = given(kind, 0, null), offset = 1; ; offset += 1) {
+        all.push(...sessionsOf(answer));
+        if (sessionsOf(answer).length === 0 || offset > 10) break;
+        answer = given(kind, offset, answer.view);
+      }
+      assert.deepEqual(all, kind === 'list' ? ['newest', 'a', 'b', 'c', 'older', 'other'] : ['newest', 'a', 'b', 'c', 'older'], `${kind}: from offset 0 the pages hold each session once`);
+    }
+    // By words: whatever the ranking is now, pages asked one after the other hold each matching session once.
+    const ranked: string[] = [];
+    for (let answer = given('words', 0, null), offset = 1; ; offset += 1) {
+      ranked.push(...sessionsOf(answer));
+      if (sessionsOf(answer).length === 0 || offset > 10) break;
+      answer = given('words', offset, answer.view);
+    }
+    assert.deepEqual([...ranked].sort(), ['a', 'b', 'c', 'newest', 'older']);
+    // And a second page asked with the view of a first page that another order gave is refused: the first hit by
+    // words of the index as it was is not the only session before the second page of every later order.
+    const firstNow = given('words', 0, null);
+    if (sessionsOf(firstNow)[0] !== sessionsOf(first.get('words')!)[0]) assert.equal(page('words', 1, first.get('words')!.view).kind, 'refused');
+    else assert.equal(given('words', 1, first.get('words')!.view).view, given('words', 1, firstNow.view).view);
   });
 });
 

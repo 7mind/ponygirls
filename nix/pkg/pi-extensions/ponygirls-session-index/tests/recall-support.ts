@@ -2,7 +2,7 @@
 // vocabulary so that a plain scan can say which sessions a question must find; and that scan.
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { compareInstants, stampOf, type Instant } from '../src/dates.ts';
+import { compareInstants, type Instant } from '../src/dates.ts';
 import type { Filter } from '../src/question.ts';
 import type { Redaction } from '../src/redaction.ts';
 import type { Origin, Setting } from '../src/setting.ts';
@@ -98,8 +98,10 @@ export function jointFixtures(corpus: Corpus, scratch: string, seed: number): Jo
     toolResult(3, `golf hotel ${ACTIVITY_WORD} alpha`), compaction(4, 'bravo alpha charlie'),
   ];
   const add = (fixture: Omit<Fixture, 'lastEntry' | 'name'>, cwd: string, mark: string): Fixture => {
-    write(fixture.path, [{ type: 'session', version: 3, id: fixture.session, timestamp: new Date(fixture.started).toISOString(), cwd }, ...entries(mark)]);
-    const made = { ...fixture, lastEntry: fixture.started, name: null };
+    const lastEntry = fixture.started + HOUR / 2;
+    write(fixture.path, [{ type: 'session', version: 3, id: fixture.session, timestamp: new Date(fixture.started).toISOString(), cwd }, ...entries(mark),
+      { type: 'custom', id: 'last', parentId: null, timestamp: new Date(lastEntry).toISOString(), customType: 'fixture', data: {} }]);
+    const made = { ...fixture, lastEntry, name: null };
     files.push(made);
     return made;
   };
@@ -113,6 +115,39 @@ export function jointFixtures(corpus: Corpus, scratch: string, seed: number): Jo
   const tail = JSON.stringify(user(9, `alpha bravo ${UNENDED_WORD} ${CONVERSATION_WORD}`));
   appendFileSync(unended.path, tail);
   return { files, unendedBytes: Buffer.byteLength(tail) };
+}
+
+/** The filters alone and together: each of project, session, after and before with each other, over the files
+ *  that a filter can get wrong. */
+export function jointFilters(files: readonly Fixture[]): Array<{ name: string; filter: Filter }> {
+  const projects = [...new Set(files.map((file) => file.project))].sort();
+  const all: Filter = { project: null, session: null, after: null, before: null };
+  const day = (n: number) => at(FIRST_START + n * DAY);
+  return [
+    { name: 'every project', filter: all },
+    ...projects.map((project, at) => ({ name: `project ${at}`, filter: { ...all, project } })),
+    { name: 'one session id, which two files have', filter: { ...all, session: 'session-3' } },
+    ...projects.map((project, at) => ({ name: `that session id in project ${at}`, filter: { ...all, project, session: 'session-3' } })),
+    { name: 'that session id from the fifth day', filter: { ...all, session: 'session-3', after: day(4) } },
+    { name: 'that session id before the fifth day', filter: { ...all, session: 'session-3', before: day(4) } },
+    { name: 'that session id in a span that holds neither file', filter: { ...all, session: 'session-3', after: day(4), before: day(20) } },
+    { name: 'that session id in a span that holds both', filter: { ...all, session: 'session-3', after: day(3), before: day(21) } },
+    { name: 'that session id, one project, one span', filter: { ...all, project: projects[1]!, session: 'session-3', after: day(20), before: day(21) } },
+    { name: 'the subagent whose directory is of another project, in its governing project', filter: { ...all, project: projects[0]!, session: 'sub-elsewhere' } },
+    { name: 'the same in the project of its directory', filter: { ...all, project: projects[1]!, session: 'sub-elsewhere' } },
+    { name: 'the session whose directory is gone', filter: { ...all, session: 'removed-cwd', after: day(6), before: day(7) } },
+    { name: 'the file that is being written', filter: { ...all, session: 'being-written' } },
+    { name: 'a session that is none', filter: { ...all, session: 'no-such-session' } },
+    { name: 'a project that is none', filter: { ...all, project: '/no/such/project' } },
+    { name: 'from the fifth day', filter: { ...all, after: day(4) } },
+    { name: 'before the fifth day', filter: { ...all, before: day(4) } },
+    ...projects.map((project, at) => ({ name: `days three to nine of project ${at}`, filter: { ...all, project, after: day(2), before: day(9) } })),
+    { name: 'a span that holds nothing', filter: { ...all, after: day(5), before: day(5) } },
+    // A tenth of a millisecond after the start of session-4: the session started before it, and not after.
+    { name: 'from a time finer than a millisecond', filter: { ...all, after: { ...day(4), beyond: 0.1 } } },
+    { name: 'before a time finer than a millisecond', filter: { ...all, before: { ...day(4), beyond: 0.1 } } },
+    { name: 'between two times finer than a millisecond', filter: { ...all, after: { ...day(3), beyond: 0.5 }, before: { ...day(4), beyond: 0.5 } } },
+  ];
 }
 
 const wordsOf = (value: string): string[] => value.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== '');
@@ -143,4 +178,3 @@ export const at = (milliseconds: number): Instant => ({ milliseconds, beyond: 0 
 export const keyOfPlace = (place: string): string => place.split(':').slice(0, 3).join(':');
 /** What a question of a test carries beside what it asks: no view (a first page), and no session that asks. */
 export const FIRST_PAGE = { view: null, ownFile: null } as const;
-export const instantOfText = (text: string): Instant => { const read = stampOf(text); if (read === null) throw new Error('no time'); return read; };

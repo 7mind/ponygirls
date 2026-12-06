@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { MAX_PAGE_LIMIT, SearchRefusal, runs, type SearchIndex } from '@ponygirls/pi-search';
+import { MAX_PAGE_LIMIT, SearchRefusal, runs } from '@ponygirls/pi-search';
 import type { SessionFile } from './catalogue.ts';
 import { compareInstants, stampOf, type Instant } from './dates.ts';
 import { addressOf, groupOf, keyOf, type PartAddress } from './keys.ts';
@@ -34,21 +34,22 @@ function stateOf(index: SessionIndex, setting: Setting): IndexState {
 const instant = (text: string | null): Instant | null => text === null ? null : stampOf(text);
 const VIEW_CHARACTERS = 16;
 
-/** A name for the state that a paged answer was read from: the two indices' counts, and of each session file that
- *  the filter leaves what decides whether and where it stands in the answer. A later page asked on another state
- *  is refused, since it would repeat or skip sessions. */
-function viewOf(index: SessionIndex, rows: readonly string[]): string {
+/** A name for the session files that the pages up to one gave: the files, whatever their order. A page after the
+ *  first is asked with the name that the page before it gave, and is given where the files that stand before it
+ *  now are those: then it repeats none of them, and every other file that matches now stands on it or after it.
+ *  What the worker wrote meanwhile ends the pages only where it moved a file across the page's beginning. */
+function viewOf(files: Iterable<number>): string {
   const hash = createHash('sha256');
-  for (const counts of [index.conversation.counts(), index.activity.counts()]) hash.update(`${counts.documents}:${counts.chunks};`);
-  for (const row of rows) hash.update(`${row};`);
+  for (const id of [...files].sort((a, b) => a - b)) hash.update(`${id};`);
   return hash.digest('hex').slice(0, VIEW_CHARACTERS);
 }
 
-/** Why a page after the first is not given, or null where it is the same view's next page. */
-function staleView(asked: { readonly offset: number; readonly view: string | null }, view: string): Refused | null {
-  if (asked.offset === 0 || asked.view === view) return null;
-  return { kind: 'refused', reason: asked.view === null ? 'a page after the first needs the view that the first page gave'
-    : 'the index changed since the first page of this view: its later pages would repeat or skip sessions; the same question from offset 0 gives the pages of the index as it is now' };
+/** Why a page after the first is not given, or null where it goes on after the pages before it. `before`: the
+ *  files that stand before the page now. */
+function staleView(asked: { readonly offset: number; readonly view: string | null }, before: readonly number[]): Refused | null {
+  if (asked.offset === 0 || (before.length === asked.offset && asked.view === viewOf(before))) return null;
+  return { kind: 'refused', reason: asked.view === null ? 'a page after the first needs the view that the page before it gave'
+    : 'the sessions that stand before this page are no longer the ones that the earlier pages gave: the index changed since, or the view is not that of the page before; this page would repeat or skip sessions, and the same question from offset 0 gives the pages of the index as it is now' };
 }
 
 /** The live session files that a filter leaves. A bound on the start leaves out a session without one. */
@@ -316,9 +317,6 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
   const eligible = sessionsOf(index, question.filter);
   const files = new Map(eligible.map((file) => [groupOf(file.id), file]));
   const state = stateOf(index, question.setting);
-  const view = viewOf(index, eligible.map((file) => [file.id, file.offset, file.activityOffset, file.started].join(SEPARATOR)));
-  const stale = staleView(question, view);
-  if (stale !== null) return stale;
   try {
     const search = question.mode === 'words' ? wordSearch(index, question.query, files) : literalSearch(index, question.query, files);
     const wanted = question.offset + question.limit;
@@ -330,29 +328,39 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
       const at = passage.at(read);
       return { session: shown(asking, passage.file), body, place: [passage.key, at].join(SEPARATOR), kind: read.kind, excerpt: excerptAt(read.text, at, EXCERPT_CHARACTERS), more };
     };
+    /** The files that stand before the page, and whether the budget ended the search before they were all known. */
+    const paged = (before: readonly number[], cut: boolean): { readonly stale: Refused | null; readonly view: string } => {
+      // Nothing is shown of a page whose beginning was not reached in time: it is neither given nor refused.
+      if (cut && before.length < question.offset) return { stale: null, view: question.view ?? viewOf([]) };
+      return { stale: staleView(question, before), view: viewOf([...before, ...page.map(({ passage }) => passage.file.id)]) };
+    };
     const known = search.matching();
     if (known !== null) {
       // The sessions are known: only those of the page are ranked, and an index whose sessions all stand before
       // the page is not ranked at all.
       const bodies: ReadonlyArray<readonly [Body, Map<string, SessionFile>]> = [
         ['conversation', only(known.conversation)], ['activity', only([...known.activity].filter((group) => !known.conversation.has(group)))]];
-      let position = 0;
+      const before: number[] = [];
       let cut = false;
       for (const [body, matching] of bodies) {
-        if (question.offset >= position + matching.size || page.length === question.limit) { position += matching.size; continue; }
+        if (page.length === question.limit) break;
+        // All of them stand before the page, in whatever order.
+        if (question.offset >= before.length + matching.size) { for (const file of matching.values()) before.push(file.id); continue; }
         const stream = search.stream(body, matching);
         while (page.length < question.limit) {
           const next = stream.next(budget);
           if (next.kind === 'over') cut = true;
           if (next.kind !== 'session') break;
-          position += 1;
-          if (position > question.offset) page.push({ passage: next.passage, body });
+          if (before.length < question.offset) before.push(next.passage.file.id); else page.push({ passage: next.passage, body });
         }
         if (cut) break;
       }
+      const { stale, view } = paged(before, cut);
+      if (stale !== null) return stale;
       const hits = page.map(({ passage, body }) => hitOf(passage, body, search.more(passage, body, budget)));
       return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
     }
+    /** The sessions that match, in their order. */
     const matched = new Set<string>();
     const take = (stream: Stream, body: Body, enough: () => boolean): 'enough' | 'exhausted' | 'over' => {
       for (;;) {
@@ -373,6 +381,8 @@ function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, b
     if (conversationDone) { activity = activityOnly(); last = take(activity, 'activity', pageFull); }
     let activityDone = activity !== null && last === 'exhausted';
     const cut = last === 'over';
+    const { stale, view } = paged([...matched].slice(0, question.offset).flatMap((group) => { const file = files.get(group); return file === undefined ? [] : [file.id]; }), cut);
+    if (stale !== null) return stale;
     // What is said of the page's hits comes before the counting, which takes what is left of the budget.
     const said = page.map(({ passage, body }) => search.more(passage, body, budget));
     if (!conversationDone) conversationDone = take(conversation, 'conversation', never) === 'exhausted';
@@ -401,9 +411,10 @@ const byLastEntryDescending = (a: SessionFile, b: SessionFile): number => {
 export function list(asking: Asking, question: Extract<Question, { kind: 'list' }>): Listed | Refused {
   const { index } = asking;
   const files = sessionsOf(index, question.filter).sort(byLastEntryDescending);
-  const view = viewOf(index, files.map((file) => [file.id, file.lastEntry, file.started].join(SEPARATOR)));
-  return staleView(question, view) ?? {
-    kind: 'listed', sessions: files.slice(question.offset, question.offset + question.limit).map((file) => shown(asking, file)), total: files.length, view, state: stateOf(index, question.setting),
+  const page = files.slice(question.offset, question.offset + question.limit);
+  const before = files.slice(0, question.offset).map((file) => file.id);
+  return staleView(question, before) ?? {
+    kind: 'listed', sessions: page.map((file) => shown(asking, file)), total: files.length, view: viewOf([...before, ...page.map((file) => file.id)]), state: stateOf(index, question.setting),
   };
 }
 
