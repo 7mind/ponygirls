@@ -1,0 +1,337 @@
+#!/usr/bin/env node
+/**
+ * The search engine's text index at the size of a host's session files: what it costs to build, how large it is
+ * and how long a search takes, at growing sizes. It builds the engine's own index (`openSearchIndex` and `put` as
+ * landed) over the session files, newest first, one document a text part. Read-only on the sessions, numbers only.
+ *
+ *   search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
+ *   nice -n 10 node --max-old-space-size=32768 index-trial.mjs --search "$search" --kind prose|all \
+ *     [--targets-mb 256,1024,2048] [--deadline-minutes 55]
+ *
+ * The key of a document is `<ordinal of the file>:<byte at which the entry's line begins>:<ordinal of the part>`,
+ * its digest the SHA-256 of its text. Documents are put in transactions of 256. The index lives in a directory
+ * made with mkdtemp under $XDG_RUNTIME_DIR (never elsewhere), which is removed when the process ends, on a failure
+ * and on a signal too. It prints counts, sizes and times: never a path, a name, an id, a word of content or a query.
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PROSE_KINDS, lineAt, linesOf, partsOf, sessionFiles } from './session-parts.mjs';
+
+const USAGE = 'usage: node index-trial.mjs --search PI_SEARCH_PACKAGE --kind prose|all [--targets-mb 256,1024,2048] [--deadline-minutes 55]';
+const SEED = 20261206;
+const BATCH_DOCUMENTS = 256;
+const RESERVOIR_CHUNKS = 400;
+/** A chunk that queries are drawn from holds at least this many bytes. */
+const MIN_SOURCE_BYTES = 64;
+const WORD_QUERIES = 30;
+const LITERAL_QUERIES = 30;
+const FREQUENT_WORDS = 5;
+/** Every so many documents one is cut into words to learn which words are frequent. */
+const FREQUENCY_SAMPLE_EVERY = 64;
+const FREQUENCY_TEXT_UNITS = 4096;
+const FREQUENCY_WORDS_KEPT = 400_000;
+const WORD_UNITS_FROM = 3;
+const WORD_UNITS_TO = 32;
+const LITERAL_UNITS_FROM = 12;
+const LITERAL_UNITS_TO = 24;
+const PAGE = { limit: 10, offset: 0 };
+/** The confirmation of a literal search reads candidates until the page is full, or for this long. */
+const CONFIRM_BUDGET_MILLISECONDS = 5_000;
+const EVERYWHERE = { kind: 'all' };
+const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
+const ms = (value) => value.toFixed(1);
+const sum = (values) => values.reduce((total, value) => total + value, 0);
+const quantile = (values, q) => { const ordered = [...values].sort((a, b) => a - b); return ordered.length === 0 ? NaN : ordered[Math.min(ordered.length - 1, Math.floor(q * ordered.length))]; };
+const spread = (values) => values.length === 0 ? 'none' : `median ${ms(quantile(values, 0.5))}, p90 ${ms(quantile(values, 0.9))}, longest ${ms(Math.max(...values))}`;
+const directoryBytes = (directory) => sum(readdirSync(directory).map((name) => statSync(join(directory, name)).size));
+const peakResident = () => megabytes(process.resourceUsage().maxRSS * 1024);
+
+function argumentsOf(argv) {
+  const options = { search: null, kind: null, targets: [256, 1024, 2048], deadlineMinutes: 55, cold: false };
+  for (let at = 0; at < argv.length; at++) {
+    if (argv[at] === '--search') options.search = argv[++at];
+    else if (argv[at] === '--kind') options.kind = argv[++at];
+    else if (argv[at] === '--targets-mb') options.targets = argv[++at].split(',').map(Number);
+    else if (argv[at] === '--deadline-minutes') options.deadlineMinutes = Number(argv[++at]);
+    else if (argv[at] === '--cold') options.cold = true;
+    else throw new Error(USAGE);
+  }
+  if (options.search === null || (!options.cold && options.kind !== 'prose' && options.kind !== 'all')) throw new Error(USAGE);
+  return options;
+}
+const options = argumentsOf(process.argv.slice(2));
+const { openSearchIndex, runs, words } = await import(pathToFileURL(join(options.search, 'dist', 'index.js')).href);
+const { chunksOf } = await import(pathToFileURL(join(options.search, 'dist', 'chunks.js')).href);
+
+// ---------------------------------------------------------------------- a new process: open, and one first answer
+if (options.cold) {
+  const began = performance.now();
+  const asked = JSON.parse(await new Promise((resolve) => { let text = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', (piece) => { text += piece; }); process.stdin.on('end', () => resolve(text)); }));
+  const beforeOpen = performance.now();
+  const index = openSearchIndex({ directory: asked.directory });
+  const opened = performance.now();
+  const answer = asked.literal === null ? index.words(asked.query, EVERYWHERE, PAGE).total : index.literalCandidates(asked.literal, EVERYWHERE).keys.size;
+  const answered = performance.now();
+  index.close();
+  process.stdout.write(JSON.stringify({ importMs: beforeOpen - began, openMs: opened - beforeOpen, firstAnswerMs: answered - opened, matches: answer }));
+  process.exit(0);
+}
+
+// ------------------------------------------------------------------------------------------------------ the trial
+/** A deterministic stream of numbers (mulberry32). */
+class Random {
+  #state;
+  constructor(seed) { this.#state = seed >>> 0; }
+  below(bound) {
+    this.#state = (this.#state + 0x6d2b79f5) >>> 0;
+    let mixed = this.#state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 0x1_0000_0000) * bound);
+  }
+}
+
+const runtime = process.env.XDG_RUNTIME_DIR;
+if (runtime === undefined || runtime === '') throw new Error('XDG_RUNTIME_DIR is not set: the index is built nowhere else');
+const scratch = mkdtempSync(join(runtime, 'session-index-trial-'));
+const directory = join(scratch, 'index');
+let index = null;
+process.on('exit', () => { try { if (index !== null) index.close(); } catch { /* the directory goes either way */ } rmSync(scratch, { recursive: true, force: true }); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
+
+const began = performance.now();
+const deadline = began + options.deadlineMinutes * 60_000;
+const files = sessionFiles().sort((a, b) => b.modified - a.modified);
+console.log(`kind ${options.kind}; session files ${files.length} (${megabytes(sum(files.map((file) => file.size)))} MB), newest first; targets ${options.targets.join(', ')} MB of text; deadline ${options.deadlineMinutes} min`);
+index = openSearchIndex({ directory });
+
+const wanted = (kind) => options.kind === 'all' || PROSE_KINDS.has(kind);
+const keyOf = (file, offset, part) => `${file}:${offset}:${part}`;
+/** The text of the part that a key names, read from its session file again: the index stores no text. */
+function textOf(key) {
+  const [file, offset, part] = key.split(':').map(Number);
+  let at = 0;
+  for (const piece of partsOf(JSON.parse(lineAt(files[file].path, offset).toString('utf8')))) if (at++ === part) return typeof piece.text === 'string' ? piece.text : null;
+  return null;
+}
+
+const random = new Random(SEED);
+/** A sample of chunks of indexed documents, each equally likely (a reservoir), to draw queries from. */
+const reservoir = [];
+let reservoirSeen = 0;
+/** In how many sampled documents a word occurs. */
+const frequency = new Map();
+/** The documents of each project directory of the main sessions: the file ordinal, the line's byte and the part, to rebuild their keys. */
+const perProject = new Map();
+const state = { documents: 0, textBytes: 0, putMilliseconds: 0, measureMilliseconds: 0, filesRead: 0, fileBytes: 0, unparsable: 0 };
+
+function sampled(text, bytes) {
+  if (bytes >= MIN_SOURCE_BYTES) {
+    reservoirSeen += 1;
+    const slot = reservoir.length < RESERVOIR_CHUNKS ? reservoir.length : random.below(reservoirSeen);
+    if (slot < RESERVOIR_CHUNKS) {
+      const chunks = chunksOf(text);
+      const chunk = chunks[random.below(chunks.length)];
+      reservoir[slot] = text.slice(chunk.start, chunk.start + chunk.length);
+    }
+  }
+  if (state.documents % FREQUENCY_SAMPLE_EVERY === 0) {
+    for (const word of new Set(words(text.slice(0, FREQUENCY_TEXT_UNITS)))) frequency.set(word, (frequency.get(word) ?? 0) + 1);
+    // Words seen once are dropped when the table is full: the frequent ones stay.
+    if (frequency.size > FREQUENCY_WORDS_KEPT) for (const [word, n] of frequency) if (n === 1) frequency.delete(word);
+  }
+}
+
+/** The queries of one measuring point, drawn from the reservoir as it is now. */
+function drawnQueries(seed) {
+  const draw = new Random(seed);
+  const wordQueries = [], literals = [];
+  for (let attempt = 0; attempt < 20_000 && (wordQueries.length < WORD_QUERIES || literals.length < LITERAL_QUERIES); attempt++) {
+    const chunk = reservoir[draw.below(reservoir.length)];
+    if (wordQueries.length < WORD_QUERIES) {
+      const usable = [...new Set(runs(chunk).filter((word) => word.length >= WORD_UNITS_FROM && word.length <= WORD_UNITS_TO))];
+      const count = 2 + draw.below(2);
+      if (usable.length >= count) {
+        const chosen = [];
+        while (chosen.length < count) { const word = usable[draw.below(usable.length)]; if (!chosen.includes(word)) chosen.push(word); }
+        wordQueries.push(chosen.join(' '));
+      }
+    }
+    if (literals.length < LITERAL_QUERIES) {
+      const units = LITERAL_UNITS_FROM + draw.below(LITERAL_UNITS_TO - LITERAL_UNITS_FROM + 1);
+      if (chunk.length >= units) {
+        const literal = chunk.slice(draw.below(chunk.length - units + 1)).slice(0, units);
+        if (literal.trim().length >= LITERAL_UNITS_FROM / 2 && literal.isWellFormed()) literals.push(literal);
+      }
+    }
+  }
+  const top = [...frequency].sort((a, b) => b[1] - a[1]).slice(0, FREQUENT_WORDS).map(([word]) => word);
+  const frequent = [];
+  for (let first = 0; first < top.length; first++) for (let second = first + 1; second < top.length; second++) frequent.push(`${top[first]} ${top[second]}`);
+  return { wordQueries, literals, frequent };
+}
+
+function timedWords(queries, scope) {
+  const times = [], totals = [];
+  let refused = 0;
+  for (const query of queries) {
+    const started = performance.now();
+    try { totals.push(index.words(query, scope, PAGE).total); } catch { refused += 1; }
+    times.push(performance.now() - started);
+  }
+  return { times, totals, refused };
+}
+/** A literal search as a consumer without stored text makes it: the engine's candidates, then each candidate's text read from its session file and searched, until the page is full. */
+function timedLiterals(literals, scope) {
+  const candidateTimes = [], totalTimes = [], candidates = [], confirmed = [], examined = [];
+  let unnarrowed = 0, cut = 0;
+  for (const literal of literals) {
+    const started = performance.now();
+    const answer = index.literalCandidates(literal, scope);
+    const narrowed = performance.now();
+    candidateTimes.push(narrowed - started);
+    if (answer.kind !== 'narrowed') { unnarrowed += 1; totalTimes.push(narrowed - started); continue; }
+    let found = 0, read = 0;
+    for (const key of answer.keys) {
+      if (found === PAGE.limit) break;
+      if (performance.now() - narrowed > CONFIRM_BUDGET_MILLISECONDS) { cut += 1; break; }
+      const text = textOf(key);
+      read += 1;
+      if (text !== null && text.includes(literal)) found += 1;
+    }
+    totalTimes.push(performance.now() - started);
+    candidates.push(answer.keys.size); confirmed.push(found); examined.push(read);
+  }
+  return { candidateTimes, totalTimes, candidates, confirmed, examined, unnarrowed, cut };
+}
+const counts = (values) => values.length === 0 ? 'none' : `median ${quantile(values, 0.5)}, p90 ${quantile(values, 0.9)}, largest ${Math.max(...values)}`;
+
+function reportQueries(queries, scope, label) {
+  const worded = timedWords(queries.wordQueries, scope);
+  console.log(`   ${label}words, ${queries.wordQueries.length} queries of two or three words of one indexed chunk, first page of ${PAGE.limit}: ms ${spread(worded.times)}; matching chunks ${counts(worded.totals)}; refused ${worded.refused}`);
+  const literal = timedLiterals(queries.literals, scope);
+  console.log(`   ${label}literal, ${queries.literals.length} substrings of ${LITERAL_UNITS_FROM} to ${LITERAL_UNITS_TO} units of one indexed chunk: candidates alone ms ${spread(literal.candidateTimes)}; with the candidates' texts read from the session files and searched until ${PAGE.limit} are confirmed: ms ${spread(literal.totalTimes)}`);
+  console.log(`     candidate documents ${counts(literal.candidates)}; texts read ${counts(literal.examined)}; confirmed ${counts(literal.confirmed)}; not narrowed ${literal.unnarrowed}; ended by the budget of ${CONFIRM_BUDGET_MILLISECONDS} ms ${literal.cut}`);
+  const frequent = timedWords(queries.frequent, scope);
+  console.log(`   ${label}words, the ${queries.frequent.length} pairs of the ${FREQUENT_WORDS} most frequent words of the sample: ms ${spread(frequent.times)}; matching chunks ${counts(frequent.totals)}; refused ${frequent.refused}`);
+}
+
+let lastQueries = null;
+function measure(target) {
+  const measureStarted = performance.now();
+  const held = index.counts();
+  const seconds = (measureStarted - began) / 1000;
+  const reading = seconds - (state.putMilliseconds + state.measureMilliseconds) / 1000;
+  console.log(`\n== ${megabytes(state.textBytes)} MB of text put${target === null ? ' (the end)' : ` (target ${target} MB)`} ==`);
+  console.log(`1. documents ${held.documents}, chunks ${held.chunks}; session files read ${state.filesRead} (${megabytes(state.fileBytes)} MB, ${state.unparsable} lines that are no JSON object)`);
+  console.log(`   put: ${(state.putMilliseconds / 1000).toFixed(1)} s, ${(state.textBytes / 1e6 / (state.putMilliseconds / 1000)).toFixed(2)} MB/s of text, ${Math.round(held.documents / (state.putMilliseconds / 1000))} documents/s; listing, reading, parsing and hashing ${reading.toFixed(1)} s; since the start ${seconds.toFixed(1)} s`);
+  console.log(`   index directory ${megabytes(directoryBytes(directory))} MB (${(directoryBytes(directory) / state.textBytes).toFixed(2)} bytes a byte of text); peak resident memory ${peakResident()} MB`);
+  lastQueries = drawnQueries(SEED + Math.round(state.textBytes / 1e6));
+  console.log(`2. scope: everything`);
+  reportQueries(lastQueries, EVERYWHERE, '');
+  state.measureMilliseconds += performance.now() - measureStarted;
+}
+
+// Put the documents, file by file, newest first.
+const targets = options.targets.map((megabytesOfText) => megabytesOfText * 1e6);
+let nextTarget = 0, deadlineReached = false;
+let batch = [];
+function flush() {
+  if (batch.length === 0) return;
+  const started = performance.now();
+  index.transaction(() => { for (const document of batch) index.put(document); });
+  state.putMilliseconds += performance.now() - started;
+  batch = [];
+}
+outer: for (const [ordinal, file] of files.entries()) {
+  if (nextTarget >= targets.length) break;
+  let lines;
+  try { lines = linesOf(file.path); } catch { continue; }
+  try {
+    for (const { offset, bytes } of lines) {
+      let entry;
+      try { entry = JSON.parse(bytes.toString('utf8')); } catch { entry = undefined; }
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) { state.unparsable += 1; continue; }
+      let part = -1;
+      for (const { kind, text } of partsOf(entry)) {
+        part += 1;
+        if (!wanted(kind) || typeof text !== 'string' || text.length === 0) continue;
+        const size = Buffer.byteLength(text, 'utf8');
+        batch.push({ key: keyOf(ordinal, offset, part), digest: createHash('sha256').update(text, 'utf8').digest('hex'), text });
+        state.documents += 1;
+        state.textBytes += size;
+        sampled(text, size);
+        if (file.group !== null) { const of = perProject.get(file.group) ?? []; of.push(ordinal, offset, part); perProject.set(file.group, of); }
+        if (batch.length === BATCH_DOCUMENTS) flush();
+        if (state.textBytes >= targets[nextTarget]) {
+          flush();
+          measure(options.targets[nextTarget]);
+          nextTarget += 1;
+          if (nextTarget >= targets.length) break outer;
+        }
+      }
+      if (performance.now() > deadline) { deadlineReached = true; break outer; }
+    }
+  } catch {
+    // A file that cannot be read to its end: what was read of it stays indexed.
+  }
+  flush();
+  state.filesRead += 1;
+  state.fileBytes += file.size;
+}
+flush();
+if (nextTarget < targets.length) {
+  console.log(deadlineReached ? '\nthe deadline ended the putting' : '\nthe corpus ended before the next target');
+  measure(null);
+}
+
+// 3. A new process: the time to open the index and to give a first answer. The index is in a tmpfs: no disk is read.
+index.close();
+index = null;
+const closedBytes = directoryBytes(directory);
+function cold(query, literal) {
+  const started = performance.now();
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--search', options.search, '--cold'], { input: JSON.stringify({ directory, query, literal }), encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+  const wall = performance.now() - started;
+  if (child.status !== 0) return 'failed';
+  const told = JSON.parse(child.stdout);
+  return `process ${ms(wall)} ms, of which loading the engine ${ms(told.importMs)}, opening the index ${ms(told.openMs)}, the first answer ${ms(told.firstAnswerMs)}; matches ${told.matches}`;
+}
+console.log(`\n3. a new process on the index of ${megabytes(state.textBytes)} MB of text (directory ${megabytes(closedBytes)} MB after it was closed), three times each:`);
+for (let time = 0; time < 3; time++) console.log(`   a words query of an indexed chunk: ${cold(lastQueries.wordQueries[time], null)}`);
+for (let time = 0; time < 3; time++) console.log(`   the pair of the two most frequent words: ${cold(lastQueries.frequent[0], null)}`);
+for (let time = 0; time < 3; time++) console.log(`   the candidates of a literal: ${cold(null, lastQueries.literals[time])}`);
+
+// 4. The same searches under the engine's scope: the keys of one project directory of the main sessions.
+if (performance.now() < deadline && perProject.size > 0) {
+  index = openSearchIndex({ directory });
+  const bySize = [...perProject.values()].sort((a, b) => b.length - a.length);
+  const chosen = [['the project with the most documents', bySize[0]], ['the project of median size', bySize[Math.floor(bySize.length / 2)]]];
+  console.log(`\n4. scope: the documents of one project directory (${perProject.size} projects have documents in this index)`);
+  for (const [title, places] of chosen) {
+    if (performance.now() > deadline) { console.log('   the deadline ended the trial here'); break; }
+    const keys = new Set();
+    for (let at = 0; at < places.length; at += 3) keys.add(keyOf(places[at], places[at + 1], places[at + 2]));
+    const scope = { kind: 'keys', keys };
+    console.log(`   ${title}: ${keys.size} documents (${(100 * keys.size / state.documents).toFixed(1)} % of the index)`);
+    // Queries of the whole index, most of which match nothing in one project; and queries drawn from this project's own documents.
+    reportQueries(lastQueries, scope, '  queries of the whole index: ');
+    const draw = new Random(SEED + keys.size);
+    const own = [...keys];
+    const saved = reservoir.splice(0, reservoir.length);
+    for (let attempt = 0; attempt < 4000 && reservoir.length < 60; attempt++) {
+      const text = textOf(own[draw.below(own.length)]);
+      if (text === null || Buffer.byteLength(text, 'utf8') < MIN_SOURCE_BYTES) continue;
+      const chunks = chunksOf(text);
+      const chunk = chunks[draw.below(chunks.length)];
+      reservoir.push(text.slice(chunk.start, chunk.start + chunk.length));
+    }
+    if (reservoir.length > 0) reportQueries(drawnQueries(SEED + keys.size), scope, '  queries of its own documents: ');
+    reservoir.splice(0, reservoir.length, ...saved);
+  }
+}
+console.log(`\nthe whole trial took ${((performance.now() - began) / 1000).toFixed(1)} s; peak resident memory ${peakResident()} MB${deadlineReached ? '; the deadline ended the putting' : ''}`);
