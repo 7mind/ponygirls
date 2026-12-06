@@ -226,3 +226,27 @@ session did next (a second call with the marker, or the request in the chat only
 **A defect of the rig, corrected before batch 2:** `arm.py` could not replace the skill of an arm (the copied file
 is read-only). The two arms were frozen after the correction; `base` is unchanged.
 
+## Amendment 2 (2026-12-06, batch 2 interrupted in its second minute): the skill names the inbox it means
+
+**Observation**, made by reading the texts while batch 2 started, not from a run: the skill is a file, and a
+session reads the installed one whatever its own age. A session that still runs the earlier inbox extension would
+read the corrected skill, file the request with a `marker` its tool does not know (the argument is dropped), arm no
+watcher as the skill says, and never resume.
+
+**Change** (commit `0e9cf8e64`). The first choice of step 4 reads "An `inbox` tool whose `request` takes a
+`marker`", the second "A background-task tool, and no such inbox". Nothing else changed; the extension is the one
+of amendment 1.
+
+**The interrupted start.** `b2-marker` had started four sessions (`env-0`, `log-0`, `log-1`, `region-0`) of arm
+`marker` when the experimenter stopped it; none had ended. They are kept and not scored.
+
+**Arms of batch 2.**
+
+- `marker-2` takes the place of `marker`: the corrected extension and the skill of this amendment. The numbers and
+  the five rules are those registered for `marker`.
+- `stale`: as registered in amendment 1.
+- `earlier`, new: the **installed** inbox extension and the skill of this amendment: a session started before the
+  upgrade that reads the new skill. `log` and `region`, 4 sessions each. It must show reading B at 0 and every
+  request resuming by itself. Its operator actions are expected to stay pending as in `base`; that is reported and
+  not held against it, since such a session ends with its restart.
+
