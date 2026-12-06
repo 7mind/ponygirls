@@ -64,22 +64,35 @@ const found = Type.Object({
 });
 type Found = Static<typeof found>;
 
+/**
+ * The longest id of a session that a read line names, in UTF-16 units. An id is what a session file's first line
+ * says, of any length; pi's own are 36. A hit of a session with a longer one is shown without a read line, which
+ * its line says: the arguments of a read call are not cut, and one of that length would take the hits' room.
+ */
+export const SESSIONS_LONGEST_ID = 128;
 /** The most of a session's name, or of the beginning of its first prompt, that a hit's line repeats, in UTF-16 units. */
 const NAME_MAX_CHARS = 60;
 const cut = (value: string): string => value.length <= NAME_MAX_CHARS ? value : `${value.slice(0, NAME_MAX_CHARS - 1)}…`;
 const many = (n: number, one: string, more: string): string => `${n} ${n === 1 ? one : more}`;
 
-/** One line of a hit. What marks it comes first, so that a long name or project cannot push it out of the line. */
-function hitOf(each: Static<typeof hit>): RecallHit {
+/**
+ * One line of a hit. What marks it comes first, so that a long name or project cannot push it out of the line; of
+ * those two the one that tells the sessions of this answer apart comes first: the project where every project was
+ * searched, the name where all are of one project.
+ */
+function hitOf(each: Static<typeof hit>, scope: SourceQuery['scope']): RecallHit {
   const of = each.session;
-  const marks = [...(of.own ? ['this session'] : []), ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${of.governing}`}`] : [])];
+  const readable = of.session.length <= SESSIONS_LONGEST_ID;
+  const marks = [...(of.own ? ['this session'] : []), ...(readable ? [] : [`no read line: its id has ${of.session.length} characters`]),
+    ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${cut(of.governing)}`}`] : [])];
   const where = each.body === 'conversation' ? 'in the conversation' : 'in the activity only';
   const matched = each.kind === null ? `matches ${where}, and its text can no longer be read from the session file` : `${KINDS[each.kind]} ${where}`;
   const called = of.name !== null ? `; named ${JSON.stringify(cut(of.name))}` : of.prompt !== null ? `; beginning ${JSON.stringify(cut(of.prompt))}` : '';
+  const project = `; project ${of.project === null ? 'none' : of.project}`;
   return {
-    what: `session ${of.session}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${of.started === null ? 'at an unknown time' : of.started}${called}; project ${of.project === null ? 'none' : of.project}`,
+    what: `session ${readable ? of.session : cut(of.session)}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${of.started === null ? 'at an unknown time' : of.started}${scope === 'all' ? `${project}${called}` : `${called}${project}`}`,
     excerpt: each.excerpt,
-    read: { tool: SESSIONS_TOOL, args: { action: 'read', session: of.session, place: each.place } },
+    read: readable ? { tool: SESSIONS_TOOL, args: { action: 'read', session: of.session, place: each.place } } : null,
   };
 }
 
@@ -108,7 +121,7 @@ function afterFirstLine(answer: string): string {
   return answer.startsWith(`${FIRST_LINE}\n`) ? answer.slice(FIRST_LINE.length + 1) : answer;
 }
 
-function read(outcome: ToolOutcome): SourceReading {
+function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
   if (outcome.isError) {
     const said = errorReason(afterFirstLine(outcome.text));
     return said.startsWith(ENDED_AT_ITS_BOUND) ? { kind: 'timed-out', reason: said } : { kind: 'failed', reason: said };
@@ -116,7 +129,7 @@ function read(outcome: ToolOutcome): SourceReading {
   const answer = outcome.details;
   if (!Check(found, answer)) return { kind: 'unreadable' };
   // One hit a session: where the count is exact it is the count of the sessions that match.
-  return { kind: 'hits', hits: answer.hits.map(hitOf), total: answer.exact ? answer.sessions : null, partial: noteOf(answer) };
+  return { kind: 'hits', hits: answer.hits.map(each => hitOf(each, query.scope)), total: answer.exact ? answer.sessions : null, partial: noteOf(answer) };
 }
 
 function plan(query: SourceQuery): SourcePlan {
@@ -143,5 +156,5 @@ export const SESSIONS: RecallSource = {
   abilities: { modes: { lexical: WORDS, literal: LITERAL, semantic: null, hybrid: null }, project: true, dates: true, longestQuery: null },
   ownMode: WORDS,
   plan,
-  read: outcome => read(outcome),
+  read,
 };
