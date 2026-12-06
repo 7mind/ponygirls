@@ -27,7 +27,7 @@ const term = (rank: number): number => 1 / (RECIPROCAL_RANK_CONSTANT + rank);
 
 /** The join of two legs as the contract states it, worked out here from each leg's own answer. */
 function joined(index: SearchIndex, query: string): RankedHit[] {
-  const wordLeg = index.anyWords(query, EVERYWHERE, WINDOW).hits;
+  const wordLeg = index.words(query, EVERYWHERE, WINDOW).hits;
   const vectorLeg = openVectors(index, SPACE).exact(wordsVector(query, FIRST_MANIFEST), LEG_WINDOW, EVERYWHERE);
   const scores = new Map<string, RankedHit>();
   const add = (key: string, start: number, length: number, rank: number): void => {
@@ -63,8 +63,7 @@ for (const place of places()) {
       const harbour = await search.hybrid('harbour station', EVERYWHERE, WINDOW, NEVER_ABORTED);
       assert.deepEqual([harbour.mode, harbour.pending, harbour.partial], ['hybrid', 0, false]);
       assert.deepEqual(harbour.hits, joined(index, 'harbour station'));
-      // The tram has both words; the ferry and the train have one each, and the words rank them too.
-      assert.deepEqual(index.anyWords('harbour station', EVERYWHERE, WINDOW).hits.map((hit) => hit.key).toSorted(), ['ferry', 'train', 'tram']);
+      // The tram alone has both words; every other chunk is ranked by its vector only.
       assert.equal(keysOf(harbour)[0], 'tram');
       assert.equal(harbour.ranked, SENTENCES.size);
 
@@ -243,75 +242,6 @@ test('a hybrid search joins the two legs: known ranks in both, a chunk that only
     // The chunk without a vector is ranked by its words, and the page says that one chunk did not take part.
     assert.deepEqual([page.pending, page.partial, page.ranked, search.status().unavailable], [1, true, 5, 1]);
     assert.deepEqual((await search.hybrid('zebra', EVERYWHERE, { limit: 2, offset: 1 }, NEVER_ABORTED)).hits.map((hit) => hit.key), ['c', 'b']);
-    search.close();
-  } finally {
-    index.close();
-  }
-});
-
-test('a hybrid search of a question whose words no one chunk holds has a word leg: a chunk that the vectors rank low and the words rank high moves up', async () => {
-  const index = openSearchIndex({ directory: null });
-  try {
-    const { search, service, texts } = setting(index);
-    // The question's words are spread over the documents: none holds them all, so the search for every word
-    // finds nothing, and the search for any word ranks five of the six.
-    const question = 'why does the gateway restart after a deploy';
-    const documents: [string, string, number][] = [
-      ['a', 'unrelated notes about cooking pasta and rice at home', 0.9],
-      ['b', 'more unrelated notes about cooking soup and bread', 0.8],
-      ['c', 'still more notes about cooking beans', 0.7],
-      ['d', 'the cluster was drained', 0.6],
-      ['e', 'the gateway did restart twice after the deploy finished', 0.2],
-      ['f', 'a deploy was made', 0.1],
-    ];
-    for (const [key, text] of documents) texts.put(index, key, text);
-    const cosines = new Map(documents.map(([, text, cosine]) => [text, cosine]));
-    service.vectorOf = (text) => {
-      const vector = new Float32Array(FIRST_MANIFEST.space.dimensions);
-      const cosine = text === question ? 1 : cosines.get(text);
-      assert.ok(cosine !== undefined, `a text the test did not expect: ${text}`);
-      vector[0] = cosine;
-      vector[1] = Math.sqrt(1 - cosine * cosine);
-      return vector;
-    };
-    await stepsToTheEnd(search, WHOLE);
-    assert.equal(index.words(question, EVERYWHERE, WINDOW).total, 0);
-    const wordLeg = index.anyWords(question, EVERYWHERE, WINDOW).hits.map((hit) => hit.key);
-    // The chunk with five of the asked words leads the word leg; the chunks about cooking hold none of them.
-    assert.deepEqual([wordLeg[0], wordLeg.toSorted()], ['e', ['d', 'e', 'f']]);
-    const byVectors = keysOf(await search.semantic(question, EVERYWHERE, WINDOW, NEVER_ABORTED));
-    assert.deepEqual(byVectors, ['a', 'b', 'c', 'd', 'e', 'f']);
-
-    const page = await search.hybrid(question, EVERYWHERE, WINDOW, NEVER_ABORTED);
-    // The join is that of the two legs by the formula, and the chunk that the vectors rank fifth is first in it.
-    const scores = new Map<string, number>();
-    byVectors.forEach((key, place) => scores.set(key, term(place + 1)));
-    wordLeg.forEach((key, place) => scores.set(key, (scores.get(key) ?? 0) + term(place + 1)));
-    const expected = [...scores].sort(([leftKey, left], [rightKey, right]) => right - left || compareByCodePoint(leftKey, rightKey));
-    assert.deepEqual(page.hits.map((hit) => [hit.key, hit.score]), expected);
-    assert.equal(keysOf(page)[0], 'e');
-    assert.ok(keysOf(page).indexOf('e') < byVectors.indexOf('e'));
-    assert.deepEqual([page.mode, page.pending, page.partial, page.ranked], ['hybrid', 0, false, 6]);
-    search.close();
-  } finally {
-    index.close();
-  }
-});
-
-test('a hybrid search of a lookup whose words one chunk holds has that chunk first in its word leg, before the chunks that hold some of them', async () => {
-  const index = openSearchIndex({ directory: null });
-  try {
-    const { search, texts } = setting(index);
-    putSentences(index, texts);
-    await stepsToTheEnd(search, WHOLE);
-    for (const [lookup, holder] of [['central station harbour', 'tram'], ['syntax tree machine code', 'compiler'], ['planet moons rings', 'saturn']] as const) {
-      const every = index.words(lookup, EVERYWHERE, WINDOW).hits.map((hit) => hit.key);
-      const any = index.anyWords(lookup, EVERYWHERE, WINDOW).hits.map((hit) => hit.key);
-      assert.deepEqual(every, [holder], lookup);
-      assert.ok(any.length > 1 && any[0] === holder, `${lookup}: ${any.join(' ')}`);
-      // The join takes that word leg: the page is the join of it with the vectors' ranking.
-      assert.deepEqual((await search.hybrid(lookup, EVERYWHERE, WINDOW, NEVER_ABORTED)).hits, joined(index, lookup), lookup);
-    }
     search.close();
   } finally {
     index.close();
