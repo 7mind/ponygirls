@@ -283,6 +283,50 @@ manifest again (`manure embedding manifest
 verified again id=…`), indexing and queries go on without a restart; a restart adopts the other manifest instead.
 These lines go to standard error, where the indexing events go.
 
+**The Models view.** The dashboard's user menu offers "Models" to every signed-in user: the embedding model the
+server is bound to, what the index holds of it, the models before it, and how the calls went, for the last hour,
+24 hours, 7 and 30 days, in UTC (the shared module `shared/models-web`; the answers are those of
+`shared/model-http/README.md`, "The answer"). The figures are of the whole server: no account, address, credential
+or text of a request is in a reading, a stored value, a line or an answer.
+
+- *Who reads.* `GET /api/models/v1` and `GET /api/models/v1/history/<range>` on a management host answer a browser
+  session and nobody else, as the account read does: an `Origin` that is offered must be the management origin
+  (`forbidden`), a bearer token is refused `unauthorized` after its own lookup, a request without a credential
+  before any, and each has read nothing of the readings. The session is looked up again when the answer exists: one
+  that ended meanwhile is `unauthorized`, whatever was read. An answer renews the session's cookie; a refusal does
+  not. Refusals are the failure every management path answers, under the nil request id: `not-found` for another
+  path or method, `bad-envelope` for a query string, `unavailable` with `Retry-After` when the store or the answer
+  failed. The route is no command of the current API and nothing of it is in `manure.api`; the dashboard asks it
+  once after sign-in and offers the entry unless the answer is 404, which no server of this version gives.
+- *What is recorded.* `SearchEmbedding.bind` makes the one embedding client of queries and of the indexing worker
+  with the server's recorder, so every call is counted, a call refused by a hold among them (`model-identity`).
+  Beside the sweeper and the indexing worker, `serve` runs the loop of `ModelReadingsWriter`: at each minute boundary
+  it writes what the recorder held and the state of the index, under an id drawn at the start (a restart is another
+  writer; one `serve` holds a payload root, so one process writes at a time). The readings are rows of three tables
+  of the shared retrieval adapter in the index's namespace (`pony_retrieval_model_minutes`, `…_hours`,
+  `…_adoptions`), which a serving start creates with the adapter's other tables: minutes for two days, hours for
+  thirty days, one row for each adopted manifest. The loop expires them itself; nothing is configured.
+- *"of N artifacts"* on the page counts the artifacts the index is to hold: the ready ones that have not expired and
+  whose creator allows indexing; an upload that is not finished is none of them. "Embedded" are those whose current
+  version is published under the bound manifest's profile. After a restart under another manifest every artifact
+  waits until it is embedded again; the index line itself is absent until the restarted server has taken its first
+  reading, within a minute of its start, and the count under the earlier model stands beside that model.
+- *Without the `embedding` block* the view shows "Not configured: word search only" and the server records
+  nothing: no recorder, no loop, and its answers read nothing of the store. Readings left from a time with the
+  block stay until a server with the block expires them: at most two days of minutes and thirty days of hours.
+  `migrate` runs no loop.
+- *Units of work.* The view's reads are transactions of the request admission, the loop's write and its probe of the
+  index transactions of the background admission, as a unit of the indexing worker is; each runs under the root
+  lease, as every unit of the store does. A statement of a read and the probe's one statement are ended by
+  PostgreSQL after 5 s.
+- *What is not written* is a gap on the page ("not recorded"), never a zero. While the database does not take a
+  minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
+  and the server says so (`manure model readings: minute dropped …`, on standard error). A server that is killed
+  loses what its memory held: the minute in progress, and the minutes that waited if the database was away. A
+  server that is told to stop (TERM) cancels the loop with its other loops; the loop then attempts once to write
+  the minutes that wait and the minute in progress, and waits 5 s for that, while the pool is still open. The 5 s
+  are the wait for that last write, not a bound of the stop.
+
 Process readiness: stdout `MANURE_READY {"apiOrigin":"...","port":12345,"pid":123}`
 after migration/reconciliation/bind. No credential or request data in diagnostics.
 
@@ -384,9 +428,17 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   `shared/model-http`) and opens the index, once; the index is not used before.
 - `SearchEmbedding(service, settings)` (`Search.scala`) is the embedding service of the server and what its start
   makes of it: `decide(store)` reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
-  the opening; `bind(decision)` binds the service to the manifest for the life of the server. `client` is the one
-  client of queries and of the worker, the binding's; `binding` is where a status view reads the manifest in use, its
-  source and its state.
+  the opening; `bind(opening)` binds the service to the manifest for the life of the server, and makes its one
+  client with the recorder of the server's measurements. `client` is the one client of queries and of the worker,
+  the binding's; `binding` is where a status view reads the manifest in use, its source and its state; `measured`
+  is the binding with the adoption the ledger gave the start (`IndexOpening.adopted`, read in the unit that
+  recorded the decision) and the recording, for the Models view.
+- `ModelMeasurements` (`ServingModels.scala`), beside `SearchStore` and over the same store: the models' readings
+  for the view and for the loop, the ledger's history and the index's probe. `PostgresSearchStore` is both ports.
+  `ServingModels(measurements, embedding, clock, sleep, say)` composes the view from them: `loop`, which `serve`
+  runs, and `plane(settings)`, which the routes answer with (`Http.modelsRequest`). Both read what the start bound
+  when they are asked for, since the services are wired before the start: for a server with the block, asked
+  before that, a fault.
 - `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
   snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
