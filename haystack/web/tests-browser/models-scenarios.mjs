@@ -1,13 +1,15 @@
 // The Models view of the dashboard (shared/models-web) on the real servers of the find leg: the built dashboard as
 // the selected Scala/native server serves it, the server's own /api/models/v1, pinned Chromium. find.mjs runs these
 // after its own checks, on its two servers: the one with the stub embedding endpoint has by then embedded the leg's
-// records, answered its queries and met the stub's outage, and its loop has usually written a minute or more.
+// records, answered its queries and met the stub's outage; whether its loop has written a minute by then depends on
+// where the minute's boundary fell.
 //
 // The scenario with a recorded point is the last: it is the only place where the executable's own loop, the plane and
 // the page meet, and the loop writes at the minute boundaries of the real clock. A server has no clock to move, so
 // that scenario waits in real time, once, and says for what (RECORDED_POINT_MS).
 import assert from "node:assert/strict";
-import { MODELS_REQUEST_TIMEOUT_MS } from "../../../shared/models-web/models-client.js";
+import { readFileSync } from "node:fs";
+import { MODELS_REQUEST_TIMEOUT_MS, formatDay } from "../../../shared/models-web/models-client.js";
 import { modelsViewFlow } from "../../../shared/models-web/tests/e2e/view.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -28,18 +30,81 @@ const PAUSE_AHEAD_MS = 60000;
 /** The user menu while the page does not know of a view, and with the entry of the view. */
 const WITHOUT_ENTRY = ["Account settings", "Access tokens", "Sign out"];
 const WITH_ENTRY = ["Account settings", "Access tokens", "Models", "Sign out"];
+
+const MINUTE_MS = 60000;
+/** The last scenario's own search, by meaning: one text for the embedding service, through the server. It is made so
+ * that a minute which had not ended at the baseline read is not empty. */
+const OWN_SEARCH = `#/search?${new URLSearchParams({ q: "mode:semantic harbour" })}`;
+/** The server loop's own wait for its probe of the index, which precedes its write (`ModelReadingsWriter.ProbeDeadline`). */
+const PROBE_DEADLINE_MS = 5000;
+/** What the last scenario allows the loop beside its probe: to wake at the boundary and to write the minute. The
+ * server gives no bound for it. */
+const WRITE_ALLOWANCE_MS = 3000;
+/** What the last scenario allows one reading of the page: the view opened from the user menu, the hour chosen, the
+ * rows of its data, the tile and the index line read (0.3 to 0.4 s in three runs of 2026-12-06 at loads of 9 to 52).
+ * No bound of the server's or of the page's. */
+const READING_ALLOWANCE_MS = 2500;
+/** What it allows its own search: the view left, the address set, the answer by meaning shown (0.1 s in the same runs). */
+const SEARCH_ALLOWANCE_MS = 2500;
 /**
- * The longest the last scenario waits for what the server's loop writes: one minute boundary of the server's clock
- * (the loop writes there the minute that ended and the index as it is then, and the leg's last records were embedded
- * a moment ago), the loop's write, and a read by the page. It is a bound of this wait alone: no product deadline, and
- * nothing else in the leg waits for it. It is one deadline, from the first reading of the page to the reading that
- * shows the point. What it bounds: the waits for the page, each of which is given what is left of it, and a point
- * that shows late, which is a failure as one that never shows is. What it does not bound: a read of the page that
- * takes no timeout (a count, the texts of the index line and of the tiles, those the failure's own text is made of
- * among them). A page that stops answering such a read is ended by the bound of the whole browser run
- * (haystack/scripts/test-browser.sh), as a failure of that run and not in this scenario's words.
+ * The one bound of the last scenario's check, in real time: it begins when the servers are ready and the page is
+ * open and signed in, and ends with the last check. Setup is before it and keeps its own bounds (the page's waits,
+ * the whole run's in haystack/scripts/test-browser.sh). A server has no clock to move, so the scenario waits for one
+ * minute boundary of the server. `BUDGET` is what the scenario allows each part of that, term by term, and their sum
+ * is below the bound. The terms are allowances, not a server's guarantees: only the minute and the loop's own
+ * deadline for its probe are fixed; the loop's wake and write, a reading of the page and the search are the
+ * scenario's own figures, set above what was measured (from the boundary to a reading that listed the point: 0.3 to
+ * 1.6 s in three runs of 2026-12-06 at loads of 9 to 52, where the terms allow 15 s). A part that takes longer than
+ * its allowance on a loaded host makes the scenario fail at the bound: a failure by the host's load, which says
+ * nothing of the view, and the failure's message names the part, with the host's load. It is no product deadline,
+ * and nothing else in the leg waits for it.
+ *
+ * What the scenario establishes inside it: after its baseline read of the view, the real server's loop wrote at a
+ * real minute boundary of the server's clock, and the page listed a recorded point with a call, of a minute that
+ * had not ended at the baseline read, and a higher Calls figure. What it does not establish: which call the new
+ * figures count. The leg's earlier calls of the same minute are written at the same boundary and satisfy it as
+ * well. That a query through the server is recorded as a call of its minute is the first case of
+ * `PostgresModelsMountTest` (haystack/server/src/test/scala/haystack/ModelsMountTest.scala).
+ *
+ * Whatever stalls, a wait for the page or a read of it that takes no timeout of its own, the scenario ends at this
+ * bound (`bounded`), as a failure in its own words made of what it had noted until then: nothing is read of the page
+ * for the failure's text.
  */
 const RECORDED_POINT_MS = 90000;
+/** The bound's arithmetic: what the scenario allows each part, in the order they follow one another. */
+const BUDGET = {
+  /** The baseline: one reading of the page, with the card of the model. */
+  baseline: READING_ALLOWANCE_MS,
+  /** The scenario's own search. */
+  search: SEARCH_ALLOWANCE_MS,
+  /** From the search's end to the boundary that ends the minute it ended in: at most a minute. */
+  toBoundary: MINUTE_MS,
+  /** The loop at the boundary: its probe of the index, then its wake and its write of the minute. */
+  probe: PROBE_DEADLINE_MS,
+  write: WRITE_ALLOWANCE_MS,
+  /** Until a reading shows the point: the reading under way when the write lands, the pause, the next reading. The
+   * last checks read the page as that reading left it. */
+  shown: READING_ALLOWANCE_MS + POLL_MS + READING_ALLOWANCE_MS,
+};
+const BUDGET_MS = Object.values(BUDGET).reduce((sum, term) => sum + term, 0);
+assert.ok(BUDGET_MS < RECORDED_POINT_MS, `the bound's terms (${BUDGET_MS} ms) are below the bound (${RECORDED_POINT_MS} ms)`);
+
+const seconds = (ms) => (ms / 1000).toFixed(1);
+const minuteOf = (ms) => Math.floor(ms / MINUTE_MS);
+/** A minute as the view's data tables name a point of the hour: its start, in UTC ("Dec 5 13:00"). */
+const minuteLabel = (minute) => formatDay(minute * MINUTE_MS);
+const loadAverage = () => readFileSync("/proc/loadavg", "utf8").split(" ")[0];
+/**
+ * `run` under one outer bound: it ends with `run`'s own outcome, or at `ms` with a failure that `late` words. A `run`
+ * that is given up goes on until the browser closes; what it ends with then is nobody's.
+ */
+const bounded = async (ms, late, run) => {
+  let timer;
+  const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(new assert.AssertionError({ message: late() })), ms); });
+  const running = run();
+  running.catch(() => {});
+  try { return await Promise.race([running, expired]); } finally { clearTimeout(timer); }
+};
 
 /**
  * @param {object} leg
@@ -287,60 +352,113 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await done();
   });
 
-  // Last: it may wait for a minute boundary of the real clock.
-  await check("Models, what the server recorded: the card of the declared model; the index line, every record of the leg embedded with this model, of that many records; and in the hour's history a recorded point with calls, drawn in the Latency chart and listed in its data", async () => {
+  // Last: it waits for a minute boundary of the real clock.
+  await check("Models, what the server's loop writes at a real minute boundary, shown on the page: the card of the declared model; then, after the scenario's baseline read of the view and one search by meaning of its own, the hour's history lists a recorded point with a call, of a minute that had not ended at the baseline read, the Latency chart of the hour is drawn and not empty, the Calls figure is higher than at the baseline read, and the index line counts every record of the leg as embedded with this model, within one bound of 90 s from the page's opening (which call the new point counts is not established here)", async () => {
     const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view: "server" });
-    await menuItem(page, "Models");
-    await opened(page);
-    const card = outlet(page).locator('[data-role="embedding"]');
-    await card.locator(".model-name").getByText(model, { exact: true }).waitFor();
-    assert.equal(await card.getAttribute("data-state"), "in-use");
-    assert.match(await card.innerText(), /Declared in configuration/);
-    const range = outlet(page).getByRole("group", { name: "Range", exact: true });
-    const latency = outlet(page).locator('[data-chart="latency"]');
-    const figures = () => outlet(page).locator(".models-index .index-figures > span").allInnerTexts();
-    const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
-    const deadline = Date.now() + RECORDED_POINT_MS;
-    /** The failure of this wait, in its own words, with what the page reads now: two reads that take no timeout and so are outside the bound. */
-    const late = async () => assert.fail(`within ${RECORDED_POINT_MS / 1000} s (one minute boundary, the loop's write and a read) the index line reads ${JSON.stringify(all)} and the hour has a recorded point with a call; after ${Math.round((Date.now() - deadline + RECORDED_POINT_MS) / 1000)} s the line reads ${JSON.stringify(await figures())}, the tiles ${JSON.stringify(await outlet(page).locator(".models-tiles > .tile").allInnerTexts())}`);
-    /** One wait of the page that takes a timeout, given what is left of the bound: that it ran out is this wait's failure, said as such. */
-    const within = async (wait) => {
-      const left = deadline - Date.now();
-      if (left <= 0) await late();
-      try { await wait(left); } catch (error) {
-        if (error instanceof Error && error.name === "TimeoutError") await late();
-        throw error;
+    // The bound begins: the servers are ready and the page is open.
+    const began = Date.now();
+    /** What the scenario notes as it goes, for the failure at its bound: the step it is at, what each part took, and what the page listed. */
+    const seen = { step: "the baseline read", baselineMs: null, searchMs: null, searched: null, longestReadingMs: 0, before: null, last: null };
+    const over = (ms, allowed) => `${seconds(ms)} s of ${seconds(allowed)} s allowed${ms > allowed ? ", over its allowance" : ""}`;
+    const listed = (reading) => reading === null ? "nothing read yet" : `Calls ${reading.calls}, the recorded points ${JSON.stringify([...reading.points])}, the index line ${JSON.stringify(reading.index)}`;
+    /** The scenario's failure at its bound, from what it had noted until then. */
+    const late = () => {
+      const parts = [`the baseline read took ${seen.baselineMs === null ? "longer than the bound" : over(seen.baselineMs, BUDGET.baseline)}`];
+      if (seen.baselineMs !== null) parts.push(`the search ${seen.searchMs === null ? "did not end" : over(seen.searchMs, BUDGET.search)}`);
+      if (seen.searched !== null) {
+        const boundary = (minuteOf(seen.searched) + 1) * MINUTE_MS;
+        parts.push(`the longest reading after it ${over(seen.longestReadingMs, READING_ALLOWANCE_MS)}`,
+          `${seconds(Date.now() - boundary)} s have passed since the boundary that ended the search's minute, where the loop's probe and write and the readings are allowed ${seconds(BUDGET.probe + BUDGET.write + BUDGET.shown)} s`);
       }
+      const own = seen.baselineMs === null || seen.baselineMs > BUDGET.baseline || seen.searchMs === null || seen.searchMs > BUDGET.search || seen.longestReadingMs > READING_ALLOWANCE_MS;
+      return `within ${RECORDED_POINT_MS / 1000} s of the page's opening the hour's history lists no recorded point with a call of a minute that had not ended at the baseline read (the bound's terms come to ${BUDGET_MS / 1000} s). `
+        + `At the step "${seen.step}": ${parts.join("; ")}. `
+        + (own ? "A part of the scenario's own took longer than it is allowed: a failure by the host's load, which says nothing of the view. " : "The scenario's own parts kept their allowances: the loop's write did not show in what the terms allow it, by the host's load or by the loop. ")
+        + `The host's 1-minute load is ${loadAverage()}. At the baseline read: ${listed(seen.before)}. At the last reading: ${listed(seen.last)}`;
     };
-    /** Whether the page, as it was just read, shows the index with every record embedded and an hour with a completed call. */
-    const recorded = async () => {
-      await within((timeout) => range.getByRole("button", { name: "1 h", exact: true }).click({ timeout }));
-      await within((timeout) => range.locator('button[aria-pressed="true"]').getByText("1 h", { exact: true }).waitFor({ timeout }));
-      await within((timeout) => outlet(page).locator(".models-tiles > .tile").first().waitFor({ timeout }));
-      // A view just opened draws its plots a frame after its tiles (it measures each chart's width first). Drawn, the
-      // plot holds the line of an empty hour or a series: a point alone is a marker, which has no box to be seen by.
-      await within((timeout) => latency.locator('svg.chart .chart-empty, svg.chart [class^="marker-"], svg.chart path.series-line').first().waitFor({ state: "attached", timeout }));
-      const drawn = await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0;
-      return drawn && JSON.stringify(await figures()) === JSON.stringify(all);
-    };
-    // The reader reads again by leaving the view and opening it: both resources are asked at an opening.
-    while (!(await recorded())) {
-      await within((timeout) => new Promise((resolve) => setTimeout(resolve, Math.min(POLL_MS, timeout))));
-      await within((timeout) => navLink(page, "Browse").click({ timeout }));
-      await within((timeout) => page.waitForFunction(isClosed, OUTLET, { timeout }));
-      await within((timeout) => page.locator(".user-button").click({ timeout }));
-      await within((timeout) => page.getByRole("menu", { name: "Account", exact: true }).getByRole("menuitem", { name: "Models", exact: true }).click({ timeout }));
-      await within((timeout) => heading(page).waitFor({ timeout }));
-    }
-    // The point is shown: in time, or this wait has failed like one that never showed it. The reads in between took no timeout.
-    if (Date.now() > deadline) await late();
-    assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
-    const calls = outlet(page).locator(".models-tiles > .tile").filter({ has: page.locator(".tile-label", { hasText: /^Calls$/ }) }).locator(".tile-value");
-    assert.match(await calls.innerText(), /^[1-9][0-9,]*$/, "the tile of the calls counts what the leg's records and queries were embedded with");
-    await latency.locator("details.chart-data > summary").click();
-    // The table is built when the disclosure has opened.
-    await latency.locator('details.chart-data tbody tr[data-recorded="true"]').first().waitFor();
-    await unstyled(page);
-    await done();
+    await bounded(RECORDED_POINT_MS, late, async () => {
+      const range = outlet(page).getByRole("group", { name: "Range", exact: true });
+      const latency = outlet(page).locator('[data-chart="latency"]');
+      const data = latency.locator("details.chart-data");
+      const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
+      const number = (text) => { assert.match(text, /^[0-9][0-9,]*$/, "a count the page states exactly"); return Number(text.replaceAll(",", "")); };
+      /** The view opened from the user menu at the hour, read as it is: the recorded points of the hour, each the
+       * label of its minute with the calls that ended in it, the tile of the calls, and the index line. */
+      const read = async () => {
+        await menuItem(page, "Models");
+        await opened(page);
+        await range.getByRole("button", { name: "1 h", exact: true }).click();
+        await range.locator('button[aria-pressed="true"]').getByText("1 h", { exact: true }).waitFor();
+        await outlet(page).locator(".models-tiles > .tile").first().waitFor();
+        // A view just opened draws its plots a frame after its tiles (it measures each chart's width first). Drawn, the
+        // plot holds the line of an empty hour or a series: a point alone is a marker, which has no box to be seen by.
+        await latency.locator('svg.chart .chart-empty, svg.chart [class^="marker-"], svg.chart path.series-line').first().waitFor({ state: "attached" });
+        // The table is built when the disclosure has opened: a row for each of the hour's sixty points.
+        if (!(await data.evaluate((details) => details.open))) await data.locator("summary").click();
+        await data.locator("tbody tr").first().waitFor();
+        const points = new Map((await data.locator('tbody tr[data-recorded="true"]').evaluateAll((rows) => rows.map((row) => [row.cells[0].textContent, row.cells[1].textContent])))
+          .map(([minute, calls]) => [minute, number(calls)]));
+        const tile = await outlet(page).locator(".models-tiles > .tile").filter({ has: page.locator(".tile-label", { hasText: /^Calls$/ }) }).locator(".tile-value").innerText();
+        const index = await outlet(page).locator(".models-index .index-figures > span").allInnerTexts();
+        return { points, calls: tile === "–" ? 0 : number(tile), index };
+      };
+      // The reader reads again by leaving the view and opening it: both resources are asked at an opening.
+      const leave = async () => { await navLink(page, "Browse").click(); await page.waitForFunction(isClosed, OUTLET); };
+
+      // The baseline read: the view as it is. The card of the model does not wait for the loop.
+      const before = await read();
+      const card = outlet(page).locator('[data-role="embedding"]');
+      await card.locator(".model-name").getByText(model, { exact: true }).waitFor();
+      assert.equal(await card.getAttribute("data-state"), "in-use");
+      assert.match(await card.innerText(), /Declared in configuration/);
+      await unstyled(page);
+      // The clock is the host's, which is the server's. A minute that has not ended now had not ended when the page
+      // read the history either, and the loop writes a minute at the boundary that ends it: the baseline lists none.
+      const baseline = Date.now();
+      const since = minuteOf(baseline);
+      seen.before = before;
+      seen.baselineMs = baseline - began;
+      assert.equal(before.points.has(minuteLabel(since)), false, "no recorded point of the minute in progress at the baseline read");
+      /** The recorded points with a call that a reading lists of the minutes which had not ended at the baseline read. */
+      const fresh = (reading) => {
+        const minutes = Array.from({ length: minuteOf(Date.now()) - since + 1 }, (_, index) => minuteLabel(since + index));
+        return minutes.filter((minute) => !before.points.has(minute) && (reading.points.get(minute) ?? 0) >= 1);
+      };
+
+      // The scenario's own search, through the server. Its reason: it embeds one text, so a minute that had not ended
+      // at the baseline read is not empty, and the loop has a point with a call to write at the boundary that ends
+      // it. Which call the point then counts the scenario does not establish (RECORDED_POINT_MS).
+      seen.step = "the scenario's own search";
+      await leave();
+      await page.evaluate((hash) => { window.location.hash = hash; }, OWN_SEARCH);
+      await page.waitForFunction(() => [...document.querySelectorAll("section.retrieve")].some((view) => view.getClientRects().length > 0 && view.getAttribute("aria-busy") === "false"
+        && view.querySelector('[data-effective-mode="Semantic"]') !== null && view.querySelector("li[data-hit-key]") !== null));
+      seen.searched = Date.now();
+      seen.searchMs = seen.searched - baseline;
+
+      seen.step = "the readings that wait for the loop's write";
+      const reading = async () => {
+        const started = Date.now();
+        const now = await read();
+        seen.longestReadingMs = Math.max(seen.longestReadingMs, Date.now() - started);
+        seen.last = now;
+        return now;
+      };
+      let after = await reading();
+      while (fresh(after).length === 0) {
+        await leave();
+        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        after = await reading();
+      }
+      seen.step = "the last checks";
+      assert.ok(after.calls > before.calls, `the tile of the calls counts ${after.calls} after ${before.calls}`);
+      // The index line is the loop's last reading of the index, which it takes at each boundary before its write.
+      assert.deepEqual(after.index, all, `the index line as the loop read it; where the line is absent, the loop's probe of the index failed or was late at every boundary so far (its deadline is ${PROBE_DEADLINE_MS / 1000} s), and the host's 1-minute load is ${loadAverage()}`);
+      // Drawn, the plot holds a series: a point alone is a marker, which has no box to be seen by.
+      assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
+      assert.ok(await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0, "the Latency chart draws a point or a line");
+      await unstyled(page);
+      await done();
+    });
   });
 }
