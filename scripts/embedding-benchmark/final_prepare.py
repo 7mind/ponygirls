@@ -14,8 +14,9 @@ chosen, over queries that nothing before the choice has read.
               from transcripts it takes from that scan's outputs, the campaign's family among it (the scan's own
               list of the files its outputs were made from): a transcript that is removed after the scan changes
               nothing. From that scan's calls (scan_transcripts.py into a directory of its own, --until the
-              window's end): the campaign's calls are removed, then queries of equal text are made one (the
-              benchmark's rule); a query is of the cohort `held-out` (first asked before the benchmark's limit, and
+              window's end): the campaign's calls are removed, and the calls whose filter the benchmark's own
+              parser refuses, as the service does (refused_filter; counted by kind: such a call is no query of the
+              final test); then queries of equal text are made one (the benchmark's rule); a query is of the cohort `held-out` (first asked before the benchmark's limit, and
               held out by the benchmark's split) or `later` (first asked in the window); a query whose folded
               text, whatever its service, equals a tuning query, a query of slice S or a written training query is
               dropped. The written training queries are those of the table that the chosen run trained on, by
@@ -154,24 +155,55 @@ def benchmark_dir(path, setting):
     return marked_dir(path, setting, "the benchmark's data directory")
 
 
+def refused_filter(call):
+    """Why the benchmark's own parser refuses the filter of a recorded call, or None: a bound `after` or `before`
+    of a Chronicle call that is no instant with an offset. The parser is benchmark_data.instant_ms, by which
+    benchmark_eval.chronicle_candidate reads the two bounds of a Chronicle call; it refuses what the service
+    refuses, and no other argument of a call is parsed when its candidates are told. The kind is the bound's name
+    and the parser's word.
+
+    Such a call is no query of the final test (the coordinator's rule of 2026-12-06, declared in the plan's 12.8
+    before any scan of the window): the service answered it with a refusal, and the benchmark's rule for its
+    candidates has no reading of it."""
+    if call["service"] != benchmark_data.CHRONICLE:
+        return None
+    for name in ("after", "before"):
+        if name in call["other_arguments"]:
+            try:
+                benchmark_data.instant_ms(call["other_arguments"][name])
+            except benchmark_data.Malformed as error:
+                return "%s: %s" % (name, error)
+    return None
+
+
 def final_queries(calls, campaign_sessions, held_out_ids, tuning_ids, tuning_texts, synthetic_texts, training_texts, limit_ms):
     """The queries of the final test, from the calls of the final scan (each with service, query, mode,
     asked_at_ms, asked_in, other_arguments; all before the window's end).
 
     `limit_ms` is the benchmark's limit: the instant from which a query is of the window (LIMIT_MS for the final
-    test). The campaign's calls (those asked in a session of `campaign_sessions`) are removed first; then queries of
+    test). The campaign's calls (those asked in a session of `campaign_sessions`) are removed first, and with them
+    the calls whose filter the benchmark's parser refuses (refused_filter), counted by kind; then queries of
     equal text and service are made one, the earliest call standing for each (benchmark_data.distinct_queries). A
     query first asked before the limit is of the held-out cohort when the benchmark's split held it out; it is no
     test query when it is a tuning query, or when the benchmark's dataset does not hold it. A query first asked at
     or after the limit is of the later cohort. Last, a query whose folded text is in `tuning_texts`,
     `synthetic_texts` or `training_texts` (sets of folded texts) is dropped, whatever its service.
 
-    Returns (the queries, each with its cohort; the counts: calls and queries removed with the campaign, queries
-    by cohort, queries left out by reason and cohort)."""
+    Returns (the queries, each with its cohort; the counts: calls and queries removed with the campaign, calls
+    removed for their filter by kind and the queries that only such calls asked, queries by cohort, queries left
+    out by reason and cohort)."""
     removed = [call for call in calls if call["asked_in"] in campaign_sessions]
-    counted = benchmark_data.distinct_queries([call for call in calls if call["asked_in"] not in campaign_sessions])
+    others = [call for call in calls if call["asked_in"] not in campaign_sessions]
+    unparsed = [(call, refused_filter(call)) for call in others]
+    counted = benchmark_data.distinct_queries([call for call, reason in unparsed if reason is None])
     counted_ids = {query["id"] for query in counted}
     only_campaign = [query for query in benchmark_data.distinct_queries(removed) if query["id"] not in counted_ids]
+    only_unparsed = [query for query in benchmark_data.distinct_queries([call for call, reason in unparsed if reason is not None]) if query["id"] not in counted_ids]
+
+    def by_origin(queries):
+        return {"held out by the benchmark": sum(1 for query in queries if query["id"] in held_out_ids),
+                "first asked in the window": sum(1 for query in queries if query["asked_at_ms"] >= limit_ms),
+                "other": sum(1 for query in queries if query["id"] not in held_out_ids and query["asked_at_ms"] < limit_ms)}
     queries, left_out, kept_ids = [], collections.Counter(), set()
     for query in counted:
         before = query["asked_at_ms"] < limit_ms
@@ -193,10 +225,9 @@ def final_queries(calls, campaign_sessions, held_out_ids, tuning_ids, tuning_tex
             continue
         left_out["%s: %s" % (cohort, reason)] += 1
     counts = {"calls": len(calls), "calls_of_the_campaign_removed": len(removed),
-              "queries_asked_in_the_campaign_s_sessions_alone": {
-                  "held out by the benchmark": sum(1 for query in only_campaign if query["id"] in held_out_ids),
-                  "first asked in the window": sum(1 for query in only_campaign if query["asked_at_ms"] >= limit_ms),
-                  "other": sum(1 for query in only_campaign if query["id"] not in held_out_ids and query["asked_at_ms"] < limit_ms)},
+              "queries_asked_in_the_campaign_s_sessions_alone": by_origin(only_campaign),
+              "calls_whose_filter_the_parser_refuses": dict(sorted(collections.Counter(reason for _, reason in unparsed if reason is not None).items())),
+              "queries_asked_by_such_calls_alone": by_origin(only_unparsed),
               "held_out_queries_of_the_benchmark": len(held_out_ids), "held_out_queries_of_the_benchmark_not_in_the_test": len(held_out_ids - kept_ids),
               "queries": {cohort: {service: sum(1 for query in queries if query["cohort"] == cohort and query["service"] == service)
                                    for service in (benchmark_data.CHRONICLE, benchmark_data.HAYSTACK)} for cohort in (HELD_OUT_COHORT, LATER_COHORT)},
