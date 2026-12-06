@@ -316,9 +316,9 @@ The main knobs (all under `smind.hm.dev.llm`):
 - **`notify.*`** — Matrix notifications for long background turns in Codex,
   Claude Code, and Pi. Completion alerts require at least 60 seconds and an
   unfocused terminal by default; headless runs count as background.
-- **`yolo.*`** — sandbox policy: extra read-only / read-write paths, device
-  binds (e.g. GPU render nodes), prompt fragments and pre-start hooks keyed by
-  suppression tags, session and secret variables (secrets are composed into a
+- **`yolo.*`** — sandbox policy: filesystem grants (`yolo.mounts`), prompt
+  fragments and pre-start hooks keyed by suppression tags, session and secret
+  variables (secrets are composed into a
   single file bound into the sandbox, never passed through argv), extra
   packages on the sandbox `PATH`, the optional **KVM VM capability**
   (`yolo.vm.enable`) — QEMU and cloud-image utilities inside the sandbox plus
@@ -422,12 +422,46 @@ installed. This does not delete existing unmanaged configuration or credentials.
 Claude Code and Codex `mutableSettings` must remain disabled in this mode.
 
 Integrations can extend `programs.mcp`, override `programs.<agent>.package`,
-contribute settings and files, and append generic yolo paths. (Our own CQ
-integration uses exactly those extension points from its own Home Manager
+contribute settings and files, and append to `yolo.mounts`. (Our own CQ
+integration uses the same kinds of extension points from its own Home Manager
 module; ponygirls does not import CQ code or take a CQ flake argument.)
 
 Users with the harness enabled are enrolled in the container socket's access
 group automatically.
+
+### Filesystem grants: `smind.hm.dev.llm.yolo.mounts`
+
+```nix
+smind.hm.dev.llm.yolo.mounts = [
+  {
+    path = "/srv/agent-scratch";
+    access = "rw";
+    tags = [ "scratch" ];
+    instruction = "Use for disposable build intermediates. Keep deliverables in the worktree.";
+  }
+  { path = "/srv/reference"; access = "ro"; } # no instruction
+];
+```
+
+Declarations from multiple Home Manager modules are combined. Each exposes an
+existing absolute host path at the same path in the sandbox. A missing path is
+skipped; yolo does not create, expire, or clean up scratch directories. Use
+`device` for Linux device nodes (skipped on macOS). On macOS, `ro` adds a
+Seatbelt read grant; it does not revoke write permissions already granted by
+another rule.
+
+`yolo --disable=scratch pi` skips the tagged declaration and its note. It does
+not revoke access granted independently, for example by the working-directory
+bind. If set, `instruction` is trusted text appended to the Claude and Pi
+system prompts along with the path and access mode. Unavailable or superseded
+grants are not advertised. Codex and non-agent launches still get the path
+grants but not the instructions. Do not put secrets in instruction text.
+
+`mounts` replaces `extraReadOnlyPaths`, `extraReadWritePaths`, and
+`extraDevicePaths`: use one entry per path with `access = "ro"`, `"rw"`, or
+`"device"` respectively. Regular entries are applied in list order before
+CLI overlays. On Linux, device entries stay in the device passthrough phase.
+Built-in mounts and CLI flags are unchanged.
 
 ### Forge tokens: `smind.hm.dev.llm.yolo.forgeTokens`
 

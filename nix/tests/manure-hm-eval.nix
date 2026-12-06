@@ -66,6 +66,7 @@ let
   darwinMcp = darwinMod.config.programs.mcp.servers.manure;
   linuxYolo = linuxMod.config.smind.hm.dev.llm.yolo.sessionVariables;
   linuxHost = linuxMod.config.home.sessionVariables;
+  cacheMount = { path = "/home/alice/.cache/manure"; access = "rw"; tags = [ ]; instruction = null; };
 
   # [R8] real-consumer composition: the actual in-repo harness
   # modules (merge machinery, Pi MCP re-emit, Codex wiring, yolo
@@ -137,12 +138,11 @@ assert !((linuxHost // linuxMcp.env) ? MANURE_TOKEN);
 assert linuxMod.config.smind.hm.dev.llm.yolo.validatedSessionVariables.MANURE_TOKEN_FILE == "/run/secrets/manure-token";
 assert linuxYolo.MANURE_URL == "http://127.0.0.1:47329";
 assert linuxYolo.MANURE_CACHE_DIR == "/home/alice/.cache/manure";
-assert linuxMod.config.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ ];
 # [R4] host CLI defaults (secret-free) + writable custom-cache bind.
 assert linuxHost.MANURE_URL == "http://127.0.0.1:47329";
 assert !(linuxHost ? MANURE_TOKEN_FILE);
 assert linuxHost.MANURE_CACHE_DIR == "/home/alice/.cache/manure";
-assert builtins.elem "/home/alice/.cache/manure" linuxMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths;
+assert linuxMod.config.smind.hm.dev.llm.yolo.mounts == [ cacheMount ];
 # [R4] the host pre-start hook provisions the effective cache dir
 # before sandbox entry (tag-gated, exact mkdir command, double-quoted so
 # $HOME expands at runtime) plus a sandbox guard that fail-closes when the
@@ -160,7 +160,7 @@ assert builtins.any (h: builtins.match ".*/home/alice/.cache/manure.*" h.command
 assert builtins.any (h: builtins.match ".*HOME.*cache/manure.*" h.command != null) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert !(darwinMod.config.home.sessionVariables ? MANURE_CACHE_DIR);
 assert !(darwinMod.config.smind.hm.dev.llm.yolo.sessionVariables ? MANURE_CACHE_DIR);
-assert darwinMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths == [ ];
+assert darwinMod.config.smind.hm.dev.llm.yolo.mounts == [ ];
 # The module's own assertions hold for these configurations.
 assert lib.all (a: a.assertion) linuxMod.config.assertions;
 assert lib.all (a: a.assertion) darwinMod.config.assertions;
@@ -182,8 +182,7 @@ assert !(disabledMod.config.programs.mcp.servers ? manure);
 assert disabledMod.config.home.sessionVariables == { };
 assert disabledMod.config.smind.hm.dev.llm.yolo.validatedSessionVariables == { };
 assert disabledMod.config.smind.hm.dev.llm.yolo.sessionVariables == { };
-assert disabledMod.config.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ ];
-assert disabledMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths == [ ];
+assert disabledMod.config.smind.hm.dev.llm.yolo.mounts == [ ];
 # Disabled: manure contributes no hooks (yolo keeps its own defaults, e.g.
 # the codegraph sandbox bootstrap — those are yolo-owned, not asserted here).
 assert ! lib.any (h: h.tags == [ "manure-cache" ]) disabledMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.host;
@@ -207,7 +206,7 @@ assert realLinux.config.programs.mcp.servers.sentinel-keepme.command == "/bin/fa
 # from the same composition (mcp.json content grepped at build time).
 assert !(realLinux.config.home.sessionVariables ? MANURE_TOKEN_FILE);
 assert realLinux.config.smind.hm.dev.llm.yolo.validatedSessionVariables.MANURE_TOKEN_FILE == "/run/secrets/manure-token";
-assert builtins.elem "/home/alice/.cache/manure" realLinux.config.smind.hm.dev.llm.yolo.extraReadWritePaths;
+assert builtins.elem cacheMount realLinux.config.smind.hm.dev.llm.yolo.mounts;
 pkgs.runCommandLocal "manure-hm-eval-test"
 {
   mcpJson = piMcpJson;

@@ -7,6 +7,7 @@ export YOLO_PI_SHARED_ASSETS=$'settings.json\nAGENTS.md\nAPPEND_SYSTEM.md\ninteg
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 SCRIPT="$SCRIPT_DIR/yolo.sh"
+export YOLO_MOUNT_HELPERS="$SCRIPT_DIR/mounts.sh"
 
 FAILURES=0
 TESTS_RUN=0
@@ -301,14 +302,14 @@ fi
 OUT="$(run_yolo_cmd --enable=dyngpu --disable=dyngpu)"
 assert_not_contains "--disable drops enabled dynamic gpu devices" "$OUT" "/dev/dri,/dev/dri"
 
-STATIC_GPU_RECORD=$'/dev/static-gpu\tgpu'
-OUT="$(YOLO_EXTRA_DEV_PATHS="$STATIC_GPU_RECORD" run_yolo_cmd --disable=dyngpu)"
+STATIC_GPU_RECORD='[{"path":"/dev/static-gpu","access":"device","tags":["gpu"]}]'
+OUT="$(YOLO_MOUNTS_JSON="$STATIC_GPU_RECORD" run_yolo_cmd --disable=dyngpu)"
 assert_contains "--disable=dyngpu preserves static gpu devices" "$OUT" "/dev/static-gpu,/dev/static-gpu"
 
-OUT="$(YOLO_EXTRA_DEV_PATHS="$STATIC_GPU_RECORD" run_yolo_cmd --disable=gpu)"
+OUT="$(YOLO_MOUNTS_JSON="$STATIC_GPU_RECORD" run_yolo_cmd --disable=gpu)"
 assert_not_contains "--disable=gpu drops static gpu devices" "$OUT" "/dev/static-gpu,/dev/static-gpu"
 
-OUT="$(YOLO_EXTRA_DEV_PATHS="$STATIC_GPU_RECORD" run_yolo_cmd --enable=dyngpu --disable=gpu)"
+OUT="$(YOLO_MOUNTS_JSON="$STATIC_GPU_RECORD" run_yolo_cmd --enable=dyngpu --disable=gpu)"
 assert_contains "--disable=gpu preserves enabled dynamic gpu devices" "$OUT" "/dev/dri,/dev/dri"
 assert_not_contains "--disable=gpu still drops static gpu devices with dyngpu enabled" "$OUT" "/dev/static-gpu,/dev/static-gpu"
 
@@ -421,8 +422,9 @@ assert_after() {
   fi
 }
 
-OUT="$(YOLO_EXTRA_RO_PATHS="$DECL_RO" YOLO_EXTRA_RW_PATHS="$DECL_RW" \
-  run_yolo --profile foo --ro "$CLI_RO" --rw "$CLI_RW" cmd true)"
+DECL_MOUNTS="$(jq -nc --arg ro "$DECL_RO" --arg rw "$DECL_RW" \
+  '[{path:$ro,access:"ro",tags:[]},{path:$rw,access:"rw",tags:[]}]')"
+OUT="$(YOLO_MOUNTS_JSON="$DECL_MOUNTS" run_yolo --profile foo --ro "$CLI_RO" --rw "$CLI_RW" cmd true)"
 assert_after "CLI --ro follows the declarative read-only binds" "$OUT" "$CLI_RO" "$DECL_RO"
 assert_after "CLI --ro follows the declarative read-write binds" "$OUT" "$CLI_RO" "$DECL_RW"
 assert_after "CLI --ro follows the built-in \$PWD bind" "$OUT" "$CLI_RO" "$PROJECT_DIR"
@@ -452,7 +454,7 @@ mkdir -p "$REMAP_RW" "$REMAP_RO"
 # SRC is canonicalized, so compare against the canonical spelling.
 REMAP_RW="$(realpath -- "$REMAP_RW")"
 REMAP_RO="$(realpath -- "$REMAP_RO")"
-OUT="$(YOLO_EXTRA_RW_PATHS="$DECL_RW" run_yolo --profile foo --ro "$CLI_RO" \
+OUT="$(YOLO_MOUNTS_JSON="$DECL_MOUNTS" run_yolo --profile foo --ro "$CLI_RO" \
   --bind "$REMAP_RW,$FAKE_HOME/.config/tether" \
   --ro-bind "$REMAP_RO,$FAKE_HOME/.claude/remapped" cmd true)"
 STATUS=$?

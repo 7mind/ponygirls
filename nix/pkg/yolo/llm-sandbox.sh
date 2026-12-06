@@ -9,6 +9,8 @@
 set -euo pipefail
 
 BIND_SPECS=()
+BIND_NOTES=()
+APPEND_MOUNT_NOTES=0
 ENVS=()
 CONFINE_SOCKET=""
 COWBOY_RIDE=0
@@ -51,9 +53,18 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --rw|--ro|--bind|--ro-bind|--dev-bind)
+    --rw|--ro|--mount-ro|--bind|--ro-bind|--dev-bind)
+      _spec=${#BIND_SPECS[@]}
       BIND_SPECS+=("${1#--}"$'\t'"$2")
       shift 2
+      if [[ "${1:-}" == --mount-note ]]; then
+        BIND_NOTES[_spec]="$2"
+        shift 2
+      fi
+      ;;
+    --append-mount-notes)
+      APPEND_MOUNT_NOTES=1
+      shift
       ;;
     --cowboy-ride)
       COWBOY_RIDE=1
@@ -237,13 +248,16 @@ fi
 
 # Caller-provided binds, emitted in the order they were given so a later bind
 # overrides an earlier one covering the same path (bwrap mounts in argv order).
-# RO paths filter out /nix/* as already bound.
-for spec in "${BIND_SPECS[@]}"; do
+# The --ro shorthand skips /nix/*; an explicit configured grant does not.
+BWRAP_BIND_NOTES=()
+for spec_index in "${!BIND_SPECS[@]}"; do
+  spec="${BIND_SPECS[spec_index]}"
+  bind_index=${#BWRAP_ARGS[@]}
   kind="${spec%%$'\t'*}"
   value="${spec#*$'\t'}"
   case "$kind" in
-    ro)
-      if [[ -e "$value" ]] && [[ "$value" != /nix/* ]]; then
+    ro|mount-ro)
+      if [[ -e "$value" && ( "$kind" == mount-ro || "$value" != /nix/* ) ]]; then
         BWRAP_ARGS+=(--ro-bind "$value" "$value")
       fi
       ;;
@@ -259,6 +273,9 @@ for spec in "${BIND_SPECS[@]}"; do
       fi
       ;;
   esac
+  if [[ ${#BWRAP_ARGS[@]} -gt $bind_index && -n "${BIND_NOTES[spec_index]:-}" ]]; then
+    BWRAP_BIND_NOTES[bind_index]="${BIND_NOTES[spec_index]}"
+  fi
 done
 
 for env in "${ENVS[@]}"; do
@@ -330,7 +347,7 @@ if [[ -n "$CONFINE_SOCKET" ]]; then
   }
 
   CONFINE_MASKS=()
-  _confined_args=()
+  _confined_args=() _confined_notes=()
   _i=0
   while [[ $_i -lt ${#BWRAP_ARGS[@]} ]]; do
     _opt="${BWRAP_ARGS[$_i]}"
@@ -357,6 +374,9 @@ if [[ -n "$CONFINE_SOCKET" ]]; then
             [[ "$_seen" == "$_proj" ]] && _dup=1
           done
           [[ $_dup -eq 0 ]] && CONFINE_MASKS+=("$_proj")
+        fi
+        if [[ -n "${BWRAP_BIND_NOTES[_i]:-}" ]]; then
+          _confined_notes[${#_confined_args[@]}]="${BWRAP_BIND_NOTES[_i]}"
         fi
         _confined_args+=("$_opt" "$_src" "$_dst")
         _i=$((_i + 3))
@@ -402,6 +422,50 @@ if [[ -n "$CONFINE_SOCKET" ]]; then
   done
 
   BWRAP_ARGS=("${_confined_args[@]}")
+  BWRAP_BIND_NOTES=()
+  for _i in "${!_confined_notes[@]}"; do BWRAP_BIND_NOTES[_i]="${_confined_notes[_i]}"; done
+fi
+
+prepare_mount_note_checks() {
+  local index=0 opt dest access i identity description
+  local -a paths=() access_modes=() sources=()
+  MOUNT_NOTE_CHECKS=()
+  while [[ $index -lt ${#BWRAP_ARGS[@]} ]]; do
+    opt="${BWRAP_ARGS[index]}"
+    case "$opt" in
+      --bind|--ro-bind|--dev-bind)
+        dest="$(realpath -ms -- "${BWRAP_ARGS[index+2]}")" || return 1
+        for i in "${!paths[@]}"; do
+          if mount_covers "$dest" "${paths[i]}"; then unset 'paths[i]'; fi
+        done
+        if [[ -n "${BWRAP_BIND_NOTES[index]:-}" ]]; then
+          case "$opt" in
+            --bind) access=rw ;;
+            --ro-bind) access=ro ;;
+            --dev-bind) access=device ;;
+          esac
+          paths[index]="$dest" access_modes[index]="$access" sources[index]="${BWRAP_ARGS[index+1]}"
+        fi
+        index=$((index + 3)) ;;
+      --setenv|--symlink) index=$((index + 3)) ;;
+      --dir|--tmpfs|--dev|--proc) index=$((index + 2)) ;;
+      *) index=$((index + 1)) ;;
+    esac
+  done
+  for i in "${!paths[@]}"; do
+    identity="$("$YOLO_MOUNT_STAT" -Lc '%d:%i' -- "${sources[i]}" 2>/dev/null)" || continue
+    description="$(mount_instruction "${access_modes[i]}" "${paths[i]}" "${BWRAP_BIND_NOTES[i]}")" || return 1
+    MOUNT_NOTE_CHECKS+=("${access_modes[i]}" "${paths[i]}" "$identity" "$description")
+  done
+}
+
+if [[ $APPEND_MOUNT_NOTES -eq 1 ]]; then
+  # shellcheck source=/dev/null
+  source "${YOLO_MOUNT_HELPERS:?must be set for mount instructions}"
+  : "${YOLO_MOUNT_STAT:?must be set for mount instructions}"
+  prepare_mount_note_checks
+  set -- "${YOLO_MOUNT_PROMPT_ENTRYPOINT:?must be set}" "$YOLO_MOUNT_STAT" \
+    "${YOLO_MOUNT_FINDMNT:?must be set}" "${MOUNT_NOTE_CHECKS[@]}" -- "$@"
 fi
 
 # After caller --env and after confinement rewrites BWRAP_ARGS, so this names

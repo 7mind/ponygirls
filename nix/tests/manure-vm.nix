@@ -180,7 +180,7 @@ GUARDEOF
         # every other session var/bind: evaluated, baked, mounted). No
         # forwarded-allowlist shell exports for trust material.
         smind.hm.dev.llm.yolo.sessionVariables.SSL_CERT_FILE = "/srv/manure-test/cert.crt";
-        smind.hm.dev.llm.yolo.extraReadOnlyPaths = [ "/srv/manure-test/cert.crt" ];
+        smind.hm.dev.llm.yolo.mounts = [{ path = "/srv/manure-test/cert.crt"; access = "ro"; }];
       })
     ];
   };
@@ -190,8 +190,10 @@ GUARDEOF
   # Outside-default-writables choice pinned: an HM cache under HOME/.cache
   # or the driver cwd would NOT exercise the persistent-bind surface.
   hmCacheDir = toString hmEval.smind.hm.dev.llm.manure.cacheDir;
-  hmBindsRw = hmEval.smind.hm.dev.llm.yolo.extraReadWritePaths;
-  hmBindsRo = hmEval.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
+  hmBindPaths = access: map (mount: mount.path)
+    (lib.filter (mount: mount.access == access) hmEval.smind.hm.dev.llm.yolo.mounts);
+  hmBindsRw = hmBindPaths "rw";
+  hmBindsRo = hmBindPaths "ro";
   hmSession = hmEval.smind.hm.dev.llm.yolo.sessionVariables;
   # Adapter-completeness pins on the evaluated package list (the profile
   # itself is installed whole above; these names must be present).
@@ -481,7 +483,7 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     # --disable=codegraph drops yolo's own default index hook (unrelated,
     # keeps the run hermetic); manure-cache hooks stay enabled. SSL trust
     # for the test CA comes from REAL adapter options (sessionVariables +
-    # extraReadOnlyPaths in the evaluated composition above, asserted there)
+    # a read-only mount in the evaluated composition above, asserted there)
     # and the SAN scope stays bounded (no production claim).
     # Provenance per step: invoked binary attested byte-exact to
     # hm.config.home.path (no PATH shadowing); initially-absent custom
