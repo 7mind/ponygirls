@@ -838,7 +838,7 @@ test. Both are fixed here, before the run. Where this section and an earlier one
 | "The verdict is withheld if identity cannot be shown" (A4) | `final_prepare.py manifest`, `student_rule.py final` | The manifest is a fixed list (below), every member required and held by its SHA-256; it takes no list of inputs. `final` reads the manifest and nothing else for what to score, computes every member again and refuses on an absence or a difference, naming it. The chosen model's tables of vectors must say that they were embedded from the delivered directory |
 | "None added" (6, the arms; ruling 11) | `final_prepare.final_arms`, `final_rankings`; `final` | The nine arms, and the seventeen lists the harness writes of their models (every width: section 6), are functions of the recorded choice and no arguments. Each slice of both runs must hold a ranking of exactly those lists; `final` scores the nine arms and takes no arms |
 | "The campaign's calls are removed" (A4) | `scan_transcripts.py`, `final_prepare.py queries` | The scan writes the list of the files its outputs were made from; the campaign's family is taken from that list, not from the files that exist when the queries are laid out |
-| "Calls … until 2026-12-08T01:00:00Z" (ruling 5) | `scan_transcripts.py`, `queries` | The scan records when it began. A scan that began before the window's end, that ended before it, that is incomplete or that has another limit is refused |
+| "Calls … until 2026-12-08T01:00:00Z" (ruling 5; amended: 12.10, the end is 2026-12-06T21:58:09Z) | `scan_transcripts.py`, `queries` | The scan records when it began. A scan that began before the window's end, that ended before it, that is incomplete or that has another limit is refused |
 | "A text that equals … is dropped" (A3, A6) | `queries`, `write` | Every exclusion table must exist and hold as many lines as the record of the run that wrote it says; S2r reads the queries it may not repeat from S2's own table, which must be there with its record |
 | "Asked again, at most twice" (12.7) | `student_regrade.py again` | Counted from the store, a constant; the launcher runs the passes of one store one after the other |
 | "Every figure under each of the four grades" (12.7) | `student_rule.py` (`reading`) | 12.7's completion, above |
@@ -1036,7 +1036,7 @@ record's section 11 says what ran and what each showed.)
   count of queries says nothing of any arm's score: the end was not chosen on an outcome. The estimate made with
   it, for independent queries and section 6's standard deviation of 21.4 points: ±2.7 points at 250 queries (the
   96 held out and the 154), ±2.3 at the 343 that the fixed end might have had; the verdict's interval resamples
-  clusters and is wider than either (A11).
+  clusters and is expected to be wider than either (A11).
 - **What does not change.** The rule's three conditions and their bounds; whose grades decide (12.8); the slices
   S2 and S2r with their seeds and sizes; the arms and the lists that the manifest holds; the removal of the
   campaign's calls and of equal texts; that the scan is made once, after the window's end; that the run is one.
@@ -1046,6 +1046,7 @@ record's section 11 says what ran and what each showed.)
   two texts name it (`student-env/README.md`, `student-env/stage3_jobs.py`). No guard is removed or loosened: the
   scan still refuses while the host's clock is before the window's end, which is now past, and `queries` still
   refuses a scan that was made for another end or began before this one.
-- **What it costs, said beforehand.** The primary interval is wider than the fixed end would have given. If the
+- **What it costs, said beforehand.** With fewer queries the primary interval is expected to be wider than the
+  fixed end would have given. If the
   conditions do not hold and the primary interval still reaches −1.0, the outcome is "not decided at this number
   of queries" (section 6), and its remedy would be more queries, which this decision gave up waiting for.
