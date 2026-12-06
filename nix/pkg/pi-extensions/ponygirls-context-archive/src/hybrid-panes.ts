@@ -12,7 +12,7 @@ export interface HybridSwitchPlace {
   readonly read: HybridSwitch;
   /** false where nothing is at the path, not even a link: `read` is off because no file says anything. */
   readonly present: boolean;
-  /** A symbolic link is the host's (Home Manager links files into the Nix store): it is read through and never written. */
+  /** A symbolic link, the host's (Home Manager links files into the Nix store) or made by hand: it is read through and never written. */
   readonly link: boolean;
 }
 
@@ -35,7 +35,7 @@ export function hybridSwitchPlace(path: string): HybridSwitchPlace {
  */
 export function writeHybridSwitch(path: string, enabled: boolean | null): void {
   const status = lstatSync(path, { throwIfNoEntry: false });
-  if (status !== undefined && status.isSymbolicLink()) throw new Error(`${HYBRID_SWITCH_FILENAME} is a symbolic link, which the host's configuration sets: it is not written`);
+  if (status !== undefined && status.isSymbolicLink()) throw new Error(`${HYBRID_SWITCH_FILENAME} was not written; the row ${HYBRID_LABEL} says why on the global tab`);
   if (enabled === null) rmSync(path, { force: true });
   else writeJsonPreferences(path, { version: HYBRID_SWITCH_VERSION, enabled });
 }
@@ -77,7 +77,7 @@ export function systemHybridPanes(agentDirectory: string): HybridPanes {
 const SERVICE_OPTION = "programs.pi.search.embedding";
 export const HYBRID_LABEL = "Hybrid search (experiment)";
 export const HYBRID_ACCOUNT_ONLY = "One switch for the whole account: set it on the global tab.";
-const MANAGED = `Set by the host's configuration: ${HYBRID_SWITCH_FILENAME} is a link into the Nix store and is not written here.`;
+const MANAGED = `${HYBRID_SWITCH_FILENAME} is a link, set by the host's configuration or by hand, and is not written here.`;
 
 /** What a pane is given of the hybrid mode when it opens. */
 export interface HybridPaneState {
@@ -118,10 +118,10 @@ export function hybridFacts(state: HybridPaneState): Fact[] {
     if (!saved) mode.push({ text: "off after /reload and in new sessions" });
     if (place.read.kind === "faulty") mode.push({ text: `${HYBRID_SWITCH_FILENAME} is faulty: ${place.read.reason}`, state: "attention" });
   }
-  if (place.link) mode.push({ text: "set by the host's configuration" });
+  if (place.link) mode.push({ text: "set by the host's configuration or by hand" });
   const facts: Fact[] = [{ label: "Hybrid", value: mode }];
   if (embedding === null) return facts;
-  const service: FactSegment[] = embedding.kind === "configured" ? [{ text: `${SEARCH_SETTINGS_FILE} names ${embedding.host}` }]
+  const service: FactSegment[] = embedding.kind === "configured" ? [{ text: embedding.host }]
     : embedding.kind === "none" ? [{ text: "not configured", state: "attention" }, { text: `${SERVICE_OPTION} names one` }]
     : [{ text: "settings refused", state: "attention" }, { text: embedding.reason, state: "attention" }];
   // The file as it stands is not what a session that has read it works with, and a failed request is that session's.

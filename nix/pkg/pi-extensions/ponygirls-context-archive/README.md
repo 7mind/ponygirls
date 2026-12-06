@@ -289,11 +289,12 @@ panes are never opened reads, writes and asks nothing for them.
 - **A faulty file** leaves the mode off. The note is `switch file faulty`, the description gives the reason, and
   saving on or off replaces the file. There is no value to inherit away: remove such a file by hand, or save a
   value first.
-- **A symbolic link at the path** is the host's (Home Manager links files into the Nix store). It is read through
-  and never replaced, removed or written through, whether its target exists or not. The row then shows the value
-  as `managed`, is closed on the global tab too, and says that the host's configuration sets it. If a link
-  appears while a change is staged, the save is refused and says so; the row then shows the link's value, and the
-  staged change stays, unused, until Esc discards it.
+- **A symbolic link at the path** is not the pane's to write, whoever made it (Home Manager links files into the
+  Nix store; a link can also be made by hand). It is read through and never replaced, removed or written through,
+  whether its target exists or not. The row then shows the value as `managed`, is closed on the global tab too,
+  and says that the file is a link and is not written here. If a link appears while a change is staged, the save
+  is refused: the pane says that the file was not written, and the row says why; the row then shows the link's
+  value, and the staged change stays, unused, until Esc discards it.
 
 `/context-archive` shows a second group of facts under the archive's own:
 
@@ -306,10 +307,10 @@ panes are never opened reads, writes and asks nothing for them.
   session (<kind>)` that the service changed its identity, and `failed · <reason> · mode hybrid is refused in this
   session` that the semantic half failed. Where the saved switch and the session differ it reads
   `off in this session · on after /reload and in new sessions`, or `on in this session · … · off after /reload and
-  in new sessions`. `· set by the host's configuration` stands at the end where the path is a link.
+  in new sessions`. `· set by the host's configuration or by hand` stands at the end where the path is a link.
 - `Embedding`, only while the switch is on in the file or in the session: what `search-defaults.json` holds when
-  the pane opens. It reads `search-defaults.json names <host>`, or `not configured · programs.pi.search.embedding
-  names one`, or `settings refused · <reason>`. A session that has read the file already works with that reading,
+  the pane opens. It reads `<host>`, or `not configured · programs.pi.search.embedding names one`, or
+  `settings refused · <reason>`. A session that has read the file already works with that reading,
   whatever the file holds now: the fact then ends with `· this session keeps its earlier reading until /reload`,
   and, after a request of the session that failed, with `· this session's last request failed (<kind>)` until one
   succeeds.
