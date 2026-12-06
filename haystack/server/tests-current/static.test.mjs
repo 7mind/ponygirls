@@ -6,14 +6,14 @@ import { mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fixture } from "./fixture.mjs";
 
-it("fixed account assets serve same-size timestamp-preserving updates while hashed bundles retain 304", { timeout: 30000 }, async () => {
+it("fixed account and models assets serve same-size timestamp-preserving updates while hashed bundles retain 304", { timeout: 30000 }, async () => {
   const timestamp = new Date(1000);
   const f = await fixture({}, async (config, { dir }) => {
     config.webRoot = path.join(dir, "web");
     await mkdir(config.webRoot);
   });
   try {
-    for (const name of ["account.js", "account-client.js", "account.css"]) {
+    for (const name of ["account.js", "account-client.js", "account.css", "models.js", "models-client.js", "models.css"]) {
       const file = path.join(f.config.webRoot, name);
       await writeFile(file, "/* account v1 */\n");
       await utimes(file, timestamp, timestamp);

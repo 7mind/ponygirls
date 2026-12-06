@@ -15,7 +15,7 @@ final class ServerUnderTest(val storage: HaystackStorage, val accounts: AccountS
   val service: ItemService = new ItemService(storage.items, (_, _) => IO.unit)
   val http: Http = routes(service, retrieval)
   /** The routes over another application service or retrieval of the same storage (one that a case holds or delays). */
-  def routes(service: ItemService, retrieval: HaystackRetrieval): Http = new Http(getAuth, service, hub, webRoot, retrieval, accounts)
+  def routes(service: ItemService, retrieval: HaystackRetrieval): Http = new Http(getAuth, service, hub, webRoot, retrieval, accounts, None)
 }
 object ServerUnderTest {
   /** The corpus of the suites that state none: title, description and tags. */
