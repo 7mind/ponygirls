@@ -59,7 +59,7 @@ async function world(modes: readonly SearchMode[], directModes: readonly SearchM
   const self = await attach(contract, "pavel", ROOM, "ponygirls-7a1b");
   const markers = ["qqqqqq", "rrrrrr", "ssssss", "tttttt"];
   const session: ToolSession = {
-    endpoint: "https://blabber.example", client: contract.client("pavel"), room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
+    client: contract.client("pavel"), room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
     search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING },
   };
   return { scheduler, contract, service: contract.service, session };
@@ -120,7 +120,7 @@ test("search finds what the account may read in every room it is a member of, fr
   ]);
   assert.deepEqual(outcome.details, {
     action: "search", mode: "lexical", defaulted: true, retried: false, filterRoom: null, offset: 0, limit: 10, count: 5, shown: 5, total: "5", countScope: "ExactMatches",
-    rankingLimit: null, pending: "0", v: 1, endpoint: "https://blabber.example", owner: "pavel", room: ROOM,
+    rankingLimit: null, pending: "0",
     hits: [{ room: "perf-hunt", seq: 1, score: 1 }, { room: ROOM, seq: 5, score: 1 }, { room: ROOM, seq: 4, score: 1 }, { room: ROOM, seq: 2, score: 1 }, { room: ROOM, seq: 1, score: 1 }],
   });
   // Never others' direct messages, the default page of 10, and the capabilities read once.
