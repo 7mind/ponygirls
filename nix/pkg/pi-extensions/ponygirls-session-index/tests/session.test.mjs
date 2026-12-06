@@ -4,7 +4,7 @@
 // off the tool and the worker go.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -250,21 +250,27 @@ test('asked from a session whose own file is indexed: the count says that this s
   assert.ok(own.startsWith(join(f.agentDir, 'sessions')));
   const index = openSessionIndex(f.root, repositoryRedaction());
   t.after(() => index.close());
-  await until('the worker to have indexed this session\'s own prompt and the two others', () => {
+  // Both fixture files read to their ends, and of this session's own file, which goes on growing, its prompt.
+  const fixtureFiles = ['2026-12-01T10-00-00-000Z_chart-room.jsonl', '2026-12-02T10-00-00-000Z_chat.jsonl'].map(name => join(f.agentDir, 'sessions', '--p--', name));
+  await until('the worker to have indexed this session\'s own prompt and both other sessions whole', () => {
     const row = index.catalogue.fileAt(own);
-    return index.built() && index.catalogue.files().length === 3 && row !== null && index.catalogue.textSeenOf(row.id).user.parts >= 1 && index.catalogue.progress('everything').unread.files <= 1;
+    return index.built() && row !== null && index.catalogue.textSeenOf(row.id).user.parts >= 1
+      && fixtureFiles.every(path => { const fixture = index.catalogue.fileAt(path); return fixture !== null && fixture.offset === statSync(path).size && index.catalogue.textSeenOf(fixture.id).user.parts === 1; });
   });
+  // The line of the count, wherever it stands: this session's own file grows during the turn, and where the
+  // worker has seen its new size the answer says first what the index has not read yet.
+  const countLine = result => { const lines = result.content[0].text.split('\n').filter(line => /^(At least )?\d+ sessions?( match(es)?)?[ ,.:(]/.test(line)); assert.equal(lines.length, 1, result.content[0].text); return lines[0]; };
   const [sextant, alone, other, listed] = await f.turn([
     { action: 'find', query: 'brass sextant', scope: 'all' }, { action: 'find', query: 'brass sextant', scope: 'all', session: f.manager.getSessionId() },
     { action: 'find', query: 'room say', scope: 'all', session: 'chat' }, { action: 'list', scope: 'all' }]);
   for (const result of [sextant, alone, other, listed]) assert.equal(result.isError, false, result.content[0].text);
   assert.deepEqual({ sessions: sextant.details.sessions, ownAmong: sextant.details.ownAmong, own: sextant.details.hits.map(hit => [hit.session.session, hit.session.own]).sort() },
     { sessions: 2, ownAmong: true, own: [['chart-room', false], [f.manager.getSessionId(), true]].sort() });
-  assert.equal(sextant.content[0].text.split('\n')[1], '2 sessions match, this session among them.');
-  assert.equal(alone.content[0].text.split('\n')[1], '1 session matches (this session).');
+  assert.equal(countLine(sextant), '2 sessions match, this session among them.');
+  assert.equal(countLine(alone), '1 session matches (this session).');
   // A count without this session is the line as it was.
-  assert.deepEqual([other.details.ownAmong, other.content[0].text.split('\n')[1]], [false, '1 session matches.']);
-  assert.deepEqual([listed.details.ownAmong, listed.content[0].text.split('\n')[1]], [true, '3 sessions, this session among them, newest first by the last entry.']);
+  assert.deepEqual([other.details.ownAmong, countLine(other)], [false, '1 session matches.']);
+  assert.deepEqual([listed.details.ownAmong, countLine(listed)], [true, '3 sessions, this session among them, newest first by the last entry.']);
   if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [sextant, listed]) console.error(`${result.content[0].text}\n`);
   await f.end();
   assert.deepEqual(f.errors, []);

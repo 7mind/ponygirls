@@ -382,7 +382,8 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 ## What a caller has
 
 - The tool's parts: `recallTool`, `requestOf` (`src/tool.ts`), `ask` (`src/asking.ts`), `find`, `list`, `read`
-  (`src/asked.ts`), `answerText` (`src/answer-text.ts`); a call's `details` is the answer as data (`src/question.ts`).
+  (`src/asked.ts`), `answerText` (`src/answer-text.ts`); a call's `details` is the answer as data (`src/question.ts`); of `find` and of `list` it has `ownAmong`, whether
+  the session that asks is one of those counted.
 - `startWorker({ root, agentDirectory, setting })` → `{ pid, exited, setSetting(setting), stop() }`
   (`src/worker-host.ts`).
 - `openSessionIndex(root, redaction)` → `{ catalogue, conversation, activity, built(), read(key), close() }`
