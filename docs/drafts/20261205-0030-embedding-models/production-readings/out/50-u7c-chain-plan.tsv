@@ -1,0 +1,80 @@
+QUERY PLAN
+Sort  (cost=2753.30..2757.09 rows=1514 width=74) (actual time=54.469..54.519 rows=1041.00 loops=1)
+  Sort Key: (COALESCE(g.lineage_version, 0))
+  Sort Method: quicksort  Memory: 146kB
+  Buffers: shared hit=16131 read=497 dirtied=1
+  I/O Timings: shared read=7.952
+  InitPlan 1
+    ->  Limit  (cost=2518.86..2518.86 rows=1 width=20) (actual time=22.375..22.379 rows=1.00 loops=1)
+          Buffers: shared hit=1449
+          ->  Sort  (cost=2518.86..2551.43 rows=13029 width=20) (actual time=22.372..22.376 rows=1.00 loops=1)
+                Sort Key: pub.lineage_version DESC NULLS LAST, pub.id
+                Sort Method: top-N heapsort  Memory: 25kB
+                Buffers: shared hit=1449
+                ->  Hash Join  (cost=537.01..2453.71 rows=13029 width=20) (actual time=4.191..21.424 rows=13030.00 loops=1)
+                      Hash Cond: (pub.id = s.published)
+                      Buffers: shared hit=1446
+                      ->  Seq Scan on ch_generations pub  (cost=0.00..1627.30 rows=42430 width=20) (actual time=0.061..8.942 rows=43134.00 loops=1)
+                            Buffers: shared hit=1203
+                      ->  Hash  (cost=373.67..373.67 rows=13067 width=16) (actual time=4.058..4.059 rows=13030.00 loops=1)
+                            Buckets: 16384  Batches: 1  Memory Usage: 739kB
+                            Buffers: shared hit=243
+                            ->  Seq Scan on ch_sources s  (cost=0.00..373.67 rows=13067 width=16) (actual time=0.032..2.803 rows=13067.00 loops=1)
+                                  Filter: (NOT tombstone)
+                                  Buffers: shared hit=243
+  ->  Nested Loop Left Join  (cost=4.63..154.47 rows=1514 width=74) (actual time=22.980..54.023 rows=1041.00 loops=1)
+        Buffers: shared hit=16128 read=497 dirtied=1
+        I/O Timings: shared read=7.952
+        ->  Nested Loop Left Join  (cost=4.22..40.76 rows=189 width=1207) (actual time=22.894..48.582 rows=1041.00 loops=1)
+              Buffers: shared hit=11998 read=460 dirtied=1
+              I/O Timings: shared read=7.679
+              ->  Nested Loop Left Join  (cost=3.80..24.54 rows=24 width=222) (actual time=22.836..39.657 rows=1041.00 loops=1)
+                    Buffers: shared hit=7834 read=460 dirtied=1
+                    I/O Timings: shared read=7.679
+                    ->  Nested Loop Left Join  (cost=3.51..16.64 rows=24 width=218) (actual time=22.803..37.398 rows=1041.00 loops=1)
+                          Buffers: shared hit=4767 read=407 dirtied=1
+                          I/O Timings: shared read=7.257
+                          ->  Nested Loop  (cost=3.22..8.81 rows=24 width=202) (actual time=22.731..24.579 rows=1041.00 loops=1)
+                                Buffers: shared hit=2051
+                                ->  Index Scan using ch_generations_pkey on ch_generations p  (cost=0.29..2.51 rows=1 width=117) (actual time=22.440..22.441 rows=1.00 loops=1)
+                                      Index Cond: (id = (InitPlan 1).col1)
+                                      Index Searches: 1
+                                      Buffers: shared hit=1452
+                                ->  Bitmap Heap Scan on ch_generations g  (cost=2.93..6.27 rows=3 width=137) (actual time=0.283..1.587 rows=1041.00 loops=1)
+                                      Recheck Cond: ((id = p.id) OR ((lineage = p.lineage) AND (lineage_version <= p.lineage_version)))
+                                      Heap Blocks: exact=586
+                                      Buffers: shared hit=599
+                                      ->  BitmapOr  (cost=2.93..2.93 rows=3 width=0) (actual time=0.219..0.220 rows=0.00 loops=1)
+                                            Buffers: shared hit=13
+                                            ->  Bitmap Index Scan on ch_generations_pkey  (cost=0.00..1.40 rows=1 width=0) (actual time=0.004..0.005 rows=1.00 loops=1)
+                                                  Index Cond: (id = p.id)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=2
+                                            ->  Bitmap Index Scan on ch_generations_lineage_version  (cost=0.00..1.54 rows=2 width=0) (actual time=0.210..0.211 rows=1041.00 loops=1)
+                                                  Index Cond: ((lineage = p.lineage) AND (lineage_version <= p.lineage_version))
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=11
+                          ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage l  (cost=0.29..0.33 rows=1 width=32) (actual time=0.012..0.012 rows=1.00 loops=1041)
+                                Index Cond: (generation = g.id)
+                                Index Searches: 1041
+                                Buffers: shared hit=2716 read=407 dirtied=1
+                                I/O Timings: shared read=7.257
+                    ->  Index Scan using ch_generation_lineage_pkey on ch_generation_lineage pl  (cost=0.29..0.33 rows=1 width=20) (actual time=0.002..0.002 rows=1.00 loops=1041)
+                          Index Cond: (generation = l.parent)
+                          Index Searches: 1040
+                          Buffers: shared hit=3067 read=53
+                          I/O Timings: shared read=0.422
+              ->  Index Scan using ch_revisions_pkey on ch_revisions r  (cost=0.41..0.68 rows=1 width=1005) (actual time=0.008..0.008 rows=1.00 loops=1041)
+                    Index Cond: ((session_id = g.session_id) AND (revision = g.revision))
+                    Index Searches: 1041
+                    Buffers: shared hit=4164
+        ->  Index Scan using ch_jobs_session_id_revision_profile_key on ch_jobs j  (cost=0.41..0.52 rows=1 width=101) (actual time=0.004..0.004 rows=1.00 loops=1041)
+              Index Cond: ((session_id = g.session_id) AND (revision = g.revision) AND (profile = g.profile))
+              Index Searches: 1041
+              Buffers: shared hit=4127 read=37
+              I/O Timings: shared read=0.273
+Planning:
+  Buffers: shared hit=685
+Planning Time: 3.351 ms
+Execution Time: 54.777 ms
+(78 rows)

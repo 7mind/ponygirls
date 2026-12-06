@@ -1,0 +1,5 @@
+read_at_utc	policy	v1_label	members	annotation_members	first_annotation_member_is_a_hash	profiles	distinct_hashes	targeted	spaces_not_of_v2
+2026-12-06 01:36:54.595682	ContextAwareProblemsV1	f	3	4	f	2	0	1	0
+2026-12-06 01:36:54.595682	ContiguousPassagesV1	t	3	5	t	1	1	0	0
+2026-12-06 01:36:54.595682	LegacyV4	t	5	5	t	1	1	0	0
+(3 rows)
