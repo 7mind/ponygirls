@@ -16,7 +16,7 @@ import { wordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
 import { DocumentTexts, type TextSource } from './documents.ts';
 import type { HoldReason } from './errors.ts';
-import { rankedPage, refuse, refuseUnanswerable, wordLeg, type RankedPage } from './page.ts';
+import { rankedPage, refuse, refuseUnanswerable, unembeddedChunks, wordLeg, type PageSources, type RankedPage } from './page.ts';
 import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, MISSING_PAGE_CHUNKS } from './settings.ts';
 
 /** A clock in milliseconds since the epoch: the time of an adoption and the time of the next attempt are its readings. */
@@ -589,7 +589,12 @@ class IndexSemanticSearch implements SemanticSearch {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
       // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
-      return rankedPage(mode, { index: this.#index, vectors: bound.vectors, nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within) }, query, direction, scope, page);
+      const sources: PageSources = {
+        index: this.#index, vectors: bound.vectors,
+        nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within),
+        unembedded: (within) => unembeddedChunks(bound.vectors, within),
+      };
+      return rankedPage(mode, sources, query, direction, scope, page);
     });
   }
 
