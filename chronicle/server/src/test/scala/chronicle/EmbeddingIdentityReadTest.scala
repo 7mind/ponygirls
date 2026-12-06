@@ -27,12 +27,12 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
   private def failed(stage: String,state: String,message: String): String = s"""chronicle failure stage=$stage code=jdbc-$state error=JdbcFailure message="$message""""
   /** `work` on a thread of its own. */
   private def beside[A](work: => A): java.util.concurrent.Future[A] = { val task=new java.util.concurrent.FutureTask[A](() => work); Thread.ofPlatform().daemon().start(task); task }
-  /** The backends of the sessions that are open through `relay` and wait for a lock, as the database reports them to
-    * `c`, a session of the suite's own. */
-  private def lockWaiters(c: Connection,relay: SessionRelay): List[Int] = relay.ports match {
-    case Nil => Nil
-    case ports => Sql.rows(c,s"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND client_port IN (${ports.mkString(",")})")(_.getInt(1))
-  }
+  /** The backends of the sessions that are open through `relay` and wait for a lock, as the database reports them
+    * now. Each call is a transaction of its own on a connection of the suite's, never the transaction that holds the
+    * lock: PostgreSQL shows a transaction the activity it found at its first look, so an observer inside one
+    * transaction that looked before the reader's backend existed would never see it wait. */
+  private def lockWaiters(store: PostgresStore,relay: SessionRelay): List[Int] =
+    store.db.transaction(c => Sql.rows(c,s"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND client_port IN (${(-1::relay.ports).mkString(",")})")(_.getInt(1)))
   /** Fails unless every connection through `relay` has ended. A start closes its connection before it returns, and
     * the relay learns of that at once; the bound is short, so that a connection which a start left open and which
     * its runtime's collector closes later is not taken for one the start closed. */
@@ -88,45 +88,46 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
         assertEquals(Using.resource(waited())(EmbeddingLedger.saved(_,limits)),None)
         store.db.initialize(); store.db.transaction(c => Sql.exec(c,"DELETE FROM ch_embedding_manifests"))
         assertEquals(Using.resource(waited())(EmbeddingLedger.saved(_,limits)),None)
-        // A failure of the database: the class and the SQLSTATE a unit of the pool gives it.
+        // A session that is gone before the read: the failure of the acquisition, as the pool's reset reported it.
         val gone=waited(); gone.close()
-        assertEquals(intercept[StorageFailure](EmbeddingLedger.saved(gone,limits)),PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08003"))))
+        assertEquals(intercept[StorageFailure](EmbeddingLedger.saved(gone,limits)),PostgresFailures.failure(JdbcFailure("connection-unavailable",Some("08003"))))
       } finally withoutLedger(store.db)
     }
   }
 
-  test("a read that fails ends the start in the stage identity, as the failure of a unit of the PostgreSQL adapters, once, and leaves no session: with the ledger locked the read ends at the file's lock timeout, which is longer than the wait's bound and shorter than the file's socket timeout (jdbc-55P03), and a read whose session the server ends is not made again (jdbc-57P01); one login, exit 1, and a reported block's service is not asked") {
+  test("a read that fails ends the start in the stage identity, as the failure of a unit of the PostgreSQL adapters, once, and leaves no session: with the ledger locked the read ends at the file's lock timeout, which is longer than the wait's bound and shorter than the file's socket timeout (jdbc-55P03, database-unavailable), and a read whose session the server ends is not made again (jdbc-57P01); one login, exit 1, and a reported block's service is not asked") {
     scenario(identity) { (config,store,stub) =>
       stub.serve(manifest(config))
       /** A start of `name` under `limited` through a relay while the suite holds the ledger: its exit, what it printed,
         * the connections it opened, and how often its embedding service was asked. `meanwhile` runs once the read
         * waits for the ledger. */
-      def started(name: String,kind: String,limited: Config)(meanwhile: (Connection,SessionRelay) => Unit): (String,String,Int,String,List[String],Int,Int) = Using.resource(new SessionRelay(store)) { relay =>
+      def started(name: String,kind: String,limited: Config)(meanwhile: SessionRelay => Unit): (String,String,Int,String,List[String],Int,Int) = Using.resource(new SessionRelay(store)) { relay =>
         val relayed=limited.copy(jdbcUrl=relay.url); val asked=stub.manifestCalls.get
         val (exit,out,lines)=written(json(relayed,if(kind=="declared") declared(relayed) else reported(relayed,stub.manifestUrl))) { path =>
           store.db.transaction { c =>
             Sql.exec(c,ledgerLocked)
+            // A look before the start exists: it must not keep a later one from finding the reader.
+            assertEquals(lockWaiters(store,relay),Nil)
             val start=beside(command(name,path))
-            awaited(s"$name, $kind: the read waits for the ledger: accepted=${relay.accepted} open=${relay.open}")(start.isDone || lockWaiters(c,relay).nonEmpty)
-            meanwhile(c,relay)
+            awaited(s"$name, $kind: the read waits for the ledger: accepted=${relay.accepted} open=${relay.open}")(start.isDone || lockWaiters(store,relay).nonEmpty)
+            meanwhile(relay)
             start.get(bound.toSeconds,java.util.concurrent.TimeUnit.SECONDS)
           }
         }
         noneOpen(relay,s"$name, $kind: connections the failed start left open")
         (name,kind,exit,out,lines,relay.accepted,stub.manifestCalls.get-asked)
       }
-      val starts=for { name <- List("serve","migrate"); kind <- List("declared","reported") } yield (name,kind)
-      // The wait's bound is 1 s, so the socket timeout of the wait's login is 1 s; the file's are 2 s for a lock and 6 s
-      // for the socket. The read waits for the ledger for those 2 s.
-      val bounded=config.copy(databaseStartWaitMs=1000,databaseLimits=config.databaseLimits.copy(lockTimeout=2.seconds,socketTimeout=6.seconds))
-      val timedOut=starts.map((name,kind) => started(name,kind,bounded)((_,_) => ()))
+      val starts=List(("serve","declared"),("migrate","reported"))
+      // The wait's bound is 5 s, so the socket timeout of the wait's login is 5 s; the file's are 7 s for a lock and
+      // 12 s for the socket. The read waits for the ledger for those 7 s.
+      val bounded=config.copy(databaseStartWaitMs=5000,databaseLimits=config.databaseLimits.copy(lockTimeout=7.seconds,socketTimeout=12.seconds))
+      val timedOut=starts.map((name,kind) => started(name,kind,bounded)(_ => ()))
       // The server ends the session of the read while it waits: a state that the wait for the database waits out, and
-      // the read is not the wait's. The file's timeouts are far (30 s and more).
-      val unbounded=config.copy(databaseStartWaitMs=1000)
-      val ended=List("declared","reported").map(kind => started("migrate",kind,unbounded) { (c,relay) =>
-        val waiting=lockWaiters(c,relay)
+      // the read is not the wait's. The fixture's own wait and timeouts, which are far (30 s and more).
+      val ended=List("declared","reported").map(kind => started("migrate",kind,config) { relay =>
+        val waiting=lockWaiters(store,relay)
         assertEquals(waiting.size,1,s"$kind: the one session of the start waits")
-        assertEquals(Sql.one(c,"SELECT pg_terminate_backend(?)",waiting.head)(_.getBoolean(1)),Some(true))
+        assertEquals(store.db.transaction(c => Sql.one(c,"SELECT pg_terminate_backend(?)",waiting.head)(_.getBoolean(1))),Some(true))
       })
       assertEquals(timedOut++ended,
         starts.map((name,kind) => (name,kind,1,"",List(failed("identity","55P03","database-unavailable")),1,0))++
@@ -153,6 +154,43 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
         // fixture's start saved, so the manifest of the same id is kept. In all: the wait's connection and one of the
         // command's pool.
         assertEquals((exit,seen.get,lines.contains("chronicle "+ManifestEvent.Kept(served.id).line),relay.accepted),(0,Some((1,0)),true,2),lines.toString)
+      }
+    }
+  }
+
+  test("the bounding of the session before the read fails the start in the stage identity as the acquisition did whose resets failed, once: a statement that the server refuses (jdbc-42501, connection-unavailable), apart from a statement of the read; and a statement that stalls after the probe was answered is cut at the reset's cap, the start ends within it and its session is closed") {
+    scenario(identity) { (config,store,stub) =>
+      val role="identity_read_"+java.util.UUID.randomUUID().toString.replace("-",""); val shadow=role+"_shadow"
+      val setConfig="pg_catalog.set_config(text,text,boolean)"
+      /** `migrate` of a declared file as `role` through a relay: its exit, what it printed, its logins, its time. */
+      def migrated(limited: Config): ((Int,String,List[String],Int),FiniteDuration) = Using.resource(new SessionRelay(store)) { relay =>
+        val relayed=limited.copy(jdbcUrl=relay.url,databaseUser=role)
+        val began=System.nanoTime()
+        val (exit,out,lines)=written(json(relayed,declared(relayed)))(path => command("migrate",path))
+        val took=(System.nanoTime()-began).nanos
+        noneOpen(relay,"connections the failed start left open")
+        ((exit,out,lines,relay.accepted),took)
+      }
+      // A role that answers the wait's probe and may not call the function of the reset's statement.
+      store.db.transaction { c => Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${Fixtures.databasePassword}'"); Sql.exec(c,s"REVOKE EXECUTE ON FUNCTION $setConfig FROM PUBLIC") }
+      try {
+        assertEquals(migrated(config)._1,(1,"",List(failed("identity","42501","connection-unavailable")),1))
+        // The role may call it again, and its search path puts a function of that name before the server's own, which
+        // does not answer for 20 s: the probe is answered, the reset's statement stalls. The server ends the stalled
+        // backend once its client has gone.
+        store.db.transaction { c =>
+          Sql.exec(c,s"GRANT EXECUTE ON FUNCTION $setConfig TO PUBLIC")
+          Sql.exec(c,s"CREATE SCHEMA $shadow"); Sql.exec(c,s"GRANT USAGE ON SCHEMA $shadow TO $role")
+          Sql.exec(c,s"CREATE FUNCTION $shadow.set_config(text,text,boolean) RETURNS text LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(20); RETURN $$2; END'")
+          Sql.exec(c,s"ALTER ROLE $role SET search_path=$shadow,pg_catalog,public"); Sql.exec(c,s"ALTER ROLE $role SET client_connection_check_interval='100ms'")
+        }
+        // The reset's cap is a quarter of the connect timeout of 5 s; the file's socket timeout is 12 s.
+        val cap=1250.millis
+        val (stalled,took)=migrated(config.copy(databaseLimits=config.databaseLimits.copy(socketTimeout=12.seconds)))
+        assertEquals(stalled,(1,"",List(failed("identity","08006","connection-unavailable")),1))
+        assert(took>=cap && took<cap+6.seconds,s"the start took ${took.toMillis} ms")
+      } finally store.db.transaction { c =>
+        Sql.exec(c,s"GRANT EXECUTE ON FUNCTION $setConfig TO PUBLIC"); Sql.exec(c,s"DROP SCHEMA IF EXISTS $shadow CASCADE"); Sql.exec(c,s"DROP OWNED BY $role"); Sql.exec(c,s"DROP ROLE $role")
       }
     }
   }
@@ -188,9 +226,10 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
         val file=declaredFile(config.copy(jdbcUrl=relay.url,databaseLimits=config.databaseLimits.copy(lockTimeout=2.seconds)))
         val ended=store.db.transaction { c =>
           Sql.exec(c,ledgerLocked)
+          assertEquals(lockWaiters(store,relay),Nil)
           (for {
             start <- Main.served(file,true,watch,_root_.chronicle.plugins.ChroniclePlugin).start
-            _ <- IO.blocking(awaited(s"the read waits for the ledger: accepted=${relay.accepted} open=${relay.open}")(lockWaiters(c,relay).nonEmpty)).onError(_ => start.cancel)
+            _ <- IO.blocking(awaited(s"the read waits for the ledger: accepted=${relay.accepted} open=${relay.open}")(lockWaiters(store,relay).nonEmpty)).onError(_ => start.cancel)
             _ <- start.cancel
             outcome <- start.join
           } yield outcome.isCanceled).unsafeRunSync()
