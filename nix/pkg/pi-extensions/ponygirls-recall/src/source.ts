@@ -67,8 +67,8 @@ export interface RecallHit {
   readonly what: string;
   /** The passage the source showed, as it gave it; null where it gave none. */
   readonly excerpt: string | null;
-  /** The call that reads the record from the hit on; null where no call of this session can read it, which `what` then says. */
-  readonly read: ToolCall | null;
+  /** The call that reads the record from the hit on. */
+  readonly read: ToolCall;
 }
 
 export type SourceReading =

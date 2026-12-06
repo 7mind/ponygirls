@@ -7,14 +7,18 @@ import { wholeFrom, type RecallSource, type SourceQuery, type SourceReading } fr
 
 export const MANURE_SEARCH = mcpTool('manure', 'search');
 export const MANURE_GET = mcpTool('manure', 'get_artifact');
-/** The longest search text the tool takes, in UTF-16 units. */
-export const MANURE_LONGEST_TEXT = 4_096;
+/**
+ * The longest search text a search of any mode takes, in UTF-16 units: the bound of the index behind the server. The
+ * tool's own bound on the text of an expression, 4,096 units, is wider, and a text between the two is refused.
+ */
+export const MANURE_LONGEST_TEXT = 2_048;
 /** The mode asked for where the caller chose none: no `mode:` term, so that the tool takes its own default. */
 const OWN_DEFAULT = 'default';
 const MODES = ['lexical', 'semantic', 'hybrid'] as const;
 
 const artifact = Type.Object({
   artifact_id: Type.String({ pattern: '^[0-9a-f]{32}$' }), name: Type.String(), kind: Type.String(), tags: Type.Array(Type.String()), created_at: Type.String(),
+  project_path: Type.Union([Type.String(), Type.Null()]),
 });
 const hit = Type.Object({ artifact, evidence: Type.Array(Type.Object({ field: Type.String(), text: Type.String() })) });
 /** A page of ranked retrieval, as far as a hit and its heading are made of it. A page of the catalogue has no `hits` and is not read. */
@@ -43,6 +47,9 @@ export function manureExpression(query: SourceQuery): string {
 function read(structured: unknown, query: SourceQuery): SourceReading {
   if (!Check(answer, structured)) return { kind: 'unreadable' };
   if (query.mode !== OWN_DEFAULT && structured.mode !== query.mode) return { kind: 'unreadable' };
+  // Under the scope project an artifact of another project path is not what was asked for.
+  const { repository } = query.project;
+  if (query.scope === 'project' && structured.hits.some(found => repository.kind !== 'named' || found.artifact.project_path !== repository.root)) return { kind: 'unreadable' };
   const hits = structured.hits.map((found: Static<typeof hit>) => ({
     what: `artifact ${found.artifact.artifact_id} "${found.artifact.name}" (${found.artifact.kind}; tags ${found.artifact.tags.length === 0 ? 'none' : found.artifact.tags.join(', ')}; created ${found.artifact.created_at})`,
     excerpt: found.evidence.length === 0 ? null : `matched its ${found.evidence[0].field}: ${found.evidence[0].text}`,

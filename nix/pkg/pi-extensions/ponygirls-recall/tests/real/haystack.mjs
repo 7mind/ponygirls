@@ -21,12 +21,16 @@ function requestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** The records of the fixture: two projects, so that the project filter has something to leave out. */
+/**
+ * The records of the fixture: two projects, so that the project filter has something to leave out. The words kestrel
+ * and gateway stand side by side in three descriptions (one of them with the word queue) and apart in one.
+ */
 const RECORDS = [
-  ['recall-fixture:decision-kestrel-gateway', { title: 'Kestrel gateway restarts are done one node at a time', description: 'Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.', type: 'decision', tags: ['kestrel', 'gateway'] }],
-  ['recall-fixture:pitfall-kestrel-queue', { title: 'The kestrel queue is not drained by a restart', description: 'A restart of the gateway leaves pending jobs in the queue; they are picked up again by the next worker.', type: 'pitfall', tags: ['kestrel'] }],
+  ['recall-fixture:decision-kestrel-gateway', { title: 'Restarts are done one node at a time', description: 'Decided after the rollout of build 1003: a kestrel gateway is restarted node by node, never the whole pool.', type: 'decision', tags: ['restart'] }],
+  ['recall-fixture:pitfall-kestrel-queue', { title: 'A restart does not drain the queue', description: 'A kestrel gateway restart leaves pending jobs in the queue; the next worker picks them up.', type: 'pitfall', tags: ['restart'] }],
+  ['recall-fixture:fact-gateway-pool', { title: 'The pool has one way in', description: 'The gateway in front of the kestrel pool is the only way in.', type: 'fact', tags: ['pool'] }],
   ['recall-fixture:fact-harbour-ledger', { title: 'The harbour ledger is rebuilt nightly', description: 'The ledger of the harbour office is rebuilt every night from the manifests of the day.', type: 'fact', tags: ['harbour'] }],
-  ['other-project:decision-kestrel-colours', { title: 'Kestrel dashboards use the gateway palette', description: 'Another project that also speaks of a kestrel gateway.', type: 'decision', tags: ['kestrel'] }],
+  ['other-project:decision-kestrel-colours', { title: 'The dashboards take the gateway palette', description: 'Another project that also speaks of a kestrel gateway.', type: 'decision', tags: ['palette'] }],
 ];
 const document = fields => JSON.stringify({ title: 't', description: 'd', fields: {}, type: 'fact', status: 'actual', importance: 'low', 'human-attention': 'cleared', links: [], tags: [], ...fields });
 

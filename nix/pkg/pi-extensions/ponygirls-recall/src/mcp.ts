@@ -37,6 +37,16 @@ export function mcpTool(server: string, tool: string): string {
   return `mcp__${server}__${tool}`;
 }
 
+const MCP_TOOL = /^mcp__(.+?)__/;
+/**
+ * What it can mean that a tool is not registered, where the tool is an MCP server's: pi registers a server's tools
+ * once the server has connected, and shows an extension nothing of a server before that. Empty for any other tool.
+ */
+export function mcpAbsence(tool: string): string {
+  const named = MCP_TOOL.exec(tool);
+  return named === null ? '' : `: no MCP server ${named[1]} is configured, or it has not connected in this session (/mcp shows which)`;
+}
+
 /** When pi offers the tools of an MCP server, for the status of a source whose tool is withdrawn. */
 export function mcpOffered(server: string): string {
   return `pi offers it while the MCP server ${server} is enabled and lists the tool`;

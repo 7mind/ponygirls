@@ -10,7 +10,7 @@ export const ANSWER_MAX_CHARS = 12_000;
 export const EXCERPT_MAX_CHARS = 300;
 export const HIT_LABEL_MAX_CHARS = 200;
 
-export interface ShownHit { readonly what: string; readonly excerpt: string | null; readonly read: ToolCall | null }
+export interface ShownHit { readonly what: string; readonly excerpt: string | null; readonly read: ToolCall }
 /** A source that answered: the hits the answer shows, and how many it left out to stay within its bound. */
 export interface AnsweredGroup {
   readonly id: string; readonly title: string; readonly status: 'answered';
@@ -37,7 +37,7 @@ function shown(hit: RecallHit): ShownHit {
   return { what: beginning(hit.what, HIT_LABEL_MAX_CHARS), excerpt: hit.excerpt === null ? null : beginning(hit.excerpt, EXCERPT_MAX_CHARS), read: hit.read };
 }
 function hitText(hit: ShownHit, position: number): string {
-  return `${position}. ${hit.what}\n${hit.excerpt === null ? '' : `   ${hit.excerpt}\n`}${hit.read === null ? '' : `   read: ${hit.read.tool} ${JSON.stringify(hit.read.args)}\n`}`;
+  return `${position}. ${hit.what}\n${hit.excerpt === null ? '' : `   ${hit.excerpt}\n`}   read: ${hit.read.tool} ${JSON.stringify(hit.read.args)}\n`;
 }
 function headingText(group: AnsweredGroup): string {
   const count = group.total === null ? `${group.hits.length} of an uncounted number of hits` : `${group.hits.length} of ${group.total} hits`;
