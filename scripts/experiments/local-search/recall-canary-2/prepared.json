@@ -1,0 +1,16 @@
+{
+ "preparedAt": "2026-12-06T15:21:56.524Z",
+ "archived": 40,
+ "recent": 6,
+ "episodes": 12,
+ "session": {
+  "file": "session.jsonl",
+  "sha256": "f5e2b4008d4e538cf8ad7b91456a6b512c09aad17dd7468286182e017e867e3a",
+  "entries": 175
+ },
+ "journal": {
+  "seed": "agent-seed",
+  "sha256": "6445221c93d5232f6ce47d0f5fa1ac57ef3a40dc155887fb251a78fe923daa48"
+ },
+ "projectSha256": "7a14693ef3b437328e9fa3badef80cf017b9445a2db07b8e42257f04b83bd1c4"
+}

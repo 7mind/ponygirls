@@ -15,7 +15,6 @@ export const FAILURE_MESSAGES = {
   'provider-error': 'Historian provider returned an error; response body not retained',
   'incomplete-response': 'Historian response incomplete',
   'tool-call': 'Historian attempted a tool call',
-  'invalid-json': 'Historian response is not valid JSON; response body not retained',
   'invalid-proposals': 'Historian response failed proposal validation; response body not retained',
   'runtime-error': 'Historian worker failed; error body not retained',
 } as const;
@@ -38,7 +37,7 @@ export interface Attempt extends AttemptMetrics {
   validation?: ResponseValidationDiagnostic;
 }
 export type ResponseFailureReceipt = Attempt & {
-  outcome: 'failed'; failure: 'invalid-json' | 'invalid-proposals'; endedAt: string; validation: ResponseValidationDiagnostic;
+  outcome: 'failed'; failure: 'invalid-proposals'; endedAt: string; validation: ResponseValidationDiagnostic;
 };
 export interface AttemptSummary {
   total: number; running: number; validated: number; failed: number;

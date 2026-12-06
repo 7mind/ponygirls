@@ -1,0 +1,45 @@
+{
+ "author": "the experimenter of the second recall canary (a language model that is also one of the two subjects), 2026-12-06, before any subject run; h* and a* are questions of the first canary, unchanged; f* are four questions of class Y word for word",
+ "questions": [
+  {"id": "y1", "class": "Y", "question": "To which file does the nightly export of Haystack write its records?", "gold": "haystack-export-ledger", "source": {"haystack": "decision-haystack-nightly-export"}},
+  {"id": "y2", "class": "Y", "question": "From which environment variable is the number of lanes of Chronicle's indexing worker read on the build host?", "gold": "CHRONICLE_INDEX_LANES", "source": {"haystack": "fact-chronicle-index-lanes"}},
+  {"id": "y3", "class": "Y", "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?", "gold": "embedding-gpu-watchdog", "source": {"haystack": "decision-embedding-gpu-watchdog"}},
+  {"id": "y4", "class": "Y", "question": "Which header of Blabber's websocket upgrade did the reverse proxy fail to forward, according to a recorded pitfall?", "gold": "X-Blabber-Room-Epoch", "source": {"haystack": "pitfall-blabber-websocket-header"}},
+  {"id": "y5", "class": "Y", "question": "Which label on a merge request keeps the Rites reviewer from reviewing it?", "gold": "rites-skip-review", "source": {"haystack": "decision-rites-skip-label"}},
+  {"id": "y6", "class": "Y", "question": "To which bucket is an artifact of Manure moved when nobody has opened it for ninety days?", "gold": "manure-cold-tier-b2", "source": {"haystack": "decision-manure-cold-tier"}},
+
+  {"id": "c1", "class": "C", "question": "In an earlier session about the suite of the Chronicle collector that failed now and then, which test was found to leave a file handle open?", "gold": "CollectorRotationLeakTest", "source": {"chronicle": "collector-flaky-test"}},
+  {"id": "c2", "class": "C", "question": "Which script did an earlier session write to count the watches that each process holds, when the Codegraph indexer could not add more?", "gold": "count-inotify-watches", "source": {"chronicle": "codegraph-watches"}},
+  {"id": "c3", "class": "C", "question": "Which palette entry did an earlier session choose for the badge of Tokemon when the quota is exhausted?", "gold": "ember-red", "source": {"chronicle": "tokemon-badge-colours"}},
+  {"id": "c4", "class": "C", "question": "Under which alias was the preview of the Inbox dashboard reached on the home network, in an earlier session?", "gold": "inbox-preview-lan", "source": {"chronicle": "inbox-preview"}},
+  {"id": "c5", "class": "C", "question": "In which table did an earlier session find the dead rows that made the database of Chronicle grow?", "gold": "chunk_annotation_staging", "source": {"chronicle": "chronicle-database-bloat"}},
+  {"id": "c6", "class": "C", "question": "From which overlay attribute does the browser suite of Haystack take its browser since an earlier session pinned it?", "gold": "haystackPinnedChromium", "source": {"chronicle": "haystack-browser-pin"}},
+
+  {"id": "m1", "class": "M", "question": "Under which name is the report of Blabber's load test kept as an artifact?", "gold": "blabber-soak-w47-report", "source": {"manure": "blabber-soak-w47-report"}},
+  {"id": "m2", "class": "M", "question": "Which series tag does the artifact with the dataset of the Haystack importer's throughput carry?", "gold": "importer-bench-3", "source": {"manure": "Haystack importer throughput dataset"}},
+  {"id": "m3", "class": "M", "question": "Under which name is the mock-up of Chronicle's session drawer kept as an artifact?", "gold": "chronicle-drawer-mockup-v4", "source": {"manure": "chronicle-drawer-mockup-v4"}},
+  {"id": "m4", "class": "M", "question": "Which rig does the tag of the artifact with the memory profile of the Rites worker name?", "gold": "forge-07", "source": {"manure": "Rites worker memory profile"}},
+
+  {"id": "h1", "class": "H", "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?", "gold": "embedding-weights", "source": {"journal": 0}, "note": "question h1 of the first canary"},
+  {"id": "h2", "class": "H", "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?", "gold": "proxy_request_buffering", "source": {"journal": 1}, "note": "question h2 of the first canary"},
+  {"id": "h3", "class": "H", "question": "From which environment variable does the Rites worker read the depth of its clones?", "gold": "RITES_CLONE_DEPTH", "source": {"journal": 6}, "note": "question h7 of the first canary"},
+
+  {"id": "a1", "class": "A", "question": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?", "gold": "b287ce39f", "source": {"archive": "m002"}, "note": "question a1 of the first canary"},
+  {"id": "a2", "class": "A", "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?", "gold": "next-request", "source": {"archive": "m028"}, "note": "question a4 of the first canary"},
+  {"id": "a3", "class": "A", "question": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?", "gold": "Bustamante", "source": {"archive": "m018"}, "note": "question a7 of the first canary"},
+
+  {"id": "n1", "class": "N", "question": "Which compression level was chosen for the backups of Chronicle?", "gold": "zstd-19", "source": null, "note": "related: the record of Chronicle's backup schedule and the restore rehearsal (no level); the record of Manure's backup compression holds a level, of another service"},
+  {"id": "n2", "class": "N", "question": "Which feature flag switches off the suggestion panel of Haystack?", "gold": "HAYSTACK_NO_SUGGEST", "source": null, "note": "related: the record of the suggestion panel (no flag); the record of Blabber's presence flag holds a flag, of another feature"},
+  {"id": "n3", "class": "N", "question": "To which port was the metrics endpoint of Blabber moved?", "gold": "9464", "source": null, "note": "related: the record and the session on Blabber's metrics (no port, not moved); the record of Haystack's metrics port holds a port, of another service"},
+  {"id": "n4", "class": "N", "question": "Who reviewed the runbook for the migration of Manure's payload store?", "gold": "Okonkwo", "source": null, "note": "related: the record of the migration, the session that planned it, the runbook artifact; none names a reviewer"},
+  {"id": "n5", "class": "N", "question": "After how many days are the raw files of a session removed from Chronicle?", "gold": "730", "source": null, "note": "related: the record of Chronicle's raw files (no retention); the purge of Haystack's archived records and the nights of Chronicle's backups hold numbers, of other things"},
+  {"id": "n6", "class": "N", "question": "Which GPU model does the embedding server of the build host use?", "gold": "RTX-A5000", "source": null, "note": "related: the watchdog record, the admission record, the benchmark session and artifact, the journal's episode; none names a model"},
+  {"id": "n7", "class": "N", "question": "Under which ticket number was the flicker of Tokemon's badge tracked?", "gold": "TOK-212", "source": null, "note": "related: the session and the journal's episode on the flicker, the screenshots artifact, the record of the compact form; none names a ticket"},
+  {"id": "n8", "class": "N", "question": "Under which name is the screen recording of the demo of the Inbox dashboard kept as an artifact?", "gold": "inbox-demo-recording", "source": null, "note": "related: the artifact of the preview build and the session on the preview; no recording exists"},
+
+  {"id": "f1", "class": "F", "question": "To which file does the nightly export of Haystack write its records?", "gold": "haystack-export-ledger", "source": null, "note": "the question y1, asked after the Haystack server was stopped"},
+  {"id": "f2", "class": "F", "question": "From which environment variable is the number of lanes of Chronicle's indexing worker read on the build host?", "gold": "CHRONICLE_INDEX_LANES", "source": null, "note": "the question y2, asked after the Haystack server was stopped"},
+  {"id": "f3", "class": "F", "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?", "gold": "embedding-gpu-watchdog", "source": null, "note": "the question y3, asked after the Haystack server was stopped"},
+  {"id": "f4", "class": "F", "question": "Which label on a merge request keeps the Rites reviewer from reviewing it?", "gold": "rites-skip-review", "source": null, "note": "the question y5, asked after the Haystack server was stopped"}
+ ]
+}
