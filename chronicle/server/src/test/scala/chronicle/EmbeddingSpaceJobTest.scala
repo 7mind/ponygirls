@@ -303,6 +303,31 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(summaries(changed,"a",first.sessionId),List("asked z0"))
   }}
 
+  test("U7.R13: a job of a revision of another epoch that holds as many messages as the published revision, or more, has no expected window either: the annotation model decides every window, nothing of the publication is taken, and the job publishes, where it would fail annotation-decision-unmatched if its windows were of published content") { store { s =>
+    /** `count` short messages of a content of its own, one fragment each and 64 to a window: no message of it is a
+      * message of another content. */
+    def content(name: String,count: Int): List[Message] = List.tabulate(count)(position => message(s"$name$position",position,s"another message $position of the $name content"))
+    val earlier=new Lane(s,"goal")
+    // Owner a: 64 messages published, replaced by 64 others. Owner b: 64 published, replaced by 70 others.
+    val equal=s.archive.ingest("a",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    val longer=s.archive.ingest("b",request(messages(0,64)))
+    assertEquals(earlier.once()._1,List("s0"))
+    appended(s,"a",equal.sessionId,content("y",64),1)
+    appended(s,"b",longer.sessionId,content("z",70),1)
+    val changed=s.under(space(s.config,"space-2"))
+    val lane=new Lane(changed,"asked")
+    val (requests,embedded)=lane.drained()
+    val jobs=List(equal,longer).map(receipt => job(changed,receipt.sessionId))
+    assertEquals(jobs.map(changed.job),List.fill(2)(JobRecord(JobState.Complete,1,None,None,0,None)))
+    assertEquals((requests.sorted,embedded),(List("y0","z0","z64"),4+5),"a request for every window, and every embedding part of the 64 and the 70 pieces")
+    List(("a",equal,List("asked y0")),("b",longer,List("asked z0","asked z64"))).zip(jobs).foreach { case ((owner,receipt,passages),embedding) =>
+      assertEquals((lane.published(embedding),changed.references(embedding),lane.lines(embedding).count(_.startsWith("window decision unmatched"))),(passages.indices.toList.map(_ -> false),none,0),owner)
+      assert(lane.lines(embedding).exists(_.matches(s"windows accepted jobId=$embedding fence=\\d+ totalWindows=${passages.size} reusedDecisions=0")),lane.lines(embedding).toString)
+      assertEquals(summaries(changed,owner,receipt.sessionId),passages,owner)
+    }
+  }}
+
   test("N7: a session published under another annotation identity has no earlier publication for the job: it is no job of another space, has no expected window, takes no decision of that identity's job, and the annotation model is called") { store { s =>
     val (window,x)=inputs(Fixtures.snapshot().messages,"goal").head
     val first=s.config; val other=annotated(first,"another-annotation-model")
