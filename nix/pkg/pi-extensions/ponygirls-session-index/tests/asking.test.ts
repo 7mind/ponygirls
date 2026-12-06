@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import test from 'node:test';
-import { QUESTION_THREAD, ask, type After } from '../src/asking.ts';
+import { QUESTION_THREAD, WALL_CLOCK, ask, type BoundClock } from '../src/asking.ts';
 import { find, identityOfFile, list } from '../src/asked.ts';
 import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, type Question } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
@@ -47,20 +47,20 @@ test('a question asked in its process is answered as the same question asked in 
       for (const question of questions) {
         // Narrowed to the project of a working directory, which the question's process asks Git for.
         const narrowed = { ...question, filter: { ...filter, project: files[0]!.project } } as Question;
-        const outcome = await ask({ root, question, projectOf: files[0]!.project, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+        const outcome = await ask({ root, question, projectOf: files[0]!.project, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
         const asking = { index: built.index, redaction, own: null };
         const inPlace = narrowed.kind === 'find' ? find(asking, narrowed, { over: () => false }) : narrowed.kind === 'list' ? list(asking, narrowed) : null;
         assert.ok(inPlace !== null);
         assert.deepEqual(outcome, { kind: 'answered', answer: inPlace });
         assert.ok(inPlace.kind === 'found' ? inPlace.hits.length > 0 : inPlace.kind === 'listed' && inPlace.sessions.length > 0);
       }
-      const whole = await ask({ root, question: questions[2]!, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const whole = await ask({ root, question: questions[2]!, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
       assert.ok(whole.kind === 'answered' && whole.answer.kind === 'listed' && whole.answer.total === 16);
       assert.ok(whole.answer.sessions.every((session) => !session.own));
       // The file of the session that asks is told to the question's process, which says which session is this one.
       const second = whole.answer.sessions[1]!.session;
       const own = files.find((file) => file.session === second)!;
-      const fromOwn = await ask({ root, question: { ...questions[2]!, ownFile: own.path }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const fromOwn = await ask({ root, question: { ...questions[2]!, ownFile: own.path }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
       assert.ok(fromOwn.kind === 'answered' && fromOwn.answer.kind === 'listed');
       assert.deepEqual(fromOwn.answer.sessions.map((session) => session.own), [false, true, false, false, false]);
       assert.deepEqual(identityOfFile(own.path) === null, false);
@@ -84,7 +84,7 @@ test('a question that takes longer than the bound is ended at the bound and answ
     const ticks: number[] = [];
     const timer = setInterval(() => ticks.push(performance.now()), TICK_MILLISECONDS);
     const started = performance.now();
-    const outcome = await ask({ root, question, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER, clock: WALL_CLOCK });
     const took = performance.now() - started;
     clearInterval(timer);
     assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
@@ -94,7 +94,7 @@ test('a question that takes longer than the bound is ended at the bound and answ
     assert.ok(ticks.length >= SHORT_BOUND_MILLISECONDS / TICK_MILLISECONDS / 2 && Math.max(...gaps) < SHORT_BOUND_MILLISECONDS / 2, 'the timer of the asking thread fired all the while');
 
     // The same slow thread under a bound that it meets is answered: the bound is what ended the other.
-    const patient = await ask({ root, question, projectOf: null, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const patient = await ask({ root, question, projectOf: null, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER, clock: WALL_CLOCK });
     assert.ok(patient.kind === 'answered' && patient.answer.kind === 'listed');
   });
 });
@@ -105,7 +105,7 @@ test('a question whose call is cancelled is ended at once', async () => {
     const root = join(scratch, 'index');
     const cancel = new AbortController();
     const started = performance.now();
-    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal });
+    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal, clock: WALL_CLOCK });
     setTimeout(() => cancel.abort(), 50);
     assert.deepEqual(await pending, { kind: 'failed', reason: 'the call was cancelled' });
     assert.ok(performance.now() - started < 2_000);
@@ -120,7 +120,7 @@ test('what the index lacks is said: a root that no worker has built, files that 
     const root = join(scratch, 'index');
     const question: Question = { kind: 'find', query: 'alpha', mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE };
     const state = async () => {
-      const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
       assert.ok(outcome.kind === 'answered' && outcome.answer.kind === 'found');
       return { ...outcome.answer.state, sessions: outcome.answer.sessions };
     };
@@ -169,11 +169,11 @@ const WAIT_MILLISECONDS = 60_000;
  *  bound itself: how long a question's process takes to get there is the host's matter, and under load it is more
  *  than any short bound of the wall clock. */
 const HELD_BOUND_MILLISECONDS = 600_000;
-function heldBound(): { after: After; come(): void; asked(): number | null } {
+function heldBound(): { clock: BoundClock; come(): void; asked(): number | null } {
   let pending: (() => void) | null = null;
   let asked: number | null = null;
   return {
-    after: (milliseconds, come) => { asked = milliseconds; pending = come; return () => { pending = null; }; },
+    clock: (milliseconds, come) => { asked = milliseconds; pending = come; return () => { pending = null; }; },
     come: () => { const come = pending; assert.ok(come !== null, 'the bound is awaited'); come(); },
     asked: () => asked,
   };
@@ -207,7 +207,7 @@ test('a question whose Git does not return is ended at the bound, and neither it
     try {
       // The bound comes when the question is inside Git, however long its process took to get there.
       const bound = heldBound();
-      const pending = ask({ root, question: LIST, projectOf: scratch, bound: HELD_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, after: bound.after });
+      const pending = ask({ root, question: LIST, projectOf: scratch, bound: HELD_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: bound.clock });
       await until('the question to have started Git', () => numbersIn(told, 2) !== null);
       const [git, asker] = numbersIn(told, 2) as [number, number];
       assert.ok(asker !== process.pid, 'Git was started by a process that is not this one');
@@ -221,7 +221,7 @@ test('a question whose Git does not return is ended at the bound, and neither it
       process.env['PATH'] = path;
     }
     // With the Git of this host the same question is answered.
-    const answered = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+    const answered = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
     assert.ok(answered.kind === 'answered' && answered.answer.kind === 'listed');
   });
 });
@@ -237,7 +237,7 @@ test('a question that stands still while it reads the index is ended at the boun
       const told = join(scratch, 'reading');
       // The bound comes when the question is inside its read of the index, however long its process took to get there.
       const bound = heldBound();
-      const pending = ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: HELD_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER, after: bound.after });
+      const pending = ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: HELD_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER, clock: bound.clock });
       await until('the question to have begun to read the index', () => numbersIn(told, 1) !== null);
       const [reader] = numbersIn(told, 1) as [number];
       assert.ok(reader !== process.pid && alive(reader), 'the read has begun, in another process, and stands still');
@@ -247,7 +247,7 @@ test('a question that stands still while it reads the index is ended at the boun
       // The worker writes on, and the next question reads what it wrote.
       write(corpus.mainPath('--p--', 'later'), [{ type: 'session', version: 3, id: 'later', timestamp: '2026-12-20T08:00:00.000Z', cwd: scratch }, { type: 'message', id: 'u', parentId: null, timestamp: '2026-12-20T08:00:01.000Z', message: { role: 'user', content: 'written after the question was ended', timestamp: 1 } }]);
       await bench.pass('everything');
-      const after = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const after = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER, clock: WALL_CLOCK });
       assert.ok(after.kind === 'answered' && after.answer.kind === 'listed');
       assert.deepEqual({ total: after.answer.total, first: after.answer.sessions[0]!.session, built: after.answer.state.built }, { total: files.length + 1, first: 'later', built: true });
     } finally {

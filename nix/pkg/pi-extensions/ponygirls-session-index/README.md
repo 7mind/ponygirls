@@ -423,8 +423,15 @@ process; `find` against a plain scan of fixture files for every combination of m
 between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
 changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
 end with it (these tests wait until the question is inside Git or inside its read and then bring the bound
-themselves, through the clock that `ask` takes as `after`: how long a question's process takes to get there is the
-host's matter); the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
+themselves, through the clock that `ask` takes (`Asking.clock`; the tool passes `WALL_CLOCK`, and a test holds
+that it does, with the production bound): how long a question's process takes to get there is the host's matter); the tool's texts; the clause of a count that includes the asking session (`tests/own-among.test.ts`);
 real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
+
+Three tests of `tests/asking.test.ts` keep real time, and are the first place to look when the check fails under
+load: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that answers after 3 s:
+the outcome must come before 3,000 ms, the asking thread's timer of 10 ms must have no gap of 150 ms, and the same
+thread must answer within 8,000 ms); "the question's process ends itself…" (its end must come within 2,500 ms of
+its start, and within 2,000 ms of being left, after a wait of 300 ms); and every test that asks a real question
+under the production bound of 4,000 ms, there and through the tool in `tests/session.test.mjs`.

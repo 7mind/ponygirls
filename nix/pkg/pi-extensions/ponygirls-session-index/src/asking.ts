@@ -23,13 +23,14 @@ export interface Asking {
   readonly thread: URL;
   /** Ends the question when the call that asked is cancelled. */
   readonly signal: AbortSignal;
-  /** The clock of the bound; the wall clock where none is given. A test gives one that it moves itself. */
-  readonly after?: After;
+  /** The clock that brings the bound: `WALL_CLOCK` in a session; a test's is one that the test moves itself. */
+  readonly clock: BoundClock;
 }
 
 /** A clock for one bound: calls `come` after so many milliseconds, unless what it returns was called before. */
-export type After = (milliseconds: number, come: () => void) => () => void;
-const WALL_CLOCK: After = (milliseconds, come) => { const timer = setTimeout(come, milliseconds); return () => clearTimeout(timer); };
+export type BoundClock = (milliseconds: number, come: () => void) => () => void;
+/** The host's clock. */
+export const WALL_CLOCK: BoundClock = (milliseconds, come) => { const timer = setTimeout(come, milliseconds); return () => clearTimeout(timer); };
 
 export const QUESTION_THREAD = new URL('./question-thread.ts', import.meta.url);
 const QUESTION_PROCESS = fileURLToPath(new URL('./question-process.ts', import.meta.url));
@@ -64,7 +65,7 @@ export function ask(asking: Asking): Promise<Outcome> {
       resolve(outcome);
     };
     const cancelled = (): void => settle({ kind: 'failed', reason: 'the call was cancelled' });
-    const forget = (asking.after ?? WALL_CLOCK)(asking.bound, () => settle({ kind: 'timed-out', bound: asking.bound }));
+    const forget = asking.clock(asking.bound, () => settle({ kind: 'timed-out', bound: asking.bound }));
     asking.signal.addEventListener('abort', cancelled);
     child.once('message', (reply: ProcessReply) => settle('answer' in reply ? { kind: 'answered', answer: reply.answer } : { kind: 'failed', reason: reply.failure }));
     child.once('error', (error) => settle({ kind: 'failed', reason: error.message }));
