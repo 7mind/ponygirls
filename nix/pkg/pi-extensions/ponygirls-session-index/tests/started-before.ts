@@ -4,8 +4,12 @@
 // get to Git.
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import { isMainThread } from 'node:worker_threads';
 
-const told = process.env['SESSION_INDEX_TEST_STARTED'];
-if (told === undefined) throw new Error('no file to tell in');
-const started = spawn('sleep', ['600'], { stdio: 'ignore' });
-started.once('spawn', () => writeFileSync(told, `${process.pid} ${started.pid}`));
+// Once a process: a thread of it is given the same modules to load first.
+if (isMainThread) {
+  const told = process.env['SESSION_INDEX_TEST_STARTED'];
+  if (told === undefined) throw new Error('no file to tell in');
+  const started = spawn('sleep', ['600'], { stdio: 'ignore' });
+  started.once('spawn', () => writeFileSync(told, `${process.pid} ${started.pid}`));
+}
