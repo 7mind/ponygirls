@@ -536,3 +536,17 @@ it for a routed outlet ("A host's router must ignore fragments that start with `
 `#account`", under "Routed outlet"), and of the embedded one it says "It owns no fragment, hides nothing and
 dispatches no event". `#models` stays an unknown fragment of this dashboard, which the router rewrites to the
 default route; the second case of `activity-models.mjs` and a unit test hold it.
+
+## Slice 6: the native check E (W14)
+
+**Built** (work in progress at this commit: written, the flake evaluates with it, **nothing of it has run**).
+- `chronicle/scripts/models-e2e.mjs` (new): the selected executable in `serve` mode on the owned database of
+  `with-service-postgres`, the built dashboard, one configured user, a declared embedding identity whose endpoint is
+  a loopback stub of the script (one fixed vector for every text, the prompt tokens of its words), no annotation
+  request (nothing is ingested). Three checks: the route's answers; the shared `modelsViewFlow` in the section; the
+  real minute.
+- `nix/tests/chronicle-models-e2e.nix` (new, after `chronicle-account-e2e.nix`): the packaged native server and
+  dashboard, the script, the shared scenario and the dashboard's lock; one JUnit case; the runner's bound of 300 s
+  around the script's own bounds.
+- `flake.nix`: the check, and its place among the members of `verify chronicle` (19 where there were 18;
+  `nix-store --query --references` of the aggregate's derivation lists it).
