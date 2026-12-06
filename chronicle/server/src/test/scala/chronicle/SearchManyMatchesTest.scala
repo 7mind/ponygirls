@@ -899,6 +899,11 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     val mixed=session(store,"a","probe-mixed",List(holding(1,"mixed 0"),holding(2,"mixed 1"),"nothing 2",holding(4,"mixed 3"),holding(5,"mixed 4")))
     lineage(store,mixed,Set(3,4),List((2,holding(6,"mixed stray 2"),UUID.randomUUID())))
     val late=session(store,"a","probe-late",List("nothing 0","nothing 1","nothing 2",holding(1,"late 3"),holding(2,"late 4"),holding(3,"late 5")))
+    // The cases that take this fixture read plans whose shape follows from the planner's estimates of these few rows:
+    // which side of the one join inside `matched` is read once. The estimates are to be of these rows. Without this
+    // they are of an earlier case's rows (the ANALYZE of the case of the two passes; TRUNCATE keeps the column
+    // statistics) until autovacuum analyzes again, once a minute, and a case passed or failed by that timing.
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     Probed(done,open,mixed,late)
   }
 

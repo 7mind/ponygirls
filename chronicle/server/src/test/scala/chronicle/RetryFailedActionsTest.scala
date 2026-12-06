@@ -17,6 +17,7 @@ private[chronicle] object ApplicationFixture extends munit.Assertions {
     db.transaction { c =>
       Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
+      PostgresAdapter.unregistered(c,config)
       Sql.exec(c,"UPDATE ch_users SET enabled=true")
     }
     val archive=new PostgresArchive(db,config); val auth=new Auth(db,config)

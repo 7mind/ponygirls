@@ -19,7 +19,7 @@ final class StreamedSourceTest extends munit.FunSuite {
   private def database(config: Config)(f: Database => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
-    def reset(): Unit = db.transaction { c => Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_ingest_receipts CASCADE"); Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile) }
+    def reset(): Unit = db.transaction { c => Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_ingest_receipts CASCADE"); Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); PostgresAdapter.unregistered(c,config) }
     try { reset(); f(db) } finally { reset(); db.close() }
   }
   private val identity=SourceIdentity("streamed","native",SourceFormat.Pi,"session",None)

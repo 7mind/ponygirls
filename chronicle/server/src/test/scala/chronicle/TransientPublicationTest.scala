@@ -327,6 +327,10 @@ final class TransientPublicationTest extends munit.FunSuite {
         val wrapper=new ForwardingArchive(archive) {
           override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] =
             try stalledArchive.windowWork(c,key) catch { case error: Throwable => failures.add(error); throw error }
+          override def publishedContent(c: Claim): Option[PublishedContent] =
+            try stalledArchive.publishedContent(c) catch { case error: Throwable => failures.add(error); throw error }
+          override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision =
+            try stalledArchive.windowDecision(c,key,published) catch { case error: Throwable => failures.add(error); throw error }
           override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
             if(tries.incrementAndGet()==2) logins.countDown()
             try stalledArchive.holdTransient(c,stage,deadline) catch { case error: Throwable => failures.add(error); throw error }
@@ -442,6 +446,8 @@ final class TransientPublicationTest extends munit.FunSuite {
           db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET transient_failures=? WHERE id=?",previous,receipt.jobId))
           val wrapper=new ForwardingArchive(archive) {
             override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+            override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+            override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
             override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = tries.incrementAndGet() match {
               case 1 =>
                 seen.set(() => committed.set(fenced(db,c.jobId))); cut.set(true)
@@ -501,6 +507,8 @@ final class TransientPublicationTest extends munit.FunSuite {
         val wrapper=new ForwardingArchive(archive) {
           override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claimed.compareAndSet(null,Deadline.now); super.claim(profiles,scope,lease,large) }
           override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
+          override def publishedContent(c: Claim): Option[PublishedContent] = throw unavailable
+          override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = throw unavailable
           override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = { tries.add((Deadline.now,deadline)); recording.holdTransient(c,stage,deadline) }
         }
         val receipt=archive.ingest("a",Fixtures.snapshot())
@@ -534,13 +542,16 @@ final class TransientPublicationTest extends munit.FunSuite {
         val log=new WorkerLog; val tries=new ConcurrentLinkedQueue[(Throwable,Deadline,Deadline)]
         val wrapper=new ForwardingArchive(archive) {
           // After the claim every UPDATE of the jobs fails P0001: the record's fails before its deadline.
-          override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = {
+          private def refused: Nothing = {
             db.transaction { x =>
               Sql.exec(x,"CREATE FUNCTION ch_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic permanent failure'; END $$")
               Sql.exec(x,"CREATE TRIGGER ch_test_refuse BEFORE UPDATE ON ch_jobs FOR EACH STATEMENT EXECUTE FUNCTION ch_test_refuse()")
             }
             throw unavailable
           }
+          override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = refused
+          override def publishedContent(c: Claim): Option[PublishedContent] = refused
+          override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = refused
           override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome =
             try recording.holdTransient(c,stage,deadline) catch { case error: Throwable => tries.add((error,deadline,Deadline.now)); throw error }
         }

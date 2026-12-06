@@ -7,10 +7,18 @@ import java.sql.Connection
   * authority check reads `waiting_since` or `bulk`. */
 object ClaimOrderSeed {
   /** D-i: a job is bulk work when it is a member of its owner's current rebuild cohort (the member's run and the owner
-    * target's epoch still the job's), or when it was retried (single retries before 033 are filed bulk once). */
+    * target's epoch still the job's), when it was retried (single retries before 033 are filed bulk once), or when its
+    * source has an earlier publication (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R15):
+    * the source's published generation is of a registered profile of the policy and the descriptor of the job's
+    * profile on another embedding space, so the job embeds a published session again. Without the third case a
+    * reseed during a change of the embedding space would file every such job as fresh work, and the new sessions
+    * would lose their precedence. */
   def bulkSql(job: String): String =
     s"""(EXISTS(SELECT 1 FROM ch_reindex_members m JOIN ch_sources s ON s.id=$job.session_id JOIN ch_owner_targets t ON t.owner=s.owner
-      WHERE m.job_id=$job.id AND m.run_id=$job.run_id AND m.owner=s.owner AND m.target_epoch=t.epoch) OR $job.annotation_retry_epoch>0)"""
+      WHERE m.job_id=$job.id AND m.run_id=$job.run_id AND m.owner=s.owner AND m.target_epoch=t.epoch) OR $job.annotation_retry_epoch>0
+      OR EXISTS(SELECT 1 FROM ch_sources s JOIN ch_generations p ON p.id=s.published JOIN ch_index_profiles held ON held.profile=p.profile
+        JOIN ch_index_profiles own ON own.profile=$job.profile AND own.policy=held.policy AND own.descriptor=held.descriptor AND own.embedding_space<>held.embedding_space
+        WHERE s.id=$job.session_id))"""
   private val unfinished = "j.state IN('Queued','Running')"
   /** Every start, in the start transaction after migration 033: only NULLs are filled, all with the transaction's one
     * `now()`. Returns the rows filled. */

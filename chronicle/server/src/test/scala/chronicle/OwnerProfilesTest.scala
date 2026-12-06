@@ -141,16 +141,29 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     val before=fingerprint(db,"a"); a.fail(old,"stale-aba"); assertEquals(fingerprint(db,"a"),before)
     assert(a.publish(back,Nil)); assert(new PostgresOwnerReindex(db).completed("a"))
   }}
-  // PostgreSQL-only: what a start keeps and seeds (slice F4).
-  test("Effectual GoodCommunication: restart retains owner targets and seeds only genuinely new owners to preferred") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
+  // PostgreSQL-only: what a start keeps, seeds and moves (slice F4; a change of the embedding space, U7.R1).
+  test("Effectual GoodCommunication: a restart under the same configuration, and a start under another annotation identity, retain owner targets and seed only genuinely new owners to preferred; a start under another embedding space of the owners' annotation identity moves their targets to its profile") { PostgresAdapter.database(Fixtures.config()) { store =>
+    val (c,db,a,catalog)=(store.config,store.db,store.postgres,store.catalog)
     a.ingest("a",Fixtures.snapshot()); applyPlan(db,"a")
     val before=fingerprint(db,"a")++fingerprint(db,"b")
     db.initialize(); assertEquals(fingerprint(db,"a")++fingerprint(db,"b"),before)
     val owner="new-owner-"+UUID.randomUUID().toString
     val next=c.copy(users=c.users:+c.users.head.copy(id=owner,login=owner))
-    scala.util.Using.resource(new Database(next,catalog))(_.initialize())
+    // The start that declares the new owner is a process of the case's store (ContractStore.under): a user that a
+    // start declared stays in the database with its target, and the adapter takes back the ones its store declared.
+    store.under(next)
     assertEquals(db.transaction(x => Sql.one(x,"SELECT profile FROM ch_owner_targets WHERE owner=?",owner)(_.getString(1)).get),catalog.preferred.profile)
     scala.util.Using.resource(new Database(c,catalog))(_.initialize())
+    def started(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+    def targets(): List[(String,String,Long)] = db.transaction(x => Sql.rows(x,"SELECT owner,profile,epoch FROM ch_owner_targets WHERE owner IN('a','b') ORDER BY owner")(r => (r.getString(1),r.getString(2),r.getLong(3))))
+    // Another annotation identity: the owners keep their target, with everything of theirs.
+    val retained=targets()
+    started(EmbeddingSpaceCases.annotated(c,"another-annotation-model"))
+    assertEquals(fingerprint(db,"a")++fingerprint(db,"b"),before)
+    // Another embedding space of their annotation identity: each target is that deployment's profile, one epoch on.
+    val moved=EmbeddingSpaceCases.space(c,"another-embedding-space")
+    started(moved)
+    assertEquals(targets(),retained.map((owner,_,epoch) => (owner,moved.profile,epoch+1)))
   }}
   // PostgreSQL-only: search, the archive index and Activity (slice F8).
   test("Blackbox GoodCommunication: independent current publications remain semantically readable through every retained search wire leg") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
@@ -181,7 +194,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertEquals(new PostgresArchiveIndex(db,a,c).browse("a",archiveQuery,ArchiveExpression.parse(archiveQuery.expression),Nil).rows.find(_.head.id==first.sessionId).get.headJob.get.state,JobState.Complete)
   }}
   // PostgreSQL-only: profiles and spaces planted by SQL, read through search (slice F8).
-  test("Blackbox GoodCommunication: unknown same-dimension and incompatible published profiles are explicit availability failures") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
+  test("Blackbox GoodCommunication: a published profile that is not registered, or of a retired policy, is an explicit availability failure; one registered on another embedding space refuses nobody, and its session waits") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     val out=a.ingest("a",Fixtures.snapshot()); val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     assert(a.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=out.sessionId),List(1.0,0.0,0.0)))))
     val search=new PostgresSearch(db,a,c); val q=SearchQuery("archive",SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),20,0)
@@ -189,19 +202,29 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
       assertEquals(intercept[DomainError](search.search("a",q,Some(List(1.0,0.0,0.0)))).code,"unavailable")
       assertEquals(intercept[DomainError](search.searchLegacy("a",q,Some(List(1.0,0.0,0.0)))).code,"unavailable")
     }
+    /** U7.R19, U7.R20: the session is published under a registered profile of another embedding space and no job of it
+      * is under way, so it waits. No semantic read is refused for it, none holds a piece of it, and the progress
+      * read counts it. */
+    def waits(): Unit = {
+      assertEquals(search.search("a",q,Some(List(1.0,0.0,0.0))).total,0)
+      assertEquals(search.searchLegacy("a",q,Some(List(1.0,0.0,0.0))).total,0)
+      assertEquals(search.embeddingProgress("a"),EmbeddingProgress(0,0,1))
+    }
+    /** The rows that search serves of the session carry the profile of its generation, as a publication writes them. */
+    def served(x: java.sql.Connection,profile: String): Unit = { Sql.exec(x,"UPDATE ch_search_chunks SET profile=? WHERE session_id=?",profile,out.sessionId); () }
     db.transaction(x => Sql.exec(x,"UPDATE ch_generations SET profile='opaque-same-dimensions' WHERE session_id=?",out.sessionId)); rejected()
     assertEquals(intercept[DomainError](a.claim(Set("opaque-same-dimensions"),ClaimScope.Owner("a"),300)).code,"unavailable")
     val incompatible=c.copy(embedding=c.embedding.copy(revision="different-space-same-dimensions"))
-    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId) }
-    rejected()
+    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
+    waits()
     // The configured model on a v1 space (a transport hash prepended): no approval can bridge it any more.
     val v1=Json.arr((Vector(Json.fromString("embedding-space-v1"),Json.fromString("e"*64))++catalog.preferred.embedding.json.asArray.get.tail)*)
     db.transaction { x =>
       Sql.exec(x,"INSERT INTO ch_embedding_spaces VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",Wire.hash(v1.noSpaces),v1.noSpaces)
       Sql.exec(x,"INSERT INTO ch_index_profiles SELECT 'v1-space-profile',?,policy,descriptor FROM ch_index_profiles WHERE profile=? ON CONFLICT DO NOTHING",Wire.hash(v1.noSpaces),c.profile)
-      Sql.exec(x,"UPDATE ch_generations SET profile='v1-space-profile' WHERE session_id=?",out.sessionId)
+      Sql.exec(x,"UPDATE ch_generations SET profile='v1-space-profile' WHERE session_id=?",out.sessionId); served(x,"v1-space-profile")
     }
-    rejected()
+    waits()
     // A retired policy's registry row on the configured space is an inert label, not a readable profile.
     db.transaction { x =>
       Sql.exec(x,"INSERT INTO ch_index_profiles SELECT 'retired-policy-profile',embedding_space,'ContiguousPassagesV1',descriptor FROM ch_index_profiles WHERE profile=? ON CONFLICT DO NOTHING",c.profile)
