@@ -11,8 +11,6 @@ export type Outcome =
 export interface Asking {
   readonly root: string;
   readonly question: Question;
-  /** The working directory whose project narrows the question, or null. */
-  readonly projectOf: string | null;
   /** After this many milliseconds the question's thread is ended, whatever it is doing. */
   readonly bound: number;
   /** The module that answers in the thread: `QUESTION_THREAD`, or in a test one that is slow before it does the same. */
@@ -22,13 +20,16 @@ export interface Asking {
 }
 
 export const QUESTION_THREAD = new URL('./question-thread.ts', import.meta.url);
+/** The heap of a question's thread. */
+export const QUESTION_HEAP_MEGABYTES = 512;
 
 /** Puts a question to the index in a thread of its own and ends that thread at the bound. The thread that asks
  *  only waits: it runs nothing of the search. */
 export function ask(asking: Asking): Promise<Outcome> {
-  const asked: Asked = { root: asking.root, question: asking.question, projectOf: asking.projectOf, checkUntil: Date.now() + asking.bound * CHECKING_SHARE };
+  const asked: Asked = { root: asking.root, question: asking.question, checkUntil: Date.now() + asking.bound * CHECKING_SHARE };
   return new Promise((resolve) => {
-    const thread = new Worker(asking.thread, { workerData: asked });
+    // The thread's heap is its own and bounded: a question that names every part of the index cannot fill the session's.
+    const thread = new Worker(asking.thread, { workerData: asked, resourceLimits: { maxOldGenerationSizeMb: QUESTION_HEAP_MEGABYTES } });
     let settled = false;
     const settle = (outcome: Outcome): void => {
       if (settled) return;

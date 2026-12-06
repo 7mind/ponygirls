@@ -1,3 +1,4 @@
+import type { Instant } from './dates.ts';
 import type { PartKind, Body } from './parts.ts';
 import type { Origin, Setting } from './setting.ts';
 
@@ -15,7 +16,9 @@ export const MAX_LIMIT = 20;
 export const EXCERPT_CHARACTERS = 300;
 export const PART_BYTES = 2_000;
 export const RESULT_BYTES = 1_000;
-/** How much text `read` gives before a place and after it, and how many parts of one entry. */
+/** How much text `read` gives before a place and after it, and how many parts of one entry. Of the part that a
+ *  place names, a quarter of its share stands before the passage. */
+export const ANCHOR_LEAD_SHARE = 0.25;
 export const READ_BYTES_EACH_WAY = 6_000;
 export const PARTS_AN_ENTRY = 8;
 /** How much of a session's first prompt stands for a name it does not have, and how far into the file it is looked for. */
@@ -31,21 +34,29 @@ export const DIRECTIONS: readonly Direction[] = ['around', 'before', 'after'];
 export interface Filter {
   readonly project: string | null;
   readonly session: string | null;
-  /** Sessions that started at this instant or later, and before that one; in milliseconds. */
-  readonly after: number | null;
-  readonly before: number | null;
+  /** Sessions that started at this instant or later, and before that one. */
+  readonly after: Instant | null;
+  readonly before: Instant | null;
 }
 
+/** What every question carries: the account's setting, and the file of the session that asks, where it has one. */
+interface Asker { readonly setting: Setting; readonly ownFile: string | null }
+/** A page after the first names the view that the first page gave: the same question on a changed index would
+ *  repeat or skip sessions, and is refused. */
+interface Paged { readonly filter: Filter; readonly limit: number; readonly offset: number; readonly view: string | null }
+
 export type Question =
-  | { readonly kind: 'find'; readonly query: string; readonly mode: Mode; readonly filter: Filter; readonly limit: number; readonly offset: number; readonly setting: Setting }
-  | { readonly kind: 'list'; readonly filter: Filter; readonly limit: number; readonly offset: number; readonly setting: Setting }
-  | { readonly kind: 'read'; readonly session: string; readonly place: string | null; readonly direction: Direction; readonly setting: Setting };
+  | ({ readonly kind: 'find'; readonly query: string; readonly mode: Mode } & Paged & Asker)
+  | ({ readonly kind: 'list' } & Paged & Asker)
+  | ({ readonly kind: 'read'; readonly session: string; readonly place: string | null; readonly direction: Direction } & Asker);
 
 export interface SessionShown {
   readonly session: string;
   readonly name: string | null;
-  /** The beginning of the first prompt, where the session has no name and the prompt was found. */
+  /** The beginning of the first prompt, where the session has no name and the prompt is read back as indexed. */
   readonly prompt: string | null;
+  /** Whether it is the file of the session that asks. */
+  readonly own: boolean;
   readonly started: string | null;
   readonly lastEntry: string | null;
   readonly bytes: number;
@@ -66,7 +77,7 @@ export interface IndexState {
 export interface Hit {
   readonly session: SessionShown;
   readonly body: Body;
-  /** What `read` takes to show the passage in its place. */
+  /** What `read` takes to show the passage in its place: the part's key, and where in the part the passage is. */
   readonly place: string;
   /** Null where the passage's text can no longer be read from the session file. */
   readonly kind: PartKind | null;
@@ -78,21 +89,27 @@ export interface Hit {
 export interface Found {
   readonly kind: 'found';
   readonly hits: readonly Hit[];
-  /** Sessions that match: all of them where `exact`, else those found before the bound. */
+  /** Sessions that match: all of them where `exact`, else those found. */
   readonly sessions: number;
   readonly exact: boolean;
+  /** What a later page of this question names. */
+  readonly view: string;
   /** The bound ended the search before this page was full: the hits are the first of the page, in their order. */
   readonly cut: boolean;
-  /** `literal`: candidates of the index, in sessions that are no hit so far, that were not compared with their text; and
-   *  candidates whose text could not be read. */
+  /** `literal`: candidates of the index that were not compared with their text; candidates whose text could not
+   *  be read back; and how many of both are in sessions that are no hit: each of those could be a session that the
+   *  answer lacks, so the count is exact only where there is none. */
   readonly unchecked: number;
   readonly unreadable: number;
+  readonly undecided: number;
   readonly state: IndexState;
 }
 
-export interface Listed { readonly kind: 'listed'; readonly sessions: readonly SessionShown[]; readonly total: number; readonly state: IndexState }
+export interface Listed { readonly kind: 'listed'; readonly sessions: readonly SessionShown[]; readonly total: number; readonly view: string; readonly state: IndexState }
 
-export interface PartShown { readonly kind: PartKind; readonly text: string; readonly cutBytes: number }
+/** A part as far as it is shown: `skippedBytes` before the text and `cutBytes` after it are left out. `asked`: the
+ *  part that the place names; its text is shown around the passage. */
+export interface PartShown { readonly kind: PartKind; readonly text: string; readonly skippedBytes: number; readonly cutBytes: number; readonly asked: boolean }
 export interface EntryShown { readonly place: string; readonly timestamp: string | null; readonly parts: readonly PartShown[]; readonly partsLeftOut: number; readonly asked: boolean }
 export interface ReadOut {
   readonly kind: 'read';

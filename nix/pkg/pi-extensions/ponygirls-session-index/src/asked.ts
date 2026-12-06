@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { MAX_PAGE_LIMIT, SearchRefusal, runs, type SearchIndex } from '@ponygirls/pi-search';
 import type { SessionFile } from './catalogue.ts';
+import { compareInstants, stampOf, type Instant } from './dates.ts';
 import { addressOf, groupOf, keyOf, type PartAddress } from './keys.ts';
 import { LINE_FEED, linesOf, type Line } from './lines.ts';
 import { readEntry, type Body, type PartKind } from './parts.ts';
 import {
-  EXCERPT_CHARACTERS, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
+  ANCHOR_LEAD_SHARE, EXCERPT_CHARACTERS, PARTS_AN_ENTRY, PART_BYTES, PROMPT_CHARACTERS, PROMPT_SCAN_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES,
   type Answer, type Direction, type EntryShown, type Filter, type Found, type Hit, type IndexState, type Listed, type PartShown, type Question, type ReadOut, type Refused, type SessionShown,
 } from './question.ts';
 import type { Redaction } from './redaction.ts';
@@ -29,11 +31,25 @@ function stateOf(index: SessionIndex, setting: Setting): IndexState {
   return { built: index.built(), unread: progress.unread, activityMissing: progress.activityMissing, activityToRemove: progress.activityToRemove, retired: progress.retired };
 }
 
-const instant = (text: string | null): number | null => {
-  if (text === null) return null;
-  const parsed = Date.parse(text);
-  return Number.isNaN(parsed) ? null : parsed;
-};
+const instant = (text: string | null): Instant | null => text === null ? null : stampOf(text);
+const VIEW_CHARACTERS = 16;
+
+/** A name for the state that a paged answer was read from: the two indices' counts, and of each session file that
+ *  the filter leaves what decides whether and where it stands in the answer. A later page asked on another state
+ *  is refused, since it would repeat or skip sessions. */
+function viewOf(index: SessionIndex, rows: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const counts of [index.conversation.counts(), index.activity.counts()]) hash.update(`${counts.documents}:${counts.chunks};`);
+  for (const row of rows) hash.update(`${row};`);
+  return hash.digest('hex').slice(0, VIEW_CHARACTERS);
+}
+
+/** Why a page after the first is not given, or null where it is the same view's next page. */
+function staleView(asked: { readonly offset: number; readonly view: string | null }, view: string): Refused | null {
+  if (asked.offset === 0 || asked.view === view) return null;
+  return { kind: 'refused', reason: asked.view === null ? 'a page after the first needs the view that the first page gave'
+    : 'the index changed since the first page of this view: its later pages would repeat or skip sessions; the same question from offset 0 gives the pages of the index as it is now' };
+}
 
 /** The live session files that a filter leaves. A bound on the start leaves out a session without one. */
 function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
@@ -42,7 +58,7 @@ function sessionsOf(index: SessionIndex, filter: Filter): SessionFile[] {
     if (filter.session !== null && file.session !== filter.session) return false;
     if (filter.after === null && filter.before === null) return true;
     const started = instant(file.started);
-    return started !== null && (filter.after === null || started >= filter.after) && (filter.before === null || started < filter.before);
+    return started !== null && (filter.after === null || compareInstants(started, filter.after) >= 0) && (filter.before === null || compareInstants(started, filter.before) < 0);
   });
 }
 
@@ -55,14 +71,20 @@ function excerptAt(text: string, at: number, width: number): string {
   return `${from > 0 ? ELLIPSIS : ''}${text.slice(from, to).replace(WHITE_SPACE, ' ')}${to < text.length ? ELLIPSIS : ''}`;
 }
 
-/** The beginning of the first user text of a session file, for a session without a name. */
-function firstPrompt(file: SessionFile, redaction: Redaction): string | null {
+/** The beginning of the first user text of a session file, for a session without a name: found in the file and
+ *  given only where it reads back as the text that was indexed under its key. A file that was replaced, or whose
+ *  first prompt changed, has none. */
+function firstPrompt(index: SessionIndex, file: SessionFile, redaction: Redaction): string | null {
   let descriptor: number;
   try { descriptor = openSync(file.path, 'r'); } catch { return null; }
   try {
+    const status = fstatSync(descriptor, { bigint: true });
+    if (String(status.dev) !== file.device || String(status.ino) !== file.inode) return null;
     for (const line of linesOf(descriptor, 0, Math.min(file.offset, PROMPT_SCAN_BYTES))) {
       const part = readEntry(line.bytes, redaction).parts.find((candidate) => candidate.kind === 'user');
-      if (part !== undefined) return excerptAt(part.text.trim(), 0, PROMPT_CHARACTERS);
+      if (part === undefined) continue;
+      const read = index.read(keyOf({ file: file.id, offset: line.offset, place: part.place }));
+      return read === null ? null : excerptAt(read.text.trim(), 0, PROMPT_CHARACTERS);
     }
     return null;
   } finally {
@@ -70,17 +92,22 @@ function firstPrompt(file: SessionFile, redaction: Redaction): string | null {
   }
 }
 
-function shown(file: SessionFile, redaction: Redaction): SessionShown {
+/** What a question needs beside the index: the rules of redaction, and the file of the session that asks. */
+export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly ownFile: string | null }
+
+function shown(asking: Asking, file: SessionFile): SessionShown {
+  // A name is what a user typed: it is redacted as every text is, and a name that the rules cannot read is none.
+  const name = file.name === null ? null : asking.redaction.text(file.name);
   return {
-    session: file.session, name: file.name, prompt: file.name === null ? firstPrompt(file, redaction) : null, started: file.started, lastEntry: file.lastEntry,
-    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing,
+    session: file.session, name, prompt: name === null ? firstPrompt(asking.index, file, asking.redaction) : null, started: file.started, lastEntry: file.lastEntry,
+    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: asking.ownFile !== null && file.path === asking.ownFile,
   };
 }
 
 // ----------------------------------------------------------------------------------------------------------- find
 
-/** A session's best passage in one index. */
-interface Passage { readonly file: SessionFile; readonly key: string; readonly excerpt: (read: PartRead) => string }
+/** A session's best passage in one index. `at`: where in the part's text, once it is read back, the passage is. */
+interface Passage { readonly file: SessionFile; readonly key: string; readonly at: (read: PartRead) => number }
 type Next = { readonly kind: 'session'; readonly passage: Passage } | { readonly kind: 'exhausted' } | { readonly kind: 'over' };
 /** The sessions of some groups that match in one index, each once, in the order of their best passages. */
 interface Stream { next(budget: Budget): Next }
@@ -93,8 +120,10 @@ interface Search {
   stream(body: Body, files: ReadonlyMap<string, SessionFile>): Stream;
   /** How many parts of a session match beside the one shown; null where the budget is over. */
   more(passage: Passage, body: Body, budget: Budget): { conversation: number; activity: number } | null;
+  /** Candidates not compared; candidates whose text could not be read back; and those of both in sessions that are no hit. */
   unchecked(): number;
   unreadable(): number;
+  undecided(): number;
 }
 
 const fileOfKey = (key: string): string => {
@@ -110,11 +139,11 @@ const fileOfKey = (key: string): string => {
  *  not found yet, again and again: every call finds at least one more session. */
 function wordSearch(index: SessionIndex, query: string, files: ReadonlyMap<string, SessionFile>): Search {
   const words = runs(query).map((word) => word.toLowerCase());
-  const excerpt = (start: number, length: number) => (read: PartRead): string => {
-    const chunk = read.text.slice(start, start + length);
-    const lowered = chunk.toLowerCase();
-    const found = words.map((word) => lowered.indexOf(word)).filter((at) => at >= 0);
-    return excerptAt(read.text, start + (found.length === 0 ? 0 : Math.min(...found)), EXCERPT_CHARACTERS);
+  /** The first of the query's words in the chunk that matched, or the chunk's beginning. */
+  const at = (start: number, length: number) => (read: PartRead): number => {
+    const lowered = read.text.slice(start, start + length).toLowerCase();
+    const found = words.map((word) => lowered.indexOf(word)).filter((position) => position >= 0);
+    return start + (found.length === 0 ? 0 : Math.min(...found));
   };
   const first = { limit: MAX_PAGE_LIMIT, offset: 0 };
   /** How many parts of each session match, in one index. */
@@ -144,7 +173,7 @@ function wordSearch(index: SessionIndex, query: string, files: ReadonlyMap<strin
               const group = fileOfKey(hit.key);
               const file = scope.get(group);
               if (file === undefined || !remaining.delete(group)) continue;
-              found.push({ file, key: hit.key, excerpt: excerpt(hit.start, hit.length) });
+              found.push({ file, key: hit.key, at: at(hit.start, hit.length) });
             }
             // The index changed under the question: sessions that matched a moment ago have no chunk now.
             if (found.length === 0) return { kind: 'exhausted' };
@@ -159,6 +188,7 @@ function wordSearch(index: SessionIndex, query: string, files: ReadonlyMap<strin
     },
     unchecked: () => 0,
     unreadable: () => 0,
+    undecided: () => 0,
   };
 }
 
@@ -169,7 +199,7 @@ const byAddress = (a: PartAddress, b: PartAddress): number => a.offset - b.offse
 /** Newest first by their start, a session without one last; then by the file's id. */
 const byStartDescending = (a: SessionFile, b: SessionFile): number => {
   const [x, y] = [instant(a.started), instant(b.started)];
-  return x === y ? a.id - b.id : x === null ? 1 : y === null ? -1 : y - x;
+  return x === null ? (y === null ? a.id - b.id : 1) : y === null ? -1 : compareInstants(y, x) || a.id - b.id;
 };
 
 /** By an exact text. The index names candidates, of which each is compared with its text read back. A session's
@@ -190,39 +220,38 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
     return byFile;
   };
   const named: Readonly<Record<Body, Map<string, PartAddress[]>>> = { conversation: candidates('conversation'), activity: candidates('activity') };
-  /** Each candidate that was compared, with whether its text holds the literal; and the sessions with one that does. */
-  const compared = new Map<string, boolean>();
+  /** Each candidate that was compared: its text holds the literal, or lacks it, or could not be read back, which
+   *  says neither. And the sessions with a candidate that holds it. */
+  const compared = new Map<string, 'holds' | 'lacks' | 'unreadable'>();
   const confirmedSessions = new Set<string>();
-  let unreadable = 0;
-  const holds = (address: PartAddress): boolean => {
+  const compare = (address: PartAddress): 'holds' | 'lacks' | 'unreadable' => {
     const key = keyOf(address);
     const known = compared.get(key);
     if (known !== undefined) return known;
     const read = index.read(key);
-    if (read === null) unreadable += 1;
-    const held = read !== null && read.text.includes(literal);
-    compared.set(key, held);
-    if (held) confirmedSessions.add(groupOf(address.file));
-    return held;
+    const outcome = read === null ? 'unreadable' : read.text.includes(literal) ? 'holds' : 'lacks';
+    compared.set(key, outcome);
+    if (outcome === 'holds') confirmedSessions.add(groupOf(address.file));
+    return outcome;
   };
-  /** The candidates not compared in sessions of which none is known to hold the literal: each could be a session
-   *  that the answer lacks. What is left of a session that is a hit already changes no answer. */
-  const unchecked = (): number => {
+  const candidatesOf = function* (): Generator<readonly [string, PartAddress]> {
+    for (const body of [named.conversation, named.activity]) for (const [group, addresses] of body) for (const address of addresses) yield [group, address];
+  };
+  const counted = (which: (group: string, outcome: 'holds' | 'lacks' | 'unreadable' | undefined) => boolean): number => {
     let count = 0;
-    for (const body of [named.conversation, named.activity]) {
-      for (const [group, addresses] of body) {
-        if (!confirmedSessions.has(group)) count += addresses.filter((address) => !compared.has(keyOf(address))).length;
-      }
-    }
+    for (const [group, address] of candidatesOf()) if (which(group, compared.get(keyOf(address)))) count += 1;
     return count;
   };
-  const excerpt = (read: PartRead): string => excerptAt(read.text, Math.max(0, read.text.indexOf(literal)), EXCERPT_CHARACTERS);
-  /** How many of a session's candidates in one index hold the literal; null where the budget ends the comparing. */
+  const whereIn = (read: PartRead): number => Math.max(0, read.text.indexOf(literal));
+  /** How many of a session's candidates in one index hold the literal; null where that is not known: the budget
+   *  ended the comparing, or a candidate's text could not be read back. */
   const confirmed = (body: Body, file: SessionFile, budget: Budget): number | null => {
     let count = 0;
     for (const address of named[body].get(groupOf(file.id)) ?? []) {
       if (!compared.has(keyOf(address)) && budget.over()) return null;
-      if (holds(address)) count += 1;
+      const outcome = compare(address);
+      if (outcome === 'unreadable') return null;
+      if (outcome === 'holds') count += 1;
     }
     return count;
   };
@@ -242,10 +271,10 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
               const address = addresses[within];
               if (address === undefined) break;
               if (!compared.has(keyOf(address)) && budget.over()) return { kind: 'over' };
-              if (!holds(address)) continue;
+              if (compare(address) !== 'holds') continue;
               at += 1;
               within = 0;
-              return { kind: 'session', passage: { file, key: keyOf(address), excerpt } };
+              return { kind: 'session', passage: { file, key: keyOf(address), at: whereIn } };
             }
           }
           return { kind: 'exhausted' };
@@ -258,8 +287,9 @@ function literalSearch(index: SessionIndex, literal: string, files: ReadonlyMap<
       if (conversation === null || activity === null) return null;
       return body === 'conversation' ? { conversation: conversation - 1, activity } : { conversation, activity: activity - 1 };
     },
-    unchecked,
-    unreadable: () => unreadable,
+    unchecked: () => counted((_group, outcome) => outcome === undefined),
+    unreadable: () => counted((_group, outcome) => outcome === 'unreadable'),
+    undecided: () => counted((group, outcome) => (outcome === undefined || outcome === 'unreadable') && !confirmedSessions.has(group)),
   };
 }
 
@@ -274,18 +304,32 @@ function refusalOf(error: SearchRefusal): string {
 
 /** One hit a session: the sessions that match in the conversation, in the order of their best passages, then
  *  those that match in the activity only, in theirs. The page is filled first, then what is said of its hits,
- *  then, where the sessions are not known at once, they are counted to the end, each as far as the budget goes. */
-export function find(index: SessionIndex, redaction: Redaction, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
-  const files = new Map(sessionsOf(index, question.filter).map((file) => [groupOf(file.id), file]));
+ *  then, where the sessions are not known at once, they are counted to the end, each as far as the budget goes.
+ *  Everything is read from one state of each index: what the worker writes meanwhile is not seen. */
+export function find(asking: Asking, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
+  const { index } = asking;
+  return index.conversation.read(() => index.activity.read(() => findIn(asking, question, budget)));
+}
+
+function findIn(asking: Asking, question: Extract<Question, { kind: 'find' }>, budget: Budget): Found | Refused {
+  const { index } = asking;
+  const eligible = sessionsOf(index, question.filter);
+  const files = new Map(eligible.map((file) => [groupOf(file.id), file]));
   const state = stateOf(index, question.setting);
+  const view = viewOf(index, eligible.map((file) => [file.id, file.offset, file.activityOffset, file.started].join(SEPARATOR)));
+  const stale = staleView(question, view);
+  if (stale !== null) return stale;
   try {
     const search = question.mode === 'words' ? wordSearch(index, question.query, files) : literalSearch(index, question.query, files);
     const wanted = question.offset + question.limit;
     const page: Array<{ readonly passage: Passage; readonly body: Body }> = [];
     const only = (groups: Iterable<string>): Map<string, SessionFile> => new Map([...groups].flatMap((group) => { const file = files.get(group); return file === undefined ? [] : [[group, file] as const]; }));
-    let sessions: number;
-    let exact: boolean;
-    let cut = false;
+    const hitOf = (passage: Passage, body: Body, more: Hit['more']): Hit => {
+      const read = index.read(passage.key);
+      if (read === null) return { session: shown(asking, passage.file), body, place: passage.key, kind: null, excerpt: null, more };
+      const at = passage.at(read);
+      return { session: shown(asking, passage.file), body, place: [passage.key, at].join(SEPARATOR), kind: read.kind, excerpt: excerptAt(read.text, at, EXCERPT_CHARACTERS), more };
+    };
     const known = search.matching();
     if (known !== null) {
       // The sessions are known: only those of the page are ranked, and an index whose sessions all stand before
@@ -293,6 +337,7 @@ export function find(index: SessionIndex, redaction: Redaction, question: Extrac
       const bodies: ReadonlyArray<readonly [Body, Map<string, SessionFile>]> = [
         ['conversation', only(known.conversation)], ['activity', only([...known.activity].filter((group) => !known.conversation.has(group)))]];
       let position = 0;
+      let cut = false;
       for (const [body, matching] of bodies) {
         if (question.offset >= position + matching.size || page.length === question.limit) { position += matching.size; continue; }
         const stream = search.stream(body, matching);
@@ -305,38 +350,39 @@ export function find(index: SessionIndex, redaction: Redaction, question: Extrac
         }
         if (cut) break;
       }
-      sessions = bodies[0][1].size + bodies[1][1].size;
-      exact = true;
-    } else {
-      const matched = new Set<string>();
-      const take = (stream: Stream, body: Body, enough: () => boolean): 'enough' | 'exhausted' | 'over' => {
-        for (;;) {
-          if (enough()) return 'enough';
-          const next = stream.next(budget);
-          if (next.kind !== 'session') return next.kind;
-          matched.add(groupOf(next.passage.file.id));
-          if (matched.size > question.offset && page.length < question.limit) page.push({ passage: next.passage, body });
-        }
-      };
-      const activityOnly = (): Stream => search.stream('activity', new Map([...files].filter(([group]) => !matched.has(group))));
-      const pageFull = (): boolean => matched.size >= wanted;
-      const never = (): boolean => false;
-      const conversation = search.stream('conversation', files);
-      let activity: Stream | null = null;
-      let last = take(conversation, 'conversation', pageFull);
-      let conversationDone = last === 'exhausted';
-      if (conversationDone) { activity = activityOnly(); last = take(activity, 'activity', pageFull); }
-      let activityDone = activity !== null && last === 'exhausted';
-      cut = last === 'over';
-      // What is said of the page's hits comes before the counting, which takes what is left of the budget.
-      const said = page.map(({ passage, body }) => search.more(passage, body, budget));
-      if (!conversationDone) conversationDone = take(conversation, 'conversation', never) === 'exhausted';
-      if (conversationDone && !activityDone) activityDone = take(activity ?? activityOnly(), 'activity', never) === 'exhausted';
-      sessions = matched.size;
-      exact = conversationDone && activityDone;
-      return { kind: 'found', hits: page.map(({ passage, body }, at) => hitOf(index, redaction, passage, body, said[at] ?? null)), sessions, exact, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), state };
+      const hits = page.map(({ passage, body }) => hitOf(passage, body, search.more(passage, body, budget)));
+      return { kind: 'found', hits, sessions: bodies[0][1].size + bodies[1][1].size, exact: true, view, cut, unchecked: 0, unreadable: 0, undecided: 0, state };
     }
-    return { kind: 'found', hits: page.map(({ passage, body }) => hitOf(index, redaction, passage, body, search.more(passage, body, budget))), sessions, exact, cut, unchecked: 0, unreadable: 0, state };
+    const matched = new Set<string>();
+    const take = (stream: Stream, body: Body, enough: () => boolean): 'enough' | 'exhausted' | 'over' => {
+      for (;;) {
+        if (enough()) return 'enough';
+        const next = stream.next(budget);
+        if (next.kind !== 'session') return next.kind;
+        matched.add(groupOf(next.passage.file.id));
+        if (matched.size > question.offset && page.length < question.limit) page.push({ passage: next.passage, body });
+      }
+    };
+    const activityOnly = (): Stream => search.stream('activity', new Map([...files].filter(([group]) => !matched.has(group))));
+    const pageFull = (): boolean => matched.size >= wanted;
+    const never = (): boolean => false;
+    const conversation = search.stream('conversation', files);
+    let activity: Stream | null = null;
+    let last = take(conversation, 'conversation', pageFull);
+    let conversationDone = last === 'exhausted';
+    if (conversationDone) { activity = activityOnly(); last = take(activity, 'activity', pageFull); }
+    let activityDone = activity !== null && last === 'exhausted';
+    const cut = last === 'over';
+    // What is said of the page's hits comes before the counting, which takes what is left of the budget.
+    const said = page.map(({ passage, body }) => search.more(passage, body, budget));
+    if (!conversationDone) conversationDone = take(conversation, 'conversation', never) === 'exhausted';
+    if (conversationDone && !activityDone) activityDone = take(activity ?? activityOnly(), 'activity', never) === 'exhausted';
+    const undecided = search.undecided();
+    return {
+      kind: 'found', hits: page.map(({ passage, body }, at) => hitOf(passage, body, said[at] ?? null)), sessions: matched.size,
+      // A candidate that was not compared, or could not be read back, in a session that is no hit may be one more session.
+      exact: conversationDone && activityDone && undecided === 0, view, cut, unchecked: search.unchecked(), unreadable: search.unreadable(), undecided, state,
+    };
   } catch (error) {
     if (error instanceof SearchRefusal) return { kind: 'refused', reason: refusalOf(error) };
     if (error instanceof Unnarrowed) return { kind: 'refused', reason: 'an exact text must have at least three characters and at most 1,024, and no half of a character pair' };
@@ -344,22 +390,21 @@ export function find(index: SessionIndex, redaction: Redaction, question: Extrac
   }
 }
 
-function hitOf(index: SessionIndex, redaction: Redaction, passage: Passage, body: Body, more: Hit['more']): Hit {
-  const read = index.read(passage.key);
-  return { session: shown(passage.file, redaction), body, place: passage.key, kind: read === null ? null : read.kind, excerpt: read === null ? null : passage.excerpt(read), more };
-}
-
 // ----------------------------------------------------------------------------------------------------------- list
 
 /** Newest first by the last entry read, or by the start where no entry had a time; then by the file's id. */
 const byLastEntryDescending = (a: SessionFile, b: SessionFile): number => {
   const [x, y] = [instant(a.lastEntry) ?? instant(a.started), instant(b.lastEntry) ?? instant(b.started)];
-  return x === y ? a.id - b.id : x === null ? 1 : y === null ? -1 : y - x;
+  return x === null ? (y === null ? a.id - b.id : 1) : y === null ? -1 : compareInstants(y, x) || a.id - b.id;
 };
 
-export function list(index: SessionIndex, redaction: Redaction, question: Extract<Question, { kind: 'list' }>): Listed {
+export function list(asking: Asking, question: Extract<Question, { kind: 'list' }>): Listed | Refused {
+  const { index } = asking;
   const files = sessionsOf(index, question.filter).sort(byLastEntryDescending);
-  return { kind: 'listed', sessions: files.slice(question.offset, question.offset + question.limit).map((file) => shown(file, redaction)), total: files.length, state: stateOf(index, question.setting) };
+  const view = viewOf(index, files.map((file) => [file.id, file.lastEntry, file.started].join(SEPARATOR)));
+  return staleView(question, view) ?? {
+    kind: 'listed', sessions: files.slice(question.offset, question.offset + question.limit).map((file) => shown(asking, file)), total: files.length, view, state: stateOf(index, question.setting),
+  };
 }
 
 // ----------------------------------------------------------------------------------------------------------- read
@@ -393,41 +438,68 @@ function* linesBefore(descriptor: number, end: number): Generator<Line> {
   }
 }
 
-/** The beginning of a text within a number of bytes of UTF-8, at a boundary of characters, and how many bytes were left out. */
-function cut(text: string, bytes: number): { text: string; cutBytes: number } {
-  const whole = Buffer.byteLength(text, 'utf8');
-  if (whole <= bytes) return { text, cutBytes: 0 };
+const bytesOf = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/** A piece of a text within a number of bytes of UTF-8, at boundaries of characters: from `from` on (a position
+ *  in UTF-16 units, moved back off the second half of a pair), with what is left out before it and after it. */
+function window(text: string, from: number, bytes: number): { text: string; skippedBytes: number; cutBytes: number } {
+  const start = LOW_SURROGATE.test(text.slice(from, from + 1)) && from > 0 ? from - 1 : from;
+  const rest = text.slice(start);
   let kept = 0;
   let units = 0;
-  for (const character of text) {
-    const size = Buffer.byteLength(character, 'utf8');
+  for (const character of rest) {
+    const size = bytesOf(character);
     if (kept + size > bytes) break;
     kept += size;
     units += character.length;
   }
-  return { text: text.slice(0, units), cutBytes: whole - kept };
+  return { text: rest.slice(0, units), skippedBytes: bytesOf(text.slice(0, start)), cutBytes: bytesOf(rest) - kept };
 }
 
 const cutOf = (kind: PartKind): number => kind === 'result' ? RESULT_BYTES : PART_BYTES;
 
-function entryShown(file: SessionFile, line: Line, redaction: Redaction, asked: boolean): { entry: EntryShown; bytes: number } | null {
+/** Which part of an entry a place names, and where in it the passage is. */
+interface Anchor { readonly part: number; readonly at: number }
+
+/** An entry as it is shown within `bytes` of text: its parts in their order, each cut at its bound, as many as the
+ *  bound of parts and the bytes allow. The part that the place names is taken first, around its passage, so it is
+ *  there whatever stands before it; then the parts after it, then those before it. Null for an entry without a part. */
+function entryShown(file: SessionFile, line: Line, redaction: Redaction, anchor: Anchor | null, bytes: number): { entry: EntryShown; bytes: number } | null {
   const read = readEntry(line.bytes, redaction);
   if (read.parts.length === 0) return null;
-  const parts: PartShown[] = read.parts.slice(0, PARTS_AN_ENTRY).map((part) => ({ kind: part.kind, ...cut(part.text, cutOf(part.kind)) }));
+  const asked = anchor === null ? -1 : read.parts.findIndex((part) => part.place === anchor.part);
+  const order = asked < 0 ? read.parts.map((_part, at) => at)
+    : [asked, ...read.parts.map((_part, at) => at).filter((at) => at > asked), ...read.parts.map((_part, at) => at).filter((at) => at < asked).reverse()];
+  const taken = new Map<number, PartShown>();
+  let left = bytes;
+  for (const at of order) {
+    const part = read.parts[at];
+    if (part === undefined || taken.size === PARTS_AN_ENTRY || left <= 0) break;
+    const share = Math.min(cutOf(part.kind), left);
+    // Of the asked part, the passage: it begins a quarter of the part's share before the place, so that it is in what is shown.
+    const from = at === asked && anchor !== null ? Math.max(0, Math.min(anchor.at, part.text.length) - Math.floor(share * ANCHOR_LEAD_SHARE)) : 0;
+    const piece = window(part.text, from, share);
+    taken.set(at, { kind: part.kind, ...piece, asked: at === asked });
+    left -= bytesOf(piece.text);
+  }
+  const parts = [...taken].sort(([a], [b]) => a - b).map(([, part]) => part);
   return {
-    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked },
-    bytes: parts.reduce((sum, part) => sum + Buffer.byteLength(part.text, 'utf8'), 0),
+    entry: { place: [file.id, line.offset].join(SEPARATOR), timestamp: read.timestamp === undefined ? null : read.timestamp, parts, partsLeftOut: read.parts.length - parts.length, asked: anchor !== null },
+    bytes: bytes - left,
   };
 }
 
-const PLACE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)(?::(0|[1-9][0-9]*))?$/;
+const PLACE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)(?::(0|[1-9][0-9]*)(?::(0|[1-9][0-9]*))?)?$/;
 
-/** The entries of a session around a place: those before it and those from it on, each way until the next would
- *  pass the bound. The first entry of each way is shown whatever its size, so reading on always moves. */
-export function read(index: SessionIndex, redaction: Redaction, question: Extract<Question, { kind: 'read' }>): ReadOut | Refused {
+/** The entries of a session around a place: those before it and those from it on, each way within the bound of
+ *  bytes. An entry is shown whole (as far as its own cuts go) or not at all, but for the first of each way, which
+ *  is cut to the bound where it is larger: so reading on always moves, and no way gives more than its bound. */
+export function read(asking: Asking, question: Extract<Question, { kind: 'read' }>): ReadOut | Refused {
+  const { index, redaction } = asking;
   const state = stateOf(index, question.setting);
   let file: SessionFile | undefined;
   let offset = 0;
+  let anchor: Anchor | null = null;
   let direction: Direction = question.direction;
   if (question.place !== null) {
     const match = PLACE.exec(question.place);
@@ -436,6 +508,7 @@ export function read(index: SessionIndex, redaction: Redaction, question: Extrac
     const named = index.catalogue.file(Number(match[1]));
     file = named !== null && named.session === question.session ? named : undefined;
     offset = Number(match[2]);
+    anchor = { part: match[3] === undefined ? -1 : Number(match[3]), at: match[4] === undefined ? 0 : Number(match[4]) };
   } else {
     file = index.catalogue.files().filter((candidate) => candidate.session === question.session).sort(byLastEntryDescending)[0];
     if (direction === 'around') direction = 'after';
@@ -451,45 +524,39 @@ export function read(index: SessionIndex, redaction: Redaction, question: Extrac
     const size = Number(status.size);
     if (offset > size || (offset > 0 && byteAt(descriptor, offset - 1) !== LINE_FEED)) return { kind: 'refused', reason: 'no entry of the session begins at this place' };
 
-    const before: EntryShown[] = [];
-    let earlier: number | null = offset === 0 ? null : offset;
-    if (direction !== 'after') {
+    /** The entries of one way, in the order they are met, until the next would pass the bound; and where that next one is. */
+    const way = (lines: Iterable<Line>, anchored: boolean): { entries: EntryShown[]; consumed: number | null; next: number | null } => {
+      const entries: EntryShown[] = [];
       let bytes = 0;
-      for (const line of linesBefore(descriptor, offset)) {
-        const entry = entryShown(held, line, redaction, false);
-        if (entry !== null) {
-          if (before.length > 0 && bytes + entry.bytes > READ_BYTES_EACH_WAY) break;
-          before.unshift(entry.entry);
-          bytes += entry.bytes;
+      let consumed: number | null = null;
+      for (const line of lines) {
+        const asked = anchored && line.offset === offset ? anchor : null;
+        const whole = entryShown(held, line, redaction, asked, Number.MAX_SAFE_INTEGER);
+        if (whole !== null) {
+          if (entries.length > 0 && bytes + whole.bytes > READ_BYTES_EACH_WAY) return { entries, consumed, next: line.offset };
+          const fitted = whole.bytes > READ_BYTES_EACH_WAY ? entryShown(held, line, redaction, asked, READ_BYTES_EACH_WAY) : whole;
+          if (fitted !== null) { entries.push(fitted.entry); bytes += fitted.bytes; }
         }
-        earlier = line.offset === 0 ? null : line.offset;
+        consumed = line.offset;
       }
-    }
-    const after: EntryShown[] = [];
-    let later: number | null = offset;
-    if (direction !== 'before') {
-      let bytes = 0;
-      later = null;
-      for (const line of linesOf(descriptor, offset, size)) {
-        const entry = entryShown(held, line, redaction, question.place !== null && line.offset === offset);
-        if (entry !== null) {
-          if (after.length > 0 && bytes + entry.bytes > READ_BYTES_EACH_WAY) { later = line.offset; break; }
-          after.push(entry.entry);
-          bytes += entry.bytes;
-        }
-      }
-    } else if (offset >= size || lineFeedBefore(descriptor, size) < offset) later = null;
+      return { entries, consumed, next: null };
+    };
+    const before = direction === 'after' ? null : way(linesBefore(descriptor, offset), false);
+    const after = direction === 'before' ? null : way(linesOf(descriptor, offset, size), true);
+    // Before: what was passed over or shown ends at the earliest line met; reading on begins there, unless it is the file's first.
+    const earlier = before === null ? (offset === 0 ? null : offset) : before.consumed === null ? (offset === 0 ? null : offset) : before.consumed === 0 ? null : before.consumed;
+    const later = after === null ? (offset >= size || lineFeedBefore(descriptor, size) < offset ? null : offset) : after.next;
     const place = (at: number | null): string | null => at === null ? null : [held.id, at].join(SEPARATOR);
-    return { kind: 'read', session: shown(held, redaction), entries: [...before, ...after], earlier: place(earlier), later: place(later), state };
+    return { kind: 'read', session: shown(asking, held), entries: [...(before === null ? [] : [...before.entries].reverse()), ...(after === null ? [] : after.entries)], earlier: place(earlier), later: place(later), state };
   } finally {
     closeSync(descriptor);
   }
 }
 
-export function answer(index: SessionIndex, redaction: Redaction, question: Question, budget: Budget): Answer {
+export function answer(asking: Asking, question: Question, budget: Budget): Answer {
   switch (question.kind) {
-    case 'find': return find(index, redaction, question, budget);
-    case 'list': return list(index, redaction, question);
-    case 'read': return read(index, redaction, question);
+    case 'find': return find(asking, question, budget);
+    case 'list': return list(asking, question);
+    case 'read': return read(asking, question);
   }
 }
