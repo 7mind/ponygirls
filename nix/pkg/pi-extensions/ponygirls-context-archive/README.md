@@ -192,6 +192,72 @@ read verifies the original hash. No arbitrary paths, unmanifested entries, or
 foreign-branch access. Historical evidence is not current remote state,
 instructions, or permission to execute the archived command.
 
+### Hybrid search: an experiment behind a switch that is off
+
+Whether archived tool output is worth embedding is not decided. A third mode of `find` exists so that it can be
+measured, and it does not exist for a session unless the file `context-archive-hybrid.json` in Pi's agent directory
+(normally `~/.pi/agent/`) holds exactly
+
+```json
+{"version":1,"enabled":true}
+```
+
+**Without that file nothing of this section applies.** The tool's description, its parameters and its answers are
+what the sections above say; a `find` with `mode: "hybrid"` is refused as any unknown mode is; no object of the
+engine's semantic half is made and no request is sent anywhere. The opening sentence of this README ("no
+summarizer, janitor model, timer, or extra inference request") is true of every session without the file. The
+file is read once when a session starts; there is no command, pane or Home Manager option for it. A file that is
+there and is not the switch (no JSON, another version, another member, no regular file, above 1,024 bytes) leaves
+the mode off, and the last line of the status text says why. `{"version":1,"enabled":false}` is off as well.
+
+**With the file, two things change that a user must know:**
+
+- **The texts of archived tool results and archived commands are sent to the embedding service** that the host's
+  search settings configure (`search-defaults.json` in the agent directory, written by the Home Manager option
+  `programs.pi.search.embedding`; see the README of `@ponygirls/pi-search`), in passages of at most 2,048 bytes,
+  and so is the text of every hybrid query. Their vectors are stored in the session's index directory.
+- **The extension makes requests that are not the model's**: at most one request to that service is started at a
+  completed boundary and is not waited for (the service's manifest first, then at most 16 passages a request), and
+  each hybrid `find` sends its query. There is still no timer and no loop: a session that reaches no boundary
+  sends nothing, and a large session is embedded slowly.
+
+What the mode is, with the switch on:
+
+- **The tool** names it: its description gains "For a question or a description in ordinary words, use find with
+  mode=hybrid: it ranks the archived passages by words and by meaning together. It may miss, and its pending counts
+  passages not ranked by meaning yet: confirm an absence with a literal.", and the `mode` parameter reads "find:
+  literal (default), words or hybrid". The description follows the switch alone: it names the mode also where no
+  service is configured, and the mode is then refused with that reason.
+- **The answer** of `{"action":"find","mode":"hybrid","query":"why did the deployment stop"}` has `hits`, `pending`,
+  `unindexed` and `nextOffset`. A hit is a passage of an archive of the current branch, best first by the engine's
+  `hybrid` (the word ranking and the nearest vectors, joined by reciprocal rank) under a scope of this branch's
+  documents: `entryId`, `sha256`, `score`, a bounded `excerpt` and its `readOffset` and `readLimit`, as in the
+  other modes. The excerpt stands around the first word of the query that the passage holds; a passage that holds
+  none is shown from its start, 192 UTF-16 units. `pending` is the number of passages of the branch that could not
+  be ranked by meaning (not embedded yet, or not yet in the graph that each start of a session builds again);
+  `unindexed` is as in a word find. The engine ranks the best 100 passages and no more; `query`, `limit` and
+  `offset` have the bounds of the other modes. Every original that contributes a hit is serialised and hashed at
+  that moment.
+- **What is embedded** comes from the originals of the current branch, serialised and compared with their
+  manifests' digests as `read` does it, at the moment the engine asks for a text. An original that does not
+  verify is not sent, and neither is the text of an archive of another branch of the session: the engine counts
+  such passages as unavailable until the next session, so after `/tree` to another branch its passages stay
+  `pending` until Pi is started again.
+- **Refusals** reach the model with their reason: no embedding service is configured; the service has not said yet
+  what it serves (before the first step has ended, or while it cannot be reached); the query could not be
+  embedded; the query has no word; a page beyond what was ranked. After the service answers under another identity
+  than the one the session adopted, the mode is refused for the rest of the session.
+- **Failures.** Whatever else the semantic half throws (faulty search settings, the USearch addon that cannot be
+  loaded, a failure of the index, a text index that was replaced by an empty one) is recorded once: the last line
+  of the status text names it, `hybrid` is refused with it for the rest of the session, and no further step is
+  started. Archiving, `list`, `read`, and `find` in its two other modes go on as they do without the switch. The
+  step in flight is aborted when the session shuts down or another one starts.
+
+For a script that measures the mode (`src/hybrid.ts`): `new ArchiveHybrid(ports, search)` takes the service, the
+engine's opener and the clocks as its ports and the session's `ArchiveSearch`; `step(originals, signal)` runs one
+step and returns the engine's report, so a loop embeds a prepared session to the end; `recallArchiveHybrid` is the
+tool's own `find` in this mode.
+
 ## Stale thinking blocks
 
 Pi asks the Anthropic API to drop a thinking block whose earlier conversation
@@ -305,6 +371,10 @@ The cost of an event is tested by counting its work (hashes, serialisations,
 copies, entries and branches read), not by timing it, and what an extension
 instance remembers is compared with a scan that remembers nothing, entry by
 entry and over damaged variants of a branch.
+The hybrid mode is tested off and on: off, a session's calls of Pi, the tool's texts and its answers are compared
+with those of a registration that knows no such mode and with the strings of the version before it; on, it runs
+over the engine's real store and graph with a scripted embedding service that records what it is sent and can
+fail, wait and change its identity. No test opens a socket.
 A literal `find` through the index is compared with the scan over generated
 branches and queries (texts with what JSON escapes, code points above U+FFFF,
 unpaired surrogates, duplicates, two branches that archive one entry
