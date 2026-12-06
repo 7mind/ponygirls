@@ -64,7 +64,8 @@ object EmbeddingSpaceCases extends munit.Assertions {
 
 /** What a start does to the owners whose target is of another embedding space, on the stores whose lifecycle
   * retargets (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3: U7.R1 to U7.R5, U7.R8's
-  * record, U7.R30; of 7.1 and 7.2, a change after a change and a return, what a start alone shows). A case starts
+  * record, U7.R30; of 7.1 and 7.2, a change after a change and a return, what a start alone shows; U7.R15, the
+  * class that the renewal of the claim order and a start give a job afterwards). A case starts
   * the store as the process of another configuration (ContractStore.under) and reads the targets, the jobs, the runs
   * that runs continue and the records of the retargetings through the store's hooks. What only PostgreSQL has (the
   * start's decision and its lines, a start that fails, the locks) is EmbeddingSpaceStartPostgresTest's own; what a
@@ -365,6 +366,49 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     // The jobs of the earlier profile are the ones a claim takes again.
     val claimable=Iterator.continually(back.archive.claim(Set(first.profile),ClaimScope.AllOwners,300)).takeWhile(_.nonEmpty).flatten.map(_.jobId).toSet
     assertEquals(claimable,Set(replaced.jobId,waiting.jobId))
+  }}
+
+  test("U7.R15: after a start under another embedding space the renewal of the claim order files as bulk work every job whose source has an earlier publication, the one that the start had queued as fresh work in the place of an unfinished job among them, and as fresh work the job of a session that was never published, of a new session, of a later revision of a session that is embedded again, and of a session that is published under another annotation identity; a start files a job that lacks its class alike") { store { s =>
+    val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
+    // Owner a. Published at its head, its job Complete.
+    val complete=publishedSession(s,"a")
+    // Published below its head, the head's job waiting as fresh work.
+    val aheadIdentity=source(); s.archive.ingest("a",revision(aheadIdentity,0,question)); assert(switched(s,claim(s,"a")))
+    val ahead=s.archive.ingest("a",revision(aheadIdentity,1,answered))
+    // Never published.
+    val unpublished=queued(s,"a")
+    // Owner c. Published at its head; embedded again after the change, and appended to then.
+    val renewedIdentity=source(); val renewed=s.archive.ingest("c",revision(renewedIdentity,0,question)); assert(switched(s,claim(s,"c")))
+    // Owner b. Published, then rebuilt under another annotation identity, whose profile it is published under since;
+    // its owner switched back without backfill, and the session got a later revision under the first profile.
+    val foreignIdentity=source(); s.archive.ingest("b",revision(foreignIdentity,0,question)); assert(switched(s,claim(s,"b")))
+    val rebuilding=s.under(other)
+    rebuilding.rebuild("b")
+    assert(switched(rebuilding,claim(rebuilding,"b")))
+    val back=s.under(first)
+    back.retarget("b",first.profile)
+    val foreign=back.archive.ingest("b",revision(foreignIdentity,1,answered))
+
+    val changed=s.under(next)
+    def under(receipt: IngestReceipt): UUID = headJob(changed,receipt.sessionId,next.profile).getOrElse(fail(s"no job of ${receipt.sessionId} under the deployment's profile"))
+    // The session of c is embedded again and gets a later revision; a new session comes.
+    val again=claim(changed,"c")
+    assertEquals(again.jobId,under(renewed)); assert(switched(changed,again))
+    val appended=changed.archive.ingest("c",revision(renewedIdentity,1,answered))
+    val fresh=queued(changed,"c")
+    val jobs=List(under(complete),under(ahead),under(unpublished),under(foreign),appended.jobId,fresh.jobId)
+    def classes(of: ContractStore): List[Option[Boolean]] = jobs.map(of.queueRow(_).bulk)
+    assertEquals(classes(changed),List(Some(true),Some(false),Some(false),Some(false),Some(false),Some(false)),"as the start and the ingests filed them")
+    val filed=List(Some(true),Some(true),Some(false),Some(false),Some(false),Some(false))
+    assertEquals(changed.lifecycle.reseedClaimOrder(),ClaimOrderReseed(6,2))
+    assertEquals(classes(changed),filed)
+    val times=jobs.map(changed.queueRow(_).waitingSince)
+    assert(times.head.nonEmpty && times.distinct.size==1,s"one time, the renewal's: $times")
+    // A start gives a job that lacks its class the same one.
+    jobs.foreach(job => changed.plant(job)(_.copy(waitingSince=None,bulk=None)))
+    val restarted=s.under(next)
+    assertEquals(classes(restarted),filed)
+    assertEquals(restarted.spaceChanges.size,1,"the second start retargeted nobody")
   }}
 }
 final class EmbeddingSpaceStartDummyTest extends EmbeddingSpaceStartContract(MemoryAdapter)

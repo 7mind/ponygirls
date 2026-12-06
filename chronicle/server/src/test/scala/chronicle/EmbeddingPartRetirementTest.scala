@@ -135,6 +135,29 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
     assertEquals(accepted(unfinished.jobId),(2,0))
   }}
 
+  test("U7.R14, U7.R30: a session whose embedding space changed twice before a job of it finished: the removal takes the embedding parts of each run that its job continues, once that run has ended, and none of its decisions; the job of the third profile takes the decisions of the first profile's run, which the second profile's run held by reference, sends no request for them, and embeds every piece itself") { scene { s => import s.*
+    val unfinished=ingested(messages(0,202)); stoppedAtSixthPart(unfinished.jobId)
+    def taken(from: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = Map((IndexingStage.Annotation,0,0)->(from,0,0),(IndexingStage.Annotation,1,0)->(from,1,0))
+    // The job of the second profile stops at its sixth part too: it holds the two decisions by reference, and five
+    // embedding parts of its own.
+    val middle=store.under(EmbeddingSpaceCases.space(config,"space-2"))
+    val second=EmbeddingSpaceJobCases.job(middle,unfinished.sessionId)
+    val stopping=ModelFixtures.worker(middle.archive,annotator,vectors,middle.config,new WorkerLog().logger)
+    vectors.failAfter(5)
+    assertEquals(calls(assert(stopping.once.unsafeRunSync(),"no job to claim")),(0,5))
+    assertEquals((middle.job(second).state,middle.references(second),accepted(unfinished.jobId),accepted(second)),(JobState.Queued,taken(unfinished.jobId),(2,5),(0,5)))
+    removal()
+    assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,5)),"the first run has ended, and the second has not")
+    val last=store.under(EmbeddingSpaceCases.space(config,"space-3"))
+    removal()
+    assertEquals((accepted(unfinished.jobId),accepted(second)),((2,0),(0,0)))
+    // The job of the third profile continues the second profile's run, which continues the first's.
+    val next=ModelFixtures.worker(last.archive,annotator,vectors,last.config,new WorkerLog().logger)
+    assertEquals(calls(assert(next.once.unsafeRunSync(),"no job to claim")),(2,13),"the two windows that no run had decided, and every embedding part")
+    val third=EmbeddingSpaceJobCases.job(last,unfinished.sessionId)
+    assertEquals((last.job(third).state,last.references(third)),(JobState.Complete,taken(unfinished.jobId)))
+  }}
+
   for(stopped <- List("among its windows","in its publication, whose staged generation the maintenance removes meanwhile"))
   test(s"a job that failed at its source's head and may be retried with the same run keeps its embedding parts: stopped $stopped, its retry embeds nothing it had embedded") { scene { s => import s.*
     val receipt=ingested(messages(0,202))

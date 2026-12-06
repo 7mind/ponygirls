@@ -873,10 +873,14 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   // imperative accounts.
   private def unfinished(j: Job): Boolean = j.state==JobState.Queued || j.state==JobState.Running
   /** ClaimOrderSeed.bulkSql (D-i): a member of its owner's current rebuild cohort, with the member's run and the owner's
-    * target epoch, or a job that was retried. */
+    * target epoch, a job that was retried, or a job whose source has an earlier publication: its published generation
+    * is of a registered profile of the policy and the descriptor of the job's profile on another embedding space. */
   private def bulkWork(j: Job): Boolean =
     rebuilds.exists { case ((owner,_),rebuild) => owner==j.claim.owner && rebuild.epoch==target(owner).epoch && rebuild.members.exists(member => member.jobId==j.claim.jobId && member.runId==j.claim.runId) } ||
-      annotationEpochs.getOrElse(j.claim.jobId,0L)>0
+      annotationEpochs.getOrElse(j.claim.jobId,0L)>0 ||
+      registry._2.get(j.claim.profile).exists { (space,policy,descriptor) =>
+        published.get(j.claim.sessionId).flatMap(publication => registry._2.get(publication._3)).exists((held,of,described) => of==policy && described==descriptor && held!=space)
+      }
   /** EmbeddingSpaceChange.retarget over this archive's state, part for part
     * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R1, U7.R3 to U7.R5, U7.R30, U7.R8), for
     * the deployment's profile `deployment`, which is registered. Every part is of the state as it was before: the

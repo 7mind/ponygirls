@@ -48,7 +48,8 @@ private[clickhouse] object Statuses {
 private[clickhouse] object QueueStart {
   import ChronicleKinds.*
   /** A job is bulk work when it was retried (`ClaimOrderSeed.bulkSql`). A member of its owner's current rebuild is bulk
-    * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. */
+    * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. So is a job whose
+    * source has an earlier publication: this store has no publications, and no job has one. */
   def bulkWork(job: StoredJob): Boolean = job.retryEpoch > 0
   /** Every unfinished job of the store in the unit's state, given the first page of the queue's index, each with the
     * head revision of its source (None: the source's row is not there). */
