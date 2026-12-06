@@ -12,10 +12,11 @@ import org.typelevel.ci.CIString
 import java.util.UUID
 import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,ClientAddress,CookieEffect,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,LoginAttempt}
 import ponygirls.auth.http4s.AccountReplies
+import ponygirls.retrieval.{ModelsPlane,ModelsPlaneSettings}
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
-final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream,record: OperationRecord) {
+final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream,record: OperationRecord,models: ModelsMount) {
   private[chronicle] val socketQueueCapacity = 32
   private val retryableCloseCode = 1013
   private val normalCloseCode = 1000
@@ -174,7 +175,35 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         accountOperation(r)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
     }
   }
+  /** The shared plane of the dashboard's Models view (`ModelsPlane`), where the wiring mounts the view. It is made
+    * when a request first asks for it, which is after the archive's start ([[ServingModels]]). Who reads is the
+    * plane's first step, `authorized`: the account boundary of a browser's read (no query, one `Host` of the
+    * configured origin, at most one `Origin` and one cookie, no `Authorization`: a token is `forbidden`) and a live
+    * browser session (none, and a cookie that names none, is `unauthorized`), before anything of the readings is
+    * read. No scope is asked: the manifests' texts and the figures are of the whole deployment and for every signed-in
+    * user. The plane's refusals are answered as this server answers the same refusal elsewhere: `not-found`,
+    * `invalid`, a store that failed 503 `unavailable` with `Retry-After`, anything else 500. */
+  private lazy val modelsPlane: Option[ModelsPlane] = models match {
+    case ModelsMount.Mounted(serving) => Some(serving.plane(ModelsPlaneSettings(
+      authorized = request => IO.blocking { accountBoundary(request,false); auth.browser(cookie(request)); () },
+      respond = json,
+      refused = {
+        case Http.modelsNotFound => failure(DomainError("not-found","no such models endpoint"))
+        case Http.modelsInvalid => failure(DomainError("invalid","query parameters are not supported"))
+        case Http.modelsUnavailable => unavailable
+        case _ => json(Status.InternalServerError,Wire.encode(Failure.codecJson,Failure("unavailable","request failed")))
+      },
+      report = line => IO(logger.log(izumi.logstage.api.Log.Level.Error)(izumi.logstage.api.Log.Message.raw(line))))))
+    case ModelsMount.Absent(_) => None
+  }
+  /** A request under `/api/models/` of a server with the Models view: the plane's answer, and then the caller once
+    * more. A session that ended while the readings were read is `unauthorized` whatever the plane answered, a refusal
+    * of its own included; the answer sets no cookie. */
+  private def modelsAnswer(r: Request[IO]): IO[Response[IO]] = handle {
+    IO.defer(modelsPlane.get.routes(r)).flatMap(answer => IO.blocking { auth.browser(cookie(r)); answer })
+  }
   private def declaredRoutes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = HttpRoutes.of[IO] {
+    case r if Http.mounted(models) && r.uri.path.renderString.startsWith(Http.modelsSpace) => modelsAnswer(r)
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => accountLogin(r,plane)
     case r @ GET -> Root / "api" / "account" / "v1" => handleAccount { IO.blocking {
       accountBoundary(r,false)
@@ -415,7 +444,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         // metadata validators across deployments. Always send their current bytes.
         val name=file.getFileName.toString.toLowerCase(java.util.Locale.ROOT)
         val html=name.endsWith(".html") || name.endsWith(".htm")
-        val entryPoint=html || Set("/account.js","/account-client.js","/account.css").contains(r.uri.path.renderString) || r.uri.path.renderString.startsWith("/ui/")
+        val entryPoint=html || Set("/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css").contains(r.uri.path.renderString) || r.uri.path.renderString.startsWith("/ui/")
         StaticFile.fromPath(fs2.io.file.Path.fromNioPath(file),if(entryPoint) None else Some(r)).getOrElseF(NotFound()).map { response =>
           val cached=if(entryPoint) response.transformHeaders(h => Headers(h.headers.filterNot(v => v.name==CIString("ETag") || v.name==CIString("Last-Modified")))).putHeaders(Header.Raw(CIString("Cache-Control"),"no-store")) else response
           cached.putHeaders(Header.Raw(CIString("Content-Security-Policy"),"default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),Header.Raw(CIString("X-Content-Type-Options"),"nosniff"),Header.Raw(CIString("Referrer-Policy"),"no-referrer"))
@@ -561,6 +590,17 @@ object Http {
   val loginBodyBytes = 16*1024
   val mcpBodyBytes = 64*1024
   val jobsPath = "/api/jobs/v1"
+  /** Under this path every request is the Models view's, where the wiring mounts it (`ModelsPlane`). */
+  val modelsSpace = "/api/models/"
+  /** The plane's fixed codes of a refusal that this server answers in its own words (`ModelsPlane.Refusals`); its
+    * fourth, `internal`, and any other are answered 500. */
+  val modelsNotFound = "not-found"
+  val modelsInvalid = "invalid"
+  val modelsUnavailable = "unavailable"
+  private def mounted(models: ModelsMount): Boolean = models match {
+    case _: ModelsMount.Mounted => true
+    case _: ModelsMount.Absent => false
+  }
   val jobBodyBytes = 64*1024
   /** On a job-route preview of Retry failed: the windows its selection still has to annotate, which is not known. */
   val windowsToAnnotateHeader = "X-Chronicle-Windows-To-Annotate"

@@ -264,12 +264,12 @@ try {
   await run('a model change being worked off: the notice in "Index" with its one bar; the hour\'s history is asked for the rate while another range is shown', async ({ page, open }) => {
     await open('state-rebuilding', AS_DRAWN);
     const status = notice(page, 'change');
-    assert.deepEqual([await status.getAttribute('role'), await status.getAttribute('class'), await texts(status.locator('.notice-title'))], ['status', 'notice', ['The embedding model changed: every passage is being embedded again']]);
+    assert.deepEqual([await status.getAttribute('role'), await status.getAttribute('class'), await texts(status.locator('.notice-title'))], ['status', 'notice', ['The embedding model changed: every piece is being embedded again']]);
     assert.equal(await view(page).locator('.models-index [data-notice="change"]').count(), 1, 'inside the index card');
-    assert.match(await status.locator('.models-progress-line > span').first().textContent(), /^[\d,]+ of [\d,]+ passages embedded again · \d+ %$/);
-    assert.match(await status.locator('.models-progress-line > .muted').textContent(), /^[\d,.]+ passages? per minute over the last (hour|\d+ minutes)( · about .+ left at this rate)?$/);
+    assert.match(await status.locator('.models-progress-line > span').first().textContent(), /^[\d,]+ of [\d,]+ pieces embedded again · \d+ %$/);
+    assert.match(await status.locator('.models-progress-line > .muted').textContent(), /^[\d,.]+ pieces? per minute over the last (hour|\d+ minutes)( · about .+ left at this rate)?$/);
     assert.deepEqual(await view(page).locator('.models-index svg.models-bar rect').evaluateAll(nodes => nodes.map(node => node.getAttribute('class'))), ['bar-track', 'bar-again']);
-    assert.match(await status.textContent(), /Semantic and hybrid search return when everything you can see is embedded again\. Word search is not affected\.$/);
+    assert.match(await status.textContent(), /A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected\. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
     assert.deepEqual([await pressed(page, 'Range'), await made(page, 'history/24h'), await made(page, 'history/1h')], [['24 h'], 1, 1]);
   });
   await run('another process took another manifest into use: a neutral notice, and no "In use since" that is not this model\'s', async ({ page, open }) => {
@@ -849,7 +849,7 @@ try {
     const charts = await view(page).locator('svg.chart').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label').endsWith('The same figures are in the table Data below.'), node.querySelectorAll('[tabindex], a, button').length]));
     assert.deepEqual(charts, Array.from({ length: 4 }, () => ['img', true, 0]));
     assert.equal(await view(page).locator('.chart-legend svg:not([aria-hidden="true"]), svg.icon:not([aria-hidden="true"])').count(), 0);
-    assert.deepEqual(await view(page).locator('svg.models-bar').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label')])), [['img', '5,812,440 of 5,812,443 passages embedded, 0 waiting, 3 failed']]);
+    assert.deepEqual(await view(page).locator('svg.models-bar').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label')])), [['img', '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 failed']]);
     assert.deepEqual(await view(page).locator('[role="group"]').evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-label'), node.previousElementSibling.textContent, node.previousElementSibling.getAttribute('aria-hidden')])), [['Range', 'Range', 'true'], ['Calls', 'Calls', 'true'], ['Model', 'Model', 'true']]);
     // Opening the view moved no focus; Tab then walks the view in the document's order.
     assert.equal(await page.evaluate(() => document.activeElement === document.body), true);

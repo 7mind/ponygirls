@@ -88,7 +88,7 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
       http = new Http(config,auth,app,new FailingArchive(store.archive,failures),new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),log.logger,Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
-        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(db,pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))
+        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(db,pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)
       plane <- http.accountPlane
       ws <- Resource.eval(WebSocketBuilder2[IO])
     } yield http.routes(ws,plane).orNotFound).use { routes => IO.blocking {

@@ -87,9 +87,18 @@ browser suite; confirm for the service the sentences of the hold and of a model 
 - **Chronicle.** Script and style sheet in `chronicle/web/index.html`; the three files in the shared assets of the
   Vite configuration, of `nix/pkg/chronicle/web.nix` and of `nix/tests/chronicle-browser.nix`; the server's
   entry-point set. The Activity section "Model usage" becomes "Models": a `section.page.page-narrow` with the embedded
-  outlet and, after it, today's live table under the heading "Right now". Chronicle's unit word here is "passages"
-  until that unit says what its probe counts; the sentence "The figures cover the whole service, not only your
-  conversations." is Chronicle's alone.
+  outlet and, after it, today's live table under the heading "Right now". Chronicle's unit word is "pieces": the
+  figures of its index count the pieces of the published generations of the sessions that its index shows some
+  reader (the owner's decision; the mockups' "passages" is that dashboard's word for a session's problem passages,
+  which is another thing). Two sentences are Chronicle's alone: "The figures cover the whole service, not only your
+  conversations.", and the one under the notice of a model change, which says what its server does
+  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic or hybrid search for a text (Chronicle's search
+  in such a mode, and its archive search with a text operand in such a mode; without a text operand an archive search
+  asks for no meaning and is not refused) is refused, with the change's refusal, while a session that the reader can
+  read is of the class the view shows as "waiting"; that refusal waits for no session of the class it shows as
+  "failed", which no search finds by its meaning and which the word search finds. The sentence does not say what a
+  hybrid search finds by words (Chronicle's search finds no such session so, its archive search does), nor name the
+  server's other refusal, for a session whose owner's target is no registered profile.
 - **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
   server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
   lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
@@ -290,7 +299,7 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   63 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
   `dev/mock/extract.js`). Every scenario keeps the mockups' three distances at every width: 12 px between two blocks
   of a part, 32 px above a part's head, 24 px (routed) or 48 px (embedded) under the page head.
-- **Different on purpose**, named in `export.mjs` with the items each changes (29 in all):
+- **Different on purpose**, named in `export.mjs` with the items each changes (51 in all):
   - "per completed call on average" for "per call on average" (5 pages): the tile beside it counts every call that
     ended, while texts and tokens are of completed calls. On page 7 the note then has three lines and the row of
     tiles is a line higher than drawn (136 px for 118);
@@ -303,7 +312,16 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   - no number in flight with Calls "All" (3 pages);
   - "in the hour from Dec 2 10:00 UTC" for a minute of a 7-day range (1);
   - five of the sixteen value scales, whose tops follow the rule and are lower than the mockups' written ones;
-  - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared).
+  - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared);
+  - "pieces" and "piece" for the mockups' "passages" and "passage" on Chronicle's three pages (21): the notice of a
+    model change, its progress and rate, the index's line and bar, and the name, the unit and the text alternative of
+    the chart of what waits;
+  - the sentence under Chronicle's notice of a model change (1): "A semantic or hybrid search for a text is refused
+    while a session that you can read is waiting to be embedded again; word search is not affected. A session counted
+    as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
+    again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded again. Word
+    search is not affected.", which was drawn before it was decided that the change's refusal waits for no session
+    that is embedded again only after a person acts.
 - Not measured by the comparison, and different: the columns of an open "Data" are as wide as their content, where
   the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
   cut their headers and, with eight columns, their times.

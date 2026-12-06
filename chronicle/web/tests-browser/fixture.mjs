@@ -12,6 +12,7 @@ export function connectionTiming(settings) {
   return `?${new URLSearchParams(Object.entries(settings).map(([name, value]) => [name, String(value)]))}`;
 }
 const FIXTURE_WAIT_MS = 10_000;
+const MODELS_API = '/api/models/v1', MODELS_HISTORY = 'history/';
 // The clock runs from install until pauseAt; the pause instant must still lie ahead after that round trip.
 const PAUSED_CLOCK_INSTALL = Date.parse('2030-01-01T00:00:00Z'), PAUSED_CLOCK_LEAD_MS = 1000;
 /** Installs a paused page clock before the page loads: page timers then fire only when the scenario advances the clock. */
@@ -252,7 +253,28 @@ export class ChronicleFixture {
   refreshStatus = 200; refreshTtl = '2592000'; refreshRequests = [];
   goal50Operation = undefined;
   accountRequests = [];
+  // The plane of the dashboards' Models view (/api/models/v1). `models`: null for a server without the view, which
+  // answers every request under the path as the server answers a path it does not have, 404 without a Failure (the
+  // default: the section Models is then today's in every scene that does not say otherwise); else the two answers of a
+  // server with the view, { summary, history: { '<range>': … } }, a range without an answer being the plane's 404.
+  // `modelsQuestion`: what becomes of the first request for the summary, which is the page's one question whether the
+  // server has the view when the page loads where the view is not shown: 'answered' as every other request, 'held'
+  // until releaseModelsQuestion(), 'unanswered' for good. `modelsRequests`: the resources asked, in their order.
+  models = null; modelsQuestion = 'answered'; modelsRequests = []; #modelsQuestionHeld = Promise.withResolvers();
+  releaseModelsQuestion() { this.#modelsQuestionHeld.resolve(); }
   async install(page) {
+    await page.route(`**${MODELS_API}{,/**}`, async route => {
+      const path = new URL(route.request().url()).pathname, resource = path === MODELS_API ? 'summary' : path.slice(MODELS_API.length + 1);
+      const question = resource === 'summary' && !this.modelsRequests.includes('summary');
+      this.modelsRequests.push(resource); this.#changed();
+      if (question && this.modelsQuestion === 'unanswered') return;
+      if (question && this.modelsQuestion === 'held') await this.#modelsQuestionHeld.promise;
+      const refuse = (status, code) => route.fulfill({ status, contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(api.Failure_JsonCodec.instance.encode(context, new api.Failure(code, code))) });
+      if (this.models === null) return route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' });
+      if (!this.signedIn || this.mode === 'unauthorized') return refuse(401, 'unauthorized');
+      const answer = resource === 'summary' ? this.models.summary : resource.startsWith(MODELS_HISTORY) ? this.models.history[resource.slice(MODELS_HISTORY.length)] : undefined;
+      return answer === undefined ? refuse(404, 'not-found') : route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(answer) });
+    });
     await page.route('**/api/account/v1{,/**}', route => {
       const request = route.request(), path = new URL(request.url()).pathname;
       const body = request.postDataJSON(); this.accountRequests.push({ path, method: request.method(), body });
