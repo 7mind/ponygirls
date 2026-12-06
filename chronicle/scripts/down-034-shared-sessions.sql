@@ -16,16 +16,44 @@
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
 -- Prints `DOWN034.<key>|<value>` lines, which carry counts and never a row, an owner or a digest; the last line is
--- `DOWN034.result|<outcome>`. `absent`: there is no view under the name ch_sessions (the move has not run here, or the
--- earlier release's table is there), nothing to do. `refused-another-view`: a view is there that migration 034 did not
--- leave. The script takes back the view of 034 alone and knows it from the catalog: its one text column `moved`, and
+-- `DOWN034.result|<outcome>`. `absent`: under the name ch_sessions is nothing or an ordinary table (the move has not run
+-- here, or the earlier release's table is there), nothing to do, exit 0. The same answer where a dry run or an apply
+-- finds an ordinary table there only once it has its lock (and a preflight a table or nothing at its snapshot):
+-- another transaction took the view away and put the table under the name while the script waited for its lock.
+-- The script gives that answer as soon as it has the lock, before it asks for either of its two other locks;
+-- nothing is changed. `refused-another-relation`: under the name is a
+-- relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
+-- composite type, an index); the line `DOWN034.relation|<kind>` before it carries its kind as the catalog names it
+-- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
+-- under the name while a dry run or an apply waited for its lock, whether LOCK TABLE takes the relation (a
+-- partitioned table) or answers it with an error, which the script then catches (each of the others). There the kind
+-- is the one that LOCK TABLE refused, taken from its error and not from the name, which can hold another thing by
+-- then. PostgreSQL names the refused kind in the error's detail alone, in its English text ("This operation is not
+-- supported for materialized views.", and one such text for each other kind); the script knows the six texts, and
+-- where the server words the detail otherwise (another version's wording, a translated message) the line is
+-- `DOWN034.relation|?`, with the same result line and the same exit.
+-- `refused-another-view`: a view is there that migration 034 did not leave.
+-- The script takes back the view of 034 alone and knows it from the catalog: its one text column `moved`, and
 -- its definition, which must be the constant that 034 writes. It runs the query of no view under the name, known or
 -- not: a view that is not 034's may do anything when it is selected from, and a refusal must have changed nothing. The
 -- check is made before a plan is offered and again inside the transaction, once that holds the view. To compare
 -- definitions as PostgreSQL prints them, whatever its way of printing, the script makes one temporary view of its own
 -- session with the definition of 034 (also in a preflight; it is gone with the session).
 -- Any refusal happens before the first change and exits 3. One transaction: a cut run changed nothing; run the preflight
--- again.
+-- again. Two ends of a dry run or an apply are no refusals of the script's and print no `DOWN034.result` line: one
+-- of its locks is not granted within 5 s (lock_timeout), or the name holds nothing when its lock is taken.
+-- PostgreSQL's own error then ends the script (SQLSTATE 55P03, 42P01), exit 3, nothing changed.
+-- A third such end, in every mode, the preflight among them, where two runs of this script meet. A run whose first
+-- check is waiting for the view's definition (its comparison asks for the view shared) while another run holds the
+-- name, inside its transaction that changes, ends when that run commits, having taken the move back: the view that
+-- was waited for is gone, and PostgreSQL's own error ends the waiting run (SQLSTATE XX000, "could not open relation
+-- with OID ..."), exit 3, with the `DOWN034.database` line alone. Where the other run rolls back (a dry run, a
+-- refusal) the waiting run goes on; where the name is held for more than the 5 s, the wait ends as above, 55P03.
+-- And a run that read the kind under the name before the other run's commit and tests the view after it can print
+-- `DOWN034.result|refused-another-view`, exit 3, though a table and no view is under the name by then: the first
+-- check asks the name twice. Nothing is changed in either case: run the preflight again.
+-- The transaction that changes states its isolation level, READ COMMITTED: the default of the caller's connection
+-- (default_transaction_isolation) does not matter. The preflight reads in one snapshot (READ ONLY, REPEATABLE READ).
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedSessionsMigrationTest.scala.
 \set ON_ERROR_STOP on
 \pset pager off
@@ -51,15 +79,24 @@
 SET search_path = pg_catalog, public;
 SET statement_timeout = 0;
 SET lock_timeout = '5s';
+-- What is under the name, by its kind in the catalog: nothing ('') or an ordinary table (r), a view (v), or another
+-- relation (a materialized view m, a foreign table f, a partitioned table p, a sequence S, a composite type c, an
+-- index).
 SELECT :'mode' IN ('preflight', 'dry-run', 'apply') AS d_known, :'mode' = 'preflight' AS d_preflight, :'mode' = 'apply' AS d_apply,
-  coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), false) AS d_present,
+  coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), '') AS d_kind,
   current_database() AS d_database \gset
+SELECT :'d_kind' = 'v' AS d_present, :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
 \if :d_known
 \else
 \echo DOWN034.result|refused-unknown-mode
 DO $$ BEGIN RAISE EXCEPTION 'down-034 refused: mode is preflight, dry-run or apply'; END $$;
 \endif
 \echo DOWN034.database|:d_database
+\if :d_other
+\echo DOWN034.relation|:d_kind
+\echo DOWN034.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: what is under the name ch_sessions is neither the view that migration 034 leaves nor a table'; END $$;
+\endif
 \if :d_present
 \else
 \echo DOWN034.result|absent
@@ -91,13 +128,94 @@ DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: the view under 
 \if :d_preflight
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \else
-BEGIN;
-LOCK TABLE public.ch_sessions IN ACCESS EXCLUSIVE MODE;
-LOCK TABLE public.ch_users IN SHARE MODE;
-LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
+-- The transaction that changes, of a dry run and of an apply. It states its level, READ COMMITTED, so that the default
+-- of the caller's connection (default_transaction_isolation) does not matter. Its first lock stands in a block, and a
+-- DO statement takes a snapshot where LOCK TABLE alone takes none: at REPEATABLE READ or SERIALIZABLE that would be
+-- the transaction's one snapshot, taken before the lock is granted, and a browser session committed while the script
+-- waited for its lock would be neither counted nor copied back and would stay in the library's table. At READ
+-- COMMITTED each statement reads what is committed when it starts, and two statements read the same only where a lock
+-- keeps it still. The three locks, and what each keeps still:
+--   on what is under the name ch_sessions, ACCESS EXCLUSIVE: no other transaction drops, replaces or renames it, so
+--     its kind and the view's definition, as they are checked below, stand until this transaction drops the view;
+--   on ch_users, SHARE: no other transaction writes a row of it, so the owner's row that judges a session below
+--     (whether it is enabled, its credential) is the row that the copy reads;
+--   on ponygirls_account_sessions, ACCESS EXCLUSIVE: no other transaction reads or writes it or changes its
+--     triggers, so the rows that are judged, the rows that are copied and the rows that are deleted are the same
+--     rows, and the triggers that are counted for the plan are those that are dropped.
+-- The ledger's row (ch_schema_migrations) is counted for the plan and deleted at the end, and no lock of its own keeps
+-- it still: the first and the third lock do. Beside this script only a start of the server writes that row, and it
+-- inserts it in the transaction of its first phase after the library's initialiser has taken
+-- ponygirls_account_sessions there in SHARE mode (its index statement, at every start), which the third lock
+-- excludes until this transaction ends; no start deletes a row of the ledger; and another run of this script waits
+-- at the first lock. No lock keeps the script's temporary view, which is its connection's own: no other connection
+-- can make or replace a relation there, and where it is gone the statement that names it fails; nor the function
+-- public.ch_advance_security_epoch, which the triggers made below name: PostgreSQL has no lock for a function.
+-- The first lock stands in a block that catches one error and no other: wrong_object_type (SQLSTATE 42809), with
+-- which LOCK TABLE answers a relation of a kind it does not take (a materialized view, a foreign table, a sequence, a
+-- composite type, an index), as when another transaction put one under the name while this statement waited. The
+-- block records the outcome in settings of this transaction: that the lock was taken, or that it was not and the kind
+-- that LOCK TABLE refused. That kind is taken from the error itself, and the handler resolves no name: the refused
+-- relation is not held, and a statement later the name can hold another thing or nothing. The error carries the kind
+-- in its detail and nowhere else (no id of the relation, no kind), one English text of PostgreSQL's for each kind
+-- that LOCK TABLE refuses; the handler knows the six and records `?` for any other text (a server that words them
+-- otherwise, or in another language), and the refusal is the same. Without the record that the lock was taken the
+-- script goes no further, whatever the name holds afterwards: it refuses below, with the lines of the first check. A
+-- lock taken in the block is held by this transaction until it ends, as one taken by a statement of its own is: the
+-- block's subtransaction passes its locks to the transaction when it ends without an error. Every other error of the
+-- statement is PostgreSQL's own and ends the script here, nothing changed: a lock that is not granted within
+-- lock_timeout (55P03), a name that holds nothing when the lock is taken (42P01).
+BEGIN ISOLATION LEVEL READ COMMITTED;
+DO $$
+DECLARE
+  refused text;
+BEGIN
+  LOCK TABLE public.ch_sessions IN ACCESS EXCLUSIVE MODE;
+  PERFORM set_config('down034.lock', 'taken', true);
+EXCEPTION WHEN wrong_object_type THEN
+  GET STACKED DIAGNOSTICS refused = PG_EXCEPTION_DETAIL;
+  PERFORM set_config('down034.lock', 'not taken', true),
+    set_config('down034.lock_kind', CASE refused
+      WHEN 'This operation is not supported for materialized views.' THEN 'm'
+      WHEN 'This operation is not supported for foreign tables.' THEN 'f'
+      WHEN 'This operation is not supported for sequences.' THEN 'S'
+      WHEN 'This operation is not supported for composite types.' THEN 'c'
+      WHEN 'This operation is not supported for indexes.' THEN 'i'
+      WHEN 'This operation is not supported for partitioned indexes.' THEN 'I'
+      ELSE '?' END, true);
+END $$;
+SELECT current_setting('down034.lock', true) IS DISTINCT FROM 'taken' AS d_unlocked, coalesce(current_setting('down034.lock_kind', true), '') AS d_lock_kind \gset
+\if :d_unlocked
+ROLLBACK;
+\echo DOWN034.relation|:d_lock_kind
+\echo DOWN034.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: what is under the name ch_sessions is neither the view that migration 034 leaves nor a table'; END $$;
 \endif
--- The same check again, in the transaction that changes: what is under the name now, which nothing replaces while this
--- transaction holds it. (In the preflight: at its snapshot.)
+\endif
+-- The same checks again, inside the transaction: in a dry run and an apply on what the first lock holds, which nothing
+-- replaces while this transaction holds it, and before either of the two other locks is asked for; in a preflight at
+-- its snapshot. They answer as the first checks do, and no answer but one needs a further lock, so the script gives
+-- it here and does not wait for a lock that it would not use: a relation of another kind (a partitioned table, which
+-- LOCK TABLE takes) is refused with its two lines; an ordinary table is the state before the move, `absent`, exit 0
+-- (another transaction took the view away and put a table under the name while this script waited for its lock: the
+-- lock that it was given is on that table, and there is no move to take back); a view that is not the migration's is
+-- refused. (Nothing under the name is answered as a table is; a dry run and an apply cannot find that, since their
+-- first lock holds what the name has.) Only with the migration's view under the name does the script go on to its
+-- two other locks, in their order.
+SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), '') AS d_kind \gset
+SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
+\if :d_other
+ROLLBACK;
+\echo DOWN034.relation|:d_kind
+\echo DOWN034.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: what is under the name ch_sessions is neither the view that migration 034 leaves nor a table'; END $$;
+\endif
+SELECT :'d_kind' = 'v' AS d_present \gset
+\if :d_present
+\else
+ROLLBACK;
+\echo DOWN034.result|absent
+\quit
+\endif
 SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), false)
   AND coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a
     WHERE a.attrelid = to_regclass('public.ch_sessions') AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['moved text'], false)
@@ -107,6 +225,11 @@ SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclas
 ROLLBACK;
 \echo DOWN034.result|refused-another-view
 DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: the view under the name ch_sessions is not the one that migration 034 leaves'; END $$;
+\endif
+\if :d_preflight
+\else
+LOCK TABLE public.ch_users IN SHARE MODE;
+LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
 \endif
 WITH judged AS (
   SELECT s.id, coalesce(u.enabled, false) AS enabled,

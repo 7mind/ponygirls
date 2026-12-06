@@ -16,7 +16,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     }
     val c=Fixtures.config(); val legacy=Fixtures.database(c,IndexProfileCatalog.current(c)); legacy.initialize()
     legacy.transaction { x =>
-      Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_sessions,ch_mutations,ch_tokens,ch_collector_progress CASCADE")
+      Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_sessions,ch_mutations,ponygirls_account_tokens,ch_collector_progress CASCADE")
       Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile)
       PostgresAdapter.unregistered(x,c)
     }

@@ -139,7 +139,7 @@ private[chronicle] object VectorRetentionFixtures {
       * retirement of `rootLogging`'s archive write here. */
     val log=new WorkerLog
     /** A worker of roots, as the server wires its archive: the archive's retirement has the process's log. */
-    val rootLogging: Worker = ModelFixtures.worker(new PostgresArchive(db,full,RevisionLayoutPolicy.production,log.logger),annotator,vectors,full,logstage.IzLogger())
+    val rootLogging: Worker = ModelFixtures.worker(new PostgresArchive(db,full,RevisionLayoutPolicy.production,RawStream.Policy.production,log.logger),annotator,vectors,full,logstage.IzLogger())
     /** A worker over `archive` with this case's models. */
     def workerOver(archive: SessionArchive): Worker = ModelFixtures.worker(archive,annotator,vectors,config,logstage.IzLogger())
     def first(owner: String,values: List[Message]): UUID = archive.ingest(owner,request(values,None,0)).sessionId
@@ -921,7 +921,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     // call; its archive's retirement writes to the case's log, as the maintenance's does.
     val changed=f.store.under(EmbeddingSpaceCases.space(f.config,"space-2"))
     val refusing=new PublicationFixtures.Scripted(refusing=true)
-    drain(ModelFixtures.worker(new PostgresArchive(changed.db,changed.config,RevisionLayoutPolicy.production,f.log.logger),refusing,new Vectors,changed.config,logstage.IzLogger()))
+    drain(ModelFixtures.worker(new PostgresArchive(changed.db,changed.config,RevisionLayoutPolicy.production,RawStream.Policy.production,f.log.logger),refusing,new Vectors,changed.config,logstage.IzLogger()))
     f.retire()
     val root=f.published("a",session)
     assert(root!=replaced)

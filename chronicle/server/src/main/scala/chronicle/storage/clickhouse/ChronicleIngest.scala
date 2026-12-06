@@ -148,7 +148,7 @@ private[clickhouse] object Ingest {
       Check(Measure.of(RevRow.row(revision)) <= limits.rowBytes, "internal", "a revision's row is larger than its request was admitted for")
       view.put(RevRow.row(revision))
       // The head switch: the source names the new revision in the block that holds it.
-      if (source.isEmpty) view.put(SourceRow.row(owner, key, staged.source))
+      if (source.isEmpty) { view.put(SourceRow.row(owner, key, staged.source)); view.put(ProducerRow.row(owner, staged.source, request.source)) }
       view.put(SrcRow.row(StoredSource(staged.source, owner, key, next, staged.epoch, source.flatMap(_.published), tombstone = false)))
       val last = staged.messageTime.orElse(ArchiveProjection.parsedTime(snapshot.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(snapshot.metadata.startedAt).map(_.toString))
       view.put(SrcByRow.row(HeadDescription(owner, staged.source, next, staged.messages, last, staged.metadata.fold("") {

@@ -125,11 +125,11 @@ in
     (lib.mkIf active {
       home.packages = [ notifyScript ];
       smind.hm.dev.llm.yolo.allowTmuxWindowQuery = notifyCfg.includeTmuxWindow;
-      smind.hm.dev.llm.yolo.extraReadOnlyPaths =
-        lib.optional (notifyCfg.tokenFile != null) "${notifyCfg.tokenFile}"
-        ++ lib.optional (transportE2EE && notifyCfg.passwordFile != null) "${notifyCfg.passwordFile}"
-        ++ lib.optional (transportE2EE && notifyCfg.recoveryKeyFile != null) "${notifyCfg.recoveryKeyFile}";
-      smind.hm.dev.llm.yolo.extraReadWritePaths = lib.optional (notifyCfg.transport == "e2ee") "${config.home.homeDirectory}/.local/share/agent-notify-matrix";
+      smind.hm.dev.llm.yolo.mounts =
+        lib.optional (notifyCfg.tokenFile != null) { path = toString notifyCfg.tokenFile; access = "ro"; }
+        ++ lib.optional (transportE2EE && notifyCfg.passwordFile != null) { path = toString notifyCfg.passwordFile; access = "ro"; }
+        ++ lib.optional (transportE2EE && notifyCfg.recoveryKeyFile != null) { path = toString notifyCfg.recoveryKeyFile; access = "ro"; }
+        ++ lib.optional transportE2EE { path = "${config.home.homeDirectory}/.local/share/agent-notify-matrix"; access = "rw"; };
     })
     (lib.mkIf (active && notifyCfg.claude.enable) {
       programs.claude-code.settings.hooks.UserPromptSubmit = [

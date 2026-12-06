@@ -3,8 +3,7 @@
 The storage ports of `shared/service-auth` on the ClickHouse engine of `shared/clickhouse-runtime` (owner decisions
 Q252, Q261): browser sessions, issued tokens, the fingerprints of the declared directory, imperative accounts and
 enrollments, indexing preferences. Haystack's ClickHouse storage (`haystack.storage.clickhouse`) composes it with its
-items and the retrieval index over one engine. No service is wired to it yet: the configuration that selects a store
-is slice S2-H2's.
+items and the retrieval index over one engine.
 
 ```scala
 import ponygirls.auth.clickhouse.*

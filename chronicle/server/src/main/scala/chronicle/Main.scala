@@ -6,10 +6,13 @@ import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
 import izumi.distage.model.definition.Lifecycle
+import java.sql.Connection
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent}
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
   * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. `models`: the
@@ -94,9 +97,18 @@ object Main extends IOApp {
     * command: the wiring of a process without the graph. */
   private def command(config: Config,resolution: EmbeddingResolution,told: String => Unit): Resource[IO,PostgresLifecycle.Command] =
     Resource.make(stage("database",IO.blocking(PostgresLifecycle.command(config,resolution,told))))(archive => IO.blocking(archive.close()))
-  /** Before the database runtime and the graph's background work exist. */
-  private def awaitDatabase(jdbc: JdbcConfig,bound: FiniteDuration): IO[Unit] =
-    stage("database-wait",IO.interruptibleMany(DatabaseWait.await(jdbc,bound,line => System.err.println("chronicle " + line))))
+  /** The stage `database-wait`, before the database runtime and the graph's background work exist, and the connection
+    * on which the wait was answered (`DatabaseWait.connection`): the one session of the database that a start has
+    * before its pool. Acquiring the resource is the wait, which a cancelled start interrupts as before; releasing it
+    * closes the connection, whatever ended its use. The wait leaves the connection where the release finds it before
+    * it returns, so a start that is cancelled while the wait returns closes it too. */
+  private def awaitDatabase(jdbc: JdbcConfig,bound: FiniteDuration): Resource[IO,Connection] =
+    Resource.make(IO(new AtomicReference[Option[Connection]](None)))(answered => IO.blocking(answered.get.foreach(connection => try connection.close() catch { case NonFatal(_) => () })))
+      .evalMap(answered => stage("database-wait",IO.interruptibleMany {
+        val connection=DatabaseWait.connection(jdbc,bound,line => System.err.println("chronicle " + line))
+        answered.set(Some(connection))
+        connection
+      }))
   /** The listen address; the config stage validates it before anything starts. */
   private def listener(host: String,port: Int): (Host,Port) =
     (Host.fromString(host).getOrElse(throw DomainError("config","invalid listenHost")),Port.fromInt(port).getOrElse(throw DomainError("config","invalid port")))
@@ -111,18 +123,24 @@ object Main extends IOApp {
     * wait for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
     * transaction open, decides and gives the configuration under the decided manifest ([[EmbeddingIdentity.resolve]]).
     * With nothing saved and no answer it fails, `model-identity-unknown`, before anything is built or written.
-    * `events` is told the transitions of a binding. */
+    * `events` is told the transitions of a binding.
+    *
+    * These stages log in to the database once: the adoption saved last is read on the connection on which the wait
+    * was answered ([[awaitDatabase]], [[EmbeddingLedger.saved]]), in one transaction of its own, and the connection is
+    * closed when the read has ended, before a reported block's service is asked and before anything is built. The
+    * wait is over when the read begins: a read that fails ends the start in the stage `identity` and is not made
+    * again, and a wait that fails ends it in the stage `database-wait`. */
   private def identified(file: ConfigFile,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
     val waited=awaitDatabase(file.jdbcConfig,file.databaseStartWait)
     file.embedding match {
-      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited *> stage("identity",IO.blocking {
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited.use(connection => stage("identity",IO.blocking {
         val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
-        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(file.jdbcConfig,file.databaseLimits))
+        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(connection,file.databaseLimits))
         new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
-      }))
+      })))
       case reported: EmbeddingBlock.Reported =>
         EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-          waited *> stage("identity",EmbeddingIdentity.resolve(file,service)).map { resolved =>
+          stage("identity",EmbeddingIdentity.resolve(file,waited,service)).map { resolved =>
             new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
           }
         }

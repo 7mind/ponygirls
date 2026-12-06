@@ -193,7 +193,7 @@ test('an index of the store\'s earlier form gains the tables of the vectors and 
   // Back to the form before the vectors: without their tables and without the index of the chunks' starts.
   const database = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
   try {
-    database.exec('DROP TABLE vector; DROP TABLE vector_space; DROP TABLE vector_version; DROP INDEX chunk_start;');
+    database.exec('DROP TABLE vector; DROP TABLE vector_space; DROP TABLE vector_version; DROP INDEX chunk_start; DROP INDEX document_of_group; ALTER TABLE document DROP COLUMN document_group; DROP TABLE document_group;');
     const objects = database.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lit\\_%' ESCAPE '\\' AND name NOT LIKE 'words\\_%' ESCAPE '\\' ORDER BY name").all();
     assert.deepEqual(objects.map((row) => row['name']), EARLIER_FORM);
   } finally { database.close(); }

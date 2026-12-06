@@ -174,13 +174,15 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     }
     val source = List("opening read", "several reads")
     val again = List("opening read")
-    assertEquals(marked(storage.messages("a", id, 0, 100, None, _)), List(source, List("statement: extent of a revision", "statement: costs"), List("statement: values") ++ again))
-    assertEquals(refusedAt(storage.messages("a", id, 0, 100, None, _)), source ++ List("statement: extent of a revision", "statement: costs"), "no value of a refused page is fetched")
-    assertEquals(marked(storage.messages("a", id, 0, 100, Some(view(1)), _)), List(source, List("statement: extent of a revision", "statement: costs"), List("statement: values")))
-    assertEquals(marked(storage.readSession("a", id, None, _)), List(source, List("statement: cost of a description"), List("key of ch.rev") ++ again))
-    assertEquals(refusedAt(storage.readSession("a", id, None, _)), source ++ List("statement: cost of a description"), "no revision of a refused description is fetched")
-    assertEquals(marked(storage.statuses("a", 0, 100, _)), List(source ++ List("statement: costs of jobs"), List("statement: jobs") ++ again))
-    assertEquals(refusedAt(storage.statuses("a", 0, 100, _)), source ++ List("statement: costs of jobs"), "no job of a refused page is fetched")
+    // Each statement of the storage's own is followed by the engine's, which holds the recorded floor against the unit's head.
+    val floor = ClickHouseFixture.Floor
+    assertEquals(marked(storage.messages("a", id, 0, 100, None, _)), List(source, List("statement: extent of a revision", floor, "statement: costs", floor), List("statement: values", floor) ++ again))
+    assertEquals(refusedAt(storage.messages("a", id, 0, 100, None, _)), source ++ List("statement: extent of a revision", floor, "statement: costs", floor), "no value of a refused page is fetched")
+    assertEquals(marked(storage.messages("a", id, 0, 100, Some(view(1)), _)), List(source, List("statement: extent of a revision", floor, "statement: costs", floor), List("statement: values", floor)))
+    assertEquals(marked(storage.readSession("a", id, None, _)), List(source, List("statement: cost of a description", floor), List("key of ch.rev") ++ again))
+    assertEquals(refusedAt(storage.readSession("a", id, None, _)), source ++ List("statement: cost of a description", floor), "no revision of a refused description is fetched")
+    assertEquals(marked(storage.statuses("a", 0, 100, _)), List(source ++ List("statement: costs of jobs", floor), List("statement: jobs", floor) ++ again))
+    assertEquals(refusedAt(storage.statuses("a", 0, 100, _)), source ++ List("statement: costs of jobs", floor), "no job of a refused page is fetched")
     // The first statements fetch no value: the costs' statement answers numbers alone.
     val costs = wire.requests.filter(request => ClickHouseFixture.named(request) == "statement: costs").map(ClickHouseFixture.text)
     assert(costs.nonEmpty && costs.forall(text => !text.contains("value") && text.contains("toUInt64(cost)")), costs.toString)
@@ -306,16 +308,16 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     val reader = claimed.reader(MessageFetch(Long.MaxValue, large))
     def every(source: ProblemPassages.SourceMessages): List[Vector[Message]] = Iterator.unfold(0)(from => Option.when(from < source.count) { val read = source.read(from); (read, from + read.size) }).toList
     val first = sent(wire) { assertEquals(reader.read(0).map(_.id), (0 until StoredMessages.sizeBatch).map(index => s"m$index").toVector); () }
-    assertEquals(first, List("opening read", "statement: costs", "statement: values"), "the sizes of a batch, then its values, in one unit")
+    assertEquals(first, List("opening read", "statement: costs", ClickHouseFixture.Floor, "statement: values", ClickHouseFixture.Floor), "the sizes of a batch, then its values, in one unit")
     val reads = every(claimed.reader(MessageFetch(Long.MaxValue, large)))
     assertEquals((reads.map(_.size), reads.flatten, admitted), (List(64, 64, 64, 1), store(storage).headSnapshot("a", id).messages, 0))
-    assertEquals(sent(wire) { reader.read(10); () }, List("opening read", "statement: values"), "a position whose size is known is read without its sizes")
+    assertEquals(sent(wire) { reader.read(10); () }, List("opening read", "statement: values", ClickHouseFixture.Floor), "a position whose size is known is read without its sizes")
     // A message's size is its stored cost less the row around it; one whose decode exceeds the budget is refused first.
     val sizes = store(storage).headSnapshot("a", id).messages.map(message => ReadBudget.bytes(Wire.encode(Message.codecJson, message)))
     val budget = sizes.take(StoredMessages.sizeBatch).max * IndexingBudget.messageDecodeFactor
     assertEquals(claimed.reader(MessageFetch(budget, large)).read(0).size, StoredMessages.sizeBatch)
     val refusal = sent(wire)(assertEquals(intercept[DomainError](claimed.reader(MessageFetch(budget - 1, large)).read(0)).code, IndexingBudget.exceededCode))
-    assertEquals(refusal, List("opening read", "statement: costs"), "no value of the refused batch is fetched")
+    assertEquals(refusal, List("opening read", "statement: costs", ClickHouseFixture.Floor), "no value of the refused batch is fetched")
     assertEquals(intercept[DomainError](reader.read(count)).code, "internal")
     // A large message between small ones: the run before it ends at it, and it is read alone, admitted.
     val body = "z" * (SnapshotAdmission.largeBodyBytes + 1)
@@ -335,21 +337,23 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60)).toList
     val id = storage.ingest("a", revision(of, 0, all)).sessionId
     val (source, last) = (List("opening read", "several reads"), List("opening read"))
-    val extent = List("statement: extent of a revision")
-    val page = extent ++ List("statement: costs", "statement: values")
+    // Each statement of the storage's own is followed by the engine's, which holds the recorded floor against the unit's head.
+    val floor = ClickHouseFixture.Floor
+    val extent = List("statement: extent of a revision", floor)
+    val page = extent ++ List("statement: costs", floor, "statement: values", floor)
     val costs = List[(String, () => Any, List[String])](
       ("session", () => storage.session("a", id), source ++ List("key of ch.rev") ++ last),
       ("readSession, the default view", () => storage.readSession("a", id, None), source ++ List("key of ch.rev") ++ last),
       ("readSession, a pinned view", () => storage.readSession("a", id, Some(view(1))), source ++ List("key of ch.rev") ++ last),
-      ("readSession, the default view, admitted", () => storage.readSession("a", id, None, limited(1000000)), source ++ List("statement: cost of a description", "key of ch.rev") ++ last),
+      ("readSession, the default view, admitted", () => storage.readSession("a", id, None, limited(1000000)), source ++ List("statement: cost of a description", floor, "key of ch.rev") ++ last),
       ("messages, a page of 100 of the default view", () => storage.messages("a", id, 100, 100, None), source ++ page ++ last),
       ("messages, a page of 100 of a pinned view", () => storage.messages("a", id, 200, 100, Some(view(1))), source ++ page),
       ("messages, a page of 100 of a pinned view, admitted", () => storage.messages("a", id, 0, 100, Some(view(1)), limited(1000000)), source ++ page),
       ("messages, past the last", () => storage.messages("a", id, 300, 100, Some(view(1))), source ++ extent),
       ("pageChunks, a view without a generation", () => storage.pageChunks("a", id, 0, 100, Some(view(1))), source ++ extent),
-      ("locateMessage", () => storage.locateMessage("a", id, view(1), "m299"), source ++ extent ++ List("statement: locate")),
-      ("statuses", () => storage.statuses("a", 0, 100), source ++ List("statement: jobs") ++ last),
-      ("statuses, admitted", () => storage.statuses("a", 0, 100, limited(1000000)), source ++ List("statement: costs of jobs", "statement: jobs") ++ last))
+      ("locateMessage", () => storage.locateMessage("a", id, view(1), "m299"), source ++ extent ++ List("statement: locate", floor)),
+      ("statuses", () => storage.statuses("a", 0, 100), source ++ List("statement: jobs", floor) ++ last),
+      ("statuses, admitted", () => storage.statuses("a", 0, 100, limited(1000000)), source ++ List("statement: costs of jobs", floor, "statement: jobs", floor) ++ last))
     costs.foreach { (what, read, expected) =>
       val at = load
       val (statements, milliseconds) = timed(sent(wire) { read(); () })
@@ -413,7 +417,7 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     List[(String, () => Any, List[String])](
       ("session", () => storage.session("a", id), before), ("readSession, the default view", () => storage.readSession("a", id, None), before),
       ("readSession, a pinned view", () => storage.readSession("a", id, pinned), before),
-      ("readSession, a pinned view, within its budget", () => storage.readSession("a", id, pinned, limited(description.taken.sum)), before ++ List("statement: cost of a description"))).foreach { (what, read, first) =>
+      ("readSession, a pinned view, within its budget", () => storage.readSession("a", id, pinned, limited(description.taken.sum)), before ++ List("statement: cost of a description", ClickHouseFixture.Floor))).foreach { (what, read, first) =>
       val (outcome, statements) = answered(read())
       shown(what, outcome, statements)
       assertEquals(outcome, "answered", what)
@@ -434,13 +438,15 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     }
     assertEquals(fixture.limits.admittedStatement, 5.seconds)
     val (engines, own) = (BigDecimal(20), BigDecimal(5))
+    // The engine's statement after each statement of the storage's own, under the engine's bound as every statement of the engine.
+    val floor = ClickHouseFixture.Floor -> engines
     def admitted: ReadBudget = limited(1000000)
     assertEquals(bounds(storage.messages("a", id, 0, 100, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: extent of a revision" -> own,
-      "statement: costs" -> own, "statement: values" -> own, "opening read" -> engines))
+      floor, "statement: costs" -> own, floor, "statement: values" -> own, floor, "opening read" -> engines))
     assertEquals(bounds(storage.readSession("a", id, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: cost of a description" -> own,
-      "key of ch.rev" -> engines, "opening read" -> engines))
-    assertEquals(bounds(storage.statuses("a", 0, 100, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: costs of jobs" -> own, "statement: jobs" -> own,
-      "opening read" -> engines))
+      floor, "key of ch.rev" -> engines, "opening read" -> engines))
+    assertEquals(bounds(storage.statuses("a", 0, 100, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: costs of jobs" -> own, floor, "statement: jobs" -> own,
+      floor, "opening read" -> engines))
     // Without a budget every statement has the engine's bound; so has a read that takes none.
     List[(String, () => Any)]("messages" -> (() => storage.messages("a", id, 0, 100, None)), "readSession" -> (() => storage.readSession("a", id, None)),
       "statuses" -> (() => storage.statuses("a", 0, 100)), "locateMessage" -> (() => storage.locateMessage("a", id, view(1), "m1")), "session" -> (() => storage.session("a", id))).foreach { (name, read) =>

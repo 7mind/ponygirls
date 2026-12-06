@@ -1,0 +1,347 @@
+{
+ "runs": 40,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "cells": {
+    "Y": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "H": {
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "A": {
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "correct": 12,
+    "wrongN": 0,
+    "readLineCalls": 23,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "readLines": true
+    }
+   },
+   "readLineCalls": {
+    "total": 23,
+    "byTool": {
+     "mcp__haystack__get": 17,
+     "historian_recall": 1,
+     "mcp__manure__get_artifact": 5
+    },
+    "byArguments": {
+     "exact": 22,
+     "extended": 0,
+     "adapted": 1,
+     "altered": 0
+    }
+   },
+   "recall": {
+    "first": 18,
+    "called": 19,
+    "answers": 37,
+    "statuses": {
+     "haystack": {
+      "answered": 31,
+      "empty": 1
+     },
+     "manure": {
+      "answered": 28,
+      "empty": 2
+     },
+     "historian": {
+      "empty": 24,
+      "answered": 3,
+      "not applicable to this query": 2
+     },
+     "chronicle": {
+      "empty": 26,
+      "answered": 7
+     },
+     "archive": {
+      "empty": 26,
+      "not applicable to this query": 2
+     },
+     "blabber": {
+      "unavailable": 28
+     }
+    },
+    "chars": [
+     224,
+     833,
+     853,
+     1347,
+     1359,
+     2081,
+     2307,
+     2314,
+     2329,
+     2330,
+     2380,
+     2388,
+     2432,
+     2438,
+     2442,
+     2500,
+     2514,
+     2522,
+     2546,
+     2551,
+     2597,
+     2602,
+     2639,
+     2742,
+     2768,
+     2788,
+     2983,
+     3521,
+     3594,
+     3690,
+     3896,
+     4310,
+     5307,
+     5353,
+     5855,
+     6071,
+     8677
+    ]
+   },
+   "mentions": [
+    {
+     "run": "counted-fable-n1",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n2",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n3",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n4",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n5",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n6",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n7",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-n8",
+     "class": "N",
+     "asSource": true
+    },
+    {
+     "run": "counted-fable-y4",
+     "class": "Y",
+     "asSource": false
+    }
+   ],
+   "totals": {
+    "runs": 20,
+    "completed": 20,
+    "seconds": 220,
+    "longestSeconds": 24,
+    "meanCalls": 7.05
+   }
+  },
+  "sol": {
+   "cells": {
+    "Y": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "H": {
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "A": {
+     "runs": 3,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "correct": 12,
+    "wrongN": 0,
+    "readLineCalls": 30,
+    "invalidReadLineCalls": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "readLines": true
+    }
+   },
+   "readLineCalls": {
+    "total": 30,
+    "byTool": {
+     "context_recall": 3,
+     "historian_recall": 3,
+     "mcp__haystack__get": 18,
+     "mcp__manure__get_artifact": 5,
+     "mcp__chronicle__read_message_context": 1
+    },
+    "byArguments": {
+     "exact": 26,
+     "extended": 3,
+     "adapted": 1,
+     "altered": 0
+    }
+   },
+   "recall": {
+    "first": 20,
+    "called": 20,
+    "answers": 40,
+    "statuses": {
+     "haystack": {
+      "answered": 33
+     },
+     "archive": {
+      "answered": 6,
+      "empty": 27
+     },
+     "manure": {
+      "answered": 33,
+      "empty": 2
+     },
+     "historian": {
+      "empty": 31,
+      "answered": 5
+     },
+     "chronicle": {
+      "empty": 29,
+      "answered": 9
+     },
+     "blabber": {
+      "unavailable": 31
+     }
+    },
+    "chars": [
+     402,
+     535,
+     902,
+     1065,
+     1425,
+     2319,
+     2377,
+     2391,
+     2494,
+     2495,
+     2588,
+     2602,
+     2851,
+     2938,
+     3013,
+     3344,
+     3457,
+     3546,
+     3576,
+     3698,
+     3730,
+     4150,
+     4178,
+     4269,
+     4277,
+     4392,
+     4737,
+     4743,
+     4768,
+     4860,
+     4928,
+     5194,
+     5256,
+     5266,
+     5386,
+     5661,
+     5700,
+     5994,
+     5996,
+     7027
+    ]
+   },
+   "mentions": [
+    {
+     "run": "counted-sol-n3",
+     "class": "N",
+     "asSource": false
+    },
+    {
+     "run": "counted-sol-y4",
+     "class": "Y",
+     "asSource": false
+    }
+   ],
+   "totals": {
+    "runs": 20,
+    "completed": 20,
+    "seconds": 214,
+    "longestSeconds": 26,
+    "meanCalls": 6.95
+   }
+  }
+ },
+ "verdict": "land"
+}

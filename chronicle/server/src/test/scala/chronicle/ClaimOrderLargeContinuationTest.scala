@@ -18,6 +18,10 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
 abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.{freshLane,lane0}
   override val munitTimeout=adapter.caseBound(5.minutes)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   /** The job's windows: one more than a class lane indexes (LargeJobs.windows). */
   protected val total=101
   /** The worker's configuration: annotation continuations on, under the waiting order. */
@@ -104,7 +108,7 @@ abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extend
     (receipt,reference)
   }
 
-  test("U4c large: a job of 101 windows whose lane-0 worker is killed after a kept answer is reclaimed by a fresh lane, sized and deferred (attempt refunded), claimed sized by lane 0, which resumes the retained partial and completes it as an uninterrupted run") {
+  on(worked*)("U4c large: a job of 101 windows whose lane-0 worker is killed after a kept answer is reclaimed by a fresh lane, sized and deferred (attempt refunded), claimed sized by lane 0, which resumes the retained partial and completes it as an uninterrupted run") {
     adapter.store(Fixtures.config()) { f =>
       val (receipt,reference)=resumed(f,continuing(f.config),f.archive)
       // As the uninterrupted run: an accepted annotation of every window, and what a reader sees of the session.
@@ -134,4 +138,20 @@ final class ClaimOrderLargeContinuationTest extends ClaimOrderLargeContinuationC
       assertEquals(published(receipt.sessionId),published(reference.sessionId))
     }
   }
+}
+final class ClaimOrderLargeContinuationClickHouseTest extends ClaimOrderLargeContinuationContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
+  /** The bound of this contract's one case, "U4c large…", on this leg: 15 minutes, by the owner's standing rule for a
+    * contract case that does not fit this leg's bound (Q328: "that one case gets a declared bound there of three times
+    * its time measured at a load of about 50, rounded up to a multiple of 5 minutes, stated beside it with the
+    * measurement").
+    *
+    * Measured, the case run alone on this leg and to its end under a scratch bound of 30 minutes, where it passed:
+    * 274.0 s at a 1-minute load of 38 to 87 during the run (mean 59). Three times that is 822 s: 15 minutes. In the
+    * lane's run that first had the case on this leg (slice A3), at a load of about 40, it ran for 339.8 s and the leg's
+    * 5 minutes failed it. The case has a job of 101 windows indexed over three claims of the worker's lanes (lane 0
+    * killed after 50 windows, a fresh lane's deferral, lane 0 again for the rest) and then the same request once more,
+    * whole, as the reference it compares with: some 150 windows through the worker and two publications, where a
+    * window is 24 statements on this store. Nothing of the case is changed; the in-memory and the PostgreSQL leg keep
+    * the suite's bound. */
+  override val munitTimeout: scala.concurrent.duration.Duration = chronicle.storage.clickhouse.ClickHouseAdapter.caseBound(scala.concurrent.duration.FiniteDuration(15,java.util.concurrent.TimeUnit.MINUTES))
 }

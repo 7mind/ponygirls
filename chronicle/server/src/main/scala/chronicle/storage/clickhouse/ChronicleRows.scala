@@ -5,7 +5,7 @@ import chronicle.api.{IndexingFailureStage, IngestReceipt, IngestRequest, JobInf
 import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, Row, WriteView}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Row, WriteView}
 
 /** A stored row that this code cannot read is a broken invariant of the store, never a default: a storage failure of
   * the class `Fault`, whose state names the kind. */
@@ -107,6 +107,14 @@ private[clickhouse] object SpaceRow {
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
 }
 
+/** A registered profile as the store keeps it: its name, the id of its embedding space, its policy and its
+  * descriptor. A profile's ''annotation identity'' is its policy and its descriptor: registered profiles of one
+  * annotation identity differ in the embedding space alone (`IndexCheckpoints.windowDecision`). */
+private[clickhouse] final case class StoredProfile(profile: String, space: String, policy: String, descriptor: Json) {
+  /** Whether `other` is of this profile's annotation identity: the descriptors compared as JSON values, as a
+    * registration compares them ([[ProfileRow.same]]). */
+  def identifies(other: StoredProfile): Boolean = policy == other.policy && descriptor == other.descriptor
+}
 /** A registered profile ([[ChronicleKinds.Profile]]): its embedding space, its policy and its descriptor. Immutable as
   * a space is. */
 private[clickhouse] object ProfileRow {
@@ -118,6 +126,31 @@ private[clickhouse] object ProfileRow {
     val body = fields(kind, row.body)
     body.text(kind, "space") == profile.embedding.id && body.text(kind, "policy") == profile.policy.toString && body.json(kind, "descriptor") == profile.descriptor
   }
+  def value(row: Row): StoredProfile = {
+    val body = fields(kind, row.body)
+    StoredProfile(text(kind, row.key), body.text(kind, "space"), body.text(kind, "policy"), body.json(kind, "descriptor"))
+  }
+}
+
+/** The registry of profiles as a unit reads it: every profile that a start registered on this store
+  * ([[ChronicleKinds.Profile]]), of this deployment or of another. A start writes a row for a profile that the store
+  * does not know and nothing ever removes one, so the registry grows with what deployments declare (one profile a
+  * configuration) and never with the archive. */
+private[clickhouse] final case class Registry(profiles: Vector[StoredProfile]) {
+  private def of(profile: String): Option[StoredProfile] = profiles.find(_.profile == profile)
+  /** Whether a profile of `profile`'s annotation identity is registered on another embedding space than `profile`'s
+    * (PostgreSQL's `PublishedDecisions.secondSpace`). A second profile of the identity on the same space is none, and
+    * a profile that is not registered has none. */
+  def secondSpace(profile: String): Boolean = of(profile).exists(own => profiles.exists(other => other.identifies(own) && other.space != own.space))
+}
+private[clickhouse] object Registry {
+  /** The first page of the registry, [[Users.PageRows]] (1,000) rows at the most: a range that a unit asks in its one
+    * statement of several reads, beside the rows it reads anyway. */
+  val page: KeyRange = ChronicleKinds.Profile.page()(None, Users.PageRows)
+  /** The registry in the unit's state, given its first page. A first page that is not full is the whole registry,
+    * and no statement is sent. A full page is followed by a statement for the next one, until a page is not full:
+    * a statement more for each further page, and for a full last page the probe of the empty next one. */
+  def read(view: ReadView, first: Vector[Row]): Registry = Registry(Users.rest(view, ChronicleKinds.Profile, first).map(ProfileRow.value))
 }
 
 /** The engine's measure of a row, in an answer of several reads and in a block: 512 bytes and the row's text in UTF-8,
@@ -148,20 +181,27 @@ private[clickhouse] object Measure {
   }
 }
 
+/** A source's published generation as the source's row names it: the generation, its revision, and its lineage and
+  * version. The row repeats them so that the first statement of a read gives the session's view, a switch finds the
+  * lineage it replaces and the reuse of accepted work finds the published lineage, each without a second read. */
+private[clickhouse] final case class PublishedGeneration(generation: UUID, revision: Int, lineage: UUID, version: Int)
 /** A source as the store keeps it ([[ChronicleKinds.Src]]): its owner, the digest of its source key, its head revision
-  * and the epoch that revision is in, its published generation (none before a publication, slice A3) and whether it
-  * was purged. Written with its first revision and at every head switch. */
-private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, epoch: UUID, published: Option[UUID], tombstone: Boolean)
+  * and the epoch that revision is in, its published generation (none before a publication's switch) and whether it
+  * was purged. Written with its first revision, at every head switch and at every switch of a publication. */
+private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, epoch: UUID, published: Option[PublishedGeneration], tombstone: Boolean)
 private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
   import Stored.*
   val kind: Kind = ChronicleKinds.Src
+  private def published(value: PublishedGeneration): Json = Json.obj("generation" -> Json.fromString(value.generation.toString), "revision" -> Json.fromInt(value.revision),
+    "lineage" -> Json.fromString(value.lineage.toString), "version" -> Json.fromInt(value.version))
   def row(source: StoredSource): Row = Row(kind.name, kind.key(source.id), Json.obj("owner" -> Json.fromString(source.owner), "key" -> Json.fromString(source.key),
-    "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> maybe(source.published.map(_.toString)),
+    "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> source.published.fold(Json.Null)(published),
     "tombstone" -> Json.fromBoolean(source.tombstone)).noSpaces, Columns.empty.copy(s1 = source.owner, n1 = source.head.toLong))
   def value(row: Row): StoredSource = {
     val body = fields(kind, row.body)
-    StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"),
-      body.maybeText(kind, "published").map(id(kind, _)), body.flag(kind, "tombstone"))
+    val published = body("published").filterNot(_.isNull).map(_.asObject.getOrElse(broken(kind))).map(of =>
+      PublishedGeneration(of.id(kind, "generation"), of.number(kind, "revision"), of.id(kind, "lineage"), of.number(kind, "version")))
+    StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"), published, body.flag(kind, "tombstone"))
   }
 }
 

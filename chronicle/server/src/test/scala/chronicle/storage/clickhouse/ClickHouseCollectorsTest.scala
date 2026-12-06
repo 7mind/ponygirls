@@ -17,7 +17,7 @@ final class ClickHouseCollectorsTest extends munit.FunSuite with ClickHouseConte
     CollectorProgressUpdate(id, sequence, UUID.randomUUID(), CollectorPhase.Uploading, at.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None)
   private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
 
-  test("a collector's report is one unit, which writes the collector's row when the report is newer than the one kept: five statements and a block of one row for a collector the owner did not have, four for one it has, and two statements and no block for a repeat or an older report; only an enabled user reports") { ClickHouseFixture { fixture =>
+  test("a collector's report is one unit, which writes the collector's row when the report is newer than the one kept: six statements and a block of one row for a collector the owner did not have, four for one it has, and two statements and no block for a repeat or an older report; only an enabled user reports") { ClickHouseFixture { fixture =>
     val (storage, wire) = recorded(fixture)
     val collectors = new ClickHouseCollectorProgress(storage)
     val reads = List("opening read", "several reads")
@@ -29,7 +29,8 @@ final class ClickHouseCollectorsTest extends munit.FunSuite with ClickHouseConte
       assertEquals(slots(fixture) - before, blocks.toLong, s"$what: blocks")
     }
     val first = report("collector", 7)
-    cost("CollectorProgressStore.update, a collector the owner did not have", reads ++ List("statement: collectors of an owner", "block", "read-back"), 1)(assertEquals(collectors.update("a", first, at), CollectorProgressAck(7, true)))
+    // The engine's statement follows the storage's own, which counts the owner's collectors.
+    cost("CollectorProgressStore.update, a collector the owner did not have", reads ++ List("statement: collectors of an owner", ClickHouseFixture.Floor, "block", "read-back"), 1)(assertEquals(collectors.update("a", first, at), CollectorProgressAck(7, true)))
     assertEquals(fixture.db.rows(s"SELECT count() AS rows FROM control WHERE seq = ${slots(fixture)} AND kind != 'commit'").head.whole("rows"), 1L)
     cost("CollectorProgressStore.update, a newer report of a collector", reads ++ List("block", "read-back"), 1)(assertEquals(collectors.update("a", first.copy(sequence = 9), at.plusSeconds(30)), CollectorProgressAck(9, true)))
     cost("CollectorProgressStore.update, a repeat", reads, 0)(assertEquals(collectors.update("a", first.copy(sequence = 9), at.plusSeconds(60)), CollectorProgressAck(9, false)))

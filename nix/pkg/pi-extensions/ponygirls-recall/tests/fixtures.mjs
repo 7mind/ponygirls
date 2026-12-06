@@ -128,8 +128,14 @@ export function scriptedHost(tools) {
     },
   };
 }
+/** The project of the session of a scripted call: a worktree of a repository whose main checkout is elsewhere. */
+export const SESSION_PROJECT = { directory: '/fixture/worktrees/recall-fixture-1', repository: { kind: 'named', name: 'recall-fixture', root: '/fixture/checkouts/recall-fixture' } };
 /** A query with nothing chosen. */
-export const plainQuery = overrides => ({ query: 'gateway restart', sources: null, scope: 'project', after: null, before: null, mode: null, limit: 3, ...overrides });
+export const plainQuery = overrides => ({ query: 'gateway restart', sources: null, scope: 'project', project: SESSION_PROJECT, after: null, before: null, mode: null, limit: 3, ...overrides });
+/** The two sources of unit R1, which a session has without any server. */
+export const LOCAL_SOURCES = ['historian', 'archive'];
+/** A model's call of recall narrowed to the local sources unless it names its own; any other call as it is. */
+export const localSources = call => call.name !== 'recall' || call.arguments.sources !== undefined ? call : { ...call, arguments: { sources: LOCAL_SOURCES, ...call.arguments } };
 export const NEVER = new AbortController().signal;
 
 /** Where the three extensions are loaded from: the packaged tree where a check names it, else this repository's. */
@@ -160,7 +166,8 @@ export async function realSession(t, { prepare = () => null, history = () => nul
     noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
-  const replies = [], declared = [];
+  // `requests` are the messages of each request to the provider, as the provider got them.
+  const replies = [], declared = [], requests = [];
   let clock = 0;
   const scripted = { id: 'scripted', name: 'Scripted', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: ARCHIVING_CONTEXT_WINDOW, maxTokens: 1000 };
   const answering = next => (model, context, options) => {
@@ -179,6 +186,7 @@ export async function realSession(t, { prepare = () => null, history = () => nul
   runtime.registerProvider('main', { api: 'openai-completions', apiKey: 'fixture-only', baseUrl: 'http://fixture.invalid', models: [scripted],
     streamSimple: answering(context => {
       declared.push(getCurrentTools(context.messages));
+      requests.push(structuredClone(context.messages));
       const reply = replies.shift(); assert.notEqual(reply, undefined, 'no unexpected inference');
       return typeof reply === 'string' ? [{ type: 'text', text: reply }] : reply;
     }) });
@@ -200,7 +208,7 @@ export async function realSession(t, { prepare = () => null, history = () => nul
     await session.prompt('Continue.');
     return calls.map(call => result(call.id));
   };
-  return { directory, agentDir, cwd, session, manager, loader, replies, declared, errors, seen, result, turn, prepared, ids };
+  return { directory, agentDir, cwd, session, manager, loader, replies, declared, requests, errors, seen, result, turn, prepared, ids };
 }
 
 /** A journal of the project `cwd` under `agentDir`, written as a session of the project writes it. */

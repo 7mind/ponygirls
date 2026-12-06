@@ -100,7 +100,7 @@ let
   # HM-level wiring for subagentsWorktreeRoot: relative or empty values
   # trip the absolute-path assertion. Same narrow leaf stubs as above;
   # the standalone pi module never references yolo options (only
-  # documents the explicit extraReadWritePaths binding).
+  # documents the explicit read-write grant).
   evalPiWithModules = extraModules: piExtra: historian: (nixpkgs.lib.evalModules {
     specialArgs = { pkgs = import nixpkgs { inherit system; }; };
     modules = [

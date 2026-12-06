@@ -168,7 +168,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   private def imperativeAccounts(key: java.nio.file.Path,requireApproval: Boolean): AccountsConfig =
     AccountsConfig(true,Some(key.toString),SignupConfig(true,requireApproval,AccountsConfig.defaultMaxUsers),EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -198,7 +198,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     // Indexing choices outlive a fixture otherwise: every case starts and ends without any.
@@ -256,6 +256,12 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     val now=Totp.stepAt(at)
     val near=(now-10 to now+10).map(Totp.code(key,_)).toSet
     Iterator.from(0).map(n => f"$n%06d").find(code => !near(code)).get
+  }
+  /** A token of `owner` written by hand into the shared account table, with these texts as its scopes: the secret. */
+  private def handWritten(c: Connection,owner: String,scopes: List[String]): String = {
+    val secret=Wire.secret()
+    Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,?,?,'written by hand',now(),?::text[])",UUID.randomUUID().toString,owner,Wire.hash(secret),scopes.mkString("{",",","}"))
+    secret
   }
   private def exactly(reply: Reply,status: Int,body: String,headers: Vector[(String,String)],what: String): Unit = {
     assert(reply.status==status,s"$what: the status differs")
@@ -441,6 +447,52 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         }
       } yield ()
     }.unsafeRunSync()
+  }
+
+  // Pinned through the tokens' move (slice C2b), for a row that no server writes: a stored token whose scopes hold a text
+  // that is no scope of Chronicle's. Before the move such a row failed the typed decode of its `info` (`Wire.decode`:
+  // `invalid`, "invalid payload") where the row was read: at the resolution of its secret, and in its owner's list.
+  // Since the move the scopes are texts of the shared account library's row, which Chronicle reads into its typed
+  // scopes at the same two places, with the same refusal (ChronicleAccounts.granted). The shared library's own default
+  // scope, `api`, is such a text. The job-operation right is no typed scope either, and is not one of these: it is
+  // kept beside them (JobOperationsHttpTest).
+  test("a stored token whose scopes hold a text that is no scope of Chronicle's is 400 invalid \"invalid payload\" at its resolution, on every bearer route, for the shared library's scope api and for an unknown text beside a known one: status, literal body, headers, no cookie; a token of the same owner beside it authenticates") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f =>
+      val whoami="""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"""
+      def bearer(path: String,body: String,secret: String): IO[Reply] = f.send(Method.POST,path,body,
+        List("Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Accept"->"application/json, text/event-stream","Authorization"->s"Bearer $secret"))
+      for {
+        b <- f.login("b","synthetic")
+        issued <- f.post("/tokens",Some(b.cookie),Some("b"),"""{"name":"beside","scopes":["Read"]}""")
+        beside <- IO(Wire.parse(issued.body).hcursor.get[String]("secret").fold(_ => fail("the issue answered no secret"),identity))
+        written <- IO.blocking(f.services.database.transaction(c => List(List("api"),List("Read","Custom")).map(scopes => handWritten(c,"b",scopes))))
+        mcp <- written.traverse(secret => bearer("/mcp",whoami,secret))
+        jobs <- written.traverse(secret => bearer("/api/jobs/v1","{}",secret))
+        progress <- written.traverse(secret => bearer("/api/collector/progress","{}",secret))
+        working <- bearer("/mcp",whoami,beside)
+        _ <- IO {
+          val refusal="""{"code":"invalid","message":"invalid payload"}"""
+          (mcp++jobs++progress).foreach(reply => exactly(reply,400,refusal,jsonHeaders(refusal),"the resolution of a token with a scope that is none of Chronicle's"))
+          assertEquals(working.status,200,"the token beside them")
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  test("a stored token whose scopes hold a text that is no scope of Chronicle's makes its owner's list 400 invalid on the account read, with the literal body and headers and no cookie, and invalid \"invalid payload\" on the WebSocket's ListTokens; the list of another owner is answered") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f => for {
+      a <- f.login("a","synthetic")
+      b <- f.login("b","synthetic")
+      _ <- IO.blocking(f.services.database.transaction(c => handWritten(c,"b",List("Read","Custom"))))
+      ofB <- f.get("",Some(b.cookie))
+      ofA <- f.get("",Some(a.cookie))
+      socket <- IO.blocking { val auth=new Auth(f.services.database,f.config); (intercept[DomainError](auth.tokens(auth.browser(b.secret))),auth.tokens(auth.browser(a.secret)).tokens) }
+      _ <- IO {
+        exactly(ofB,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"the account read of the owner of such a token")
+        exactly(ofA,200,accountRead("a"),jsonHeaders(accountRead("a"),"Set-Cookie"->setCookie(a.secret,false)),"the account read of another owner")
+        assertEquals(socket,(DomainError("invalid","invalid payload"),Nil))
+      }
+    } yield () }.unsafeRunSync()
   }
 
   test("Retry-After on the sign-in window's 429, the dispatcher's 503 and a 503 raised outside the dispatcher, with its log line") {

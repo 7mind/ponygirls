@@ -286,9 +286,16 @@ object Jobs {
 }
 /** The Worker's archive (restart-robustness spec §5): over the background view, apart from the requests' archive. */
 final case class WorkerArchive(archive: SessionArchive)
-final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, logger: logstage.IzLogger) extends SessionArchive with SessionReads {
-  def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,logstage.IzLogger())
+/** `raws`: the sizes of the windows in which the raw files are served (RawStream.Policy), which this store states in
+  * its pins ([[PostgresRawStore]]). The constructors without them take production's. */
+final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, raws: RawStream.Policy, logger: logstage.IzLogger) extends SessionArchive with SessionReads with RawStore {
+  def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
+  private val rawStore=new PostgresRawStore(db,this,config,raws)
+  def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = rawStore.raw(reader,id,revision)
+  def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = rawStore.manifest(reader,judged,id,revision)
+  def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int): RawStore.Pin = rawStore.pin(reader,judged,id,revision,file)
+  def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = rawStore.window(reader,judged,pin,from,until)
   private val contextReader=new PostgresContextReader(db,this)
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult =
     contextReader.readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,budget)
@@ -338,7 +345,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     }
   }
   def authorized(c: Connection, reader: String, id: UUID): Unit = Check(Sql.one(c,s"SELECT 1 FROM ch_sources s WHERE s.id=? AND $visible",id,reader,reader,reader)(_ => true).contains(true),"not-found","session not found")
-  private def reading[A](f: Connection => A): A = reading(ReadMaterialization.unrestricted)(f)
   private def reading[A](materialization: ReadMaterialization,indexed: Boolean=false)(f: Connection => A): A = IndexedRead.transaction(db,indexed) { c =>
     materialization.begin(c)
     f(c)
@@ -348,8 +354,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     val materialization=ReadMaterialization(budget)
     reading(materialization,indexed)(c => f(c,materialization))
   }
-  private def content(c: Connection,id: UUID,revision: Int): RevisionContent =
-    RevisionContent.resolve(c,id,revision).getOrElse(throw DomainError("not-found","content view not found"))
   private[chronicle] def selectView(c: Connection,reader: String,id: UUID,selector: Option[ContentView]): ContentView = selectView(c,reader,id,selector,ReadMaterialization.unrestricted)
   private[chronicle] def selectView(c: Connection,reader: String,id: UUID,selector: Option[ContentView],materialization: ReadMaterialization): ContentView =
     select(c,reader,id,selector,materialization)(view => Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=?",id,view.revision)(_ => ()))._1
@@ -424,21 +428,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     val (view,content)=selectContent(c,reader,id,Some(selector),ReadMaterialization.unrestricted)
     val stored=content.messages
     Sql.one(c,s"SELECT m.position,i.message_count FROM ${stored.sql} m JOIN ch_revision_info i ON i.session_id=? AND i.revision=? WHERE m.message_id=?",(stored.args++List(id,view.revision,messageId))*)(r => MessageLocation(view,r.getInt(1),r.getInt(2))).getOrElse(throw DomainError("not-found","message not found"))
-  }
-  def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = reading { c =>
-    authorized(c,reader,id)
-    val selected=revision.getOrElse(Sql.one(c,"SELECT revision FROM ch_sources WHERE id=?",id)(_.getInt(1)).get)
-    Check(selected>0,"invalid","content revision must be positive")
-    val stored=content(c,id,selected)
-    val size=rawBytes(c,stored)
-    Check(size<=config.maxRawReadBytes,"too-large",s"raw revision of $size bytes exceeds the raw read bound of ${config.maxRawReadBytes} bytes")
-    RawResult(RevisionContent.files(c,stored),selected)
-  }
-  /** The UTF-8 bytes of the revision's raw files, known before any of them is built. */
-  private def rawBytes(c: Connection,content: RevisionContent): Long = content match {
-    case epoch: RevisionContent.Epoch => epoch.rawBytes
-    case legacy: RevisionContent.Legacy =>
-      Sql.one(c,"SELECT coalesce(sum(octet_length(f->>'content')),0) FROM ch_revisions r CROSS JOIN LATERAL jsonb_array_elements(r.snapshot->'files') f WHERE r.session_id=? AND r.revision=?",legacy.id,legacy.revision)(_.getLong(1)).get
   }
   def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = {
     Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease")
