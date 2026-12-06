@@ -158,6 +158,7 @@ space (`IndexProfiles.register`, `IndexProfiles.scala:65-66`) names the column w
 `ON CONFLICT DO NOTHING`: a space without a row becomes `text`, a space with a row keeps its form. No statement
 updates the column. Every decision that depends on the form reads it from the row: for the configured space once,
 in the start's transaction (SV.R21), and for a generation's space in the unit that retires it (SV.R16).
+**Amended (section 17, A1):** where the configured space's form is read.
 *Why:* Q439's "no separate conversion" and Q469's "the present space keeps the defect": a space's rows are of one
 form, so the form is a property of the space ([U7] O5, column (b)); the default is choice C1. A new database's
 first space is `text` (ruling 8). *Rests on:* `migrations/007_owner_profiles.sql:1-4`; `IndexProfiles.scala:65-68`.
@@ -566,7 +567,7 @@ Then, under the start lock (`PostgresLifecycle.scala:189`), the same transaction
 
 | The row | What the start does |
 |---|---|
-| none, or of the form `text` | It registers the space (SV.R1) and creates what SV.R2 names and does not find. It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13). |
+| none, or of the form `text` | It registers the space (SV.R1) and creates what SV.R2 names and does not find (**amended, section 17, A2:** it creates the five objects where none exists, and refuses a partial state). It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13). |
 | of the form `piece` | Everything as U7 has it, U7.R7 included, and no table of SV.R2. |
 
 *Why:* ruling 1 ("created by the start that registers the space"); correction R3 (the review's third finding).
@@ -997,3 +998,70 @@ first pass closed. No review follows: each is settled by narrowing, by removal o
 | new: M2 and M3 | The measured legs cast the saved query vector directly, where SV.R15 scales and then rounds; they keyed a text by its stored vector's digest | Said at section 9's head and wherever M2 or M3 is cited; the building unit's rehearsal measures the specified leg before a figure is called the unit's | section 9 (head, M2 to M4); SV.R10, SV.R13, SV.R15; sections 0, 1, 11, 12; P1, P8 |
 | new: P1 and M7 | P1 gave M7's count, which is of the nearest stored vector under another key, as an observation of two vectors of one text | M7's count is said as the stand-in's, with what it counted; the coordinator's measurement on the texts themselves is beside it [A] | section 9 (M7); P1 |
 | recorded, not blocking | What C1, C2 and C4 show; the longest batch's headroom under the wait; S5's and E6's cases; SV.R15's case; M2's ratios and one median; M3's, M4's and M6's figures; P1, P3, P5, P8, P9 and P11 | Each is said as what it is | SV.R6, SV.R15, SV.R28, SV.R29 (3, 4, 6); section 9; N17; E6, S5; sections 11, 12, 15 |
+
+## 17. Amendments after the build plan (the coordinator's, 2026-12-06)
+
+The build's plan (`docs/drafts/20261205-0030-embedding-models/sv1-build-plan.md`, unit SV1, part A) read this
+document against the code as it is on `main` after the model-change unit landed whole (`1936d9ca7`) and found
+nineteen places where the two differ (its F1 to F19) and six questions. The rulings are the campaign's
+(`unit-SV1-rulings.md`); what they change of this document's letter is here. No requirement's purpose changes. The
+owner's questions Q480 and Q481 were not answered when this was written; the specified form stays the working form.
+
+**A1. Where a space's form is read (SV.R1, SV.R21; the plan's F2, F3).** SV.R1's "for the configured space once,
+in the start's transaction" is replaced. **Every transaction whose statements depend on a space's form reads the
+form from the space's row, by the space's key, in that transaction.** A transaction that already reads that row
+takes the form from the same statement: a semantic or hybrid search and an Archive operand in such a mode read the
+configured space's row where they verify its descriptor (`IndexProfiles.semantic`), so a search sends no statement
+more than today. A publication's batch, a retirement's unit (SV.R16) and an erasing unit read it in their own
+transaction. No value of it is kept in the process. A generation whose profile has no row of the registry is
+retired as `piece`: it has no table and so no reference. **The start** reads the configured space's form twice:
+before its migrations, behind a read of the catalogue (a database without `ch_embedding_spaces`, or without the
+column, has the form `piece` for a space that has a row, and for a space without a row the form that the
+registration will write), for U7.R7's gate, which is asked for a `piece` space alone; and again after the
+registration, for what it creates. The two agree, or the start fails `internal`.
+*Why.* The objects that build the statements exist before a start has run (`Main.scala:136-142`), and a pool of the
+test tree never starts. The form of a registered space never changes, so a read in each transaction is exact, and
+it needs no state of the process that a start would have to set.
+
+**A2. What a start creates for a `text` space (SV.R21; the plan's F13, F18).** "creates what SV.R2 names and does
+not find" is replaced. For the configured space of the form `text`, after the registration:
+
+| The five objects of SV.R2 (the vector table, its index, the reference table, its index, its trigger) | The start |
+|---|---|
+| none exists | creates the five, in its first transaction. The tables are empty: nothing is scanned or built over rows |
+| all five exist, both indexes valid | creates nothing and asks for no lock of them (each is found by a read of the catalogue in the start's schema; no `CREATE … IF NOT EXISTS` is executed) |
+| an index of the two is missing or invalid, its table exists | is refused, `migration-required`, with the statement of the operator's concurrent build, as U7.R7 has it for a `piece` space's index. Nothing is created |
+| a table or the trigger is missing, another of the five exists | is refused, `internal`, with a fixed text that names the space. Nothing is created |
+
+*Why.* The five are created in one transaction, so a state with some of them is a hand's work or a concurrent
+build that failed. An index built inside a start would run under the start's statement timeout over a filled
+table. A reference table made again empty would leave every vector of the space without a reference, and a missing
+trigger would leave the erasure's queue without its rows (SV.R18): each silently. *Fails without it:*
+`TextFormStartTest`, a case for each row of the table; the plan's negative case N14 for a row deleted by hand.
+
+**A3. What an earlier release does (SV.R23; the plan's F4).** The table's rows 5 to 8 were written against the
+model-change unit at `5ed4f60bb`. That unit landed whole: row 5's guard is in no build, the reader's guard is
+`IndexProfiles.scala:104-119` on `main`, and the hybrid row is of two statements. Until the build's native run has
+observed it, the table is the plan's (its section 3), which reads each row at `1936d9ca7`, the last build before the
+unit. The coordinator writes SV.R23's table again from what that run sees, with each row marked observed or read.
+
+**A4. The on-demand checks (SV.R27; the plan's F11).** "The tools are changed only where a suite runs them" is
+replaced for two of them. The ANN budget check (`chronicle/scripts/ann-budget.py`) plants its archive and its
+crowding rows in both forms and is run on both, with the slice that makes every new space `text`: the archive that
+is deployed stays `piece` until its first change, and every space registered from the unit on is `text`. Legs B and
+H of the upload harness (`chronicle/scripts/upload-bounds.py`) state the form `piece`, plant it, and keep guarding
+it. **Owed before a rollout that performs a change into a `text` space:** the `text` form of leg H's accounting
+(it expects an update of `ch_chunks` for each superseded piece, where a `text` space deletes a reference), run once
+on the tree to be rolled out.
+
+**A5. The migration's number (SV.R21).** 042. The next free number after U7's 040 goes to the migration of
+Chronicle's Models view (the tables of the models' readings), which lands first. A start applies its migrations by
+the list in `PostgresLifecycle`, and the numbers of a database need not be contiguous.
+
+**A6. How the unit reaches `main`, and the guard before it (SV.R23; P5).** The unit lands whole, in one landing:
+until its last change of production code no start registers a `text` space (the plan's order: the registration is
+its slice 7), and no build between "before the unit" and "the unit" is on `main`, so "a release before this unit"
+is one thing. P5's guard G2 is built as a unit of its own before this one, on the recommended answer to the
+owner's open question Q481 (its second point) and to be removed or kept as that answer says: a start of a release
+before this unit that finds the column `ch_embedding_spaces.vector_form` and a row of the value `text` is refused,
+`migration-required`. This unit removes that check where its start learns to serve the form.
