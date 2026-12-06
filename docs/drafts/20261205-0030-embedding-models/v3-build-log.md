@@ -489,12 +489,40 @@ unknown fragment); "the page did not ask whether the server has the Models view"
 view, the server that never answers); "models.js is in the built dashboard".
 
 **Runs.** `npm run typecheck && npm test` in `W/`: 194 tests, 0 failed (`E2/s5-unit-pass.log`; 186 before the
-slice). `tests-browser/activity-models.mjs`: 6 cases, 0 failed (`E2/s5-models-run1.log`, load 48 at its start).
+slice). `tests-browser/activity-models.mjs` alone: 6 cases, 0 failed, 14 s (`E2/s5-models-run2.log`, load 48 at its
+start; `s5-models-run1.log` is the run before the second case was sharpened, below). `tests-browser/activity.mjs`
+alone, the existing script whose assertions changed: 25 cases, 0 failed, 73 s (`E2/s5-activity-run1.log`, load 41).
 One run was started against the rule of the load: `tsc --noEmit` at a 1-minute load of 69.4 (16:11 UTC); every run
-since goes through `E2/gated.sh`, which starts nothing at 60 or more.
+since goes through `E2/gated.sh` or `E2/one-scenario.sh`, which start nothing at 60 or more.
+
+**The cases against changed code** (`E2/s5-mutations.log`; each change made, one case run, the change taken back):
+- the page gives its question the module's deadline less a second: the case of the server that never answers
+  fails, "a millisecond before the deadline the page has not ended its question" (`['net::ERR_ABORTED']`);
+- the earlier address replaced as an unknown fragment is (`navigate(route,'replace')`), not rewritten where it
+  stands: the second case **passed** as first written (it scrolled the list it came from and expected the top, which
+  the shorter page gives either way). It was sharpened: the reader leaves the section 400 px down, and a link to the
+  earlier address arrives there, as a link to the section's own address does (the router gives a new entry the
+  place its route had). Against the same change the sharpened case fails (the place is not reached);
+- the built page holds an inline script: the last case fails, "the policy refused nothing of the page"
+  (`['script-src-elem: inline']`);
+- the two forms of the section without their keys: the case of a server without the view **passes**. React
+  replaces the outlet's node today because a component, not an element, stands where the outlet stood; the keys
+  guard a later form of the section and are held by no case of their own. The case holds the result either way:
+  were the node made another element, the module's leaving would empty it, and the case's headings of today's
+  section would be missing.
+
+**Screenshots** for the coordinator, by `W/ui-capture/capture.mjs <dir> '^activity-models'` (four scenarios, the
+scripted server answering the plane from the mockup pages' data), in
+`/home/pavel/work/flakes/ponygirls/.local/embedding-models-20261205/evidence/V3/group2/shots/` with the run's
+`index.md`: `chronicle-models-1440.png` and `chronicle-models-390.png` (the section with recorded data, whole
+page), `chronicle-models-dark-1440.png`, `chronicle-models-change-1440.png` (the notice with its progress),
+`chronicle-models-none-1440.png` (a server without the view: today's section), `chronicle-models-tabs-1440.png`
+(the tab bar). The run's audit of the page found no text below 11 px, no contrast failure and no small target at
+the three sizes, and the document as wide as the window (1440 and 390).
 
 **Differs from the brief.** Rule 3's first clause, "the dashboard's router leaves a fragment that begins `#models`
-alone", does not apply to an embedded outlet (the coordinator's ruling of 15:5x UTC, (b)): the module's README has
+alone", does not apply to an embedded outlet (the coordinator's ruling (b) of 2026-12-06 on this group's question): the
+module's README has
 it for a routed outlet ("A host's router must ignore fragments that start with `#models`, as it ignores
 `#account`", under "Routed outlet"), and of the embedded one it says "It owns no fragment, hides nothing and
 dispatches no event". `#models` stays an unknown fragment of this dashboard, which the router rewrites to the

@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'vite';
 import { advanceClock, advanceClockUntil } from './fixture.mjs';
 import { Goal50Fixture } from './goal50-fixture.mjs';
-import { DESKTOP, PHONE, startRig, scene, region, sections, tab, button, horizontalOverflow, largeFixture, quiesce } from './activity-scenes.mjs';
+import { DESKTOP, PHONE, startRig, scene, region, sections, tab, button, horizontalOverflow, quiesce } from './activity-scenes.mjs';
 
 // The shared view's files: beside the dashboard in a checkout, a directory of their own in a Nix build.
 const MODELS_WEB = process.env.MODELS_WEB_ROOT === undefined ? new URL('../../../shared/models-web/', import.meta.url) : pathToFileURL(`${process.env.MODELS_WEB_ROOT}/`);
@@ -33,6 +33,8 @@ const DRAW_LIMIT_MS = 5_000;
 // Longer than the view's shortest interval of a read (the summary's 30 s).
 const PAST_A_SUMMARY_MS = 60_000;
 const BEFORE_DEADLINE_MS = 1;
+// How far down the section a case leaves it, in pixels: the section with the view is longer than a window and this.
+const READING_PLACE = 400;
 
 const rig = await startRig('Activity Models');
 const outlet = page => page.locator(OUTLET);
@@ -103,17 +105,20 @@ try {
     }
   });
 
-  await rig.run('the section\'s earlier address #/activity/usage is rewritten in place to #/activity/models, at a first load and as a link, which arrives at the top as a link to the section does; #models is no address of this dashboard', async () => {
-    const { context, page } = await scene(rig, { route: '/activity/usage', configure: fixture => { largeFixture(fixture); fixture.models = mock(STEADY); } });
+  await rig.run('the section\'s earlier address #/activity/usage is rewritten in place to #/activity/models, at a first load and as a link, which arrives as a link to the section does, at the place the reader left the section; #models is no address of this dashboard', async () => {
+    const { context, page } = await scene(rig, { route: '/activity/usage', configure: fixture => { fixture.models = mock(STEADY); } });
     await modelName(page, 'embedding').getByText('EmbeddingGemma 2', { exact: true }).waitFor();
     assert.deepEqual([await hash(page), await currentTab(page)], ['#/activity/models', ['Models']]);
-    // As a link followed from a scrolled list: one new entry, rewritten where it stands, shown from its top.
-    await tab(page, 'Jobs').click(); await region(page, 'Jobs').locator('tbody tr[data-row-id]').first().waitFor();
-    await page.evaluate(() => window.scrollTo(0, 600)); await page.waitForFunction(() => scrollY === 600);
+    // The reader's place in the section, which the router keeps for the section's route and gives a new entry of it.
+    await drawn(page);
+    await page.evaluate(place => window.scrollTo(0, place), READING_PLACE); await page.waitForFunction(place => scrollY === place, READING_PLACE);
+    await tab(page, 'Jobs').click(); await region(page, 'Jobs').waitFor();
     const entries = await page.evaluate(() => history.length);
+    // As a link followed in the page: one new entry, rewritten where it stands, and read as the section's own address is.
     await page.evaluate(() => { location.hash = '#/activity/usage?x=1'; });
     await modelName(page, 'embedding').getByText('EmbeddingGemma 2', { exact: true }).waitFor();
-    assert.deepEqual(await page.evaluate(() => [location.hash, history.length, scrollY]), ['#/activity/models?x=1', entries + 1, 0]);
+    await page.waitForFunction(place => scrollY === place, READING_PLACE);
+    assert.deepEqual(await page.evaluate(() => [location.hash, history.length]), ['#/activity/models?x=1', entries + 1]);
     await page.goBack(); await region(page, 'Jobs').waitFor();
     assert.equal(await hash(page), '#/activity/jobs');
     await page.goForward(); await region(page, 'Models').waitFor();

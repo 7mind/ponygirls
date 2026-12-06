@@ -104,8 +104,9 @@ function OwnerActivity({ connection, stats, user, actions, routing, modelsView }
     {section === 'collectors' && <Collectors connection={connection} stats={stats} user={user} refresh={refreshKey} refreshNow={refreshNow}/>}
     {section === 'jobs' && <Jobs connection={connection} stats={stats} user={user} actions={actions} refresh={refreshKey} refreshNow={refreshNow} claimSummary={claimSummary.meta}/>}
     {/* The section Models. Where the server has the shared Models view (shared/models-web), its module fills the outlet, above the live table
-        under "Right now"; else the section is the live table's own, as before the view. React gives the outlet no child and never makes
-        another element of its node: each form of the section has its key, so the outlet goes whole when the server says that it has no view. */}
+        under "Right now"; else the section is the live table's own, as before the view. The module puts children into the outlet that React
+        does not know, so React must give it none and must never make another element of its node: the two forms of the section are two
+        elements by their keys, whatever their content becomes, and the outlet goes whole when the server says that it has no view. */}
     {section === 'models' && (modelsView
       ? <section key="models" className="page page-narrow" aria-label="Models" data-view="activity-models"><div className="stack-lg"><div data-models-outlet="embedded" className="stack-lg"/><ModelUsageView usage={usage} connected={connected} place="under-models"/></div></section>
       : <section key="usage" className="page page-narrow" aria-label="Model usage" data-view="activity-usage"><div className="stack-lg"><ModelUsageView usage={usage} connected={connected} place="page"/></div></section>)}
