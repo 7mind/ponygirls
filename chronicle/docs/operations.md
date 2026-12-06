@@ -425,7 +425,7 @@ ignores the key but refuses an `indexing` section without the three capacities.
   so they still take ACCESS EXCLUSIVE on `ch_jobs` until the start transaction commits, including the start fill, which runs before
   that commit: an applied 033 does not make an online `migrate` safe.
 - **Start fill.** Every start fills the NULLs of unfinished jobs (Queued, Running) in its transaction, all with that
-  transaction's time, and reports `claim order start fill rows=N` (`serve`: an info line `chronicle start claim order
+  transaction's time, and reports `claim order start fill rows=N` (`serve`: an info line `chronicle start line=claim order
   start fill rows=N` once the server listens; `migrate`: a stderr line `chronicle claim order start fill rows=N`), only
   after the whole start succeeded. A failed start does not report a fill count. The fill rolls back if its own transaction
   fails; a later startup failure does not undo a committed migration or fill. A job is filed bulk when it is a member of its
@@ -1342,7 +1342,7 @@ Both keep `endpoint`, `credentialFile`, `timeoutSeconds` and `maxResponseBytes`.
 | nothing (unreachable, an HTTP error, no valid manifest) | a manifest | goes on with the saved one: `embedding manifest unverified id=… code=…: the saved manifest stays bound` |
 | nothing | none | fails: `chronicle failure stage=identity code=model-identity-unknown` |
 
-A credential file that cannot be read is a configuration failure (`stage=identity code=config`), whatever is saved. The configuration the server is then built from has the manifest's model, revision, dimensions and prefixes, and every check of a declared identity is made of it. The archive's start records an adoption in the table `ch_embedding_manifests` (migration 037: a row for each adoption, in their order, with the manifest's document, `reported` or `declared`, and the time; rows are never changed or deleted), in the transaction that applies the migrations and before it registers the space. A declared block is recorded the same way, as a manifest without details. The lines above are logged among the start's lines once the server listens (`chronicle start …`); `migrate` prints them on standard error after its other lines. `migrate` and `reseed-claim-order` resolve the identity as a serving start does; the reseed records nothing.
+A credential file that cannot be read is a configuration failure (`stage=identity code=config`), whatever is saved. The configuration the server is then built from has the manifest's model, revision, dimensions and prefixes, and every check of a declared identity is made of it. The archive's start records an adoption in the table `ch_embedding_manifests` (migration 037: a row for each adoption, in their order, with the manifest's document, `reported` or `declared`, and the time; rows are never changed or deleted), in the transaction that applies the migrations and before it registers the space. A declared block is recorded the same way, as a manifest without details. The lines above are logged among the start's lines once the server listens (`chronicle start line=…`); `migrate` prints them on standard error after its other lines. `migrate` and `reseed-claim-order` resolve the identity as a serving start does; the reseed records nothing.
 
 The decision is recorded only while the ledger still holds the adoption it was made on. When another process's start adopted a manifest after this one read the ledger (two processes that start at the same time after a model change or on a new archive, a `migrate` beside a starting server), this start fails, `chronicle failure stage=migrate code=conflict`, and nothing of it exists: the ledger and the registered profiles are as the other start left them, and a manifest that was replaced is not adopted again by a start that could not ask its server. Start it again, as a supervisor's restart does: it reads the ledger anew and decides on what it finds. A declared block is decided and recorded the same way (its start reads the ledger before it is built, too). The start's first transaction, which applies the migration files and records the decision, runs at READ COMMITTED whatever the default level of the database or the role is: it sets the level itself before it takes the start lock, so that it reads the ledger as the starts before it left it.
 
@@ -1459,7 +1459,10 @@ first start that did not logs no such line.
    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038):
    `chronicle/scripts/embedding-part-counts.sql` prints `EMBPARTS.removable|0`). It is independent of the change;
    done before it, its statements do not write beside the change's.
-6. The clearing of the unserved vectors and the vacuum (precondition 4).
+6. The clearing of the unserved vectors and the vacuum (precondition 4). The clearing has ended when the script's
+   preflight prints `UNSERVED.chunks.to_clear|0` (`chronicle/scripts/clear-unserved-vectors.sql:224`). The vacuum is
+   the step's end, also where the first preflight prints that line: the line counts what is left to clear, and says
+   nothing of whether the space of what was cleared can be used again.
 7. The stored form of a new space's vectors (precondition 5; not built).
 8. The measurement (precondition 6; not made).
 9. For another number of dimensions: the vector index of the new dimensions is built concurrently, while the process
@@ -1469,17 +1472,26 @@ first start that did not logs no such line.
     serving process of Chronicle then holds), or every process is stopped and the endpoint and the `embedding` block
     are changed (a declared identity). Then
     the start that adopts (under the NixOS module that is the unit `chronicle-migrate`, which runs before the
-    server's), and then the restart of every other process of the deployment (precondition 7).
+    server's), and then the restart of every other process of the deployment (precondition 7). With a reported
+    identity neither the start that adopts nor a restart waits for a serving process's line of the hold (`embedding
+    service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`, a warning, which
+    comes with that process's next question for the manifest: every 30 seconds, or at once after an answer with
+    another stamp; "The embedding identity" above). A process that has not held yet has stored nothing of the other
+    model: it takes no vector from an answer that does not carry the stamp of its own manifest.
 11. After the change, when no return to the earlier model is intended: the index of the earlier dimensions is
     dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
-    dimensions, the index is built again ("Two spaces of the same dimensions").
+    dimensions, the index is built again ("Two spaces of the same dimensions"). Nothing tells an operator that a
+    change has ended: the server logs no line for it and has no view of it (precondition 3). It is read in the
+    database, as "How far the change is" below says.
 
 #### What the start does
 
 - **Migration 040** (applied by every start) creates two tables and nothing else: `ch_run_continuations` (which run
   a job continues that was put in another job's place) and `ch_embedding_space_changes` (the record of each
   retargeting). It rewrites no row and adds no lock to a start: its foreign key asks for `ch_jobs`, which every start
-  holds exclusively from migration 003 on. An earlier release neither reads nor writes the two tables.
+  holds exclusively from migration 003 on. An earlier release neither reads nor writes the two tables. No line of a
+  start says that the migration was applied. The database does: `SELECT version FROM ch_schema_migrations WHERE
+  version=40;` returns a row once a start of this release has applied it.
 - **Who is retargeted.** Every start, whatever it decided of its manifest (kept, adopted or unverified), in its
   first transaction, once the deployment's profile is registered and every user has a target: each owner whose
   target is a registered profile of the deployment's annotation identity on another embedding space gets the
@@ -1530,8 +1542,9 @@ first start that did not logs no such line.
   [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)). A
   start that is ended has written nothing: its process ends with the one line of a failed start and is started again,
   and that start retargets.
-- **The lines.** A start that succeeded logs them among its lines (`serve`: info lines `chronicle start …` once the
-  server listens, before its workers claim their first job; `migrate`: lines `chronicle …` on standard error):
+- **The lines.** A start that succeeded logs them among its lines (`serve`: info lines `chronicle start line=…` once
+  the server listens, before its workers claim their first job; `migrate`: lines `chronicle …` on standard error).
+  What follows `line=`, or `chronicle `, is:
   - the adoption's line, with the adopted and the replaced manifest: `embedding manifest adopted id=… model=…
     revision=… dimensions=… replaced=…`;
   - after an adoption, and only where owners are left on a profile of another embedding space, or on one that is
@@ -1567,7 +1580,12 @@ first start that did not logs no such line.
   invalid is refused at any size: `index ch_search_hnsw_d<d> is invalid (an interrupted concurrent build); before
   starting this release, in psql as the table's owner (the serving release may keep running): SET
   statement_timeout=0; SET lock_timeout=0; DROP INDEX CONCURRENTLY ch_search_hnsw_d<d>; <the build>;`. A valid index
-  passes whatever the table measures, and a missing one within the bound is built by the start, which goes on. **The
+  passes whatever the table measures, and a missing one within the bound is built by the start, which goes on. No
+  line of a start says that it built the index. The catalogue does, asked in psql as the owner of the table and with
+  the search path that the service has: `current_schema()` is then the schema where a start makes its relations,
+  the only one in which it looks for the index. `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON
+  c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relname='ch_search_hnsw_d<d>' AND
+  n.nspname=current_schema();` returns one row, `t`, once the index is built and valid. **The
   gate is asked twice**, by the same rule: before the start's first migration, and again immediately before the
   build. A start that the second ask refuses (the index is invalid by then, or missing over a table of more than the
   bound) rolls back with what its migrations did. A refused start leaves nothing: no adoption, no registered space,
@@ -1642,13 +1660,48 @@ first start that did not logs no such line.
 
   While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
   `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
-  or the Hybrid mode are refused, under a scope of sessions as without one: `unavailable`, "semantic and hybrid
-  search are refused while the archive is embedded again after a change of the embedding model: E of T sessions that
-  you can read are embedded; word search is not affected". E is the number of the reader's embedded sessions and T
-  that of its embedded and pending ones. Every wire carries the code and the text. No client falls back to word search
-  on this refusal: the command-line client's `search` without `--mode` falls back only on a failed query embedding
-  (`model-transport`, `model-timeout`, `model-http`) and on a hold (`embedding-held`), so its user asks with `--mode
-  lexical`. The refusal ends for a reader when the last pending session that it can read is published or has failed.
+  or the Hybrid mode are refused once their query is embedded, under a scope of sessions as without one, unless one
+  of the two refusals for a profile that is not registered comes first (below): `embedding-change`, "semantic and
+  hybrid search are refused while the archive is embedded again after a change of the embedding model: E of T
+  sessions that you can read are embedded; word search is not affected". E is the number of the reader's embedded
+  sessions and T that of its embedded and pending ones. Every wire carries the code and the text, and the operation
+  record has `outcome=embedding-change`. A search that is refused so has asked the embedding server first (the
+  search's text, or each text operand of an archive search, is embedded before the index is asked): during a change
+  the embedding server gets those requests from every refused search, beside the requests of the jobs. So this
+  refusal follows the query's embedding: a search whose query embedding is held or fails is answered as such a
+  search is at any time, whatever is pending ("The embedding identity" above says what a hold answers), and the
+  operation record has that outcome and not `embedding-change`. The server answers no other mode than the one asked.
+  The command-line client's `search` without `--mode` then asks again, once, in the lexical mode: it writes
+  `chronicle: hybrid search unavailable (<the refusal's text> [embedding-change]); showing lexical results` to
+  standard error and shows the result of the word search, with that search's status (it asks again likewise on a
+  hold, `embedding-held`, and on a failed query embedding, `model-transport`, `model-timeout`, `model-http`;
+  `cli/README.md`). Such a search is two search operations, the first with its embedding request, for as long as
+  the refusal lasts; with `--mode lexical` it is one, and nothing is embedded. With `--mode semantic` or `--mode
+  hybrid` the client does not ask again: it ends with status 6 and `chronicle: unavailable: Service temporarily
+  unavailable; no automatic mutation retry was attempted. Server embedding-change: <the refusal's text>`. The
+  dashboard's search asks nothing again and shows the refusal's text. The refusal lasts for a reader while a session
+  that it may read is pending. A session stops being so when it no longer meets that definition: for instance when
+  it is published under the new model, when its job fails, or when it is no longer one of the sessions above (it is
+  purged, or its owner is disabled or has its indexing off).
+
+  The command-line client and the server need not be of one build: a failure has the two fields that it had, so
+  neither fails to read the other. The client falls back only on a code that it knows and that the server sends. So
+  what a `search` without `--mode` does during a hold depends on `embedding-held` alone, and during a change, for a
+  reader with a pending session whose query was embedded, on `embedding-change` alone; every pairing of builds is
+  one row of each table. `<text>` is the server's sentence.
+
+  | During a hold, the server | The client | A `search` without `--mode` |
+  |---|---|---|
+  | does not send `embedding-held`: a server of before the code answers a hold `unavailable`, with the hold's sentence | any | no fallback: status 6, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: <text>` |
+  | sends `embedding-held` | knows it | lexical results with the notice |
+  | sends `embedding-held` | does not know it | no fallback: status 6, `chronicle: unavailable: The service returned an unrecognized error. Server embedding-held: <text>` |
+
+  | During a change, the server | The client | A `search` without `--mode` |
+  |---|---|---|
+  | does not send `embedding-change`: a server with the change of the embedding model and without the code answers this refusal `unavailable`. A server of before the change has no such refusal: a start of it that adopted another manifest, or had a changed `embedding` block, left the owners on their earlier profile until they rebuilt their archive index (the preconditions, above) | any | where the server has the refusal, no fallback: status 6, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: <text>` |
+  | sends `embedding-change` | knows it | lexical results with the notice |
+  | sends `embedding-change` | does not know it | no fallback: status 6, `chronicle: unavailable: The service returned an unrecognized error. Server embedding-change: <text>` |
+
   **No reader is refused for a waiting session**, or for an owner whose target is a registered profile of another
   embedding space. Where a session that the reader may read is published under a profile that is not registered, or
   has an owner without a target of a registered profile, the refusal is the one of before this release, `unavailable`,
@@ -1675,9 +1728,56 @@ first start that did not logs no such line.
   failure, and no others: a session that waits without a job under the deployment's profile has none to show, and a
   reader does not see another owner's jobs.
 - **How far the change is.** A reader reads it in the refusal's two numbers. An operator has the start's line (the
-  sessions queued at the retargeting), each owner's jobs in **Activity**, and the workers' lines (`windows accepted
-  … reusedDecisions=N`, the decisions that an attempt took from another run). The server's read of a reader's three
-  counts (embedded, pending, waiting) has no operation and no view in this release.
+  sessions queued at the retargeting), each owner's jobs in **Activity**, and the workers' lines `windows accepted
+  jobId=claim=… fence=claim.1=… totalWindows=total=… reusedDecisions=decisions=N`, with the decisions that an
+  attempt took from another run (the log names each value by the expression that it is of, so a value stands after
+  two names). The server's read of a reader's three counts (embedded, pending, waiting) has no operation and no view
+  in this release, and nothing says that a change has ended. An operator reads that in the database, with the
+  `profile` of the start's line `embedding space last changed`:
+
+  ```sql
+  SELECT state,count(*) FROM ch_jobs WHERE profile='<profile>' GROUP BY state;
+  ```
+
+  It counts every job of the deployment's profile, also the jobs of sessions and revisions that arrived meanwhile.
+  **The change has ended when it returns no row `Running`, and every job of its row `Queued` is of an owner whose
+  jobs no worker claims.** A worker claims an owner's jobs only while the owner is an enabled user and has indexing
+  on, and the start queues the heads of the other owners that it retargets all the same: their jobs stay `Queued`,
+  are no part of the change's work, and no reader is refused for their sessions. The `Queued` jobs by owner, with
+  what decides it:
+
+  ```sql
+  SELECT s.owner,u.enabled,i.admin_override,i.user_choice,count(*)
+  FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id JOIN ch_users u ON u.id=s.owner
+    LEFT JOIN ponygirls_indexing_preferences i
+      ON i.service='chronicle' AND i.owner_key=encode(sha256(convert_to(s.owner,'UTF8')),'hex')
+  WHERE j.profile='<profile>' AND j.state='Queued' GROUP BY 1,2,3,4;
+  ```
+
+  An owner's indexing is on where the first of these that is set is true: the administrator's override
+  (`admin_override`), the owner's choice (`user_choice`), and the configured default (`indexing.defaultEnabled` of
+  the server's configuration, true where the configuration does not state it). So the change has ended when nothing
+  is `Running` and this read returns no owner who is enabled and whose indexing is on. What then waits for a person
+  is the failed jobs of the sessions' heads, of published sessions and of sessions never published, here by their
+  error ("The two job errors of a change" says what each needs):
+
+  ```sql
+  SELECT j.error,count(*) FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id
+  WHERE j.profile='<profile>' AND j.state='Failed' AND j.revision=s.revision AND NOT s.tombstone GROUP BY j.error;
+  ```
+
+  A published session can also wait without a job. The next statement counts the sessions that are still published
+  under a profile of another embedding space (`<space>` is the `space` of the same line), by the state of the job of
+  their head under the deployment's profile. It is no test of the end: a session that was never published is in
+  none of its rows. Its row without a state is the sessions that wait without a job: the start gave them none ("The
+  jobs of their sessions"), or their owner targets another profile.
+
+  ```sql
+  SELECT j.state,count(*) FROM ch_sources s
+    JOIN ch_generations g ON g.id=s.published JOIN ch_index_profiles p ON p.profile=g.profile
+    LEFT JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile='<profile>'
+  WHERE NOT s.tombstone AND p.embedding_space<>'<space>' GROUP BY j.state;
+  ```
 - **A process of the earlier identity, until it is restarted.** It keeps the profile it was started under.
   - *With a reported identity* it holds once the embedding server reports the other manifest ("The embedding
     identity" above): its lanes begin no claim, and its semantic and hybrid searches answer `embedding-held`.
@@ -1724,15 +1824,20 @@ first start that did not logs no such line.
 - **`embedding-space-superseded`** (no failure stage): an unfinished job of another profile than the deployment's
   that the start ended. "The jobs of their sessions" above says where the start put a job under the new profile in
   its place. For as long as it is no job of its owner's target, `RetryJob` answers `conflict` for it and **Retry
-  failed** does not select it. After a return to its profile it is a job of its owner's target again, and the
-  retries treat it as any failed job.
+  failed** does not select it. A start that returns to its profile writes the row again wherever it gives the
+  session's head a job under that profile ("The jobs of their sessions"): as `Queued`, or as `Failed` with the error,
+  the failure stage and the attempts of the head's job under the profile that the start leaves, which can be this
+  error again. Where the start gives the head none, the row stays as it is. A job with this error that is the job of
+  its session's head under its owner's target is retried as any failed job. A superseded job of a revision below its
+  session's head is written by no start and taken by no retry.
 - **`annotation-decision-unmatched`** (failure stage `Annotation`): a job that embeds its session again found, for a
   window of published content, no decision of the published generation that is verified for the window's input. The
   code is terminal: the job is `Failed` at once, whatever its attempts, and no annotation request was sent. The
-  worker logs, as warnings, `window decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=…
-  publishedGeneration=… governingVersion=… stored=own|reference|none verified=input|named|none
-  contentKey=true|false` (what the run of the published generation held at the window, a decision of its own, a
-  reference to another run's or nothing, and how far that was verified), then `window failed …` and `job failed …`;
+  worker logs, as warnings, `window decision unmatched jobId=claim=… fence=claim.1=… windowOrdinal=index=…
+  totalWindows=total=… publishedGeneration=generation=… governingVersion=governing_version=…
+  stored=stored=own|reference|none verified=verified=input|named|none contentKey=content_key=true|false` (what the
+  run of the published generation held at the window, a decision of its own, a reference to another run's or
+  nothing, and how far that was verified), then `window failed jobId=claim=… …` and `job failed jobId=claim=… …`;
   its lane then waits 2 s before its next claim. The windows before the failing one were embedded, and their
   embedding parts stay while the job is `Failed` at its session's head.
   - *The session meanwhile.* It stays published as it was, and is a waiting session (above): word search serves its
@@ -1753,11 +1858,16 @@ first start that did not logs no such line.
     many sessions of an archive these are is what precondition 1 counts.
 - **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
   or of a session never published, is written under the new profile with the error, the failure stage and the
-  attempts it had. Nothing runs until its owner retries it (**Retry indexing job**, **Retry failed**). The retried
-  job asks the annotation model only for a window that is not wholly of published content; a window of published
-  content whose decision does not verify fails `annotation-decision-unmatched`, as above. Until then a published
-  session of this kind is a waiting session: before the change the semantic and hybrid modes served its published
-  revision, and after it they do not.
+  attempts it had. Nothing runs until its owner retries it (**Retry indexing job**, **Retry failed**). What the
+  retried job asks of the annotation model depends on the publication of its session under the job's annotation
+  identity. Published so under another embedding space, as after a change: only a window that is not wholly of
+  published content, and of those only where it finds no decision that a run had accepted ("The job of a session"
+  above); a window of published content whose decision does not verify fails `annotation-decision-unmatched`, as
+  above. Published so under the job's own embedding space, as after a return to the earlier model, or not published
+  so at all: the published decisions do not bind the job, and it asks the annotation model for every window that it
+  indexes and for which it finds no accepted decision, a window of published content included. How many windows a
+  retry asks, nothing of this release tells before it. Until its owner retries it, a session of this kind that is
+  published under another embedding space than the deployment's is a waiting session.
 - **A failure that fails many jobs** (the embedding server refusing during the change until the attempts are spent)
   leaves their sessions waiting and their readers not refused. The jobs' states in **Activity** show it, and each
   owner's **Retry failed** queues them again.
@@ -1824,8 +1934,38 @@ retired, entries not yet vacuumed, and the pieces of waiting sessions for as lon
 short. A short leg is run again under the larger budget or ranked exactly, and fails if it is still short
 (`unavailable`, "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching
 chunks …"): a leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
-not affected. How often a leg is short after such a change was not measured. After the change the index is built
-again from the rows that are left, in psql as the owner of the table:
+not affected. How often a leg is short after such a change was not measured. The index is built again from the rows
+that are left once the change has ended ("How far the change is" above) and nothing waits to be retired. What waits
+is in three tables:
+
+- `ch_lineage_retirements`: the switch of a publication without a parent, as the publications of the change are,
+  puts the lineage of the generation that it replaces there, where that generation has one (and its own, of a
+  generation that a release before migration 028 had staged in part); the lineage's retirement queues its
+  generations in the next table, and then deletes the row;
+- `ch_generation_retirements`: the same switch puts the generation that it replaces there, a lineage's retirement the
+  generations of the lineage, and the publication of an owner's rebuild every other generation of the session; a row
+  is deleted when its generation's retirement is done (of a replaced generation: its search rows and vectors are
+  deleted);
+- `ch_search_retirements`: the switch of an incremental publication puts the ranges of pieces that it supersedes
+  there; a row is deleted when the search rows and vectors of its range are.
+
+The worker retires after its publication, and the maintenance pass what is left. Each reads the three tables one
+after another, so the generations' table alone can be empty while a lineage still has its generations to queue. One
+statement reads the three in one snapshot:
+
+```sql
+SELECT (SELECT count(*) FROM ch_lineage_retirements) AS lineages,
+  (SELECT count(*) FROM ch_generation_retirements) AS generations,
+  (SELECT count(*) FROM ch_search_retirements) AS ranges;
+```
+
+A row of the second or the third table that is still there after several passes names chunks that a staged or a
+published generation holds: the pass that meets it changes nothing of them, leaves the row queued, and logs a
+warning that begins `search row retirement left queued`, at every pass. No writer of this release queues such a
+row; while one is there the counts do not reach 0, and waiting does not change that. Its chunks are not deleted, so
+the rebuild loses nothing by being made with it there, and the row is looked into by its warning.
+
+The rebuild follows when all three are 0, in psql as the owner of the table:
 
 ```sql
 SET statement_timeout = 0;
@@ -1870,7 +2010,22 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   this release is installed: on a database where it returns a row then, the installation is itself the one-way
   step, also where the first start retargets nobody, because the jobs of this release there take decisions across
   the registered profiles of their annotation identity and record references that an earlier release cannot read.
-- **The way back is the backup** (precondition 2). No undo exists, and none is specified.
+- **The way back is the backup** (precondition 2). No undo exists, and none is specified. The repository has no
+  command of a restore: it is made with the deployment's own tool ("Failure recovery" below), with every process of
+  the deployment stopped. For a return to the release before, what is restored is the backup of the order's step 1,
+  taken before this release was installed (a backup taken later serves the release before only if the statement
+  above returned no row on it). Three things hold before the release before is started on the restored database.
+  The deployment's configuration names that database. The service's role is admitted to it and holds its privileges
+  there, those on the database itself among them: the rehearsal restored into a database that it had made, and had
+  to give the role `CONNECT` and `TEMPORARY` on it. And the embedding identity is the one of the backup's manifest:
+  the embedding server serves that model again, or the `embedding` block declares it again. A start of that release
+  under another identity adopts that one into the restored database, and a change of the endpoint afterwards does
+  not take the adoption back. A start that the database does not admit ends with one line, which a preparation run
+  of the rehearsal had so: `chronicle failure stage=database-wait code=jdbc-28000 error=JdbcFailure
+  message="database-unavailable"` (the code is `jdbc-` and the database's SQLSTATE). To check after the start: the
+  statement above returns what it returned when the backup was taken (no row, where the installation was not itself
+  past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
+  search answers.
 
 Chronicle's storage on ClickHouse retargets nobody: it has no publications, and a start there leaves an owner of
 another embedding space as it is.
@@ -1960,7 +2115,7 @@ A direct `pi` launch needs no wrapper: Pi's MCP entry resolves its Authorization
 - Collector `--status` shows coverage, pending requests, quarantines and conflicts. Lost acknowledgements retry the same bytes/request ID. Resolve CAS conflicts explicitly; do not silently rewrite expected revisions.
 - Exclusions/redaction act before spool/upload. Purge an accidentally uploaded source, then drop/tombstone or exclude it locally; see the collector's `--drop` procedure. Redaction cannot guarantee recognition of arbitrary secrets in prose.
 - Changing the annotation model, revision or request policy changes the index profile. `strict-json-schema-32k` sends the same schema as `strict-json-schema`, with `max_tokens=32768` and no model-template override. Startup does not retarget existing owners for such a change; a changed embedding model is another matter, which the start itself acts on ("A change of the embedding model" under "Models"). If the embedding space is unchanged, use **Maintenance → Review profile switch → Switch without backfill** to use the deployed profile for new sessions and new revisions only. This queues zero replacement jobs, stops unfinished work on obsolete profiles, and leaves existing publications and historical views intact. Use **Rebuild archive index** instead only when you want to replace the existing archive index. Verify any rebuild cohort to completion rather than treating queued work as success.
-- Back up the **whole** database, including archive, memberships, receipts, jobs and index profiles. Use `pg_dump`/`pg_restore` or a tested PostgreSQL backup system; periodically restore into a separate database and verify raw retrieval and search. An index-only backup is insufficient.
+- Back up the **whole** database, including archive, memberships, receipts, jobs and index profiles. Use `pg_dump`/`pg_restore` or a tested PostgreSQL backup system; periodically restore into a separate database and verify raw retrieval and search. An index-only backup is insufficient. The repository has no command of a restore. What is restored after a change of the embedding model, and what is checked before the start and after it, is in "The one-way step" under "Models".
 
 ## Verification
 

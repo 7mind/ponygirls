@@ -16,7 +16,10 @@ export class RemoteError extends CliError { constructor(code: ErrorCode, message
 const EMBEDDING_FAILURES: Record<string, string> = { 'model-transport': 'embedding service unreachable', 'model-timeout': 'embedding service timed out', 'model-http': 'embedding service returned an HTTP error' };
 // Server codes by which the server refuses a semantic/hybrid search for the state of its embedding model (CONTRACT.md); their messages are sentences of the
 // server's own, which the fallback notice shows. The texts here stand in where the server sent no message. The codes are no members of `failures`.
-const EMBEDDING_REFUSALS: Record<string, string> = { 'embedding-held': 'the embedding service reports another model than the index was built with' };
+const EMBEDDING_REFUSALS: Record<string, string> = {
+  'embedding-held': 'the embedding service reports another model than the index was built with',
+  'embedding-change': 'the archive is embedded again after a change of the embedding model',
+};
 /** Why a defaulted hybrid search falls back, for its notice; null for every failure that is no fallback. Decided by the server's code alone. */
 export function embeddingFailure(error: unknown): string | null {
   if (!(error instanceof RemoteError) || error.remoteCode === null) return null;

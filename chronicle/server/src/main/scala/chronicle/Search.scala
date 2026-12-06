@@ -77,13 +77,13 @@ trait SearchIndex {
     *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus
     *    with a piece in the configured space is found and counted; a backend that cannot give a leg its nearest pieces
     *    fails `unavailable` and returns no partial window. These modes also fail `unauthorized` for a reader that is not
-    *    an enabled user, and `unavailable`, under a scope as without one, for two states of the sessions that the
-    *    reader may read and whose owner's indexing is on, published or not: while one of them is ''pending''
-    *    ([[embeddingProgress]]), with the detail [[Application.embeddingChange]] of that read's `embedded` and
-    *    `pending`; and while one of them is published under a profile that is not registered, or has an owner
-    *    without a target of a registered profile. No reader is refused for a ''waiting'' session, or for an owner
-    *    whose target is a registered profile of another embedding space: a waiting session has no piece in the
-    *    configured space, so it is in no window, and the lexical mode finds it.
+    *    an enabled user, and, under a scope as without one, for two states of the sessions that the reader may read
+    *    and whose owner's indexing is on, published or not: `unavailable` while one of them is published under a
+    *    profile that is not registered, or has an owner without a target of a registered profile; and otherwise
+    *    `embedding-change` while one of them is ''pending'' ([[embeddingProgress]]), with the detail
+    *    [[Application.embeddingChange]] of that read's `embedded` and `pending`. No reader is refused for a
+    *    ''waiting'' session, or for an owner whose target is a registered profile of another embedding space: a
+    *    waiting session has no piece in the configured space, so it is in no window, and the lexical mode finds it.
     *  - '''Under a scope''' a semantic leg is complete, whatever the corpus outside the scope holds: its window is the
     *    nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could
     *    not reach them. The refusals of the reader and of the corpus as a whole stay as they are.
