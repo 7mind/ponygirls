@@ -1169,3 +1169,42 @@ in two ways, each by a predicate that the service has, and are not mixed:
 
 A8's sentence reads accordingly: "… the rehearsal times a leg under predicates that the service has, at the
 shares of A11, …".
+
+**A12. The longest wait of an erasing unit for its owner's lock (SV.R29, its first paragraph and row 4; SV.R19,
+step 1; the review of the build's second group, 2026-12-06).** SV.R29 has the unit wait "at most `vectorLockWait`:
+5 s, and never more than a quarter of the deployment's lock timeout", and its row 4 has a wait that runs out end as
+a lock timeout, `55P03`, after which the pass goes on with its next owner and step. Two cases were not said, and
+the build's first form failed in each.
+
+- *A statement timeout shorter than that wait.* A unit's transaction is an ordinary one of `Database.maintenance`,
+  under the deployment's statement timeout (`databaseLimits.statementTimeoutMs`: any value from 1 ms to an hour is
+  accepted; 30 s in the service's module, 2 s in the third case of the restart acceptance). Where it is shorter
+  than the wait, PostgreSQL ends the lock's request by the statement timeout, SQLSTATE `57014`, which is no
+  pass-over: the unit fails, its step fails, and a pass ends at its first step that fails (SV.R20). An owner whose
+  batches outlast the statement timeout at each request would so keep every pass from the rest of `deletePurged`
+  and from every later step. **The wait is therefore also never more than half of the statement timeout of the
+  unit's session** (a session without one has no such bound). The lock timeout then ends the request first, as
+  `55P03`, with that half as its margin, and row 4 holds as written. The request is given no longer statement
+  timeout than the deployment's, and a cancellation of it (`57014`: an operator's `pg_cancel_backend`, the
+  statement timeout of the deployments of the next point) is not taken for a pass-over: it fails the unit, as it
+  fails any statement.
+- *A bound below a millisecond.* PostgreSQL counts a lock timeout in whole milliseconds, and 0 is none. **The wait
+  is the least of its three bounds in whole milliseconds, and never less than one millisecond.** So with a lock
+  timeout below 4 ms the unit waits 1 ms, which is more than a quarter of it (at a lock timeout of 1 ms, the whole
+  of it), and with a statement timeout of 1 or 2 ms the statement timeout can end the request first. On such a
+  deployment every statement of the service that waits for a lock, or runs, for those few milliseconds fails;
+  nothing more is built for it.
+
+SV.R29's sentence reads accordingly: "… takes it **exclusively**, waiting at most `vectorLockWait`: 5 s, never more
+than a quarter of the deployment's lock timeout and never more than half of its statement timeout, in whole
+milliseconds and at least one." With the module's values the wait is 5 s, as before. *Fails without it:*
+`TextVectorErasureTest`: "a unit behind a batch that outlasts the session's statement timeout is passed over, and
+the call goes on with its next owner"; the case of the bounds, with its rows of a statement timeout.
+
+**A13. "Once" in SV.R15 (the same review).** SV.R15 has the query's vector "converted once, by one function of the
+server". That is one function and one value, and no count of calls: every statement that a search by meaning sends
+binds the text that `StoredVector.query` gives for the query's vector, and the memory model ranks by the same
+value. The function is pure (today's check, the scaling in 8-byte floats, the rounding), so a search that sends a
+further statement (the many-match form, the exact pass after a short leg, an operand of the Archive compiled
+again) may call it again: no answer, no refusal and no distance differs by that. The review found that the
+builders call it for each statement; that is recorded here and changes nothing.
