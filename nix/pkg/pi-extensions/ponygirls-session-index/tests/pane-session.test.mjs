@@ -164,7 +164,7 @@ test('a change saved in the settings pane is carried out at once, without a turn
   assert.equal(facts.State, 'on (session setting) · session_recall is offered');
   assert.equal(facts.Indexes, 'the conversation of every session · the activity of every session');
   assert.match(facts.Worker, new RegExp(`^this session's worker holds the lease \\(pid ${worker}\\) · `));
-  assert.match(facts.Indexed, /^2 of 2 session files · \d+ B of text counted for this setting$/);
+  assert.match(facts.Indexed, /^2 of 2 session files in full · \d+ B of text counted for this setting$/);
   status.pane.handleInput(ESCAPE);
   await ended(status.showing, 'the command of the status pane ends');
 

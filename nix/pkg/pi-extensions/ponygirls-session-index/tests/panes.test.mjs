@@ -2,8 +2,9 @@
 // code than the index's, in each state that a real worker brings a catalogue to; off and before any catalogue it
 // reads nothing and makes nothing; a reading that is late or fails is said in place of the facts.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { collectPonyEntries } from '@ponygirls/pi-ui';
 import { inProcess } from '../src/asking.ts';
@@ -11,8 +12,8 @@ import { LEASE_EXPIRY_MILLISECONDS } from '../src/indexer.ts';
 import { COMMAND, PANE_READ_BOUND_MILLISECONDS, readInProcess } from '../src/pane-command.ts';
 import { readIndex } from '../src/pane-reading.ts';
 import { INDEXED_FILE, SWITCH_FILE } from '../src/settings.ts';
-import { append, bench, entries, holdingBench, Random, withScratch } from './support.ts';
-import { DAY, NARROW, WIDE, corpusOf, ended, factsOf, harness, listing, size, sizeOf, sum, textOf } from './pane-support.mjs';
+import { Corpus, append, bench, entries, header, holdingBench, lineOf, Random, user, withScratch, write } from './support.ts';
+import { DAY, NARROW, WIDE, corpusOf, diskOf, ended, factsOf, harness, listing, size, sizeOf, sum, textOf } from './pane-support.mjs';
 
 const ON = JSON.stringify({ version: 2, enabled: true });
 const MAIN = 'conversation-and-main-activity', EVERY = 'everything', NONE = 'conversation-only';
@@ -59,7 +60,9 @@ function fixture(scratch, main, subagent, entriesEach) {
 async function facts(h) {
   const { drawn: [wide, narrow], details } = await h.status([WIDE, NARROW]);
   for (const [drawn, width] of [[wide, WIDE], [narrow, NARROW]]) for (const line of drawn) assert.ok(line.length <= width, `${width}: ${line}`);
-  assert.deepEqual(factsOf(narrow), factsOf(wide), 'the facts at 60 columns are those at 100');
+  // A path that is longer than a line is broken after a slash, at either width: the facts are compared without their blanks.
+  const unspaced = drawn => Object.fromEntries(Object.entries(factsOf(drawn)).map(([label, value]) => [label, value.replace(/\s+/g, '')]));
+  assert.deepEqual(unspaced(narrow), unspaced(wide), 'the facts at 60 columns are those at 100');
   return { facts: factsOf(wide), wide, narrow, details };
 }
 const title = (state, width) => { const right = ` ${state} ──`; return `── Session index ${'─'.repeat(width - 17 - right.length)}${right}`; };
@@ -159,8 +162,8 @@ test('first build: while no pass has begun, and while no file was read to its en
       assert.equal(made.indexer.acquire(), true);
       assert.equal(made.index.catalogue.setting(), null);
       const begun = await facts(h);
-      assert.equal(begun.facts.Worker, `this session's worker holds the lease (pid ${process.pid}) · first build · 0 of 0 session files read to their end · lease renewed 2s ago`);
-      assert.equal(begun.facts.Indexed, '0 of 0 session files · 0 B of text counted for this setting');
+      assert.equal(begun.facts.Worker, `this session's worker holds the lease (pid ${process.pid}) · first build · 0 of 0 session files read once to the last whole line · lease renewed 2s ago`);
+      assert.equal(begun.facts.Indexed, '0 of 0 session files in full · 0 B of text counted for this setting');
       assert.equal(begun.facts.Waiting, 'nothing');
       // Told to stop, it ends its pass at the first place where it hears: before it gives the 256th file its row.
       assert.equal((await made.indexer.pass(MAIN, { stopped: () => true })).complete, false);
@@ -171,25 +174,25 @@ test('first build: while no pass has begun, and while no file was read to its en
       assert.deepEqual(listed.facts, {
         State: 'on (global setting) · session_recall is offered',
         Indexes: 'the conversation of every session · the activity of main sessions',
-        Indexed: '0 of 255 session files · 0 B of text counted for this setting',
+        Indexed: '0 of 255 session files in full · 0 B of text counted for this setting',
         Waiting: `255 session files · ${size(sum(registered.map(file => sizeOf(file) - file.headerBytes)))} of session files to read · activity of 200 session files to add (${size(sum(mains.map(file => file.headerBytes)))} to read again)`,
-        Worker: `this session's worker holds the lease (pid ${process.pid}) · first build · 0 of 255 session files read to their end · lease renewed 2s ago`,
-        Index: `${h.root} · ${size(readIndex({ root: h.root, setting: MAIN }, { now: () => 0 }).reading.diskBytes)} on disk`,
+        Worker: `this session's worker holds the lease (pid ${process.pid}) · first build · 0 of 255 session files read once to the last whole line · lease renewed 2s ago`,
+        Index: `${h.root} · ${size(diskOf(h.root))} on disk`,
       });
       assert.equal(listed.wide[0], title('on · global', WIDE));
       // The next pass gives the other files their rows and reads one file, the newest, to its end.
       assert.equal((await made.indexer.pass(MAIN, { stopped: () => true })).complete, false);
       const [newest, ...others] = files;
       const one = await facts(h);
-      assert.equal(one.facts.Indexed, `1 of 300 session files · ${size(textOf([newest])[MAIN])} of text counted for this setting`);
+      assert.equal(one.facts.Indexed, `1 of 300 session files in full · ${size(textOf([newest])[MAIN])} of text counted for this setting`);
       assert.equal(one.facts.Waiting, `299 session files · ${size(sum(others.map(file => sizeOf(file) - file.headerBytes)))} of session files to read · activity of 199 session files to add (${size(sum(others.filter(file => file.origin === 'main').map(file => file.headerBytes)))} to read again)`);
-      assert.equal(one.facts.Worker, `this session's worker holds the lease (pid ${process.pid}) · indexing · 1 of 300 session files read to their end · lease renewed 2s ago`);
+      assert.equal(one.facts.Worker, `this session's worker holds the lease (pid ${process.pid}) · indexing · 1 of 300 session files read once to the last whole line · lease renewed 2s ago`);
       // The value list: figures of the one file, and of how many files they are.
       const { showing } = await h.settings();
       h.keys('\t', '\t', '\x1b[B');
       await h.act('\r');
       const counted = textOf([newest]);
-      assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed · text counted in 1 of 300 session files',
+      assert.deepEqual(h.selections.at(-1), { title: 'Activity indexed · text counted in 1 session file; 299 of 300 have more to read',
         options: [`main sessions (default) · ${size(counted[MAIN])} of text`, `every session · ${size(counted[EVERY])} of text`, `none · ${size(counted[NONE])} of text`] });
       await h.close(showing);
       assert.ok(corpus.agentDirectory);
@@ -216,15 +219,14 @@ test('up to date: every figure against a count of the files; whose worker holds 
         sleep: async () => { sleeps += 1; if (sleeps === 2) { arrived(); await held; worker.step = STEP_MILLISECONDS; } } });
       await waiting;
       const text = textOf(files);
-      const disk = () => size(readIndex({ root: h.root, setting: MAIN }, { now: () => 0 }).reading.diskBytes);
       const idle = await facts(h);
       assert.deepEqual(idle.facts, {
         State: 'on (global setting) · session_recall is offered',
         Indexes: 'the conversation of every session · the activity of main sessions',
-        Indexed: `7 of 7 session files · ${size(text[MAIN])} of text counted for this setting`,
+        Indexed: `7 of 7 session files in full · ${size(text[MAIN])} of text counted for this setting`,
         Waiting: 'nothing',
         Worker: `this session's worker holds the lease (pid ${process.pid}) · idle · lease renewed 2s ago`,
-        Index: `${h.root} · ${disk()} on disk`,
+        Index: `${h.root} · ${size(diskOf(h.root))} on disk`,
       });
       assert.ok(text[NONE] > 0 && text[NONE] < text[MAIN] && text[MAIN] < text[EVERY], 'the three values index different text of the fixture');
       assert.equal(idle.details[1], 'Session index: on · global');
@@ -260,12 +262,12 @@ test('up to date: every figure against a count of the files; whose worker holds 
       assert.equal(made.index.catalogue.lease(), null, 'a worker that is told to stop gives the lease back');
       const stopped = await facts(h);
       assert.equal(stopped.facts.Worker, `no worker holds the lease · this session's worker (pid ${process.pid}) has not taken it`);
-      assert.equal(stopped.facts.Indexed, `7 of 7 session files · ${size(text[MAIN])} of text counted for this setting`, 'the catalogue has not seen the files grow');
+      assert.equal(stopped.facts.Indexed, `7 of 7 session files in full · ${size(text[MAIN])} of text counted for this setting`, 'the catalogue has not seen the files grow');
       assert.equal(made.indexer.acquire(), true);
       assert.equal((await made.indexer.pass(MAIN, { stopped: () => true })).complete, false);
       const partly = await facts(h);
       const counted = textOf(files.map(file => file === older ? { ...file, upTo: before } : file));
-      assert.equal(partly.facts.Indexed, `6 of 7 session files · ${size(counted[MAIN])} of text counted for this setting`);
+      assert.equal(partly.facts.Indexed, `6 of 7 session files in full · ${size(counted[MAIN])} of text counted for this setting`);
       assert.equal(partly.facts.Waiting, `1 session file · ${size(sizeOf(older) - before)} of session files to read`);
       assert.notEqual(counted[MAIN], text[MAIN]);
       assert.ok(worker.time > DAY);
@@ -288,13 +290,13 @@ test('a change of the setting being carried out: what the worker still has to ad
       assert.equal((await made.pass(EVERY)).complete, true);
       const whole = await facts(h);
       assert.equal(whole.facts.Indexes, 'the conversation of every session · the activity of every session');
-      assert.equal(whole.facts.Indexed, `7 of 7 session files · ${size(text[EVERY])} of text counted for this setting`);
+      assert.equal(whole.facts.Indexed, `7 of 7 session files in full · ${size(text[EVERY])} of text counted for this setting`);
       assert.equal(whole.facts.Waiting, 'nothing');
       // The account now leaves all activity out; the worker has not begun a pass under that.
       saved(NONE);
       const told = await facts(h);
       assert.equal(told.facts.Indexes, 'the conversation of every session · no activity · the worker\'s last pass began under "every session"');
-      assert.equal(told.facts.Indexed, `7 of 7 session files · ${size(text[NONE])} of text counted for this setting`);
+      assert.equal(told.facts.Indexed, `7 of 7 session files in full · ${size(text[NONE])} of text counted for this setting`);
       assert.equal(told.facts.Waiting, 'activity of 7 session files to remove');
       assert.equal(told.wide[0], title('on · global', WIDE));
       // The worker removes the activity of one file and is stopped.
@@ -303,12 +305,12 @@ test('a change of the setting being carried out: what the worker still has to ad
       const removing = await facts(h);
       assert.equal(removing.facts.Indexes, 'the conversation of every session · no activity');
       assert.equal(removing.facts.Waiting, 'activity of 6 session files to remove');
-      // The settings pane's row says the same, and its description what the answers say meanwhile.
+      // The settings pane's row says the same, and its description what is left.
       const { showing } = await h.settings();
       h.keys('\x1b[B');
       const drawn = h.settingsPane().render(WIDE).map(line => line.trimEnd());
       assert.ok(drawn.includes('▌  ✎  Activity indexed  ·        none · global  activity to remove: 6 session files'), drawn.join('\n'));
-      assert.ok(drawn.join(' ').includes('The activity of 6 session files is still to be removed; answers say until then that the index is being changed. The conversation of every session is always indexed.'));
+      assert.ok(drawn.join(' ').includes('The activity of 6 session files is still to be removed. The conversation of every session is always indexed.'));
       await h.close(showing);
       assert.equal((await made.pass(NONE)).complete, true);
       assert.equal((await facts(h)).facts.Waiting, 'nothing');
@@ -324,7 +326,7 @@ test('a change of the setting being carried out: what the worker still has to ad
       assert.equal((await made.indexer.pass(MAIN, { stopped: () => true })).complete, false);
       const added = await facts(h);
       assert.equal(added.facts.Waiting, `activity of 2 session files to add (${size(sum(mains.slice(1).map(sizeOf)))} to read again)`);
-      assert.equal(added.facts.Indexed, `7 of 7 session files · ${size(text[MAIN])} of text counted for this setting`);
+      assert.equal(added.facts.Indexed, `7 of 7 session files in full · ${size(text[MAIN])} of text counted for this setting`);
       assert.equal(settled, 0);
     } finally {
       made.close();
@@ -362,7 +364,7 @@ test('a failure: a pass that failed, after which nobody holds the lease; a file\
       const again = await facts(h);
       assert.equal(again.facts.Error, undefined);
       assert.equal(again.wide[0], title('on · global', WIDE));
-      assert.equal(again.facts.Indexed.startsWith('3 of 3 session files'), true);
+      assert.equal(again.facts.Indexed.startsWith('3 of 3 session files in full · '), true);
       assert.ok(running instanceof Promise);
     } finally {
       made.close();
@@ -380,7 +382,7 @@ test('a failure: a pass that failed, after which nobody holds the lease; a file\
       const shown = await facts(h);
       assert.ok(worker.time + LATER_MILLISECONDS - failure.at >= 60_000 && worker.time + LATER_MILLISECONDS - failure.at < 120_000);
       assert.equal(shown.facts.Error, 'failed 1m ago: Error: git could not say');
-      assert.equal(shown.facts.Indexed.startsWith('3 of 3 session files'), true, 'the files are indexed all the same');
+      assert.equal(shown.facts.Indexed.startsWith('3 of 3 session files in full · '), true, 'the files are indexed all the same');
       assert.equal(shown.facts.Worker.startsWith(`this session's worker holds the lease (pid ${process.pid}) · `), true);
       assert.equal(shown.wide[0], title('attention', WIDE));
     } finally {
@@ -571,7 +573,7 @@ test('outside the terminal interface both commands give their rows as text: a no
       await made.pass(MAIN);
       const text = textOf(files);
       const status = ['Session index: on · global', 'State: on (global setting) · session_recall is offered',
-        'Indexes: the conversation of every session · the activity of main sessions', `Indexed: 3 of 3 session files · ${size(text[MAIN])} of text counted for this setting`, 'Waiting: nothing'];
+        'Indexes: the conversation of every session · the activity of main sessions', `Indexed: 3 of 3 session files in full · ${size(text[MAIN])} of text counted for this setting`, 'Waiting: nothing'];
       const settings = ['Session index settings', 'Session index: on (global); session inherit; project inherit; global on',
         'Activity indexed: main sessions (default); session closed (One index for the whole account: set it on the global tab.); project closed (One index for the whole account: set it on the global tab.); global inherit',
         'Values of Activity indexed:', `- main sessions (default) · ${size(text[MAIN])} of text`, `- every session · ${size(text[EVERY])} of text`, `- none · ${size(text[NONE])} of text`];
@@ -628,5 +630,116 @@ test('the entry of the /pony overview: what the session holds, without a look at
     assert.deepEqual(stopped.facts[0][2], { label: 'Worker', value: [{ text: 'this session\'s worker ended: it ended with code 1', state: 'error' }] });
     assert.deepEqual(h.asked, []);
     assert.deepEqual(h.notices, []);
+  });
+});
+
+test('a file whose last line is not finished: its text is counted and shown, it is not read in full, and no file is said to be read to its end', async () => {
+  await withScratch(async (scratch) => {
+    const corpus = new Corpus(scratch);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
+    const { worker, reader } = clocks();
+    const h = harness({ agentDir: corpus.agentDirectory, cwd, clock: reader });
+    h.state.half = { offered: true, setting: MAIN, worker: process.pid, ended: null };
+    // A header, a whole prompt, and a line that Pi is still writing.
+    const unfinished = { path: corpus.mainPath('--project--', 'unfinished'), origin: 'main' };
+    const tail = lineOf(user(2, 'a prompt whose line has no end yet')).slice(0, -1);
+    const whole = [header('unfinished', scratch), user(1, 'the harbour light, in a line that is whole')].map(lineOf).join('');
+    writeFileSync(unfinished.path, whole + tail);
+    const made = bench({ root: h.root, agentDirectory: corpus.agentDirectory, clock: worker });
+    try {
+      assert.equal(made.indexer.acquire(), true);
+      assert.equal((await made.pass(MAIN)).complete, true);
+      // By other code than the index's: the text of the file up to its last whole line.
+      const counted = textOf([{ ...unfinished, upTo: Buffer.byteLength(whole) }]);
+      assert.equal(counted[NONE], Buffer.byteLength('the harbour light, in a line that is whole'));
+      const one = await facts(h);
+      assert.equal(one.facts.Indexed, `0 of 1 session file in full · ${size(counted[MAIN])} of text counted for this setting`);
+      assert.equal(one.facts.Waiting, `1 session file · ${size(Buffer.byteLength(tail))} of session files to read`);
+      assert.equal(one.facts.Worker, `this session's worker holds the lease (pid ${process.pid}) · indexing · 1 of 1 session file read once to the last whole line · lease renewed 2s ago`);
+      for (const drawn of [one.wide, one.narrow]) assert.equal(drawn.join(' ').includes('to their end'), false);
+      const list = async () => {
+        const { showing } = await h.settings();
+        h.keys('\t', '\t', '\x1b[B');
+        await h.act('\r');
+        await h.close(showing);
+        return h.selections.at(-1);
+      };
+      assert.deepEqual(await list(), { title: 'Activity indexed · text counted in 1 session file; 1 of 1 has more to read',
+        options: [`main sessions (default) · ${size(counted[MAIN])} of text`, `every session · ${size(counted[EVERY])} of text`, `none · ${size(counted[NONE])} of text`] });
+      // A second file, read in full: both have text in the figures, one has more to read.
+      const second = { path: corpus.subagentPath('unfinished', 'agent', 'whole'), origin: 'subagent' };
+      write(second.path, [header('whole', scratch), ...entries(new Random(3), 1, 12)]);
+      assert.equal((await made.pass(MAIN)).complete, true);
+      const both = textOf([{ ...unfinished, upTo: Buffer.byteLength(whole) }, second]);
+      assert.ok(both[EVERY] > both[MAIN] && both[MAIN] > counted[MAIN]);
+      assert.equal((await facts(h)).facts.Indexed, `1 of 2 session files in full · ${size(both[MAIN])} of text counted for this setting`);
+      assert.deepEqual(await list(), { title: 'Activity indexed · text counted in 2 session files; 1 of 2 has more to read',
+        options: [`main sessions (default) · ${size(both[MAIN])} of text`, `every session · ${size(both[EVERY])} of text`, `none · ${size(both[NONE])} of text`] });
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('a catalogue\'s file that a worker made and was kept from writing, in the mode of its write-ahead log: no catalogue yet, and nothing is put beside it', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch, 1, 0, 3);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
+    const h = harness({ agentDir: corpus.agentDirectory, cwd });
+    // What a worker does to a new root before its first transaction, and then no more.
+    mkdirSync(h.root, { mode: 0o700 });
+    const interrupted = new DatabaseSync(join(h.root, 'catalogue.sqlite'));
+    interrupted.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    interrupted.close();
+    assert.deepEqual(readdirSync(h.root), ['catalogue.sqlite']);
+    assert.ok(statSync(join(h.root, 'catalogue.sqlite')).size > 0, 'the file has the engine\'s header, which names the mode');
+    const before = listing(scratch);
+    assert.equal((await facts(h)).facts.Index, `${h.root} · no catalogue yet: nothing is indexed`);
+    assert.deepEqual(listing(scratch), before, 'the status pane made nothing');
+    const { showing } = await h.settings();
+    h.keys('\t', '\t', '\x1b[B');
+    await h.act('\r');
+    assert.deepEqual(h.selections.at(-1).options, ['main sessions (default) · not measured yet', 'every session · not measured yet', 'none · not measured yet']);
+    await h.close(showing);
+    assert.deepEqual(listing(scratch), before, 'the settings pane made nothing');
+    assert.equal(h.asked.length, 2);
+    // A worker that comes later makes the catalogue of that file, and then the pane reads it.
+    const made = holdingBench({ root: h.root, agentDirectory: corpus.agentDirectory });
+    try {
+      await made.pass(MAIN);
+      assert.equal((await facts(h)).facts.Indexed.startsWith('1 of 1 session file in full · '), true);
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('the account\'s file of the setting is faulty and the session has not been offered the tool: the pane does not promise that it will be', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus } = corpusOf(scratch, 1, 0, 3);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    writeFileSync(join(corpus.agentDirectory, SWITCH_FILE), ON);
+    writeFileSync(join(corpus.agentDirectory, INDEXED_FILE), '[]');
+    const h = harness({ agentDir: corpus.agentDirectory, cwd });
+    const reason = `Invalid session index setting in ${join(corpus.agentDirectory, INDEXED_FILE)}: Error: Expected an object`;
+    const shown = await facts(h);
+    assert.equal(shown.facts.State, `on (global setting) · session_recall is not offered: this session does not follow the switch while ${INDEXED_FILE} is faulty`);
+    assert.equal(shown.facts.Indexes, `the conversation of every session · the activity of main sessions · ${INDEXED_FILE} is faulty: ${reason}`);
+    assert.equal(shown.wide[0], title('attention', WIDE));
+    // A session that was offered the tool before the file became faulty keeps it, and the pane says that it has it.
+    h.state.half = { ...h.state.half, offered: true, setting: EVERY };
+    const kept = await facts(h);
+    assert.equal(kept.facts.State, 'on (global setting) · session_recall is offered');
+    assert.equal(kept.facts.Indexes, `the conversation of every session · the activity of every session · ${INDEXED_FILE} is faulty: ${reason}`);
+    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY }, 'what waits is asked under the value this session last gave its worker');
+    // With the file in order the promise stands: the session follows at the end of its next turn.
+    rmSync(join(corpus.agentDirectory, INDEXED_FILE));
+    h.state.half = { ...h.state.half, offered: false, setting: MAIN };
+    assert.equal((await facts(h)).facts.State, 'on (global setting) · session_recall is offered from the end of this session\'s next turn');
   });
 });

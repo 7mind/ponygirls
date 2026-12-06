@@ -2,14 +2,16 @@
 // setting `Activity indexed` with its file, a link and a faulty file, the closed row, and that every save is
 // followed by the one function that carries a change out.
 import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ACCOUNT_ONLY } from '../src/pane-settings.ts';
-import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE, indexedPlace, indexedSetting, savedIndexedSetting, writeIndexedSetting } from '../src/settings.ts';
+import { readIndex } from '../src/pane-reading.ts';
+import { INDEXED_FILE, SETTINGS_FILE_MAX_BYTES, SWITCH_ENTRY, SWITCH_FILE, indexedPlace, indexedSetting, savedIndexedSetting, writeIndexedSetting } from '../src/settings.ts';
 import { DEFAULT_SETTING, SETTINGS } from '../src/setting.ts';
-import { withScratch } from './support.ts';
-import { DOWN, ENTER, ESCAPE, INHERIT, NARROW, SAVE, SPACE, TAB, WIDE, corpusOf, ended, harness, listing } from './pane-support.mjs';
+import { holdingBench, withScratch } from './support.ts';
+import { DAY, DOWN, ENTER, ESCAPE, INHERIT, NARROW, SAVE, SPACE, TAB, WIDE, corpusOf, ended, harness, listing } from './pane-support.mjs';
 
 const MAIN = 'conversation-and-main-activity', EVERY = 'everything', NONE = 'conversation-only';
 const CONFIG_DIRECTORY = '.pi';
@@ -316,5 +318,119 @@ test('a save that is refused says so, changes nothing, and the session is still 
     assert.deepEqual(rows(h).indexed.effective, 'none · managed');
     await h.close(showing);
     assert.equal(indexedSetting(agentDir), NONE);
+  });
+});
+
+test('a settings file that cannot be read in a bounded step (a pipe, an overlong file) is refused at once: no pane waits for it', async () => {
+  await withScratch(async (scratch) => {
+    // A pipe without a writer holds a plain read for ever: the readers are first run in a process of their own,
+    // which is killed where they do not return.
+    const piped = join(scratch, 'piped');
+    mkdirSync(piped);
+    for (const name of [INDEXED_FILE, SWITCH_FILE]) execFileSync('mkfifo', [join(piped, name)]);
+    const script = `
+      import { indexedPlace, sessionIndexSwitch } from ${JSON.stringify(new URL('../src/settings.ts', import.meta.url).href)};
+      const header = { type: 'session', id: 'fixture' };
+      const context = { cwd: ${JSON.stringify(piped)}, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'fixture', getHeader: () => header, getEntries: () => [], getEntryCount: () => 0 } };
+      let switched;
+      try { sessionIndexSwitch({ appendEntry() {} }, ${JSON.stringify(piped)}).read(context); switched = 'read'; } catch (error) { switched = error.message; }
+      console.log(JSON.stringify({ place: indexedPlace(${JSON.stringify(piped)}), switched }));`;
+    const run = await new Promise(done => execFile(process.execPath, ['--input-type=module', '-e', script], { timeout: 30_000, killSignal: 'SIGKILL' }, (error, stdout) => done({ error, stdout })));
+    assert.equal(run.error, null, 'the readers returned');
+    assert.deepEqual(JSON.parse(run.stdout), { place: { read: { kind: 'faulty', reason: `${join(piped, INDEXED_FILE)} is not a regular file` }, link: false }, switched: `${join(piped, SWITCH_FILE)} is not a regular file` });
+
+    // The panes over such files, and over files that are too long to be a setting.
+    const { h, indexedFile, switchFile, agentDir } = fixture(scratch);
+    execFileSync('mkfifo', [indexedFile]);
+    const { showing } = await h.settings();
+    h.keys(...tab.global, DOWN);
+    assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: 'inherit', effective: 'main sessions · default', note: 'settings file faulty' });
+    assert.ok(below(h).startsWith(`${INDEXED_FILE} is faulty (${indexedFile} is not a regular file): the tool and the worker stay as they are; saving a value here replaces it. `), below(h));
+    await h.close(showing);
+    await h.status();
+    rmSync(indexedFile);
+    writeFileSync(indexedFile, `{"version":1,"indexed":"everything"${' '.repeat(SETTINGS_FILE_MAX_BYTES)}}`);
+    assert.deepEqual(indexedPlace(agentDir).read, { kind: 'faulty', reason: `${indexedFile} is longer than ${SETTINGS_FILE_MAX_BYTES} bytes` });
+    writeFileSync(indexedFile, `{"version":1,"indexed":"everything"${' '.repeat(SETTINGS_FILE_MAX_BYTES - 40)}}`);
+    assert.deepEqual(indexedPlace(agentDir).read, { kind: 'set', value: EVERY }, 'a file of the bound\'s length is read');
+    for (const make of [() => execFileSync('mkfifo', [switchFile]), () => writeFileSync(switchFile, `{"version":2${' '.repeat(SETTINGS_FILE_MAX_BYTES)}}`)]) {
+      make();
+      for (const args of ['', 'settings']) {
+        await ended(h.command(args), 'the command ends');
+        assert.equal(h.notices.at(-1).level, 'error');
+        assert.match(h.notices.at(-1).message, /^Session index: .*session-index\.json is (not a regular file|longer than 65536 bytes)$/);
+      }
+      rmSync(switchFile);
+    }
+    assert.equal(h.state.reconciled, 0);
+  });
+});
+
+test('the setting changed from outside while the pane\'s reading of the index ran: the row shows the file\'s value and no count of another value\'s activity', async () => {
+  await withScratch(async (scratch) => {
+    const { corpus, files } = corpusOf(scratch, 2, 2, 10);
+    const cwd = join(scratch, 'project');
+    mkdirSync(cwd);
+    const agentDir = corpus.agentDirectory, indexedFile = join(agentDir, INDEXED_FILE);
+    writeFileSync(join(agentDir, SWITCH_FILE), '{"version":2,"enabled":true}');
+    // An index built under `none`; the account then says `everything`.
+    const made = holdingBench({ root: join(agentDir, 'session-index'), agentDirectory: agentDir });
+    try {
+      await made.pass(NONE);
+      writeFileSync(indexedFile, '{"version":1,"indexed":"everything"}');
+      let answer = () => {};
+      const h = harness({ agentDir, cwd, index: asked => new Promise(resolve => { answer = () => resolve({ kind: 'answered', answer: readIndex(asked, { now: () => DAY }) }); }) });
+      // Held: the pane has read the settings (`everything`) and waits for the index, which is asked under that value.
+      const opening = h.open('settings');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(h.asked, [{ root: h.root, setting: EVERY }]);
+      writeFileSync(indexedFile, '{"version":1,"indexed":"conversation-only"}');
+      answer();
+      const { showing } = await opening;
+      h.keys(DOWN);
+      assert.equal(readIndex({ root: h.root, setting: EVERY }, { now: () => DAY }).reading.progress.activityMissing.files, files.length, 'under the value that was asked, every file lacks its activity');
+      assert.deepEqual(rows(h).indexed, { selected: true, box: '✎', name: 'Activity indexed', here: '·', effective: 'none · global', note: '' });
+      assert.equal(below(h).includes('still to be'), false, below(h));
+      assert.ok(below(h).startsWith('The conversation of every session is always indexed.'));
+      await h.close(showing);
+      // Without the change from outside, the same reading is shown with what is left under its value.
+      writeFileSync(indexedFile, '{"version":1,"indexed":"everything"}');
+      const again = h.open('settings');
+      await new Promise(resolve => setImmediate(resolve));
+      answer();
+      const second = await again;
+      h.keys(DOWN);
+      assert.deepEqual(rows(h).indexed.note, `activity to add: ${files.length} session files`);
+      assert.ok(below(h).startsWith(`The activity of ${files.length} session files is still to be indexed. The conversation of every session`), below(h));
+      await h.close(second.showing);
+    } finally {
+      made.close();
+    }
+  });
+});
+
+test('a faulty file of the setting, outside the terminal interface and on the switch\'s row: the reader\'s reason is said, and that a session does not follow', async () => {
+  await withScratch(async (scratch) => {
+    const { h, indexedFile } = fixture(scratch);
+    writeFileSync(indexedFile, '{ not JSON');
+    const reason = indexedPlace(h.agentDir).read.reason;
+    assert.match(reason, /^Invalid session index setting in .*session-index-activity\.json: SyntaxError: /);
+    const fault = `${INDEXED_FILE} is faulty (${reason}): the tool and the worker stay as they are; saving a value here replaces it.`;
+    for (const context of [{ ...h.ctx, mode: 'print', hasUI: false }, { ...h.ctx, mode: 'rpc', hasUI: true }]) {
+      await h.command('settings', context);
+      const said = context.hasUI ? h.notices.at(-1).message : h.written.at(-1).trimEnd();
+      const lines = said.split('\n');
+      assert.equal(lines[2], 'Activity indexed: main sessions (default); session closed (One index for the whole account: set it on the global tab.); ' +
+        'project closed (One index for the whole account: set it on the global tab.); global inherit; settings file faulty');
+      assert.equal(lines[3], fault);
+      assert.equal(lines[4], 'Values of Activity indexed:');
+    }
+    // In the pane, the switch's row does not say that a saved change applies at once.
+    const { showing } = await h.settings();
+    assert.ok(below(h).includes(`Nothing leaves the host. While ${INDEXED_FILE} is faulty, a session that has the switch on does not follow a saved change. Applies to this session only.`), below(h));
+    assert.equal(below(h).includes('applies to this session at once'), false);
+    h.keys(DOWN);
+    assert.ok(below(h).startsWith(fault));
+    await h.close(showing);
   });
 });

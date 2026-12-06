@@ -78,6 +78,17 @@ export function textOf(files) {
   return bytes;
 }
 export const sizeOf = file => statSync(file.path).size;
+/** The lengths of the regular files under `directory`, added up by a walk of its own: what an index takes on disk. */
+export function diskOf(directory) {
+  let bytes = 0, nested = 0;
+  for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    bytes += lstatSync(join(entry.parentPath, entry.name)).size;
+    if (entry.parentPath !== directory) nested += 1;
+  }
+  assert.ok(nested > 0, 'the index has files in directories of its own');
+  return bytes;
+}
 export const sum = values => values.reduce((total, value) => total + value, 0);
 export const size = formatBytes;
 
