@@ -1,17 +1,20 @@
-# Chronicle: one stored vector and one index entry for each distinct text of an embedding space. Specification of unit SV (2026-12-05)
+# Chronicle: one stored vector and one index entry for each distinct text of an owner in an embedding space. Specification of unit SV (2026-12-05, amended 2026-12-06)
 
-Status: specification of one unit of the campaign "embedding models", written as unit SV0. No production code and
-no test code was written for it. One measurement was made, on synthetic vectors on a PostgreSQL cluster of the
-unit's own (M1, section 9); the others are listed there as **not yet measured**. The unit builds the owner's
-answers Q439 and Q469 together, after the model-change unit U7, and **replaces U7.R29's outline of "the unit that
-stores a new space's vectors as 2-byte floats"**. The design, its options and what was rejected are in the outline
-`docs/drafts/20261205-0030-embedding-models/sv0-outline.md` (`95995a23b`), which the coordinator's rulings of
-2026-12-05 accepted; this document states requirements and does not repeat it.
+Status: specification of one unit of the campaign "embedding models", written as unit SV0 and amended after its
+review (section 16). No production code and no test code was written for it. Its measurements M1 to M7 were made
+on PostgreSQL clusters of the unit's own (section 9). The unit builds the owner's answers Q439, Q469 and Q475
+together, after the model-change unit U7, and **replaces U7.R29's outline of "the unit that stores a new space's
+vectors as 2-byte floats"**. The outline `docs/drafts/20261205-0030-embedding-models/sv0-outline.md` (`95995a23b`),
+which the coordinator's rulings accepted, has the options that were weighed; this document states requirements,
+and where section 16 says so it departs from the outline (the key by owner, the lock of a publication and an
+erasure).
 
 Base: `195b65c44` (local `main` with the campaign's line). Unit U7 is cited as specified
-(`docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`) and as built so far on `agent/em-u7` at
-`5ed4f60bb` (its slice S5; read with `git show` at 22:40 UTC). Its requirements are SV.R1 to SV.R27; each names the
-case that fails without it (section 10). Names of new things are proposals.
+(`docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md`) and as built on `agent/em-u7` at
+`5ed4f60bb` (its slice S5, the last that changes code; the branch's head on 2026-12-06, `444b7e5de`, has merged
+other sessions' work into `Search.scala` and `ArchiveIndex.scala` since, which was not read again). The
+requirements are SV.R1 to SV.R30; each names the case that fails without it (section 10). Names of new things are
+proposals.
 
 Labels:
 - **[C]** read in the code at the base; `X.scala:n` is `chronicle/server/src/main/scala/chronicle/X.scala`, a test
@@ -25,57 +28,69 @@ Labels:
 - **[U7]**, **[V]** the model-change specification and the retention specification
   (`docs/drafts/20261205-0100-chronicle-vector-retention-spec.md`: units E1 and E2).
 - **[X]** shown by an experiment of this document, under
-  `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/experiments/`.
-- **[I]** inferred; what it rests on is named. Every size is computed, not measured. A sentence about what
-  PostgreSQL does under concurrency that is marked [I] rests on its documentation and is to be shown by M5.
+  `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/experiments/`; **[X M5 Cn]** is line `Cn` of its
+  `sample/m5-concurrency.txt` (what PostgreSQL does under concurrency). **[I]** inferred; what it rests on is named.
 
 ## 0. Summary
 
 - Today a piece's vector is stored twice, as 4-byte floats, in its rows of `ch_chunks` and `ch_search_chunks`, and
   every search row is an entry of the vector index. Pieces of equal text are entries of one value; from 321 of
   them on a scan of the index can return that group's rows and no other [A; the finding's records].
-- After this unit an embedding space has one of two **forms**, recorded with its row and never changed. Every
-  space registered before the unit is `piece`: its rows, its index and its statements stay as they are. Every
-  space that a release with the unit registers for the first time is `text` (SV.R1).
-- A `text` space has two tables of its own: one row for each distinct text, with its vector as 2-byte floats and
-  the space's one vector index over them; and one *reference* for each piece that has a vector. The rows of
-  `ch_chunks` and `ch_search_chunks` hold no vector (SV.R2 to SV.R5). Nothing of the existing archive is converted.
-- A job embeds as today. Its publication stores a text's vector only where the space has none: the first vector
-  committed for a text is the text's (SV.R6 to SV.R9). **No embedding call is saved** (section 11, section 15).
-- A semantic leg scans the index of texts nearest first and takes, for each text it reaches, the pieces of that
-  text that pass today's predicate, in the contract's order of exact ties, under the one limit of 1,000 pieces
-  (SV.R10 to SV.R15). The smallest reproduction of the short scan returns its whole window in this form, in 40 of
-  40 builds [X M1].
-- A piece loses its reference with its search row, by E2's units and under E2's rule; a vector whose last
-  reference a commit removed is erased by the next maintenance pass, within one pass (60 s) on a running server
-  (SV.R16 to SV.R20).
-- A return to a `piece` space writes as that space does. Once a `text` space is registered, no release before this
-  unit may be started on the database: such a release answers semantic searches from the rows it wrote itself,
-  without a refusal (SV.R21 to SV.R23; section 15 puts two guards).
-- Not solved: groups of nearly equal vectors of different texts; a text that many visible pieces have fills a
-  window with them; the refusal of a leg that stays short still says "retry later" (section 11).
+- After this unit a space has one of two **forms**, recorded with its row for good: `piece` for every space
+  registered before the unit, whose rows, index and statements stay as they are; `text` for every space that a
+  release with the unit registers for the first time (SV.R1).
+- A `text` space has two tables of its own: one row for each distinct text **of an owner**, with its vector as
+  2-byte floats and the space's one vector index; and one *reference* for each piece that has a vector. The rows
+  of `ch_chunks` and `ch_search_chunks` hold no vector. Nothing of the archive is converted, and nothing of one
+  owner's vectors serves another owner's piece (SV.R2 to SV.R5, SV.R28; Q475).
+- A job embeds as today, and **no embedding call is saved**. Its publication stores a text's vector only where
+  its owner has none. A publication's batch and an erasure exclude each other by one lock of the owner, so no
+  order of them waits in a cycle (SV.R6 to SV.R9, SV.R29).
+- A semantic leg scans the index nearest first and takes, for each entry, the pieces of that owner's text that
+  pass today's predicate, in the contract's order of exact ties, under the one limit of 1,000 pieces (SV.R10 to
+  SV.R15). The smallest reproduction returns its whole window in 40 of 40 builds [X M1]; **not yet measured** [M2-SUMMARY].
+- A piece loses its reference with its search row, under E2's rule; a vector without a reference is erased by
+  the next maintenance pass that reaches its owner and succeeds, and until then no statement returns it (SV.R16
+  to SV.R20).
+- Once a `text` space is registered no release before this unit may be started on the database; what such a
+  release does is tabled case by case, and three guards are put to the owner. A return to a `piece` space writes
+  as that space does. A left space's tables go by a function that records it (SV.R21 to SV.R23, SV.R30).
+- Not solved: a text that more owners hold than a closed group needs; groups of nearly equal vectors of
+  different texts; a text that many visible pieces have fills a window with them; the refusal of a leg that
+  stays short still says "retry later" (section 11).
 
 ## 1. Decisions
 
-**By the owner** (inbox, 2026-12-05). Q439: "Yes, introduced with the first model change: vectors written from
-then on are 2-byte; no separate conversion of the existing archive". Q469: "Design it into the new space: a
-specification of "one stored vector and one index entry for each distinct text of an embedding space" for
-Chronicle, built with the 2-byte vectors unit, so that nothing is converted. The present space keeps the defect
-until the first model change. The shared index of Haystack and Manure gets the same design as a later unit, before
-a Haystack scope reaches 20,000 chunks (4,300 today)." Q427, carried over: "Keep the text, drop the vectors of
+**By the owner** (inbox). Q439 (2026-12-05): "Yes, introduced with the first model change: vectors written from
+then on are 2-byte; no separate conversion of the existing archive". Q469 (2026-12-05 21:33 UTC): "Design it into
+the new space: a specification of "one stored vector and one index entry for each distinct text of an embedding
+space" for Chronicle, built with the 2-byte vectors unit, so that nothing is converted. The present space keeps
+the defect until the first model change. The shared index of Haystack and Manure gets the same design as a later
+unit, before a Haystack scope reaches 20,000 chunks (4,300 today)." **Q475** (answered 2026-12-06 00:04:38 UTC):
+"Per owner: one stored vector and one index entry for each distinct text of an owner in an embedding space.
+Nothing of one owner's search, purge or publication depends on another owner's content. On the team's database
+(one owner) this is exactly what was decided in Q469." Q427, carried over: "Keep the text, drop the vectors of
 pieces that search no longer serves".
 
-**By the coordinator** (the rulings on the outline, 2026-12-05; its numbering):
+*The form not chosen* is the outline's and the first version's: one vector for each distinct text of a space,
+whoever owns its pieces. The review's second finding showed what it costs, and a sentence does not remove it: a
+piece's score depended on which owner's request had stored the text's vector first (the embedding service's
+vectors of one text differ between requests: 3,968 of the sample's 1,598,610 texts have two or three, [A]); a
+purged session's vector stayed while another owner's piece referred to it; two owners' publications of one new
+text waited for each other. It would differ from this document by one key column (SV.R2, SV.R28).
+
+**By the coordinator** (the rulings on the outline, 2026-12-05, its numbering; and the corrections after the
+review, 2026-12-06, R1 to R8, which section 16 lists):
 
 | | Ruling | Where |
 |---|---|---|
 | 1, 2 | A pair of tables for each space, created by the start that registers it; a reference row; the two existing tables gain no column and no index | SV.R2, SV.R5 |
-| 3 | The key is 32 bytes: SHA-256 of the text's bytes as UTF-8, without the prefix | SV.R3 |
+| 3 | The text's key is 32 bytes: SHA-256 of the text's bytes as UTF-8, without the prefix | SV.R3 |
 | 4 | One vector index for each `text` space; the ruling on [U7] O7 stands for `piece` spaces only | SV.R2, SV.R14 |
-| 5 | Statement 4a, to be confirmed by plans (M2); among a text's pieces the contract's order of exact ties | SV.R10 |
+| 5 | Statement 4a, confirmed by plans (M2); among a text's pieces the contract's order of exact ties | SV.R10 |
 | 6 | Embed as today, store once; phase W, E1's parts and the models' measurements do not change | SV.R7 |
-| 7 | Erasure by the queue and the next pass, with a stated bound, cases and mutations | SV.R17 to SV.R20 |
-| 8 | Every space registered from this unit on is `text`; one form for good; a return writes as its space does; both forms tested; the one-way step established, two guards put to the owner | SV.R1, SV.R21 to SV.R23, SV.R26 |
+| 7 | Erasure by the queue and the next pass, with what the schedule gives, cases and mutations | SV.R17 to SV.R20 |
+| 8 | Every space registered from this unit on is `text`; one form for good; a return writes as its space does; both forms tested; the one-way step established, the guards put to the owner | SV.R1, SV.R21 to SV.R23, SV.R26 |
 | 9 | The budgets' values, the refusal's text and one text's share of a window stay | SV.R13, section 11 |
 
 **Chosen in this specification**, each changeable without the others:
@@ -83,11 +98,13 @@ pieces that search no longer serves".
 | | Choice | Rejected | Why |
 |---|---|---|---|
 | C1 | The form is a column of the space's row with the default `piece` (SV.R1). | A list in the code; a table of forms. | A release before the unit names no form when it registers a space (`IndexProfiles.scala:66`), and the default gives that row the form that release writes. |
-| C2 | A writer locks the vector rows it refers to before it writes its references, and stores again what an erasure took meanwhile, inside its unit (SV.R6). | Let the foreign key refuse the writer and make its unit again. | PostgreSQL raises no failure of the class "refused for another writer" (`StorageFailure.scala:105`), so a refusal by the key would be a failed attempt of the job. The key stays as the last guard. |
-| C3 | The erasure is the maintenance pass's alone, at two of its existing steps, to the end of the queue (SV.R19). | (a) Also the worker's retirement. (b) A bounded number of units a pass, as E1's removal has. | (a) gives no earlier bound than the pass and is a second place to hold. (b) would make the bound depend on the queue's length; a unit deletes rows of at most 1.6 kB and no index entry. |
-| C4 | The trigger that queues is a row trigger (SV.R18). | A statement trigger with a transition table, as migration 036's. | A row trigger fires for a row that a foreign key's cascade deletes; whether a statement trigger sees those rows is not established (M5), and a purge deletes by cascade. |
+| C2 | A publication's batch holds its owner's lock shared for its transaction, and an erasing unit takes it exclusively (SV.R29). | (a) The first version: the batch locks the vector rows it refers to and stores again what an erasure took. (b) Every key locked before a greater key is touched. (c) Let the foreign key refuse the writer. | (a) deadlocks: the review's sequence, reproduced [X M5 C3]. (b) is a statement or two for each key, and a key that goes missing is still inserted again, without a bound. (c) is a failed attempt of the job (`StorageFailure.scala:105`). With the lock no key goes missing behind a batch, so nothing is repeated; the lock is the kind a publication holds already (`Database.scala:713`, `:767`). |
+| C3 | The erasure is the maintenance pass's alone, at two of its existing steps, until the queue is short of a unit (SV.R19). | (a) Also the worker's retirement. (b) A bounded number of units a pass, as E1's removal has. | (a) is a second place to hold and promises nothing sooner. (b) would make the promise depend on the queue's length; what a unit of 1,000 vectors takes is M5's (**not yet measured** [M5-UNIT]). |
+| C4 | The trigger that queues is a row trigger (SV.R18). | A statement trigger with a transition table, as migration 036's. | Both see the rows a foreign key's cascade deletes [X M5 C8]; the row trigger is the shorter text, and what a cascade with its queue rows takes is M5's (**not yet measured** [M5-CASCADE]). |
 | C5 | One queue for all spaces, made by the migration; it takes a key twice (SV.R18). | A queue for each space; a unique key. | Its DDL is static; a unique key would make two transactions that remove references of one text wait for each other. |
 | C6 | A vector table refuses a row of norm zero by a declared check, and has the autovacuum options of `ch_search_chunks` (SV.R2). | The code's check alone; PostgreSQL's defaults. | pgvector leaves such a row out of the index silently [P]; dead entries cost a scan its budget, which is why migration 026 set those options (`migrations/026_staged_generations.sql:21-28`). |
+| C7 | A query's vector is scaled to unit length and then converted to the stored type, in the server (SV.R15). | (a) Refuse a component beyond the type's range. (b) Let the statement's cast decide. | A cosine distance does not depend on the query's length, so scaling loses nothing and leaves no finite vector out of range; (a) would refuse what today is answered, (b) is a database error [X M5 C12]. |
+| C8 | The tables of a left space are dropped by a function of the migration that records it in the space's row (SV.R30). | The operator's statements by hand; "an empty queue means no table is touched". | By hand the drop, the queue's deletion and a maintenance unit can wait for each other, and nothing tells a later start or pass that the tables are gone. |
 
 ## 2. What it rests on
 
@@ -95,27 +112,31 @@ pieces that search no longer serves".
 
 - The sample [A]: 1,598,610 distinct texts in 1,858,117 pieces; 259,507 pieces (14.0 %, 14.9 % of the
   characters) repeat an earlier text; 20 texts occur at least 321 times, the largest 3,137 times in 987 sessions;
-  3,968 texts have two or three vectors, by the batch they were embedded in; no vector belongs to two texts. One
-  of 1,435 real queries got 414 rows of one vector where 1,000 qualify, at `hnsw.ef_search` 200, 400 and 1,000.
+  no vector belongs to two texts. One of 1,435 real queries got 414 rows of one vector where 1,000 qualify.
+- The same text embedded in two requests [A, `same-text-vectors-chronicle-sample.json`]: 3,968 texts have two or
+  three stored vectors; the cosine between two of one text is at least 0.99989, and a score can differ between
+  them by at most 0.0145 (median 0.0069, 99th percentile 0.0097).
 - The team's database: `ch_search_chunks` 5,937,951 rows (estimate), heap 3.9 GiB, out of line 30.8 GiB; its
-  vector index 9.8 GiB; `ch_chunks` heap 19.2 GiB [M 02, M 03]. One embedding space is registered [M 32].
-- [X M1] The smallest reproduction (430 pieces, 330 of one vector): today's form returned fewer than the 430 in
-  37 of 40 builds (330 in 36 of them); the form `text` returned 430 in 40 of 40 (section 9).
+  vector index 9.8 GiB; `ch_chunks` heap 19.2 GiB [M 02, M 03]; one embedding space [M 32]. **One owner holds all
+  12,935 published sessions** [M 41, on the campaign's line, 2026-12-05 23:36 UTC]: there "of an owner" and "of
+  the space" are the same vectors, and every figure of the sample is of one owner. [X M1 to M7]: section 9.
 
 ### 2.2 Terms
 
-- A *piece* is a row of `ch_chunks`; it is *served* while it has a row of `ch_search_chunks`, *staged* while its
-  generation has a row of `ch_staged_generations`, and *held* by a published generation as [V E2.R18] defines.
-  The brief and the sample's counts call a piece a passage.
+- A *piece* is a row of `ch_chunks` (the brief's and the sample's "passage"); it is *served* while it has a row
+  of `ch_search_chunks`, *staged* while its generation has a row of `ch_staged_generations`, and *held* by a
+  published generation as [V E2.R18] defines.
 - A piece's *text* is `Chunk.text`: the slice of one source fragment that the worker sends to the embedding
   service after the space's document prefix, and nothing else of the piece (`ProblemPassages.scala:223`;
-  `Models.scala:174`, `:431`); at most 2,048 bytes as UTF-8 (`ProblemPassages.scala:19`).
+  `Models.scala:174`, `:431`); at most 2,048 bytes as UTF-8 (`ProblemPassages.scala:19`). Its *owner* is the
+  owner of its session, `ch_sources.owner`, which a job carries in its claim (`Database.scala:550`; SV.R28).
 - A piece's *space* is the embedding space of its generation's profile (`ch_generations.profile`,
-  `ch_index_profiles.embedding_space`). The *configured space* is the deployment's (`IndexProfiles.scala:8-12`).
-- A space's *form* is `ch_embedding_spaces.vector_form` (SV.R1). For a `text` space, `<s>` is the first 32
-  hexadecimal digits of its id (a SHA-256 in hexadecimal, `shared/retrieval-core/…/Retrieval.scala:20`, `:40`) and
-  `<d>` its dimensions; its *vector table* is `ch_text_vectors_<s>`, its *reference table* `ch_text_pieces_<s>`.
-- A text's *key* in a space is SV.R3's. A piece's *reference* is its row of the reference table.
+  `ch_index_profiles.embedding_space`); the *configured space* is the deployment's (`IndexProfiles.scala:8-12`).
+  A space's *form* is `ch_embedding_spaces.vector_form` (SV.R1). For a `text` space, `<s>` is the first 32
+  hexadecimal digits of its id (a SHA-256, `shared/retrieval-core/…/Retrieval.scala:20`, `:40`), `<d>` its
+  dimensions, `ch_text_vectors_<s>` its *vector table* and `ch_text_pieces_<s>` its *reference table*.
+- A text's *key* is SV.R3's. A vector row is found by **the owner and the text's key**; "the owner's text" means
+  that pair. A piece's *reference* is its row of the reference table. *The owner's lock* is SV.R29's.
 
 ### 2.3 What the code does today [C]
 
@@ -123,13 +144,16 @@ pieces that search no longer serves".
 |---|---|
 | A window's pieces are embedded in batches of at most 16; each batch's vectors are an embedding part of the run | `Models.scala:419-441`; [V E1.R1] |
 | What stands between the service's answer and a stored vector: the guard of the bound manifest before the call and on the answer's headers, before its body is decoded (exactly one `X-Embedding-Space` equal to the manifest's id; nothing is checked for a declared identity); the answer's decoding (as many vectors as inputs, each of the configured dimensions, finite as 4-byte floats, not all zero); the same checks of a part when it is accepted and when the publication reads it; the batch's dimensions at P2 | `shared/model-http/…/EmbeddingService.scala:74-89`, `Models.scala:183`; `shared/model-http/…/ModelHttp.scala:109-120`, `shared/retrieval-core/…/Retrieval.scala:67-70`; `IndexCheckpoints.scala:269-270`, `Models.scala:429-430`, `:554`; `Database.scala:828` |
-| P2 writes each piece with its vector, a batch a transaction; P3 copies chunk rows into search rows; an incremental publication reads a parent's pieces with their vectors to write them again | `Database.scala:826-832`, `PassageStorage.scala:343-349`; `:433-435`; `:373-381`, `:413` |
+| P2 writes each piece with its vector, a batch a transaction, which first takes its job's staging lock shared and then checks its claim; P3 copies chunk rows into search rows | `Database.scala:826-832`, `:712-719`, `PassageStorage.scala:343-349`; `:433-435` |
+| A batch's pieces are of two kinds: those of the windows from the cut on, each with the vector that phase W accepted for it; and, after an append across an open passage, that passage's earlier pieces whose summary or tags change, written again under the run's ids with the parent's text, spans and vector, for which phase W embeds nothing | `Models.scala:548-561`; `:527-541`, `PassageStorage.scala:373-381`, `:413` |
+| A session's owner: four statements update `ch_sources`, and none sets `owner`; the schema does not forbid it | `Auth.scala:525`, `Database.scala:326`, `:902`, `PostgresUploads.scala:203`; `migrations/001.sql:8` |
 | The vector index: one for each number of dimensions, over the search rows, created by the start | `PostgresLifecycle.scala:218`; `U7:PostgresLifecycle.scala:176-181`, `:278-279` (U7.R7's gate) |
 | A leg through the index: one ordered scan of `ch_search_chunks` with the dimension's and the profile's tests, the authorization with the filters, and the scope, under `LIMIT 1000`; its exact pass and its count from the sessions' side | `Search.scala:396`, `:423-427`, `:467-473`; `ArchiveIndex.scala:343-364`, `:404-408` |
 | A short leg is counted, run again, and refused if still short | `SemanticLeg.scala:50-62` |
 | A retirement deletes search rows and, in the same statement, sets their chunks' vectors to NULL, under E2.R18's rule | `PassageStorage.scala:79-89`, `:482-530` |
 | A purge deletes a source's chunks, generations, jobs and revisions in one transaction; the search rows go by the cascade | `Auth.scala:526`; `migrations/002.sql:4` |
-| The maintenance pass: six steps one after another, the next pass 60 s after the last ended; a pass ends at its first step that fails | `EpochMaintenance.scala:9-15`, `:23`, `:28` |
+| The maintenance pass: six steps one after another; the loop sleeps 60 s and then runs a pass, for ever, so a pass begins 60 s after the one before it ended and the first 60 s after the start; a pass ends at its first step that fails | `EpochMaintenance.scala:9-20`, `:23`, `:28` |
+| A transaction's bounds: the deployment's statement timeout and lock timeout (30 s and 35 s in the service's module), a publication's statements under the publication timeout (5 minutes unless configured) | `shared/service-runtime/…/JdbcTransactionEngine.scala:240-250`, `nix/nixos/chronicle.nix:139`, `nix/lib/jdbc-limits-options.nix:1`; `Core.scala:201-202`, `:216` |
 
 ### 2.4 pgvector 0.8.7 [P]
 
@@ -141,13 +165,18 @@ pieces that search no longer serves".
   zero out without an error (`sql/vector.sql:855-860`; `hnswutils.c:421-428`, `:1419-1428`; `hnswinsert.c:762-763`).
 - A `halfvec` of `d` components takes 8 + 2·`d` bytes (`halfvec.h:62-73`): 520 at 256 and 1,544 at 768, in the row.
 
-### 2.5 A known property, stated once
+### 2.5 What a stored vector serves, and what owners share
 
-A vector under a key serves every piece of that text in its space, of every owner, until it is erased. So a wrong
-vector accepted once for a text is wrong for all its pieces, where today it is wrong for one piece. What stands
-between the service's answer and the stored row is the second row of 2.3 and SV.R4; none of it tells a wrong
-vector of the right shape from a right one. A comparison of a later call's vector with the stored one is not part
-of the unit (section 11).
+A vector under an owner's key serves every piece of that text of that owner in its space, until it is erased. So
+a wrong vector accepted once for a text is wrong for all that owner's pieces of it, where today it is wrong for
+one piece. What stands between the service's answer and the stored row is the second row of 2.3 and SV.R4; none
+of it tells a wrong vector of the right shape from a right one (section 11).
+
+**Between owners** nothing of the stored vectors and nothing of the index's entries is shared: an owner's piece
+is ranked by a vector that a request of that owner's own job returned, and an owner's purge, publication and
+erasure read and lock no row of another owner (Q475). What owners share is what they share today: the index
+itself, one graph for a space in which every owner's entries are, so that one owner's entry can lie on a scan's
+way to another's and cost it budget (`CONTRACT.md:192`: "other owners' … rows"); and the time a search takes.
 
 ## 3. The form of a space, and the tables of a `text` space
 
@@ -168,14 +197,15 @@ space without a row registers it `text`"; "no start changes a form" (the three s
 
 ```sql
 CREATE TABLE IF NOT EXISTS ch_text_vectors_<s>(
-  text_key bytea PRIMARY KEY CHECK(octet_length(text_key)=32),
-  embedding halfvec(<d>) NOT NULL CHECK(l2_norm(embedding)>0))
+  owner text NOT NULL, text_key bytea NOT NULL CHECK(octet_length(text_key)=32),
+  embedding halfvec(<d>) NOT NULL CHECK(l2_norm(embedding)>0), PRIMARY KEY(owner, text_key))
   WITH (autovacuum_vacuum_scale_factor=0, autovacuum_vacuum_threshold=100000);
 CREATE INDEX IF NOT EXISTS ch_text_vectors_<s>_hnsw ON ch_text_vectors_<s> USING hnsw (embedding halfvec_cosine_ops);
 CREATE TABLE IF NOT EXISTS ch_text_pieces_<s>(
   chunk uuid PRIMARY KEY REFERENCES ch_chunks(id) ON DELETE CASCADE,
-  text_key bytea NOT NULL REFERENCES ch_text_vectors_<s>(text_key));
-CREATE INDEX IF NOT EXISTS ch_text_pieces_<s>_text ON ch_text_pieces_<s>(text_key);
+  owner text NOT NULL, text_key bytea NOT NULL,
+  FOREIGN KEY(owner, text_key) REFERENCES ch_text_vectors_<s>(owner, text_key));
+CREATE INDEX IF NOT EXISTS ch_text_pieces_<s>_text ON ch_text_pieces_<s>(owner, text_key);
 CREATE TRIGGER ch_text_pieces_<s>_removed AFTER DELETE ON ch_text_pieces_<s>
   FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('<id>');   -- created once, as migration 036 guards its trigger
 ```
@@ -184,118 +214,170 @@ They are created by the start that registers the space, in its first transaction
 (SV.R21); no migration file names them. The index has pgvector's default parameters, as today's has
 (`PostgresLifecycle.scala:218` names none). It is the space's only vector index: **one for each `text` space**
 (ruling 4), over a table that is empty when it is created, so that no start reads a stored vector or a large heap
-to create it, and U7.R7's gate asks for nothing (SV.R21). Two `text` spaces whose ids begin with the same 32
-digits are refused at the registration of the second (`internal`). The foreign keys take no action on a deleted
-vector: a statement that would remove a vector to which a reference exists fails as a whole.
-*Why:* rulings 1, 2 and 4; choice C6. A table of its own gives the column the space's width, lets a leg scan one
-space's entries and compare no vector of another space ([U7] 6.4 says today's layout cannot guarantee that), and
-ends a space in `DROP TABLE` (SV.R23). *Rests on:* 2.4; `migrations/036_search_words.sql:66-69` (the guard of a
-trigger); `migrations/026_staged_generations.sql:21-28`. *Fails without it:* `TextVectorTablesTest`, "the start
-that registers a `text` space creates its two tables, its index and its trigger, and a second start changes
-nothing"; "a vector of other dimensions, a key of another length and a vector of norm zero are refused by the
-table"; "a vector with a reference cannot be deleted"; N1 (section 10.1).
+to create it and U7.R7's gate asks for nothing (SV.R21). It holds one entry for each owner's text, in one graph
+with every other owner's (2.5). Two `text` spaces whose ids begin with the same 32 digits are refused at the
+registration of the second (`internal`). The foreign keys take no action on a deleted vector: a statement that
+would remove a vector to which a reference exists fails as a whole.
+*Why:* rulings 1, 2 and 4; Q475 (the owner in both keys); choice C6. A table of its own gives the column the
+space's width, lets a leg compare no vector of another space ([U7] 6.4 says today's layout cannot guarantee
+that), and ends a space in `DROP TABLE` (SV.R30). *Rests on:* 2.4; `migrations/036_search_words.sql:66-69`;
+`migrations/026_staged_generations.sql:21-28`. *Fails without it:* `TextVectorTablesTest`, "the start that
+registers a `text` space creates its two tables, its index and its trigger, and a second start changes nothing";
+"a vector of other dimensions, a key of another length and a vector of norm zero are refused by the table"; "a
+vector with a reference cannot be deleted"; N1 (section 10.1).
 
-**SV.R3. The key.** A text's key is the SHA-256 of the text's bytes as UTF-8, 32 bytes, computed by one function
-of the server (`StoredVector.key`) from `Chunk.text`, without the space's prefix: the prefix is of the space's
-identity, and a key is a key only inside its space's tables. Two texts have one key only by a collision of the
-hash: a text has one encoding, because no store holds an unpaired surrogate or U+0000
-(`ProblemPassages.scala:104`, `:499-501`; `TextFold.scala:50-51`). One text has two keys in no space. Texts that
-differ in a byte are two texts. For every stored piece the key equals
+**SV.R3. The text's key.** A text's key is the SHA-256 of the text's bytes as UTF-8, 32 bytes, computed by one
+function of the server (`StoredVector.key`) from `Chunk.text`, without the space's prefix: the prefix is of the
+space's identity, and a key is a key only inside its space's tables, with its owner (SV.R28). Two texts have one
+key only by a collision of the hash: a text has one encoding, because no store holds an unpaired surrogate or
+U+0000 (`ProblemPassages.scala:104`, `:499-501`; `TextFold.scala:50-51`). One text has two keys in no space.
+Texts that differ in a byte are two texts. For every stored piece the key equals
 `sha256(convert_to(ch_chunks.value->>'text','UTF8'))`. *Why:* ruling 3; Q469's "each distinct text". The summary
 and the tags of a piece are not embedded (2.2), so they are no part of the key: an incremental publication that
 changes them keeps the piece's vector (SV.R8). *Fails without it:* `TextVectorTablesTest`, "the key of every
 reference equals the SQL hash of its chunk's text" (asserted after every publication of the suite); "two pieces
-of one text, with other summaries and tags, in two sessions of two owners, have one key and one vector row".
+of one text, with other summaries and tags, in two sessions of one owner, have one key and one vector row".
 
 **SV.R4. The stored value.** A vector is stored as the service returned it and as phase W accepted it (2.3),
 cast to `halfvec(<d>)`: the form the benchmark measured (`benchmark-index-prefix.md`, section 7: against 4-byte
-storage the ten nearest pieces differ for 5 of 1,435 queries, by one piece each). Before a publication's batch is
-written the store refuses, with the code and detail of the existing check of the batch's dimensions (`invalid`,
-"publication embedding", `Database.scala:828`), a vector whose 2-byte form has no component other than zero or a
-component that is not finite. The table's check is the declared guard of the same. *Why:* Q439. pgvector leaves a
-value of norm zero out of the index without an error (2.4): the piece would be served by no leg, silently.
+storage the sets of the ten nearest pieces differ for 5 of 1,435 queries, by one piece each, and the order
+within the ten for 40 more; a comparison of exact rankings, not a bound of anything else). Before a publication's
+batch is written the store refuses, with the code and detail of the existing check of the batch's dimensions
+(`invalid`, "publication embedding", `Database.scala:828`), a vector whose 2-byte form has no component other than
+zero or a component that is not finite: the type takes a component below 65,520 in magnitude and refuses one at
+it [P `halfutils.h:244-257`; X M5 C12]. The table's check is the declared guard of the first. *Why:* Q439.
+pgvector leaves a value of norm zero out of the index without an error (2.4): the piece would be served by no
+leg, silently; and a component beyond the type's range would be a database error in the middle of a batch.
 *Fails without it:* `TextVectorPublicationTest`, "a batch with a vector whose components are all below the
-smallest 2-byte float fails the job at its publication stage as a vector of other dimensions does, and stores
-nothing of the batch"; "a stored vector read back equals the accepted one rounded to 2-byte floats".
+smallest 2-byte float, and one with a component of 65,520, fail the job at its publication stage as a vector of
+other dimensions does, and store nothing of the batch"; "a stored vector read back equals the accepted one
+rounded to 2-byte floats".
 
 **SV.R5. A piece of a `text` space, and the invariant I1T.** Such a piece's `ch_chunks.embedding` and
 `ch_search_chunks.embedding` are NULL from its first write; neither table gains a column or an index (ruling 2).
 Migration `<n>_text_vectors.sql` drops `NOT NULL` from `ch_search_chunks.embedding`, guarded by the catalogue as
-039's statement is (`migrations/039_chunk_vector_nullable.sql:16-18`), so that one start changes the catalogue
-and no later start asks for the table's lock. In every state the server produces:
+039's statement is (`migrations/039_chunk_vector_nullable.sql:16-18`; SV.R21 says what its first application
+locks). In every state the server produces:
 
 1. a chunk of a `text` space has a reference exactly when it has a search row, or its generation is staged, or a
    source's published generation holds it ([V E2.R18]'s "holds");
-2. a reference's vector exists (the foreign key), and a reference's key is SV.R3's of its chunk's text;
+2. a reference's vector exists (the foreign key); a reference's key is SV.R3's of its chunk's text, and its owner
+   is the owner of its chunk's session (SV.R28);
 3. no chunk and no search row of a `text` space has a vector in its row, and no chunk of a `piece` space has a
    reference;
 4. a vector row is inserted once and deleted, **never updated**.
 
 *Why:* 1 is [V E2.R3]'s I1 with "has a reference" for "has a vector", in both directions: without the one a served
-piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427). 4: an
-update that is not HOT makes a second heap row of the element and, after ten, a second element of the same value
-(2.4), which is how equal values make the groups this unit removes. A row lock (the foreign key's, SV.R6's)
-writes no row version [I; M5]. *Fails without it:* the helper
-`TextVectorInvariant.broken`, which counts the rows that break 1 to 3, computed from the `published` pointers as
-[V E2.R3]'s helper is: asserted 0 at the end of every case of the PostgreSQL suites of section 10 that run on a
-`text` space; and `TextVectorTablesTest`, "after publications, retirements and erasures of the suite the vector
-table has no updated row" (`pg_stat_user_tables.n_tup_upd` 0) and "a vector row locked for a reference keeps one
-index entry" [as M5 shows].
+piece is in no semantic answer and nothing says so, without the other a vector outlives its use (Q427). 2's last
+part is Q475. 4: an update that is not HOT makes a second heap row of the element and, after ten, a second
+element of the same value (2.4), which is how equal values make the groups this unit removes; the row lock that
+a reference's insertion takes through the foreign key writes no row version [X M5 C9]. *Fails without it:* the
+helper `TextVectorInvariant.broken`, which counts the rows that break 1 to 3, computed from the `published`
+pointers as [V E2.R3]'s helper is: asserted 0 at the end of every case of the PostgreSQL suites of section 10
+that run on a `text` space; and `TextVectorTablesTest`, "after publications, retirements and erasures of the
+suite the vector table has no updated row" (`pg_stat_user_tables.n_tup_upd` 0).
+
+**SV.R28. A vector is its owner's.** A vector row and a reference carry the owner of the piece's session as the
+store records it, `ch_sources.owner`: the job's claim has it (`Database.scala:550`), and a reference takes it
+from the claim. Every lookup, insertion and erasure of a vector is by the owner and the text's key, and no
+statement of this unit reads, locks or waits for a vector row or a reference of another owner. **A session's
+owner does not change.** No statement of the service sets `ch_sources.owner` after the row is inserted (2.3);
+the migration makes that a rule of the schema, by a trigger `BEFORE UPDATE OF owner ON ch_sources` that raises
+when the value changes, created under the catalogue's guard as migration 036 creates its own, so that nothing of
+a session's references ever has to move. *Why:* Q475: "Nothing of one owner's search, purge or publication
+depends on another owner's content." If an owner could change, a session's references would name vectors of its
+earlier owner; a later unit that moves a session meets this trigger first and must say what it does with them.
+*Fails without it:* N17, N18; `TextVectorTablesTest`, "an update of `ch_sources.owner` is refused, and an update
+that names the column with its own value is not"; `TextVectorInvariant.broken` counts a reference whose owner is
+not its session's (SV.R5).
 
 ## 4. The write path
 
-**SV.R6. A publication stores a text's vector where the space has none, and locks what it refers to.** For a job
-of a `text` space, in the transaction of each batch of P2 (`Database.scala:826-832`), in this order:
+**SV.R29. The owner's lock: a batch and an erasure exclude each other, and no order of them waits in a cycle.**
+For a `text` space `<id>` and an owner, *the owner's lock* is PostgreSQL's advisory lock of a transaction on
+`hashtextextended('text-vectors:<id>:<owner>', 0)`, as a job's staging lock is taken (`Database.scala:152`, `:713`).
+A publication's batch (SV.R6) takes it **shared**, before it reads or writes a vector row or a reference, and
+holds it to its transaction's end. An erasing unit (SV.R19) takes it **exclusively**, waiting at most
+`vectorLockWait`: 5 s, and never more than a quarter of the deployment's lock timeout. Both transactions are READ
+COMMITTED and refuse `internal` a connection of another level before their first statement (the check of
+`EmbeddingIdentity.scala:87`), so that a statement after the lock sees everything committed before the lock was
+granted. By construction:
 
-1. the batch's chunks, with `embedding` NULL;
-2. for the batch's distinct keys **in the order of the keys**, one statement
-   `INSERT INTO ch_text_vectors_<s> … ON CONFLICT (text_key) DO NOTHING`, each with the vector of the batch's
-   first piece of that text;
-3. `SELECT text_key FROM ch_text_vectors_<s> WHERE text_key = ANY(?) ORDER BY text_key FOR KEY SHARE`; a key of
-   the batch that it does not return was erased between 2 and 3 (SV.R19), and 2 and 3 are made again for the
-   missing keys, at most `vectorLockRepeats` = 3 times, after which the unit fails `internal`;
-4. the batch's references.
+| | What holds | Because |
+|---|---|---|
+| 1 | While a batch's transaction lasts no vector row of its owner is deleted. A key that the batch found or inserted stays: nothing is locked or inserted a second time, and nothing rests on a number of repeats. | Only an erasing unit deletes a vector row, and it does not hold the lock meanwhile. |
+| 2 | While an erasing unit's statement runs no reference to a vector of its owner is being written. "No reference" in that statement is the truth for every key it reads; the unit locks no vector row and skips none. | Only a batch writes a reference. |
+| 3 | The unit adds two waits and no other, and neither closes a cycle. | (a) *For the lock*: a unit waits for the batches of its owner in flight, a batch for a unit that holds or awaits the lock. A unit that has the lock waits for nothing a batch can hold (2), and a batch asks for the lock once. (b) *At a key*: a batch's insertion of a key that another batch of the same owner has inserted and not committed waits for that batch's end [X M5 C1]. A batch inserts its keys in one statement in ascending order and waits in no later statement for another batch's row; so a batch that waits at a key holds only smaller keys of its own, and a chain of such waits cannot return to its start [X M5 C2: opposite orders deadlock, one order does not]. Batches of two owners share no row of these tables [X M5 C1]. |
+| 4 | A unit waits for the batches in flight when it asked, at most `vectorLockWait`; then it gives up (SQLSTATE `55P03`), has changed nothing, and its owner is passed over until the next pass. A batch that asks while a unit waits or runs is granted after it: it waits at most `vectorLockWait` and the unit's statement. **So publications that never pause do not starve an erasure**: new batches queue behind it and those in flight end. An erasure is put off, a pass at a time, only where a batch's transaction outlasts `vectorLockWait` at each request of the unit. | PostgreSQL grants no shared request past a waiting exclusive one [X M5 C3, C4]. A batch of 478 new texts took **not yet measured** [M5-BATCH] [X M5]. |
 
-So the first vector committed for a key is the text's, and every later piece of the text refers to it, whatever
-its own call returned. Two jobs that meet a new text at once both embed it; the insertion that commits first
-keeps its vector, the other waits for that commit and inserts nothing [I; M5]. The order of the keys keeps two
-batches out of a cycle of such waits [I; M5]. From statement 3 to the transaction's end no erasure removes a row
-the batch refers to: the erasure passes over a locked row (SV.R19). The step is idempotent, as P2's rows are
-(`ON CONFLICT DO NOTHING`, `PassageStorage.scala:346-349`): a resumed batch writes nothing twice.
-*Why:* Q469; choice C2. A vector that a job embedded for a text the space has is discarded here: this unit saves
-no call (SV.R7). *Rests on:* `PassageStorage.scala:343-349`; `Database.scala:826-832`.
+*Why:* correction R2 and the review's first finding: on the first version's protocol two batches that insert in
+key order deadlock around a key that an erasure takes between them [X M5 C3, its first line]; choice C2.
+*Rests on:* `Database.scala:712-719`, `:762-769` (a publication's shared lock and the exclusive taker's lock
+timeout, `PostgresFailures.scala:74`). *Fails without it:* N19; `TextVectorPublicationTest`, "every transaction
+of the suites that inserts a vector row or a reference has taken the owner's lock shared before" (the recorded
+statements); "a batch that asks while a unit waits for a held batch is granted after the unit"; N5.
+
+**SV.R6. A publication stores a text's vector where its owner has none.** For a job of a `text` space the
+transaction of each batch of P2 (`Database.scala:826-832`) executes, in this order:
+
+1. the owner's lock, shared (SV.R29);
+2. the batch's chunks, with `embedding` NULL;
+3. the references of the batch's *pieces written again*, each from its parent's chunk's own reference (SV.R8);
+4. for the distinct keys of the batch's *pieces with a newly accepted vector*, **in the order of the keys**, one
+   statement `INSERT INTO ch_text_vectors_<s> … ON CONFLICT (owner, text_key) DO NOTHING`, each key with the
+   vector of the batch's first such piece of that text;
+5. the references of those pieces.
+
+So the first vector committed for an owner's text is that text's vector for that owner, and every later piece of
+it refers to that row, whatever its own call returned: it is the owner's own content, from a request of the
+owner's own job. Two jobs of one owner that meet a new text at once both embed it; the insertion that commits
+first keeps its vector, the other waits for that commit and inserts nothing [X M5 C1]. Jobs of two owners that
+publish one text store a row each, and neither waits for the other [X M5 C1]. The step is idempotent, as P2's
+rows are (`ON CONFLICT DO NOTHING`, `PassageStorage.scala:346-349`; a reference by its chunk): a resumed batch
+writes nothing twice. *Why:* Q469, Q475; corrections R2 and R5. A vector that a job embedded for a text its
+owner has is discarded here: this unit saves no call (SV.R7). *Rests on:* 2.3, rows 3 and 4.
 *Fails without it:* `TextVectorPublicationTest`, "two pieces of one text in one batch, in two batches of one job
-and in two jobs store one vector row and two references"; "an embedder that answers the same text with another
-vector at its second call: both pieces have the first vector" (also N16); "two publications that write the same
-new texts in opposite orders of their pieces both commit" (two connections, each held after statement 2);
-"an erasure between statements 2 and 3 of a writer of the same text:
-the writer stores the vector again and its publication commits, without a failed attempt" (the ruling's case; the
-erasure is run while the writer is held after statement 2); "a writer that finds its key missing four times fails
-`internal`" (a fixture that deletes the row at each hold).
+and in two jobs of one owner store one vector row and two references"; "a batch whose two pieces of one text
+were accepted with two vectors stores the first piece's, and both refer to it"; "an embedder that answers the
+same text with another vector at its second call: both pieces have the first vector" (N16); "two publications of
+one owner that write the same new texts in opposite orders of their pieces both commit" (two connections; a
+trigger of the fixture holds each insertion after its first row); N17, N19.
 
-**SV.R7. A job embeds as today.** Phase W, the embedding parts (their key, their value, their removal: [V] E1.R1
-to E1.R8) and the models' measurements are not changed: a run embeds every piece it publishes, in the batches of
-today, whether or not the space has the piece's text. *Why:* ruling 6. Not asking the service for a text the
-space has would let an owner read, in the figures of its own document embeddings (`ModelUsageView.scala:7-23`),
-that a text it uploaded was in the space already, in somebody's session; and the owner's two answers decide the
-stored form and the index, not the calls. *Fails without it:* N15; `WindowReuseContract` and the cases of [V]
-E1.R1 stand with their request counts on both forms.
+**SV.R7. A job embeds as today.** Phase W, its requests, its cut and its replay of accepted parts, the embedding
+parts (their key, their value, their removal: [V] E1.R1 to E1.R8) and the models' measurements are not changed.
+A run embeds what it embeds today: every piece of the windows from its cut on, in the batches of today, whether
+or not its owner has the piece's text; and nothing for the pieces an append writes again (SV.R8), as today.
+*Why:* ruling 6: the owner's answers decide the stored form and the index, not the calls. What saving a call
+would need is in section 11. *Fails without it:* N15; `WindowReuseContract` and the cases of [V] E1.R1 stand
+with their request counts on both forms.
 
-**SV.R8. P3, and an incremental publication.** P3's statement does not change: it copies the chunk's `embedding`,
-which is NULL (`PassageStorage.scala:433-435`). An incremental publication that writes a parent's pieces again
-under its run's ids (`Models.scala:527-541`) reads no vector of the parent: the new chunk's key is the key of its
-text, and statement 3 of SV.R6 must find the row. Where it does not, the parent's piece has lost its reference:
+**SV.R8. P3, and the pieces that an append writes again.** P3's statement does not change: it copies the chunk's
+`embedding`, which is NULL (`PassageStorage.scala:433-435`). After an append across an open passage a batch can
+hold pieces of that passage written again under the run's ids with another summary or other tags
+(`Models.scala:527-541`); phase W accepted no vector for them, and today they take the parent's
+(`PassageStorage.scala:373-381`). In a `text` space such a piece carries the id of the parent's chunk it is
+written from and no vector, and `members` reads none. Its reference is statement 3 of SV.R6:
+`INSERT … SELECT <the new chunk>, r.owner, r.text_key FROM ch_text_pieces_<s> r WHERE r.chunk = <the parent's chunk>`.
+Where that inserts fewer rows than the batch has such pieces, a parent's piece has lost **its own** reference:
 the attempt fails `stale-claim` when the parent is no longer the source's published generation and `internal`
-otherwise, as [V E2.R4] has it for a parent's piece without a vector (`PassageStorage.scala:377`, `:388-391`).
-*Why:* the text of a rewritten piece is its parent's (only its summary and tags change), so its vector is.
-*Fails without it:* `IncrementalPublicationDifferentialTest` on a `text` space (SV.R26): every publication's
-search answers equal a full publication's; `VectorRetentionTest`, the two cases of [V E2.R4] with "reference".
+otherwise, as [V E2.R4] has it for a parent's piece without a vector (`PassageStorage.scala:377`, `:388-391`);
+that another piece, or a row not yet erased, keeps the same key present does not satisfy it. A piece is of one
+kind by what it carries, not by its key: where a batch holds a piece written again and a piece with a newly
+accepted vector of one text, the first takes its parent's reference, the second's insertion finds that row and
+does nothing, and both refer to it; where the parent's reference is missing the batch fails as a whole.
+*Why:* correction R5; the text of a piece written again is its parent's, so its vector is the one its parent
+refers to. *Fails without it:* `IncrementalPublicationDifferentialTest` on a `text` space (SV.R26), with an
+append that writes an open passage's pieces again: every publication's search answers equal a full
+publication's; `VectorRetentionTest`, the two cases of [V E2.R4] with "reference", each also while another piece
+of the owner has the same text and while the key's row is unreferenced and not yet erased; and
+`TextVectorPublicationTest`, "a batch with a piece written again and a new piece of one text".
 
-**SV.R9. One vector for a text is a rule of the port.** `SearchIndex.search` and `ArchiveIndex` state it: in a
-`text` space the pieces of one text have one vector, the first that the store kept for the text, and so one
-distance to any query and one score in a semantic leg; among them the order of exact ties decides
-(`SearchPolicy.tieBreak`, `Search.scala:142`). *Why:* the contract suites run on the memory model and on
-PostgreSQL (SV.R24) and compare their answers with one oracle. *Fails without it:* `SearchIndexContract`, N16.
+**SV.R9. One vector for an owner's text is a rule of the port.** `SearchIndex.search` and `ArchiveIndex` state
+it: in a `text` space the pieces of one text of one owner have one vector, the first that the store kept for
+that owner's text, and so one distance to any query and one score in a semantic leg; among them the order of
+exact ties decides (`SearchPolicy.tieBreak`, `Search.scala:142`). Pieces of one text of two owners have each
+owner's own vector. *Why:* the contract suites run on the memory model and on PostgreSQL (SV.R24) and compare
+their answers with one oracle. *Fails without it:* `SearchIndexContract`, N16, N17.
 
 ## 5. Search
 
@@ -306,31 +388,29 @@ second pass under the larger budget, is this statement (reference form; `<profil
 the scope's test, `Search.scala:396`, `:424`; the Archive's `indexPassTests`, `ArchiveIndex.scala:356-357`):
 
 ```sql
-SELECT <the leg's columns of ch>, v.embedding FROM ch_text_vectors_<s> v
+SELECT <the leg's columns of ch>, v.embedding, v.embedding <=> ?::halfvec(<d>) AS distance
+FROM ch_text_vectors_<s> v
 CROSS JOIN LATERAL (SELECT ch.* FROM ch_text_pieces_<s> r JOIN ch_search_chunks ch ON ch.id = r.chunk
-    WHERE r.text_key = v.text_key AND <profile> AND <predicate>
+    WHERE r.owner = v.owner AND r.text_key = v.text_key AND <profile> AND <predicate>
     ORDER BY ch.session_id, ch.ordinal, ch.id OFFSET 0) ch
 ORDER BY v.embedding <=> ?::halfvec(<d>) LIMIT <SearchPolicy.candidatesPerLeg>
 ```
 
-- The scan gives texts nearest first; each text gives the pieces that pass the predicate; the limit counts
-  pieces. So every promise of `CONTRACT.md:192` holds in its words ("Live ACLs, … and all structured filters apply
-  before EACH candidate LIMIT"; "no unbounded application postfilter … and no unauthorized count contribution").
-- The window is at most 1,000 pieces; `total`, `countScope` and `rankingLimit` are as today (`CONTRACT.md:188`).
-- Among the pieces of one text the order is session, the piece's place in it, its id (`CONTRACT.md:190`); a text
-  with more passing pieces than the window has room for gives the first of that order. Today that cut is the
-  index's.
-- The table's name and `<d>` are literals of the statement, as the dimension is today; the vector is a parameter.
+| Of | What the statement keeps |
+|---|---|
+| visibility | The scan gives entries nearest first, an entry being one owner's text; each gives the pieces of that owner's text that pass the predicate; the limit counts pieces. So every promise of `CONTRACT.md:192` holds in its words ("Live ACLs, … and all structured filters apply before EACH candidate LIMIT"; "no unbounded application postfilter … and no unauthorized count contribution"). |
+| the window | At most 1,000 pieces; `total`, `countScope` and `rankingLimit` are as today (`CONTRACT.md:188`). |
+| the order within an entry | Session, the piece's place in it, its id (`CONTRACT.md:190`); an entry with more passing pieces than the window has room for gives the first of that order, **while the plan is the ordered one below**. Today that cut is the index's. |
+| `distance` | The cosine distance between the stored vector and the query's converted vector (SV.R15), computed by the operator from the stored row. The Archive's operand ranks its sessions by it, as today's projects the distance to the stored vector beside the index's order (`ArchiveIndex.scala:404`; `CONTRACT.md:342`): never by a value of the index's own arithmetic. |
+| literals | The table's name and `<d>` are literals of the statement, as the dimension is today; the vector is a parameter. |
 
-*Why:* Q469; ruling 5 (statement 4a). A text is one entry of the index (2.4), so no group of one text's rows can
-close in the graph. *Rests on:* [X M1]: in 40 of 40 builds the statement returned all 430 pieces where today's
-form returned the group alone in 37, with the plan Limit, Nested Loop, Index Scan of the vector index, Sort,
-Nested Loop. **Its plan and time on the sample's vectors are not yet measured (M2); if M2 shows the plan leaving
-the ordered scan, the leg is the outline's 4b, and this requirement is rewritten with the plans** (ruling 5).
-*Fails without it:* N2, N3, N8; `TextVectorSearchTest`, "the leg's plan is an index scan of the space's vector
-index under a nested loop, with no sort above the limit, also as a generic plan" (the suites' way of reading a
-plan: `SearchManyMatchesTest.scala`, `RecordedStatements`); "a text with 1,200 visible pieces nearest to the
-query fills the window with its first 1,000 by the tie order, and the next text's pieces are not in it".
+*Why:* Q469, Q475; ruling 5 (statement 4a). An owner's text is one entry of the index (2.4), so no group of one
+owner's rows of one text can close in the graph. *Rests on:* [X M1], and [X M2] on the sample's vectors (one owner):
+**not yet measured** [M2]. *Fails without it:* N2, N3, N8; `TextVectorSearchTest`, "the leg's plan is an index scan of
+the space's vector index under a nested loop, with no sort above the limit, also as a generic plan" (the suites' way
+of reading a plan: `SearchManyMatchesTest.scala`, `RecordedStatements`); "a text with 1,200 visible pieces nearest to
+the query fills the window with its first 1,000 by the tie order, and the next text's pieces are not in it";
+`ArchiveRelevanceTest` on a `text` space, "an operand's relevance is the distance to the stored vector".
 
 **SV.R11. The other statements that rank by a vector reach it through the reference.** The exact pass of a small
 visible set and the ranking of a scope (`Search.scala:426-427`, `:533`; `ArchiveIndex.scala:407-408`), the hybrid
@@ -351,12 +431,11 @@ instead of passing unseen wherever the window is not full; counting only rows wi
 whose reference a fixture removed: a leg over fewer than 1,000 visible pieces is refused `unavailable`".
 
 **SV.R13. Budgets and settings.** `CandidateSql.configureStatements`, `SemanticLegBudget.production` and
-`CandidatePolicy` keep their values (`shared/retrieval-core/…/Retrieval.scala:83-101`; `SemanticLeg.scala:17`).
-A unit of `hnsw.max_scan_tuples` is an element (2.4): today up to ten rows of one vector, then one text,
-whatever the number of its pieces. The work for an entry is its pieces' predicates, bounded by the statement's
-deadline and the second pass's 5 s, no longer by ten rows. *Why:* ruling 9; nothing measured moves a value.
-What a text with thousands of pieces costs is M3's. *Fails without it:* `SemanticLegBudgetTest` asserts the
-production values.
+`CandidatePolicy` keep their values (`shared/retrieval-core/…/Retrieval.scala:83-101`; `SemanticLeg.scala:17`). A unit
+of `hnsw.max_scan_tuples` is an element (2.4): today up to ten rows of one vector, then one text, whatever the number
+of its pieces. The work for an entry is its pieces' predicates, bounded by the statement's deadline and the second
+pass's 5 s, no longer by ten rows. *Why:* ruling 9; nothing measured moves a value. What a text with thousands of
+pieces costs: **not yet measured** [M3]. *Fails without it:* `SemanticLegBudgetTest` asserts the production values.
 
 **SV.R14. Nothing of another space.** For a `text` space U7.R21 reads: no row of another embedding space is
 returned, ranked or counted by a semantic leg, and **a leg through the index compares no vector of another
@@ -366,15 +445,27 @@ joins nothing. *Why:* [U7] Q445: a *waiting* session, published under another sp
 answers; its piece of a text that a session of the configured space also has must not be reached through that
 text's entry. *Fails without it:* N1.
 
-**SV.R15. The second ranking and the query's vector.** The candidates' second ranking
-(`shared/retrieval-core/…/CandidateSql.scala:28`) and every distance of SV.R10 and SV.R11 are computed from the
-stored 2-byte vectors, with the query's vector cast to `halfvec(<d>)`. The cast's type is a parameter of
-`CandidateSql.rerankCtes`; the shared index's callers pass `vector` and their statements keep their text. A
-query's vector whose 2-byte form is all zero is refused `invalid` with the detail of `SearchPolicy.vector`
-(`Search.scala:223-226`). *Why:* Q439; a candidate has no other vector. The sentences of `CONTRACT.md` that
-change are in section 13. *Fails without it:* `SearchIndexContract`, the scores of a semantic and of a hybrid
-page on a `text` space equal the oracle's from the stored vectors; `TextVectorSearchTest`, "a query's vector whose
-2-byte form is all zero is refused `invalid`"; the shared library's own suites unchanged.
+**SV.R15. One conversion of the query's vector, and every distance from the stored vectors.** For a `text`
+space the query's vector is converted once, by one function of the server (`StoredVector.query`), which Search
+(`Search.scala:223-226`), the Archive (`ArchiveIndex.scala:402`) and the memory model all call: today's check
+first, unchanged (the configured dimensions; every component finite as a 4-byte float; not all zero: else
+`invalid`, "invalid search vector dimension/value", before any statement); then the vector scaled to unit length,
+computed in 8-byte floats; then each component rounded to the nearest 2-byte float, as the type rounds
+[P `halfutils.h:146-147`]. The statement's parameter is the text of that result, cast `::halfvec(<d>)`. **Nothing
+is refused that today's check admits**, and the cast cannot fail: after the scaling no component is above 1 in
+magnitude, where the type's range ends at 65,520 [X M5 C12], and one component is at least 1/√`<d>`, which no
+rounding makes zero. Every distance of a `text` space is the cosine distance between a stored 2-byte vector and
+that converted vector: the leg's order and `distance` (SV.R10), the exact pass and the scope's ranking (SV.R11),
+the candidates' second ranking and the hybrid's vector ranks (`shared/retrieval-core/…/CandidateSql.scala:28`,
+whose cast becomes a parameter of `CandidateSql.rerankCtes`; the shared index's callers pass `vector` and their
+statements keep their text), and the Archive's relevance. *Why:* Q439; correction R6 (a finite query vector with
+a component of 100,000 passes today's check and fails the type's cast, [X M5 C12]); choice C7. A cosine distance
+does not depend on the query's length. The sentences of `CONTRACT.md` that change are in section 13.
+*Fails without it:* `SearchIndexContract` and `ArchiveIndexContract`, on the memory model and on PostgreSQL: "a
+query's vector with a component of 100,000, and one whose components are all 1e-30, are answered as the unit
+vector of their direction is: the same hits and scores"; "a query's vector that is not finite or is all zero as
+a 4-byte float is refused `invalid` before any statement" (today's case, on a `text` space); the scores of a
+semantic and of a hybrid page equal the oracle's from the stored vectors; the shared library's suites unchanged.
 
 ## 6. Retirement and erasure
 
@@ -394,105 +485,119 @@ E2's rule, unchanged; at no commit has a chunk a search row and no reference. *F
 "reference" where it says "vector"; "while the configured space is `text`, a generation of a `piece` space is
 retired as a `piece` one, and the reverse" (the two orders of a change); `TextVectorInvariant.broken` after each.
 
-**SV.R17. From the commit that removes a vector's last reference, no statement of the service returns the vector
-or anything computed from it.** The statements that read a stored vector are those of SV.R10 and SV.R11, and each
-reaches it from a piece's reference joined to the piece's search row; there is no other reader, and no read API
-answers a vector ([V] 4.1). A vector row without a reference is one entry of its index that gives a scan no
-piece. Two statements touch such a row without reading its vector: a writer of the same text (SV.R6, statements 2
-and 3), which holds that text itself and whose reference makes the row a referred-to vector again; and the
-erasing unit. *Why:* the ruling's second condition on 7: the bound of SV.R20 is of storage, not of what a reader
-can obtain. *Fails without it:* `StorageMaintenanceContract`, "between a purge's commit and the next pass a
-semantic search by the purged piece's own vector, by a reader who could read the session, has no hit of it and
-is the answer it is after the pass".
+**SV.R17. From the commit that removes a vector's last reference until its erasure, no statement of the service
+returns the vector, as a hit or as a visible piece's distance.** The statements that read a stored vector are
+those of SV.R10 and SV.R11, and each returns it only joined to a piece's reference and that piece's search row;
+there is no other reader, and no read API answers a vector ([V] 4.1). Not promised, because it is the index's
+working and no answer: a scan compares the entry of such a row on its way, as every entry it passes, and counts
+it against its budget; and after the erasure the entry stays in the graph, at that cost, until a vacuum removes
+it, as rows "being … retired and not yet vacuumed" do today (`CONTRACT.md:192`). So an approximate answer before
+the erasure is not asserted equal to the one after. One statement makes such a row a referred-to vector again:
+a later batch of **the same owner** that publishes the same text (SV.R6, statement 4, finds the row); that
+piece is then ranked by the owner's earlier vector of the text, which is SV.R6's rule and the owner's own
+content. No statement of another owner reaches the row (SV.R28). *Why:* the ruling's second condition on 7;
+correction R4. *Fails without it:* `StorageMaintenanceContract`, "between a purge's commit and the next pass no
+search of any mode and no Archive read, by a reader who could read the session, has a hit of it, and an exact
+ranking over a scope that held it neither ranks nor counts its pieces"; N17, N18.
 
 **SV.R18. Every deletion of a reference queues its key.** The migration creates
-`ch_text_erasures(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, space text NOT NULL, text_key bytea NOT NULL)`
-and the function `ch_queue_text_erasure()`, which inserts `(TG_ARGV[0], OLD.text_key)`; a reference table's row
-trigger calls it with its space's id (SV.R2). So a reference that goes by any statement, a cascade included,
-leaves its key in the queue in the transaction that removes it. The queue has no unique key, and queueing waits
-for no other transaction. *Why:* the erasure must cost what there is to erase, not what the space holds ([V]
-E1.R9's rule), and the trigger is the one place that every writer of today and of later passes ([V E2.R18]'s
-lesson: the schema promises nothing about who deletes); choices C4 and C5. *Fails without it:*
-`TextVectorErasureTest`, "each way a reference goes queues its key under its space: E2's two units, a purge, a
-rebuild's retirement, an abandoned staged generation, a staged generation written again, a row deleted by hand";
-"two transactions that remove references of one text at once both commit, neither waiting (lock timeout 250 ms)".
+`ch_text_erasures(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, space text NOT NULL, owner text NOT NULL,
+text_key bytea NOT NULL)` with an index on `(space, owner, id)`, and the function `ch_queue_text_erasure()`,
+which inserts `(TG_ARGV[0], OLD.owner, OLD.text_key)`; a reference table's row trigger calls it with its space's
+id (SV.R2). So a reference that goes by any statement, a cascade included [X M5 C8], leaves its key in the queue
+in the transaction that removes it. The queue has no unique key, and queueing waits for no other transaction.
+*Why:* the erasure must cost what there is to erase, not what the space holds ([V] E1.R9's rule), and the
+trigger is the one place that every writer of today and of later passes ([V E2.R18]'s lesson: the schema
+promises nothing about who deletes); choices C4 and C5. *Fails without it:* `TextVectorErasureTest`, "each way a
+reference goes queues its key under its space and owner: E2's two units, a purge, a rebuild's retirement, an
+abandoned staged generation, a staged generation written again, a row deleted by hand"; "two transactions that
+remove references of one text at once both commit, neither waiting (lock timeout 250 ms)".
 
-**SV.R19. The erasing unit, and the pass that runs it.** A unit is one transaction on `Database.maintenance` for
-one `text` space and a position in the queue:
+**SV.R19. The erasing unit, and the pass that runs it.** A unit is one READ COMMITTED transaction on
+`Database.maintenance` for one `text` space and one owner:
 
-1. it takes at most `vectorsPerStatement` = 1,000 queue rows of the space after the position, in the order of
-   their ids, `FOR UPDATE SKIP LOCKED`;
-2. it locks the vector rows of their keys `FOR UPDATE SKIP LOCKED`; a vector row that it could not lock is
-   *passed over*;
-3. in a second statement it deletes each vector row that it locked and to which no row of the space's reference
-   table refers;
-4. it deletes those of the queue rows it took whose vector row it locked (erased, or found referred to) or does
-   not exist; the queue rows of a passed-over key stay;
-5. it updates no row and deletes nothing else. A unit that fails has changed nothing.
+1. it reads the space's row `FOR SHARE` and ends, touching nothing else, unless the space's tables are present
+   (SV.R30);
+2. it takes the owner's lock exclusively, waiting at most `vectorLockWait` (SV.R29); if the wait runs out the
+   unit has changed nothing and the owner is *passed over* in this pass;
+3. in one statement after that: it takes at most `vectorsPerStatement` = 1,000 queue rows of the space and the
+   owner in the order of their ids; deletes each vector row of the owner whose key is among theirs and to which
+   no row of the space's reference table refers; and deletes the queue rows it took;
+4. it updates no row and deletes nothing else. A unit that fails has changed nothing.
 
-`PostgresMaintenance` runs units for each `text` space from the queue's start, each from the last id the unit
-before it took, until a unit takes no row: as the first work of `deletePurged`, and in `retire` after the three
-retirements and before the embedding parts (`PostgresMaintenance.scala:88-92`). The number of units a pass is not
-bounded (choice C3). A call that erased, kept or passed over anything logs one line, ids and counts only:
-`text vectors erased space=<s> erased=<n> referred=<n> passedOver=<n>`. No port changes: what the two steps
-promise covers it (`StorageMaintenance.scala:71-79`, `:100-108`), and each comment gains a sentence (SV.R27).
-*Why, condition by condition.* 2: a unit waits for no row lock ([V E2.R17]); the holder of such a lock is a
-writer that is adding a reference (SV.R6), or another unit. 3, in a statement after the locks: its snapshot holds
-every reference committed before the lock was taken, and none is committed after it, since the insertion of a
-reference needs the row's key-share lock, which the unit's lock excludes [I; M5]; the foreign key is the last
-guard, as it is for an embedding part ([V] 3.2). 4: a passed-over key is looked at again by the next pass; a key
-whose text has a reference again is settled, and is queued again when that reference goes. 1: two units of two
-processes take different rows. `vectorsPerStatement` is a named constant: a unit deletes heap rows of at most
-1,608 bytes with their primary-key entries and no entry of the vector index, which a vacuum removes [I]; M5
-measures a unit, and the bound is lowered where one writes more than the 96 MB of WAL that [V E2.R8] allows.
-*Fails without it:* `TextVectorErasureTest`, one case for each condition: N4, N5, N13; "a key passed over stays
-queued and is erased by the next pass once the writer has failed, and settled once the writer has committed";
-"a queued key whose vector is gone is settled"; "a pass of 2,500 queued keys erases them in three units of at
-most `vectorsPerStatement`" (a small bound given to the constructor, and a case that asserts the production
-value); "a unit made to fail at its second statement leaves the queue and the vectors as they were".
+`PostgresMaintenance` reads, for each `text` space, the owners that have queue rows, and runs units for each
+until one takes fewer rows than `vectorsPerStatement` or its owner is passed over: as the first work of
+`deletePurged`, and in `retire` after the three retirements and before the embedding parts
+(`PostgresMaintenance.scala:88-92`). A call that erased or kept a vector, or passed an owner over, logs one line
+of counts: `text vectors erased space=<s> owners=<n> erased=<n> referred=<n> passedOver=<n>`. No port changes:
+what the two steps promise covers it (`StorageMaintenance.scala:71-79`, `:100-108`; SV.R27).
+*Why.* 3: its snapshot is later than the lock, and under the lock no reference of the owner is being written
+(SV.R29, 2), so each key is decided on what is true: erased, or kept because a reference exists; a key whose row
+is gone is only taken off the queue. No row is skipped, so nothing is taken for absent because a lock hid it. A
+reference that goes after the snapshot queues its key again in its own transaction (SV.R18). The foreign key is
+the last guard: a reference written without the lock while a unit erases is refused [X M5 C5], and a unit whose
+snapshot is older than its lock fails on it and erases nothing [X M5 C6]. 2: a pass waits a bounded time for one
+owner, and a batch behind the unit no longer than that (SV.R29, 4). `vectorsPerStatement` is a named constant: a
+unit deletes heap rows of about 1.6 kB and no entry of the vector index, which a vacuum removes [I];
+**not yet measured** [M5-UNIT-WAL], against the 96 MB of WAL that [V E2.R8] allows a statement.
+*Fails without it:* `TextVectorErasureTest`: N4, N5, N13; "a queued key whose vector is gone is taken off the
+queue"; "a pass of 2,500 queued keys of one owner erases them in three units" (a small bound given to the
+constructor, and a case that asserts the production value); "a unit made to fail after its deletions leaves the
+queue and the vectors as they were"; "of two owners' queue rows a unit takes its owner's alone, and an owner
+passed over keeps its rows"; "a unit on a connection of another isolation level is refused `internal`".
 
-**SV.R20. The bound.** As `CONTRACT.md:66` states its own: a vector whose last reference a commit removed is
-erased by the first maintenance pass that begins after that commit, **on a running server within one pass
-(60 s)**, and by the first pass of a server that was down, 60 s after its start (`EpochMaintenance.scala:23`,
-`:28`: a pass begins an interval after the one before it ended). It holds under these conditions, which are the
-code's as it stands: the pass's first step, `pruneCandidates`, does not fail in that pass, since a pass ends at
-its first step that fails (`EpochMaintenance.scala:9-15`) and the erasure is the first work of the second; no
-writer of the same text holds the vector's row when the unit reaches it (the key then waits a pass, SV.R19); the
-unit itself does not fail. What nobody can obtain meanwhile is SV.R17. *Why:* the ruling's first condition on 7.
-Erasing in the transaction that removes the last reference was the outline's rejected option: every retirement
-would wait for row locks ([V E2.R17]), and a purge beside a writer of the same text would fail on the foreign
-key. *Fails without it:* `StorageMaintenanceContract`, on both stores (SV.R24): "an owner's purge leaves, after
-one pass, no vector of the texts that only the purged session had, and leaves the vector of a text that another
-session's piece has"; the same of a rebuild's retirement and of an abandoned staged generation;
-`TextVectorErasureTest`, "a server started after the commit erases in its first pass"; "a pass whose `tune` fails
-has erased what a purge left"; and a case that asserts the production value of `EpochMaintenance.interval` (the
-timing rule).
+**SV.R20. What is promised of the erasure.** A vector whose last reference a commit removed is erased by **the
+next maintenance pass that reaches its owner's queue rows, is granted the owner's lock, and whose unit
+succeeds**; until then SV.R17 holds. No time is promised, because the schedule gives none: the loop sleeps 60 s
+and then runs a pass, so a pass begins 60 s after the one before it ended, the first 60 s after the start, and
+lasts as long as its steps do (`EpochMaintenance.scala:23`, `:28`). What puts an erasure off, each time by a
+pass: the pass's first step failing (a pass ends at its first step that fails, `:9-15`, and the erasure is the
+first work of the second); the owner's lock not granted within `vectorLockWait` (a batch of the owner that
+outlasts it; or, with two server processes, the other's unit, which holds the lock and may then fail and roll
+back, having erased nothing); the unit failing. The worst ordinary sequence, in words: the commit falls just
+after a pass has done its last erasure, in `retire`; the vector then waits for the rest of that pass, the 60 s
+of sleep, the next pass's first step and its erasure in `deletePurged`, and one more pass for each of those
+conditions that then holds. *Why:* correction R4 (the review's fourth finding: 60 s is the sleep between passes,
+not a bound of the erasure). Erasing in the transaction that removes the last reference stays rejected: every
+purge and retirement would take the owner's lock exclusively and wait for that owner's publications (P3).
+*Fails without it:* `StorageMaintenanceContract`, on both stores (SV.R24): "an owner's purge leaves, after one
+pass, no vector of the texts that only the purged session had among that owner's, and leaves the vector of a
+text that another session of the owner has"; the same of a rebuild's retirement and of an abandoned staged
+generation. `TextVectorErasureTest`, on the server's own loop with the test's `sleep`
+(`EpochMaintenance.resource`, `:25-29`): "a last reference removed while a pass is in a later step is erased by
+the next pass and by nothing before it; a server started after the commit erases in its first pass, one interval
+after its start"; "a pass whose first step fails erases nothing, and the next does"; "a pass whose `tune` fails
+has erased what a purge left"; "an owner passed over in one pass is erased in the next".
 
 ## 7. The start, a return, and what is one-way
 
-**SV.R21. The start.** The migration (the next free number after U7's 040, run by every start in its first
-transaction, DDL only): the column of SV.R1; the nullable `ch_search_chunks.embedding` of SV.R5; the queue and
-the function of SV.R18. Each `ALTER` is guarded by the catalogue, so that a later start asks for no lock
-([V E2.R1]). It writes no row of `ch_chunks` or `ch_search_chunks`, builds no index over them, and a release
-before the unit runs beside what it makes: that release names two columns when it registers a space and gets the
-default, writes a vector in every search row, and neither reads nor writes the queue. Then, in the same
-transaction, the start reads the configured space's row:
+**SV.R21. The start, and what its migration locks.** The migration (the next free number after U7's 040, run by
+every start in its first transaction, DDL only) makes: the columns of SV.R1 and SV.R30; the nullable
+`ch_search_chunks.embedding` of SV.R5; the queue and the function of SV.R18; the trigger of SV.R28; the function
+of SV.R30. Each `ALTER` and the trigger are guarded by the catalogue. It writes no row of `ch_chunks` or
+`ch_search_chunks` and builds no index over them, and a release before the unit runs beside what it makes: that
+release names two columns when it registers a space and gets the defaults, writes a vector in every search row,
+and neither reads nor writes the queue. Its two applications are apart:
 
-- no row, or a row of the form `text`: it registers the space (SV.R1) and creates what SV.R2 names and does not
-  find. It does not ask for, and does not create, an index over `ch_search_chunks`: U7.R7's gate
-  (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces. Nothing of this reads a stored vector
-  or a table that holds rows, so no start is refused for it and no operator's build precedes a change to a new
-  space ([U7] 3.5, U7.R28's precondition changes: section 13);
+| | What it executes | What it waits for |
+|---|---|---|
+| **A first application** | `DROP NOT NULL` under the `ACCESS EXCLUSIVE` lock of `ch_search_chunks`, the new columns under that of `ch_embedding_spaces`, the trigger under a lock of `ch_sources`. None scans or rewrites a table. | A transaction that keeps a read of such a table open: until it ends, or until the start's own statement timeout (30 s in the service's module, below its lock timeout of 35 s; 2.3). A start that times out fails, its one transaction is rolled back, nothing of the migration is left, and it is started again ([V] 2.4). For `ch_search_chunks` and `ch_sources` this is no new wait: every start asks for both exclusively already (`migrations/028_generation_lineage.sql:63`, `009_transient_security_epoch.sql:29`). The guarded statement alone, beside an open read, ended `55P03` at a lock timeout of 250 ms [X M5 C11]. |
+| **A repeated application** | It reads the catalogue and executes none of those statements. | Nothing: it asks for no lock of its own [X M5 C11]. Only this is "does not wait". |
+
+Then, in the same transaction, the start reads the configured space's row:
+
+- no row, or a row of the form `text`: it registers the space (SV.R1), creates what SV.R2 names and does not
+  find, and records the tables as present (SV.R30). It does not ask for, and does not create, an index over
+  `ch_search_chunks`: U7.R7's gate (`U7:PostgresLifecycle.scala:176-181`, `:278-279`) is of `piece` spaces.
+  Nothing of this reads a stored vector or a table that holds rows, so no start is refused for it and no
+  operator's build precedes a change to a new space ([U7] 3.5, U7.R28's precondition changes: section 13);
 - a row of the form `piece`: everything as U7 has it, U7.R7 included, and no table of SV.R2.
 
-The foreign key to `ch_chunks` asks for a lock on that table when the reference table is first created; a start
-holds it from migration 001 on ([V E2.R1]). *Why:* ruling 1 ("created by the start that registers the space"); a
-start creates the index of the configured dimensions today (`PostgresLifecycle.scala:218`). *Fails without it:*
-`TextFormStartTest`, "the migration's text, executed alone on a migrated database beside a connection that keeps
-`ch_search_chunks` in an open read, ends without a wait"; "after the migration no row of `ch_chunks` or
-`ch_search_chunks` has another `xmin` and neither table has another index" (N9); "a start under a `text` space
-on a search table above `Database.startupSearchIndexBytes` is not refused"; "a start under a `piece` space above
-the bound without its index is refused as U7.R7 says"; N10, N11.
+*Why:* ruling 1 ("created by the start that registers the space"); correction R3 (the review's third finding).
+*Fails without it:* `TextFormStartTest`: N9, N10, N11; "a first application beside an open read of
+`ch_search_chunks` waits for it, and at its timeout leaves the catalogue as it was"; "a start under a `text`
+space on a search table above `Database.startupSearchIndexBytes` is not refused"; "a start under a `piece` space
+above the bound without its index is refused as U7.R7 says".
 
 **SV.R22. A return, and the statements of a `piece` space.** A space adopted again ([U7] 7.2) has the form of its
 row. For a `piece` space every statement that writes, copies, reads, ranks, counts or clears a vector keeps the
@@ -503,51 +608,77 @@ space finds its tables by its id, with the vectors of what the change had not ye
 second form inside a space is not proposed (section 15, P6). *Fails without it:* N7; `TextFormStartTest`, the
 case of [U7] U7.R24's return on both orders: `piece` to `text` and back, `text` to `text` and back.
 
-**SV.R23. What is one-way, and leaving a space.** [U7]'s step stands. This unit adds: **once a start has
-registered a space as `text`, no release before this unit is started on the database.** The operations text says
-so with what follows otherwise, which is read on `agent/em-u7`'s head, bound to that space [U7:C]:
+**SV.R23. What is one-way.** [U7]'s step stands. This unit adds: **once a start has registered a space as
+`text`, no release before this unit is started on the database**; a new database is in that state from its first
+start. The operations text says so with what such a release does, bound to that space, case by case:
 
-| What that release does | Where |
+| The case | What a release without the unit does | Read at |
+|---|---|---|
+| Its start; the index `ch_search_hnsw_d<d>` is missing or invalid and the search table is above 1 GiB | refused `migration-required`, with the command that builds (or drops and builds) the index | `U7:PostgresLifecycle.scala:176-181` |
+| Its start; that index is valid, or the table is at most 1 GiB | it starts, and builds the index where it is missing. The index holds the search rows whose vector has `<d>` dimensions, whatever their profile: no row published in the form `text`, every row of an earlier space of the same dimensions | `U7:PostgresLifecycle.scala:278-279`; `U7:StoredVector.scala:25-29` |
+| A semantic or hybrid search, its guard today's (as at `5ed4f60bb`); the reader sees a session published under another space, or an owner whose target is of another space | refused `unavailable` ("visible publications or owner targets have an unknown or incompatible embedding profile"): not silent | `U7:Search.scala:413`; `U7:IndexProfiles.scala:81-95` |
+| The same, its guard the one [U7] U7.R19 specifies for slice S6 (not built on 2026-12-06); a visible session is *pending* | refused `unavailable` | [U7] 6.2 |
+| A semantic search that its guard admits: the reader sees no session of another space; or, under S6's guard, only *waiting* ones | **answered, with no failure, from the rows that hold a vector**: none of the pieces published in the form `text`, so no hit and `total` 0 at first; later the pieces this release wrote itself. Its leg, its exact pass and its count all test `vector_dims(ch.embedding)`, which is NULL for a row without a vector, so no leg is short (`needed` is min(1,000, 0)) and none is refused. The Archive's semantic operand the same | `U7:Search.scala:348`, `:351`, `:372-374`, `:433`; `U7:SemanticLeg.scala:43`, `:50-55`; `U7:ArchiveIndex.scala:347`, `:390`, `:393` |
+| A hybrid search that its guard admits | drops every lexical candidate without a vector: its join asks for the dimensions | `U7:Search.scala:360` |
+| A publication | writes each new piece's 4-byte vector into both rows, and no reference | `U7:PassageStorage.scala:346`, `:434` |
+| A retirement; a purge | deletes search rows and leaves their references; the cascade and the trigger still queue keys, which nothing takes; nothing erases a vector | `U7:PassageStorage.scala:89`, `:487`, `:523` |
+| An append that writes an open passage's pieces again | finds no vector in a published piece: `internal`, which ends the worker's run and the server ([V] C9) | `U7:PassageStorage.scala:377`, `:390`, `:413` |
+
+Every row is read: from the code at `5ed4f60bb`, and the fourth from [U7]'s text. **None was observed**: no
+server of that branch was started on a database of the form `text`. The table is of *the last build before this
+unit*, which does not exist yet (U7's slices S6 to S8 are not built); the building unit starts that build's
+server on a database that a server with the unit prepared, once for each row, records what it saw in its log,
+and corrects this table where they differ. A suite cannot hold these rows: it runs one build, and the statements
+alone are not the service. Installing this unit under an unchanged identity registers no space and is rolled
+back like any release (SV.R21). Which guard holds the rule is put to the owner (section 15, P5). *Why:* ruling
+8's third condition; correction R7. *Fails without it:* text, read in review; the rehearsal above.
+
+**SV.R30. Leaving a space: its tables are dropped by one function, which records it.** `ch_embedding_spaces` gains
+`text_tables boolean NOT NULL DEFAULT false`: true from the transaction that creates a `text` space's tables (SV.R21)
+to the one that drops them. The vectors of a left space are erased text by text as its sessions are replaced (SV.R16
+to SV.R19). The tables go only by `ch_drop_text_space(space)`, a function of the migration, which the operator calls
+once no return is intended and which, in the caller's READ COMMITTED transaction: locks the space's row `FOR UPDATE`;
+raises unless the row's form is `text` and its `text_tables` true, the space is not the one that the latest row of the
+ledger of adopted manifests names (the configured space is never dropped; `migrations/037_embedding_manifests.sql:8`),
+and both tables, locked `ACCESS EXCLUSIVE`, hold no row; drops both tables, with their index and trigger; deletes the
+space's queue rows; sets `text_tables` false. So the drop is of empty tables, and by I1T no piece of the space is
+served or staged then. It is serialized by the space's row:
+
+| With | How |
 |---|---|
-| It starts. Where the index `ch_search_hnsw_d<d>` is missing and the search table is above 1 GiB it is refused `migration-required` with the command that builds that index; once an operator has built it (it is empty) the release starts. Where the index exists, or the table is small, it starts at once. | `U7:PostgresLifecycle.scala:176-181`, `:278-279` |
-| A semantic search is answered from the rows that hold a vector: none at first, so `total` 0 and no hit, with no failure code; later the pieces it wrote itself. The leg, its exact pass and its count all test `vector_dims(ch.embedding)`, which is NULL for a row without a vector, so no leg is short (`needed` is min(1,000, 0)) and none is refused. The Archive's semantic operand the same. The space's refusal does not apply: every profile is of the configured space. | `U7:Search.scala:348`, `:351`, `:372-374`, `:413`, `:433`; `U7:SemanticLeg.scala:43`, `:50-55`; `U7:ArchiveIndex.scala:347`, `:390`, `:393` |
-| A hybrid search drops every lexical candidate without a vector: its join asks for the dimensions. | `U7:Search.scala:360` |
-| It writes each new piece's 4-byte vector into both rows and no reference. | `U7:PassageStorage.scala:346`, `:434` |
-| Its retirements delete search rows and leave their references; nothing erases a vector. A purge's cascade and the trigger still queue keys, which nothing takes. | `U7:PassageStorage.scala:89`, `:487`, `:523` |
-| An incremental publication that writes a parent's pieces again finds no vector in a piece that is published: `internal`, which ends the worker's run and the server ([V] C9). | `U7:PassageStorage.scala:377`, `:390`, `:413` |
+| a maintenance unit | The unit begins by reading its space's row `FOR SHARE` (SV.R19, 1): a unit in flight makes the drop wait at that row, and a unit that begins behind the drop reads `text_tables` false and touches no relation of the space. Neither holds what the other waits for. |
+| a start that returns to the space | It holds the same row in the transaction that records its adoption and, finding `text_tables` false, creates the tables again, empty, and sets it true (SV.R21). Whichever commits second finds the other's state: the start a dropped space, or the drop the configured space, which it refuses. |
 
-Installing this unit under an unchanged identity registers no space and is rolled back like any release (SV.R21).
-Which guard holds the rule is put to the owner (section 15, P5). **Leaving a space:** its vectors are erased text
-by text as its sessions are replaced (SV.R16 to SV.R19); when no reference to it is left, no generation of its
-profiles is published or staged and no return is intended, the operator drops its two tables and deletes its
-queued keys, by a command the operations text gives, as [U7] 3.5 has the index of the earlier dimensions
-dropped. A later start under that space creates them again, empty. *Why:* ruling 8's third condition; the reading
-replaces the outline's inference. *Fails without it:* text, read in review; the reading's rows are the cases of
-`TextFormStartTest` "what the statements of the release before the unit select on a `text` space", which
-executes the six statements of the table as that head has them (their texts copied into the suite, with the
-commit) on a database prepared in the form `text`, and asserts the answers above.
+*Why:* correction R8 (the review's eighth finding: after a drop by hand the space's row still said `text`, and
+a unit for it failed on a relation that was gone, ending the pass); choice C8. Recording is chosen over "a space
+with no queue row is not touched", which rests on the order of an operator's statements: a unit that holds queue
+rows and asks for the table, and a drop that holds the table and asks for the queue rows, wait in a cycle.
+*Fails without it:* `TextFormStartTest`: N20; "the function refuses a space with a reference or a vector, the
+configured space, a `piece` space and a second call"; "a drop beside a unit held after its first statement waits
+and then drops; a unit begun behind a held drop ends without touching the space".
 
 ## 8. The stores, the one place, the two forms, the texts
 
 **SV.R24. The memory model, and ClickHouse.** The memory model (`MemorySearch.scala`, `MemoryPublications.scala`
 in the test tree) keeps the rules that a port shows: for a space of the form `text` a published piece takes the
-vector that the model holds for its space and text, and the model holds a text's first; pieces of one text have
-one distance; the order of exact ties decides among them; a vector goes at the model's `deletePurged` or `retire`
-when no published or staged piece of its space has the text. Both test adapters answer one read for the suites,
-the number of texts with a stored vector in a space. A space's form in the memory model is a value of the store,
-`text` unless a case plants `piece`. Chronicle's storage on ClickHouse has no publication:
-`publishProblems`, `publicationParent` and `retire` raise `NotBuilt` (`storage/clickhouse/UnbuiltPorts.scala:13-15`).
-It has no piece and no vector, and this unit builds nothing there; `test.sh clickhouse` stays as it is.
-*Why:* the contract suites run on the memory model and on PostgreSQL (`SearchIndexTest.scala:910-911`).
-*Fails without it:* N16 and the cases of SV.R20 on the memory model.
+vector that the model holds for its space, its owner and its text, and the model holds an owner's first; pieces
+of one owner's text have one distance; the order of exact ties decides among them; a query's vector is converted
+by SV.R15's function; a vector goes at the model's `deletePurged` or `retire` when no published or staged piece
+of its owner in its space has the text. Both test adapters answer one read for the suites, the number of
+(owner, text) pairs with a stored vector in a space. A space's form in the memory model is a value of the store,
+`text` unless a case plants `piece`. Chronicle's storage on ClickHouse has no publication: `publishProblems`,
+`publicationParent` and `retire` raise `NotBuilt` (`storage/clickhouse/UnbuiltPorts.scala:13-15`). It has no
+piece and no vector, and this unit builds nothing there; `test.sh clickhouse` stays as it is. *Why:* the contract
+suites run on the memory model and on PostgreSQL (`SearchIndexTest.scala:910-911`). *Fails without it:* N16,
+N17, N21 and the cases of SV.R20 on the memory model.
 
 **SV.R25. The stored form is decided in one place.** `StoredVector` (U7.R29) answers for a space, from its form:
-for `piece`, U7's values; for `text`, the names and the DDL of SV.R2, the key's function (SV.R3), the type
-`halfvec(<d>)` to which a parameter is cast, and that no index over the search rows belongs to the space. The
-statements of SV.R6, SV.R10, SV.R11, SV.R16 and SV.R19 take the tables' names and the cast from it. No port
-gains or loses a member. Like U7.R29 this is held by review; its consequences have the cases of SV.R21 and
-SV.R22. *Why:* a third form, or the shared index's later unit, then changes one object and the statements that
-read it.
+for `piece`, U7's values; for `text`, the names and the DDL of SV.R2, the key's function (SV.R3), the conversion
+of a stored vector and of a query's (SV.R4, SV.R15), the type `halfvec(<d>)` to which a parameter is cast, the
+key of the owner's lock (SV.R29), and that no index over the search rows belongs to the space. The statements of
+SV.R6, SV.R8, SV.R10, SV.R11, SV.R16 and SV.R19 take the tables' names and the cast from it. No port gains or
+loses a member. Like U7.R29 this is held by review; its consequences have the cases of SV.R21 and SV.R22.
+*Why:* a third form, or the shared index's later unit, then changes one object and the statements that read it.
 
 **SV.R26. Both forms are tested for as long as a deployment can hold a `piece` space.** A test database is new,
 so every suite that starts a store through `PostgresAdapter.database` (`PostgresAdapter.scala:40-55`) runs on the
@@ -555,78 +686,64 @@ form `text` once this unit is built. The fixture `PostgresAdapter.piece` gives t
 space registered as the migration leaves an existing one: its row is inserted by the statement of the release
 before the unit (`IndexProfiles.scala:66`, which names no form) before the start that would register it, and it
 has no table of SV.R2. U7's reset of the registry (`U7:PostgresAdapter.scala:51-55`) also drops the tables of the
-spaces it removes. The suites that run a second time on `piece`, each as a second concrete class over the same
-cases: search's legs and counts (`SearchIndexPostgresTest`, `IndexedSearchTest`, `IndexedSearchSnapshotTest`,
-`VersionedSearchTest`, `SemanticLegBudgetTest`, `SemanticLegCorpusTest`, `SearchManyMatchesTest`,
-`ArchiveSearchTest`, `ArchiveIndexTest`, `ArchiveRelevanceTest`); the retention's units (`VectorRetentionTest`,
-`GenerationLineageTest`, `IncrementalPublicationDifferentialTest`, `StreamedPublicationDifferentialTest`,
-`StagedGenerationTest`, `TransientPublicationTest`, `StorageMaintenancePostgresTest`, `SearchMaintenanceTest`,
-`ReindexCohortTest`, `PostgresPassageWorkerTest`); the purge (the PostgreSQL legs of `ArchiveContract` and
-`PassagePostgresBoundaryTest`); the start (`EmbeddingIdentityStartTest`, and U7's `EmbeddingSpaceStartPostgresTest`,
-`EmbeddingSpaceJobTest` and the PostgreSQL leg of `EmbeddingSpaceSearchContract`). `ClearUnservedVectorsTest`
-runs on `piece` alone: the script is of `piece` rows. Where a case of these suites reads or plants a vector by
-SQL of its own, it does so through a helper that takes the form; 57 files of the test tree name the vector
-columns or the search tables today (by `grep`; not each read). *What it costs:* 26 of the 249 suites that
-`test.sh backend` runs on U7's branch (2,742 cases in 634 s, U7's build log) run twice; their own times were not
-measured. The second classes are deleted, with `PostgresAdapter.piece`, by the unit that removes the form
-`piece`, which no deployment can do before its first model change has finished and no return is intended.
-*Why:* ruling 8's first condition: production keeps a `piece` space until its first change, and the cases that
-hold today's statements must not move to another form unnoticed. *Fails without it:* N7.
+spaces it removes. These suites run a second time on `piece`, each as a second concrete class over the same
+cases:
 
-**SV.R27. Texts.** `CONTRACT.md`: the sentences of section 13. `chronicle/docs/operations.md`: a section "Vectors
-of a `text` space" with the two forms and how to tell a space's; the tables and their sizes; the erasure, its
-line and its bound with SV.R20's conditions; the one-way rule with SV.R23's table and the guard that the owner
-chose; the command that drops a left space's tables and its preconditions; that a return to a `piece` space
+| Of | Suites |
+|---|---|
+| search's legs and counts | `SearchIndexPostgresTest`, `IndexedSearchTest`, `IndexedSearchSnapshotTest`, `VersionedSearchTest`, `SemanticLegBudgetTest`, `SemanticLegCorpusTest`, `SearchManyMatchesTest`, `ArchiveSearchTest`, `ArchiveIndexTest`, `ArchiveRelevanceTest` |
+| the retention's units | `VectorRetentionTest`, `GenerationLineageTest`, `IncrementalPublicationDifferentialTest`, `StreamedPublicationDifferentialTest`, `StagedGenerationTest`, `TransientPublicationTest`, `StorageMaintenancePostgresTest`, `SearchMaintenanceTest`, `ReindexCohortTest`, `PostgresPassageWorkerTest` |
+| the purge | the PostgreSQL legs of `ArchiveContract` and `PassagePostgresBoundaryTest` |
+| the start | `EmbeddingIdentityStartTest`, and U7's `EmbeddingSpaceStartPostgresTest`, `EmbeddingSpaceJobTest` and the PostgreSQL leg of `EmbeddingSpaceSearchContract` |
+
+`ClearUnservedVectorsTest` runs on `piece` alone: the script is of `piece` rows. Where a case of these suites
+reads or plants a vector by SQL of its own, it does so through a helper that takes the form; 57 files of the
+test tree name the vector columns or the search tables today (by `grep`; not each read). *What it costs:* 26 of
+the 249 suites that `test.sh backend` runs on U7's branch (2,742 cases in 634 s, U7's build log) run twice; their
+own times were not measured. The second classes are deleted, with `PostgresAdapter.piece`, by the unit that
+removes the form `piece`, which no deployment can do before its first model change has finished and no return is
+intended. *Why:* ruling 8's first condition: production keeps a `piece` space until its first change, and the
+cases that hold today's statements must not move to another form unnoticed. *Fails without it:* N7.
+
+**SV.R27. Texts.** `CONTRACT.md`: the sentences of section 13. `chronicle/docs/operations.md`: a section "Vectors of a
+`text` space" with the two forms and how to tell a space's; the tables and their sizes; the erasure, its line and what
+SV.R20 promises of it, in its words; the lock of a batch and a unit (SV.R29) and of a first application of the
+migration (SV.R21); the one-way rule with SV.R23's table and the guard that the owner chose; the call that drops a
+left space's tables, what it refuses and the reading that shows them empty (SV.R30); that a return to a `piece` space
 writes 4-byte vectors again; that a change to a `text` space needs no index built before it. The port comments:
-`SearchIndex.search` and `ArchiveIndex` (SV.R9, and "nearest pieces" of a `text` space being compared by their
-stored 2-byte vectors); `StorageMaintenance.deletePurged` and `retire` (each: "and the vectors of a `text` space
-to which no reference is left"); `PassageStorage`'s comments on `unserve`. The tools that read or write a vector
-by SQL of their own say which form they are of, and are changed only where a suite runs them:
+`SearchIndex.search` and `ArchiveIndex` (SV.R9, SV.R15, and "nearest pieces" of a `text` space being compared by their
+stored 2-byte vectors); `StorageMaintenance.deletePurged` and `retire` (each: "and the vectors of a `text` space to
+which no reference is left"); `PassageStorage`'s comments on `unserve`. The tools that read or write a vector by SQL
+of their own say which form they are of, and are changed only where a suite runs them:
 `eval/relevance/workflow_v3.py`, `eval/relevance/SearchDiagnostics.scala`, `scripts/ann-budget.py`,
 `scripts/upload-bounds.py` ([V] 4.1, R3, R5, R6). *Fails without it:* text, read in review.
 
 ## 9. Measurements
 
-**M1, made** [X]: `experiments/m1-short-scan.sql`, run by `m1-repeat.sh`; output `m1-output.txt`. The finding's
-smallest reproduction (430 rows of 768 dimensions, 330 of them one vector; synthetic, the finding's seed) is
-built in one session in today's form and in the form `text` (the tables of SV.R2; `m1_chunks` stands for
-`ch_search_chunks`), from the same rows in the same order, and each form is asked for 4,000 rows at the shared
-vector: today's by the reproduction's statement, the form `text` by SV.R10's without a predicate, under the
-reproduction's four settings and its `enable_seqscan = off`. 20 sessions, each a build of its own, at
-`hnsw.ef_search` 200 (the reproduction's) and at 1,000 (production's: `Retrieval.scala:99`). PostgreSQL 18.7 with
-pgvector 0.8.7 from the repository's shell, a cluster of the unit's own with `initdb`'s settings; 2026-12-05
-22:45:08 to 22:45:20 UTC; 1-minute load 34.4 before and 33.3 after.
+All on PostgreSQL 18.7 with pgvector 0.8.7 of the repository's shell, on clusters of the unit's own; the scripts
+and their outputs are under `experiments/` (its `README.md` says what each does). M1 is on synthetic rows
+(2026-12-05 22:45 UTC). M2 to M7 are on the benchmark's sample, loaded with the index benchmark's settings
+(24 GB of shared buffers, every relation read into them; `scripts/embedding-benchmark/index_bench.py:43-57`):
+1,858,117 pieces of 3,953 sessions and 1,435 real queries, all of **one owner**; its files hold vectors and no
+text, so a "text" is a distinct vector (1,602,580, where the sample has 1,598,610 texts [A]) and its key the
+hash of the vector. The stand-ins for `ch_search_chunks` have three columns; the reader's visibility is a table
+of visible sessions that a predicate probes for each piece (all sessions, half, a fiftieth). Rules (the rulings'
+points 3 and 4, the corrections' conditions): a timed set starts only at a 1-minute load below 50 (a look a
+minute, at most 30); every comparison of times is two mirrored rounds, each with its load before and after;
+nothing is repeated for a better figure; the scripts print counts, sizes, plans' node names and times, and no
+row, vector or id of the sample.
 
-| `hnsw.ef_search` | Today's form: rows returned, of 430 | The form `text`: rows returned, of 430 |
-|---|---|---|
-| 200 | 330 in 18 builds, 323 in one, 430 in one | 430 in 20 builds |
-| 1,000 | 330 in 18 builds, 430 in two | 430 in 20 builds |
+| | What | Result | 1-minute load |
+|---|---|---|---|
+| M1 | The finding's smallest reproduction (430 rows of 768 dimensions, 330 of one vector) in both forms, each asked for 4,000 rows at the shared vector; 20 builds at each of `hnsw.ef_search` 200 and 1,000 (`m1-output.txt`) | Today's form returned 330 in 36 of 40 builds, 323 in one, 430 in three. **The form `text` returned 430 in 40 of 40.** Plan of SV.R10's statement in all 40: Limit, Nested Loop, Index Scan of the vector index, Sort, Nested Loop | 34.4 before, 33.3 after |
+| M2 | SV.R10's statement against today's on the sample: plans, windows, times | **not yet measured** [M2-ROW] | |
+| M3 | The text with the most pieces as the query, with none, one and all of its sessions visible | **not yet measured** [M3-ROW] | |
+| M4 | Texts of equal index values; texts near one another | **not yet measured** [M4-ROW] | |
+| M5 | The write path: what several sessions do (C1 to C12); a writer's batches; erasing units | **not yet measured** [M5-ROW] | |
+| M6 | Sizes | **not yet measured** [M6-ROW] | |
+| M7 | Score differences of neighbouring hits among the ten nearest, exactly | **not yet measured** [M7-ROW] | |
 
-The plan of SV.R10's statement in all 40 sessions: Limit, Nested Loop, Index Scan of the vector index, Sort,
-Nested Loop, a bitmap scan of the references by their key, Index Scan of the chunks' primary key. What it does
-not show: the statement with an authorization predicate; vectors of a model; tables of the archive's size, where
-the planner chooses for itself (asked without `enable_seqscan = off`, once and outside the kept output, it
-sorted the 101 texts, which is exact); any time.
-
-**M2 to M6, not yet measured.** They wait for the coordinator's word (a landing verification runs on the host).
-What each is and how it is taken is the outline's section 12; what they settle here:
-
-| | Settles | Where this document waits for it |
-|---|---|---|
-| M2 | the plan of SV.R10's statement on the sample's vectors with a predicate, at three shares of visible sessions, also as a generic plan; its time against today's statement; that the query whose window is 414 rows today returns 1,000 | SV.R10 (4a or 4b); section 15, P1 |
-| M3 | what a text with thousands of pieces costs when none, one and all are visible | SV.R13 |
-| M4 | texts whose unit 2-byte vectors are equal; groups of texts within 1e-4, 1e-3 and 1e-2 of one another | section 11 |
-| M5 | one writer's insertions of new and of repeated texts and a batch's transaction; the waits and the order of keys of SV.R6; SV.R19's condition 3 beside a writer; that a row lock leaves one index entry (SV.R5); a unit's time and WAL; whether a statement trigger sees a cascade's rows (C4) | SV.R5, SV.R6, SV.R19, SV.R20 |
-| M6 | the sizes of the four relations at 768 dimensions and at a prefix of 256 | the outline's section 10 (computed: 7.7 and 17.5 GiB for the archive) |
-
-Rules for them (the rulings' point 3 and 4): every comparison of times in mirrored rounds, today's form then the
-new one and the new one then today's, at least those two; the clock and the first three figures of
-`/proc/loadavg` before and after each set; each round's figure and each round's ratio reported; a set at a load
-above 70 marked and kept; none repeated for a better figure. The sample's vector files are the team's private
-data: the scripts read them into the unit's own cluster and print counts, sizes, the names of a plan's nodes and
-times; an `EXPLAIN` runs without `VERBOSE`, and its lines that hold a parameter's value are not kept. They hold
-vectors and no text, so a "text" of M2 to M6 is a distinct vector (1,602,580, where the sample has 1,598,610
-texts [A]).
+**not yet measured** [M-LIMITS]
 
 ## 10. Tests
 
@@ -640,71 +757,63 @@ requirement names its cases; the negative ones come first in the build.
 
 | | What must not happen | Suite |
 |---|---|---|
-| N1 | A piece of a session published under another space, of a text that a session of the configured space also has, is in a window, a ranking, a count or a `total` (both spaces `text`; and one `piece`, one `text`). | `TextVectorSearchTest`; U7's `EmbeddingSpaceSearchContract` |
-| N2 | Of one text in a session the reader may see and in one it may not, the second's piece is returned or counted: one hit, `total` 1, `ann_rows` 1; the same with the reader's filter and with a scope. | `SearchIndexContract` |
+| N1 | A piece of a session published under another space, of a text that a session of the configured space also has, is in a window, a ranking, a count or a `total` (both spaces `text`; and one `piece`, one `text`). Its fixture also plants a search row of another space's profile with a reference to a valid key of the configured space's table. | `TextVectorSearchTest`; U7's `EmbeddingSpaceSearchContract` |
+| N2 | Of one text in a session the reader may see and in one it may not (of one owner, and of two), the second's piece is returned or counted: one hit, `total` 1, `ann_rows` 1; the same with the reader's filter and with a scope. | `SearchIndexContract` |
 | N3 | A staged piece, which has a reference and no search row, is in a window. | `TextVectorSearchTest` |
-| N4 | A vector to which a reference exists is erased: a text in two sessions, one purged, then a pass. | `StorageMaintenanceContract` |
-| N5 | An erasing unit waits for a row lock, or removes a row that a writer has locked: a unit beside a writer held after SV.R6's statement 3 ends within a lock timeout of 250 ms, erases nothing of the writer's keys and leaves them queued. | `TextVectorErasureTest` |
+| N4 | A vector to which a reference exists is erased: a text in two sessions of one owner, one purged, then a pass. | `StorageMaintenanceContract` |
+| N5 | An erasing unit erases a vector that a batch in flight has stored and not yet referred to, or outwaits its bound: beside a batch held between SV.R6's statements 4 and 5 a unit gives up within `vectorLockWait`, having erased nothing and left the owner's keys queued; the batch commits; the next pass erases none of its vectors. | `TextVectorErasureTest` |
 | N6 | A vector row is updated, by any statement of the suites. | `TextVectorTablesTest` |
-| N7 | A `piece` space gains a table, a reference or a row without a vector; or a statement run for it differs from the one the release before the unit runs (the recorded statements of the legs, the counts, P2, P3 and E2's units, compared as texts with those of `U7:` on the same inputs). | `TextFormStartTest`; the second classes of SV.R26 |
+| N7 | A `piece` space gains a table, a reference or a row without a vector; or a statement run for it differs from the one the last build before the unit runs (the recorded statements of the legs, the counts, P2, P3 and E2's units, compared as texts on the same inputs). | `TextFormStartTest`; the second classes of SV.R26 |
 | N8 | The window of a query at a text with 330 pieces among 100 others is short of 430 (M1 as a case, asked for the index as M1 asks). | `TextVectorSearchTest` |
 | N9 | The migration writes a row of `ch_chunks` or `ch_search_chunks`, or gives either an index. | `TextFormStartTest` |
 | N10 | A start under an unchanged identity on a database of the release before registers a `text` space or creates a table. | `TextFormStartTest` |
-| N11 | A second start changes a catalogue row or asks for a lock on `ch_search_chunks` or `ch_embedding_spaces`. | `TextFormStartTest` |
-| N12 | A vector whose 2-byte form is all zero is stored. | `TextVectorPublicationTest` |
+| N11 | A repeated application of the unit's migration asks for a lock of `ch_search_chunks`, `ch_embedding_spaces` or `ch_sources`: its text alone, beside open reads of the three, ends within a lock timeout of 250 ms. The case is of the migration's DDL; what the rest of a start locks is [V] 2.4's. | `TextFormStartTest` |
+| N12 | A vector whose 2-byte form is all zero, or has a component that is not finite, is stored. | `TextVectorPublicationTest` |
 | N13 | The erasure removes a vector of a publication stopped between P2 and P3, or between two batches of P2. | `TextVectorErasureTest` |
-| N14 | A reference goes without its key being queued (each way of SV.R18). | `TextVectorErasureTest` |
-| N15 | A job on a `text` space makes another number of embedding requests, or sends other inputs, than on a `piece` space: the embedder's record of both is equal, for a job whose every text the space has and for one whose texts are new. | `TextVectorPublicationTest`; `WindowReuseContract` |
-| N16 | Two pieces of one text published with two vectors have two distances: both have the first's, and the same hits in the same order on the memory model and on PostgreSQL. | `SearchIndexContract` |
+| N14 | A reference goes without its key being queued under its space and owner (each way of SV.R18). | `TextVectorErasureTest` |
+| N15 | A job on a `text` space makes another number of embedding requests, or sends other inputs, than on a `piece` space: the embedder's record of both is equal, for a job whose every text its owner has, for one whose texts are new, and for an append that writes pieces again. | `TextVectorPublicationTest`; `WindowReuseContract` |
+| N16 | Two pieces of one text of one owner published with two vectors have two distances: both have the first's, and the same hits in the same order on the memory model and on PostgreSQL. | `SearchIndexContract` |
+| N17 | **A piece is ranked by a vector from another owner's request** (the review's second finding): owner 1 publishes a text privately with the accepted vector [1,0,…], owner 2 the same text with [0,1,…]; a search by owner 2 under a scope of its session with the query [1,0,…] must score its piece 0, not 1, with two vector rows stored; the same after owner 1's purge and before the pass, and after it. | `SearchIndexContract`, both stores |
+| N18 | An owner's purge, publication or erasure depends on another owner's rows: after owner 1's purge and one pass, owner 1's vector of a text both hold is gone and owner 2's is there; owner 2's batch of a text that owner 1's open transaction has just inserted commits within a lock timeout of 250 ms; a unit for owner 1 beside a held batch of owner 2 is granted at once. | `TextVectorErasureTest`; `StorageMaintenanceContract` |
+| N19 | **Two batches and an erasure wait in a cycle** (the review's first finding): keys A < B of one owner, A stored and not referred to; batch 1 runs to its vectors' insertion and is held; a unit asks; batch 2 asks; batch 1 is released: all three must commit, the unit before batch 2, with nothing failed. The fixture's copy of the first version's statements, run in the same order, ends `deadlock detected` [X M5 C3]. | `TextVectorPublicationTest` |
+| N20 | After `ch_drop_text_space` a maintenance pass fails or touches a relation of the space, or a start that returns to it finds no table: the pass must end clean, and the start must create the tables again so that a publication under it is found by a search. | `TextFormStartTest` |
+| N21 | A query's vector that today's check admits reaches the database outside the 2-byte type's range, or is refused: one with a component of 100,000 must be answered as the unit vector of its direction is. | `SearchIndexContract`, `ArchiveIndexContract`, both stores |
 
 ### 10.2 What the suites need
 
 The helper `TextVectorInvariant.broken` (SV.R5), asserted 0 at the end of every case on a `text` space, with one
 case that plants each kind of break and asserts that the helper counts it. The fixture `PostgresAdapter.piece`
-(SV.R26). The adapters' read of the texts with a stored vector (SV.R24). A hold of a publication after a named
-statement of SV.R6, and of a unit after its locks, for the cases beside a writer; where the suites have no such
-hold for a publication, the build adds one to the test adapter and not to the production path.
+(SV.R26). The adapters' read of the stored vectors (SV.R24). Holds, in the test adapter and not in the production
+path: of a publication after a named statement of SV.R6; of a unit after its lock and after its first statement;
+a trigger that holds an insertion into a vector table after its first row. The loop of
+`EpochMaintenance.resource` with the test's `sleep` (SV.R20).
 
 ## 11. Not part of the unit
 
-- **Saving embedding calls.** Not asking the service (ii) for a text that a served piece of the job's owner has
-  would need a lookup in phase W through the references to their pieces' owners, a part that holds the vectors
-  it read as well as those it embedded, and measurements that count calls made. Not asking (iii) for any text the
-  space has would need the lookup by key alone, and gives an owner a count: the finished calls and input tokens
-  of its own document embeddings (`ModelUsageView.scala:7-23`), from which it can learn that a text it uploaded
-  was in the space already. That count is why (iii) is not taken. The sample's repeats are 14.0 % of its pieces
-  and 14.9 % of its characters [A]: **this unit embeds them all.**
-- **Nearly equal vectors of different texts.** A group of 33 or more texts whose vectors are nearest to one
-  another could close in the graph as 321 rows of one vector do today (inferred in the finding; no graph was
-  read). On the sample no two texts have one vector [A]; what is near is M4's. Not solved.
-- **A text that many visible pieces have fills a window with them**, as an exact ranking ranks its equal rows
-  first today; no bound on one text's share of a window. **The refusal of a leg that stays short still says
-  "retry later"** (`SemanticLeg.scala:27-28`), which is no remedy where a group has closed.
-- A comparison of a later call's vector with the one the space keeps for the text (2.5). The conversion of a
-  `piece` space, which Q439 excludes. Two forms inside one space (section 15, P6). The marker of section 15, G1,
-  which is a unit of its own. Dropping a left space's tables without an operator. The shared index of Haystack
-  and Manure, a later unit by Q469. Chronicle's ClickHouse storage (SV.R24). Any change of a budget, of
-  `SemanticLeg`, of the refusal's text, or of what a `piece` space does.
-- The two remedies the outline names for a slow lateral (the reader's corpus hashed once a statement in Search's
-  leg; the tie order in the references' index): only if M3 shows the need, and then as an amendment.
+| What | What is true of it |
+|---|---|
+| **Saving embedding calls** | Not asking the service for a text that its owner already has would need a lookup by the owner's key in phase W, a part that holds the vectors it read as well as those it embedded, and measurements that count calls made. With the owner in the key such a lookup tells an owner nothing of another owner. It is still not built (ruling 6): the sample's repeats are 14.0 % of its pieces and 14.9 % of its characters [A], and **this unit embeds them all.** |
+| **A text that many owners hold** | Each owner that has a text has an entry for it, of equal or nearly equal value. Where more owners hold one text than a closed group needs (about 320 rows of one vector, by the finding), Q469's defect can return for that text. On the team's database one owner holds everything [M 41]. Not solved. |
+| **Nearly equal vectors of different texts** | A group of 33 or more texts whose vectors are nearest to one another could close in the graph as 321 rows of one vector do today (inferred in the finding; no graph was read). What is near on the sample: **not yet measured** [M4]. Not solved. |
+| **One text's share of a window; the refusal's text** | A text that many visible pieces have fills a window with them, as an exact ranking ranks its equal rows first today; no bound is added. The refusal of a leg that stays short still says "retry later" (`SemanticLeg.scala:27-28`), which is no remedy where a group has closed. |
+| The remedies for a slow lateral | The outline names two (the reader's corpus hashed once a statement in Search's leg; the tie order in the references' index): **not yet measured** [M3-REMEDY]. |
+| Also not | A comparison of a later call's vector with the one the owner's text has (2.5). The conversion of a `piece` space, which Q439 excludes. Two forms inside one space (P6). The guards G1 and G2 of section 15, each a change of the release before this unit. Moving a session to another owner (SV.R28). The shared index of Haystack and Manure, a later unit by Q469. Chronicle's ClickHouse storage (SV.R24). Any change of a budget, of `SemanticLeg`, or of what a `piece` space does. |
 
 ## 12. Not established
 
-- Everything section 9 lists as not yet measured: the plan of SV.R10's statement at the archive's size, with a
-  predicate and as a generic plan; every time; the sizes; the near texts.
-- Marked [I], to be shown by M5: that an `INSERT … ON CONFLICT DO NOTHING` waits for an uncommitted insertion of
-  its key and then inserts nothing; that keys in one order keep two batches out of a cycle; that no reference is
-  committed to a row that a unit has locked; that a row lock makes no second index entry; that a column added
-  with a constant default writes no row.
+- The plan and the times of SV.R10's statement at the archive's size (the sample is a third of its sessions), on
+  rows as wide as `ch_search_chunks` (the measurement's stand-in has three columns), with the service's own
+  predicate, and with more than one owner; the repeats' share in the whole archive.
 - What the embedding service does with an input above its `maxInputTokens`: Chronicle sends at most 2,048 bytes
   and a prefix and asks for no cut. A service that cut silently would give two texts one vector under two keys.
 - How many existing cases publish one text with two vectors and assert both distances (SV.R9 changes them).
-- The repeats' share in the whole archive (the sample is a third of the sessions); what a vacuum of a vector
-  table's graph costs while a space is left ([U7] 6.7 saw minutes for 10,000 dead entries); the length of a P2
-  batch's transaction when its 500 pieces are new texts, against the deployment's statement timeout, which was
-  not read; which processes of the team's deployment run the maintenance pass, and whether its passes fail.
-- SV.R23's table was read, not run: no server of `agent/em-u7`'s head was started on a database of the form
-  `text`.
+- What a vacuum of a vector table's graph costs while a space is left ([U7] 6.7 saw minutes for 10,000 dead
+  entries); the length of a P2 batch's transaction in production against `vectorLockWait` (M5's batch is of one
+  client on an idle table); which processes of the team's deployment run the maintenance pass, and whether its
+  passes fail.
+- SV.R23's table: read, not run, and of a build that does not exist yet.
+- That the lock of SV.R29 is fair is shown on PostgreSQL 18.7 by M5 (C3, C4) and rests on its lock manager; its
+  source was not read.
 
 ## 13. The sentences of other documents that this specification changes
 
@@ -714,11 +823,11 @@ the base.
 | Where | Today | Becomes |
 |---|---|---|
 | [U7] 0, `:107-110` | "Where two spaces have the same dimensions they share one vector index today … one for each dimension stays" | adds: a space of the form `text` (unit SV) has a vector index of its own, and a leg through it compares no vector of another space; one index for each dimension is of `piece` spaces |
-| [U7] 3.2 | the one-way step | adds: once a `text` space is registered no release before unit SV is started (SV.R23), with the guard the owner chose |
+| [U7] 3.2 | the one-way step | adds: once a `text` space is registered no release before unit SV is started (SV.R23), with the guard the owner chose; a left `text` space's tables go by SV.R30's function |
 | [U7] 3.5, U7.R7, `:689-706` | "In place of the unconditional statement the start reads the index's state …" | begins "For a configured space of the form `piece`"; adds: for one of the form `text` the start asks for no index over `ch_search_chunks` and creates the space's tables (SV.R21) |
 | [U7] 3.5, `:723-725` | "… the operator builds the index while the process of the earlier identity still serves" | holds for a return to a `piece` space whose index was dropped; a change to a new space, which is `text`, needs no build |
-| [U7] U7.R16, `:1387-1388` | "it writes every piece … with a vector that this run embedded, validated to the configured dimensions" | "… with a reference to the space's vector of its text: the one this run embedded and stored, or the one the space had (SV.R6); the run embeds and validates every piece's vector as today (SV.R7)" |
-| [U7] U7.R17, `:1408-1413` | "the search rows are deleted and the chunks' vectors set to NULL"; "What it loses: its search rows, their word lists, its vectors" | adds: of a `text` space the references in place of the vectors (SV.R16); a text's vector goes within a pass once no piece refers to it (SV.R20) |
+| [U7] U7.R16, `:1387-1388` | "it writes every piece … with a vector that this run embedded, validated to the configured dimensions" | "… with a reference to its owner's vector of its text in the space: the one this run embedded and stored, or the one the owner had (SV.R6); the run embeds and validates as today (SV.R7)" |
+| [U7] U7.R17, `:1408-1413` | "the search rows are deleted and the chunks' vectors set to NULL"; "What it loses: its search rows, their word lists, its vectors" | adds: of a `text` space the references in place of the vectors (SV.R16); an owner's vector of a text goes by the next pass that reaches it once no piece refers to it (SV.R20) |
 | [U7] U7.R21, `:1583-1586` | "the row's vector has the configured dimensions, and the row's profile is a registered profile of the configured space" | adds: for a `text` space the first restriction is the configured space's own vector table, reached through the piece's reference (SV.R14) |
 | [U7] 6.4, `:1593-1603` | "*What is not guaranteed: that no vector of another space is compared.*" | is said of `piece` spaces; a leg of a `text` space scans the index of its own space's table and compares none; an entry there is a text |
 | [U7] 6.7, `:1702`; O7, `:2408-2415` | "the coordinator decided that D stays"; "… two later spaces of equal dimensions, both stored so, share one again" | D stays for `piece` spaces; every space adopted from unit SV on has an index of its own and no two spaces share one (the ruling 4 on unit SV's outline) |
@@ -727,119 +836,129 @@ the base.
 | [U7] 8.4, `:1888-1891` | "their vectors" (twice), "the vector index of the new rows" | for a `text` space: the vectors once a text, their index and the references; computed in unit SV's outline, section 10 (7.7 GiB at 256 dimensions, 17.5 GiB at 768), measured by its M6 |
 | [U7] 8.5, `:1934`; U7.R28, `:2008-2013` | "The vector index of the new dimensions is built concurrently (U7.R7) … A start refuses without it"; "For a change between two spaces of the same dimensions: …" | the first is of a return to a `piece` space only; the second paragraph goes, and the operations text has what SV.R27 lists |
 | [U7] U7.R28, `:2002`; 8.5, `:1932`; 12, `:2603` | "the unit that stores a new space's vectors as 2-byte floats has landed" | names unit SV and its specification |
-| [U7] U7.R29, `:2095-2114`; O5, column (b) | "… by column (b) of O5's table as it stands" and its four points (a second column in both tables; `StoredVector` by the space; the statements; E2's statements) | unit SV's specification replaces them: the form is of the space; a `text` space's vectors are rows of a table of its own, one a distinct text; the two tables gain no column; E2's units delete a reference (SV.R16) |
+| [U7] U7.R29, `:2095-2114`; O5, column (b) | "… by column (b) of O5's table as it stands" and its four points (a second column in both tables; `StoredVector` by the space; the statements; E2's statements) | unit SV's specification replaces them: the form is of the space; a `text` space's vectors are rows of a table of its own, one for each distinct text of an owner; the two tables gain no column; E2's units delete a reference (SV.R16) |
 | [V] E2.R2, `:967-970` | "NULL means: this piece has no search row and no vector"; "`ch_search_chunks.embedding` stays `NOT NULL`" | is of a `piece` space; a piece of a `text` space has NULL in both rows from its first write, and the column is nullable from unit SV's migration on (SV.R5) |
 | [V] E2.R3, `:972-978` | the invariant I1 | adds: in a `text` space I1 reads "has a reference" (SV.R5) |
 | [V] E2.R4, `:989-995` | "when a selected piece has no vector" | "…, or in a `text` space no reference" (SV.R8) |
 | [V] E2.R5, `:1012` | "Nothing in `Search.scala`, `ArchiveIndex.scala` or the shared `CandidateSql` changes." | adds: by E2; unit SV changes them for `text` spaces (SV.R10 to SV.R15) |
 | [V] E2.R6, E2.R7, `:1118-1122`, `:1183` | the chunks "that still have a vector or a search row"; "sets … to NULL" | adds: in a `text` space a reference or a search row, and the reference is deleted (SV.R16) |
-| `CONTRACT.md:188` | "Both modes exactly rerank retained candidates using their original full-precision PostgreSQL vector cosine distances" | "… using the cosine distances of their stored vectors: 4-byte floats in a space of the form `piece`, 2-byte floats in one of the form `text`, where the pieces of one text have one vector and one distance" |
-| `CONTRACT.md:192` | "every rejected index entry spends that budget"; "Full vectors remain `vector`; HNSW uses normalized `halfvec(dimensions)` expression indexing" | adds: an entry is a search row in a `piece` space and a text in a `text` space; "In a `piece` space full vectors are `vector` and HNSW indexes their normalized `halfvec(dimensions)`; in a `text` space a text's vector is stored once, as `halfvec(dimensions)`, and HNSW indexes the texts" |
+| `CONTRACT.md:188` | "Both modes exactly rerank retained candidates using their original full-precision PostgreSQL vector cosine distances" | "… using the cosine distances of their stored vectors: 4-byte floats in a space of the form `piece`; 2-byte floats in one of the form `text`, where an owner's pieces of one text have one vector and one distance and the query's vector is scaled to unit length and rounded to 2-byte floats" |
+| `CONTRACT.md:190` | "Current Hybrid recomputes lexical and full-vector ranks over the candidate union" | "… lexical and stored-vector ranks …" (the stored vector as the line above says) |
+| `CONTRACT.md:192` | "ranked exactly by full-precision distance when the visible set holds at most20000 chunks" | "ranked exactly by the distance to the stored vectors when …" |
+| `CONTRACT.md:192` | "every rejected index entry spends that budget"; "Full vectors remain `vector`; HNSW uses normalized `halfvec(dimensions)` expression indexing" | adds: an entry is a search row in a `piece` space and an owner's text in a `text` space, also one that no piece refers to any more and that is not yet erased or vacuumed; "In a `piece` space full vectors are `vector` and HNSW indexes their normalized `halfvec(dimensions)`; in a `text` space an owner's text has one stored vector, as `halfvec(dimensions)`, and HNSW indexes those" |
 | `CONTRACT.md:342` | "their nearest original full-vector cosine distance" | "their nearest stored-vector cosine distance" |
-| `CONTRACT.md:66` | "… deleted by the server's background upkeep within one pass (60 s)." | adds, if the owner decides P3 so: "The vectors of a purged source's texts that no other piece has are erased by the same upkeep within one pass (60 s); from the purge's commit no read reaches them." |
+| `CONTRACT.md:66` | "… deleted by the server's background upkeep within one pass (60 s)." | adds, if the owner decides P3 so: "The vectors of a purged source's texts that no other piece of its owner has are erased by the next pass of the same upkeep that reaches them; from the purge's commit no read returns them." No time is added: SV.R20 |
 
 ## 14. Single mutations, for an independent run after the build
 
 Each is one change of the built code; the named case must fail, and no other change is made with it. The unit
-erases production data: E1 to E12 are one for each condition of the erasing unit and of the pass that runs it,
-T1 to T5 one for each of the trigger and the queue.
+erases production data: E1 to E14 are one for each part of the erasing unit and of the pass that runs it, T1 to
+T5 one for each of the trigger and the queue.
 
 | | The change | The case that fails |
 |---|---|---|
-| E1 | the unit deletes a vector row it locked without the test for a reference (condition 3) | N4 |
+| E1 | the unit deletes the vector rows of its keys without the test for a reference | N4 |
 | E2 | that test reads the reference table of another `text` space | N4 with two `text` spaces, the text referred to in one |
-| E3 | the vector rows are locked without `SKIP LOCKED` (condition 2) | N5 |
-| E4 | the unit deletes by the keys it took, not the rows it locked | N5 |
-| E5 | the locks and the deletion are one statement | none: no case can stage a reference committed between a statement's snapshot and its lock. Held by review; what the change leaves is a unit that the foreign key fails in that interleaving, not a wrong erasure |
-| E6 | the queue rows of a passed-over key are deleted (condition 4) | SV.R19, "a key passed over stays queued and is erased by the next pass once the writer has failed" |
-| E7 | the queue rows of a key found referred to are left | SV.R19, "… and settled once the writer has committed" (the queue is empty after the pass) |
-| E8 | the queue rows are taken without `FOR UPDATE SKIP LOCKED` (condition 1) | a case of SV.R19 added by the build: "two passes at once erase each key once, and neither waits" |
-| E9 | the unit's two statements are two transactions (condition 5) | N5; SV.R19, "a unit made to fail at its second statement leaves the queue and the vectors as they were" |
-| E10 | the pass ends after its first unit | SV.R19, "a pass of 2,500 queued keys erases them in three units" |
-| E11 | the pass's next unit starts at the queue's start again | N5 (the pass beside a held writer does not end) |
-| E12 | `deletePurged` does not run the erasure; `retire` alone does | SV.R20, "a pass whose `tune` fails has erased what a purge left" |
-| T1 | the trigger is a statement trigger without a transition table, or is created `FOR EACH STATEMENT` | N14 (a purge's cascade) |
-| T2 | the function queues under another space's id, or under none | N14, "under its space"; SV.R20's purge |
+| E3 | the test for a reference, or the deletion, is by the text's key without the owner | N18 (owner 2's vector goes, or the foreign key fails the unit) |
+| E4 | the unit does not take the owner's lock | N5: it erases the held batch's vectors, and the batch's references are then refused |
+| E5 | the unit takes the lock shared, or after its statement | N5; N19 |
+| E6 | the unit's transaction is REPEATABLE READ, and (a second mutation) its check of the level is dropped | SV.R19, "… of another isolation level is refused"; and a case with a barrier of the fixture between the unit's first statement and its lock, while a batch commits a reference: the unit must keep the vector and commit, where the mutant fails on the foreign key, erasing nothing [X M5 C6] |
+| E7 | the unit waits for the lock by the deployment's lock timeout, not `vectorLockWait` | N5, "within `vectorLockWait`" |
+| E8 | a lock wait that runs out fails the pass instead of passing the owner over | SV.R20, "an owner passed over in one pass is erased in the next" (the pass's later steps must have run) |
+| E9 | the queue rows are taken for the space, not for the owner | SV.R19, "of two owners' queue rows a unit takes its owner's alone" |
+| E10 | the queue rows of a key found referred to are left | N4, continued: the queue is empty after the pass |
+| E11 | the unit's deletions are two transactions | SV.R19, "a unit made to fail after its deletions leaves the queue and the vectors as they were" |
+| E12 | the pass ends after an owner's first unit | SV.R19, "a pass of 2,500 queued keys … in three units" |
+| E13 | `deletePurged` does not run the erasure; `retire` alone does | SV.R20, "a pass whose `tune` fails has erased what a purge left" |
+| E14 | the unit does not read the space's row first, or reads it without `FOR SHARE` | N20; SV.R30, "a unit begun behind a held drop ends without touching the space" |
+| T1 | the trigger is a statement trigger without a transition table | N14 (a purge's cascade) |
+| T2 | the function queues under another space's id or another owner, or under none | N14; SV.R20's purge |
 | T3 | a start creates the trigger for the first `text` space only | N14 on a second `text` space |
 | T4 | the queue has a unique key and the function inserts `ON CONFLICT DO NOTHING` | SV.R18, "two transactions that remove references of one text at once both commit, neither waiting" |
 | T5 | the function queues nothing while another reference to the key exists | the same case, continued: after both commits and a pass the text's vector is gone |
 | R1 | E2's unit deletes the search rows of a `text` generation and leaves the references | `TextVectorInvariant.broken` in `VectorRetentionTest` |
 | R2 | E2's unit deletes the reference of a chunk that E2.R18's rule keeps | the cases of [V E2.R18] on a `text` space |
 | R3 | E2's unit takes the form of the configured space, not of the generation's | SV.R16, "while the configured space is `text`, a generation of a `piece` space is retired as a `piece` one, and the reverse" |
-| W1 | SV.R6's statement 2 is `ON CONFLICT DO UPDATE` | N6, N16 |
-| W2 | the batch's keys are inserted in the order of its pieces | SV.R6, "two publications that write the same new texts in opposite orders of their pieces both commit" |
-| W3 | statement 3 is left out | SV.R6, "an erasure between statements 2 and 3 … without a failed attempt" |
-| W4 | statements 2 and 3 are not made again for a missing key | the same case |
-| W5 | a text's vector is that of the batch's last piece of the text | N16 |
+| W1 | SV.R6's statement 4 is `ON CONFLICT DO UPDATE` | N6, N16 |
+| W2 | the batch's keys are inserted in the order of its pieces | SV.R6, "… in opposite orders of their pieces both commit" |
+| W3 | the batch does not take the owner's lock, or takes it after its vectors | N5, N19; SV.R29, "every transaction … has taken the owner's lock shared before" |
+| W4 | a piece written again gets its reference by its text's key, not from its parent's chunk | SV.R8, the cases of [V E2.R4] "while another piece of the owner has the same text" |
+| W5 | a text's vector is that of the batch's last piece of the text | SV.R6, "a batch whose two pieces of one text were accepted with two vectors stores the first piece's" |
 | W6 | the key is of the prefix and the text; or of the text with its summary; or its first 16 bytes | SV.R3's two cases; `TextVectorTablesTest`, the table's check of the key's length |
 | W7 | P2 also writes the vector into `ch_chunks.embedding` | `TextVectorInvariant.broken` (I1T, 3) |
-| W8 | phase W asks the service for no text that the space has | N15 |
-| W9 | the code's check of a zero 2-byte vector is dropped (the table's stays) | SV.R4, "fails the job at its publication stage as a vector of other dimensions does" |
-| S1 | the leg has no test of the search row's profile | N1 |
+| W8 | phase W asks the service for no text that the owner has | N15 |
+| W9 | the code's check of a 2-byte vector that is all zero or out of range is dropped (the table's stays) | SV.R4, "… fail the job at its publication stage as a vector of other dimensions does" |
+| W10 | a vector row or a reference is written under another owner than the claim's, or the vector is found by the text's key alone | N17; `TextVectorInvariant.broken` |
+| W11 | the migration does not create the trigger on `ch_sources` | SV.R28, "an update of `ch_sources.owner` is refused" |
+| S1 | the leg has no test of the search row's profile | N1, by its planted row (in an archive that keeps I1T the space's own reference table keeps such a row out, and the mutant would pass) |
 | S2 | the predicate stands above the limit, outside the lateral | N2 (`ann_rows` counts a piece the reader may not see) |
 | S3 | the limit counts texts, or stands inside the lateral | SV.R10, "a text with 1,200 visible pieces …" |
 | S4 | the lateral has no `ORDER BY` | the same case ("its first 1,000 by the tie order") |
-| S5 | the lateral reads the reference table of another `text` space | N1, both spaces `text` |
+| S5 | the lateral reads the reference table of another `text` space, or joins by the text's key without the owner | N1, both spaces `text`; N17 |
 | S6 | the count keeps the test of the row's dimension, or counts only rows with a reference | SV.R12, "a visible search row whose reference a fixture removed … is refused" |
 | S7 | the exact pass or the scope's ranking reads the row's vector | the scope's and the small set's cases of `SearchIndexContract` on a `text` space |
-| S8 | a query's vector whose 2-byte form is all zero is passed on | SV.R15, "… is refused `invalid`" |
+| S8 | the query's vector is cast without the scaling to unit length | N21 |
+| S9 | the Archive's operand ranks by a distance that is not computed from the stored row | SV.R10, "an operand's relevance is the distance to the stored vector" |
 | L1 | the migration's default is `'text'` | N7, N10 |
 | L2 | the registration updates the form of a row that exists | SV.R1, "no start changes a form" |
 | L3 | U7.R7's gate is asked for a `text` space | SV.R21, "a start under a `text` space on a search table above the bound is not refused" |
 | L4 | the start creates SV.R2's tables for a `piece` space | N7 |
 | L5 | the form is taken from the release or the configuration, not from the space's row | SV.R22's return, both orders |
-| L6 | an `ALTER` of the migration is not guarded | N11 |
+| L6 | an `ALTER` or the trigger of the migration is not guarded by the catalogue | N11 |
+| L7 | `ch_drop_text_space` drops without one of its tests, or does not set `text_tables` | SV.R30's two cases; N20 |
+| L8 | a start does not create the tables of a `text` space whose `text_tables` is false | N20 |
 | D1 | the memory model keeps each piece's own vector | N16 on the memory model |
-| D2 | the memory model drops a text's vector at a purge although another piece has the text | N4 on the memory model |
+| D2 | the memory model drops a text's vector at a purge although another piece of its owner has the text | N4 on the memory model |
+| D3 | the memory model holds one vector for a text of a space, whoever owns it | N17 on the memory model |
 
 ## 15. Put to the owner
 
 Each point where what a caller, an operator or an owner observes changes. P1, P2 and P4 are decided and are here
-for the record; P3, P5 and P6 are open, each with its options and a recommendation; P7 is for information.
+for the record, with what the review made them say; P3, P5 and P6 are open, each with its options and a
+recommendation; P7 is for information. That vectors are of an owner the owner has decided (Q475, section 1).
 
-**P1. A whole window, and a fixed order among a text's pieces.** *Decided by the owner (Q469).* A semantic search
-whose window is short today because many pieces share a text gets its whole window; one of the sample's 1,435
-queries is such [A], and the smallest reproduction returns all its pieces in 40 of 40 builds [X M1]. That the
-sample's query returns 1,000 is **not yet measured** (M2). Pieces of one text have one score, where today 3,968
-of the sample's texts have two or three vectors [A]; among them the window's cut and every ranking follow the
-contract's order of exact ties, where today the cut is the index's.
+**P1. A whole window, a fixed order among a text's pieces, and one score for an owner's pieces of a text.** *Decided
+by the owner (Q469, Q475).* A semantic search whose window is short today because many pieces share a text gets its
+whole window: **not yet measured** [M2-P1]. An owner's pieces of one text have one score, from the first vector that a
+request of that owner stored for the text; today each piece has its own request's vector (3,968 of the sample's texts
+have two or three, [A]). How often that choice can change the order of two hits: **not yet measured** [M7]. Among the
+pieces of one text the window's cut and every ranking follow the contract's order of exact ties.
 
-**P2. Rankings from 2-byte vectors.** *Decided by the owner (Q439).* In a `text` space the second ranking and
-every exact ranking are from the stored 2-byte vectors. The benchmark: against 4-byte storage the ten nearest
-pieces differ for 5 of 1,435 queries, by one piece each (`benchmark-index-prefix.md`, section 7). Three sentences
-of `CONTRACT.md` change (`:188`, `:192`, `:342`; section 13).
+**P2. Rankings from 2-byte vectors.** *Decided by the owner (Q439).* In a `text` space every ranking is from the
+stored 2-byte vectors and the query's vector as SV.R15 converts it. The benchmark compared exact rankings from
+4-byte and 2-byte storage: the ten nearest differ as a set for 5 of 1,435 queries, by one piece each, and in
+their order for 40 more (`benchmark-index-prefix.md`, section 7); that bounds nothing of the index or of P1's
+choice. Five sentences of `CONTRACT.md` change (`:188`, `:190`, `:192` twice, `:342`; section 13).
 
-**P3. A purged session's last vectors: within a pass, not at the purge's commit.** *Open.* Today a purge removes
-a session's vectors at its commit, with its rows. In a `text` space a vector belongs to a text, and the vectors
-of the texts that only the purged session had are erased by the next maintenance pass.
+**P3. A purged session's last vectors: by the next pass, not at the purge's commit.** *Open.* Today a purge
+removes a session's vectors at its commit, with its rows. In a `text` space a vector belongs to an owner's text,
+and the vectors of the texts that only the purged session had are erased by the maintenance.
 
-| | (a) Within one pass (60 s), unreachable from the commit on (as specified; recommended) | (b) In the purge's own transaction |
+| | (a) By the next pass that reaches them, unreturned from the commit on (as specified; recommended) | (b) In the purge's own transaction |
 |---|---|---|
-| What is left after the commit | for at most one pass: rows of a key and a vector, with no owner, no session and no count, which no statement returns (SV.R17); with SV.R20's conditions | nothing |
-| What it costs | the sentence added to `CONTRACT.md:66`, whose own bound for a purged source's stored content is the precedent: "within one pass (60 s)" | the purge waits for every writer that is publishing a piece of one of its texts, and is refused by the foreign key where such a writer commits meanwhile: an owner's purge can fail and must be made again; and [V E2.R17]'s "a unit waits for no row lock" is given up for it |
+| What is left after the commit | rows of the owner's id, a key and a vector, with no session and no count, which no statement returns (SV.R17); an entry of the index, which a scan can pass and which costs it budget until a vacuum. For how long: until the next pass that reaches the owner and succeeds, and **no time is promised** (SV.R20: a pass begins 60 s after the one before it ended, and can be put off by a failed step, by a publication of the same owner in flight, by another process) | nothing in the table; the index's entry until a vacuum, as today's deleted rows |
+| What it costs | the sentence added to `CONTRACT.md:66` (section 13), which promises less than that line's "within one pass (60 s)" does for a purged source's stored content | the purge takes its owner's lock exclusively: it waits for every batch that the same owner is publishing, and fails at its lock timeout where one outlasts it |
 
-**P4. No embedding call is saved.** *The coordinator's ruling 6.* A job embeds every piece it publishes, as
-today, and the vector of a text that the space already has is discarded. The question that Q469 answered had
-named about 15 % fewer characters embedded at a change as a benefit: **this unit does not give it** (the sample's
-repeats are 14.9 % of its characters [A]). It would take the lookup of section 11, and it would give an owner a
-count from which to learn that the space already holds a text of another owner's session; that is why it is not
-taken.
+**P4. No embedding call is saved.** *The coordinator's ruling 6.* A job embeds as today, and the vector of a
+text that its owner already has is discarded. The question that Q469 answered had named about 15 % fewer
+characters embedded at a change as a benefit: **this unit does not give it** (section 11).
 
-**P5. The one-way step, and what guards it.** *Open.* Once a start has registered a `text` space, a release
-before this unit that is started on the database answers semantic searches with no hit, or with the pieces it
-wrote itself, and no error; writes 4-byte vectors that no reference names; retires nothing of the new form; and
-can end its server on an appended session (SV.R23's table, read on U7's branch). Nothing in that release
-notices.
+**P5. The one-way step, and what guards it.** *Open.* Once a start has registered a `text` space, and so on a
+new database from its first start, a release before this unit must not be started on the database. What it
+would do depends on its guards and on the state of the change (SV.R23's table, read and not yet observed): it
+is refused at its start, or refuses semantic searches, or **answers them with no hit, or with only the pieces
+it wrote itself, and no error**; it writes 4-byte vectors that no reference names, retires nothing of the new
+form, and can end its server on an appended session.
 
-| | (G0) The rule alone | (G1) A marker that an earlier release refuses at its start |
-|---|---|---|
-| What it is | No model change is performed by a release without this unit ([U7] U7.R28, precondition 5), and after the first `text` space is registered no earlier release is started; the operations text says both. The way back is the backup that U7's first retargeting start already requires. | A small unit of its own, landing with or before U7: a table of the features a release must know (for example `ch_required_features(feature)`), read by every start after its migrations; a start that finds a feature it does not have is refused `migration-required` and names it. This unit then writes its feature in the transaction that registers the first `text` space, not in its migration. |
-| What it costs | nothing to build | one unit before U7's release is installed anywhere, and one more refusal for the operations text |
-| What it leaves | a wrong start is silent, and its damage stays until the backup is restored | installing this unit stays reversible until the first `text` space; a wrong start of a release that has the check is refused before it serves. Releases older than that check are not covered: for them the rule stays |
+| | (G0) The rule alone | (G1) A table of features that an earlier release refuses | (G2) An earlier release tests for a `text` space |
+|---|---|---|---|
+| What it is | No model change is performed by a release without this unit ([U7] U7.R28, precondition 5), and after the first `text` space is registered no earlier release is started; the operations text says both. The way back is the backup that U7's first retargeting start already requires; a new database has none. | A small unit landing with or before U7: a table of the features a release must know (for example `ch_required_features(feature)`), read by every start after its migrations; a start that finds a feature it does not have is refused `migration-required` and names it. This unit writes its feature in the transaction that registers the first `text` space, not in its migration. | The review's cheaper form of the same: the last release before this unit tests, under the start lock, whether the catalogue has `ch_embedding_spaces.vector_form` and, if so, whether a row says `text`; then it is refused `migration-required`. No table and no migration. |
+| What it costs | nothing to build | one table and one check in U7's release, one refusal for the operations text | one check in U7's release, which names a column and a value of this later unit; the same refusal |
+| What it leaves | a wrong start is silent in the cases SV.R23 marks, and its damage stays until a backup is restored | installing this unit stays reversible until the first `text` space; a wrong start of a release that has the check is refused before it serves; later one-way steps can use the table. Releases older than the check are not covered | as G1 for this step alone. The row of a left and dropped `text` space still says `text` (SV.R30), so such a release stays refused for good, which errs on the safe side |
 
-Recommended: G1, if its unit can land before U7's release is installed on the team's database; otherwise G0 with
-the backup. The reason is the second row of SV.R23's table: a search that answers nothing, without a failure,
-is the kind of wrong that nobody reports.
+Recommended: **G2**, if it can go into U7's release, which is not finished (its slices S6 to S8 are not built):
+it is the least that turns the silent case into a refusal. G1 where the owner wants the same for later steps
+too. Otherwise G0 with the backup.
 
 **P6. A return to a space registered before this unit.** *Open.* [U7] 7.2 lets an operator return the service to
 the earlier manifest; the sessions that the change had replaced are then embedded again.
@@ -849,6 +968,26 @@ the earlier manifest; the sessions that the change had replaced are then embedde
 | What happens | those sessions are written with 4-byte vectors in rows, as that space's other rows are, and have the defect again. Against the letter of Q439's "vectors written from then on are 2-byte", for those rows | new rows of the old space would be `text` rows beside its `piece` rows |
 | What it costs | nothing to build | every leg of that space ranks through two indexes and merges under one limit, every count and every retirement reads both forms, and the old rows keep the defect all the same |
 
-**P7. Not solved** (section 11). Groups of nearly equal vectors of different texts can still close in the graph;
-none is known on the sample, and M4 counts what is near. A text that many visible pieces have fills a window with
-them, as an exact ranking does today. The refusal of a leg that stays short still says "retry later".
+**P7. Not solved** (section 11). A text that more owners hold than a closed group needs, and groups of nearly equal
+vectors of different texts, can still close in the graph (**not yet measured** [M4-P7]). A text that many visible
+pieces have fills a window with them, as an exact ranking does today. The refusal of a leg that stays short still says
+"retry later".
+
+## 16. Changes after review
+
+The review of `bee3f6dbf` by a second model family blocked on eight findings; the coordinator took all eight
+(corrections R1 to R8) and the mutation gaps (G). What each changed:
+
+| Finding | What changed | Where |
+|---|---|---|
+| 1. Two batches that insert in key order deadlock around a key that an erasure takes between them | The batch's row locks and its repeat are gone. A batch holds its owner's lock shared and an erasing unit takes it exclusively, so no key goes missing behind a batch and the unit decides each key on one true reading; READ COMMITTED is stated and checked; the review's sequence is a case and a run [X M5 C3] | SV.R29 (new), SV.R6, SV.R19; C2; N5, N19; E4 to E8, W3 |
+| 2. A piece was ranked by the vector of another owner's request | The owner decided (Q475): a vector row is keyed by the owner and the text's key. Removed where each stood: another owner's vector under one's piece, a purged owner's vector kept for another's piece, two owners' batches waiting for each other. A session's owner is fixed by a trigger | SV.R28 (new), SV.R2, SV.R5, SV.R9, SV.R17, SV.R18, SV.R24; sections 1, 2.5; N17, N18; E3, W10, W11, S5, D3 |
+| 3. The first application of the migration waits for a reader | Its two applications are apart: what the first locks and what bounds its wait; "does not wait" is of the repeated one alone | SV.R21; N11; [X M5 C11] |
+| 4. 60 s is the sleep between passes, not a bound of the erasure | The promise is of the next pass that reaches the owner and succeeds, with what puts it off and the worst sequence in words; what the index still does with an unreferenced entry is said; the case runs the server's loop | SV.R20, SV.R17; P3; section 13 (`CONTRACT.md:66`) |
+| 5. Pieces that an append writes again have no newly accepted vector, and a lookup by key hid a missing parent's reference | A batch's two kinds of pieces are apart; a piece written again takes its parent's chunk's own reference, and E2.R4's outcomes are of that reference | SV.R6 (statement 3), SV.R7, SV.R8; W4; N15 |
+| 6. A finite query vector could be out of the 2-byte type's range; the contract's "full-precision" sentences stood | One conversion in the server for Search, the Archive and the memory model: scaled to unit length, then rounded; nothing new is refused. The Archive's relevance is the distance to the stored vector. Two more contract sentences replaced | SV.R15, SV.R10, SV.R24; C7; N21; S8, S9; section 13 (`CONTRACT.md:190`, `:192`) |
+| 7. The table of what an earlier release does stated a conditional result as unconditional | The cases are apart (the start's gate; either search guard; what the reader sees); every row is marked read, none observed; the table is of the last build before the unit and is verified on it by a rehearsal | SV.R23; P5 |
+| 8. After a left space's tables were dropped the registry still named it and a maintenance unit could fail | The drop is a function that tests, drops and records; a unit and a returning start meet it on the space's row; the review's cheaper guard is G2 | SV.R30 (new), SV.R19 (step 1), SV.R21; C8; N20; E14, L7, L8 |
+| G. Mutation gaps | S1's fixture plants a wrong-profile row with a valid reference; W5's case has two vectors in one batch; the old E5 is E6, by a barrier between the snapshot and the lock; N11 is of the migration's DDL | sections 10.1, 14 |
+
+What the measurements changed: **not yet measured** [CHANGES].
