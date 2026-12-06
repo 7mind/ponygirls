@@ -286,7 +286,7 @@ show they differ in how well a search by meaning finds things in them.
   messages of extensions, images, signatures.
 - **Redaction** as the Chronicle collector does it, before anything is indexed or shown: credential fields,
   literals of secret files, base64 runs of 256 characters or more.
-- **What goes into the activity index** is the owner's decision 2: it is where the size is.
+- **What goes into the activity index** is a setting (4.7, decision 2): it is where the size is.
 
 ### 4.3 Who keeps it
 
@@ -365,7 +365,12 @@ show they differ in how well a search by meaning finds things in them.
   Historian). Off: no tool, no worker, no read of the index.
 - In the second stage, search by meaning follows the host's search settings (`programs.pi.search.embedding`),
   as the Historian's mode does: with a service set, the conversation is embedded and `hybrid` is offered.
-- A pane `/session-index` shows the switch and the state of the index (section 6).
+- **What is indexed is a setting of the account** with three values (decision 2): the conversation of every
+  session and the activity of the main sessions (the default); everything; the conversation only. The index is
+  one for the host, so the setting has no project or session scope. A change is carried out by the worker:
+  towards more, it indexes what is missing; towards less, it removes what the new value leaves out, and the
+  answers say until then that the index is being changed.
+- A pane `/session-index` shows the switch, this setting and the state of the index (section 6).
 
 ## 5. The recall tool
 
@@ -397,13 +402,14 @@ One flat object:
 | `sources` | optional list of source ids; by default every available source |
 | `scope` | `project` (default) or `all`; applied by the sources that know a project |
 | `after`, `before` | optional dates; applied by the sources that can |
-| `mode` | optional: `lexical`, `semantic`, `hybrid`, `literal`; by default each source's own default |
+| `mode` | optional: `lexical`, `semantic`, `hybrid`, `literal`; by default the mode each adapter names |
 | `limit` | hits a source, 1 to 10, default 3 |
 
 The rules for what a source cannot do are the ones the owner approved for the dashboards:
 
-- **A mode that was not chosen may fall back, visibly.** Without `mode`, each source uses its default (hybrid
-  where it has one, else its word search) and its heading says which.
+- **A mode that was not chosen is the adapter's, visibly.** Without `mode`, each source is searched in the mode
+  its adapter names for a free-text query (a service's own default; `words` for the Historian and the archive,
+  whose tool would otherwise take the query as one exact text), and its heading says which.
 - **A mode or a bound that was chosen is never dropped.** A source that cannot search in the chosen mode, or
   cannot apply a given date, is not searched, and the answer says so. No hit ever violates what was asked.
 - `scope` is applied where a source knows a project, and each heading says what was applied: Haystack by the
@@ -515,8 +521,11 @@ The recall tool and the session index do not wait for each other, except R3.
 1. **What "global off by default" means.** (a, assumed) The session index is off unless switched on for an
    account, a project or a session; once on, it searches this project or all. (b) The index is on, and only the
    search across all projects is off by default.
-2. **What is indexed.** Figures from section 3; the index is about 1.1 times the text.
-   (a, proposed) The conversation of every session, subagents' included, and the activity of the main sessions:
+2. **What is indexed.** Answered by the owner on 6 December (inbox Q488): "We can make it configurable
+   actually, so the user could select between these options. Option 1 by default." So the three options below
+   are the values of one setting of the account, and (a) is its default; section 4.7 has the setting.
+   Figures from section 3; the index is about 1.1 times the text.
+   (a, the default) The conversation of every session, subagents' included, and the activity of the main sessions:
    2.1 GB of text, 13 minutes to build, about 2 GB more a month at the present pace. Not searchable: what
    subagents did step by step (7.7 GB), of which their tasks and answers are in the conversation.
    (b) Everything: 10 GB of text, an hour to build, about 7 GB more a month, and a query of frequent words takes
