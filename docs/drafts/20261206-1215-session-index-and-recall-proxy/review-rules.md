@@ -22,6 +22,9 @@ exposes credentials or data. Everything else is an advisory and does not block.
   keep to their contracts. A finding that needs trusted code to break its own contract is an advisory.
 - Bytes from a remote service, files written by another version, and files of the owner that the unit reads
   (session files, settings) are not trusted: they are supported inputs in whatever form they can really take.
+  A settings file is a regular file, a link to one, or absent, with whatever bytes: a path of another kind (a
+  pipe, a device, a directory) and a file too large to be a settings file are not supported inputs, and a
+  session that waits on one is no finding.
 - A place that the author's report lists as left open by the brief, with what was chosen, is not a defect
   unless the choice breaks a stated requirement.
 - Tests: say whether a test would fail if the code it guards were removed. A test made to pass by a forced
