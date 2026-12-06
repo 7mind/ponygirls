@@ -33,7 +33,7 @@ function withCorpus(place: ReturnType<typeof places>[number], seed: number, coun
 
 /** The scores `Vectors.exact` gives the chunks under the keys of `answer`'s hits, within `scope`. */
 function exactScores(vectors: Vectors, query: Float32Array, hitKeys: readonly string[], scope: Scope): Map<string, number> {
-  const keys = new Set(hitKeys.filter((key) => scope.kind === 'all' || scope.keys.has(key)));
+  const keys = new Set(hitKeys.filter((key) => scope.kind === 'all' || (scope.kind === 'keys' && scope.keys.has(key))));
   return scoresOf(vectors.exact(query, MAX_NEAREST, { kind: 'keys', keys }));
 }
 

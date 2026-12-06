@@ -329,3 +329,72 @@ about 440 MB a day in December, which is about 390,000 chunks of all text a day:
     project holds less than 0.1 MB.
 11. **Needing new metadata to attach subagent sessions.** 12,545 of 12,550 stand under a directory named by their
     governing session's id, and all are attachable by that or by the working directory of their header.
+
+## The index by group (unit X1, measured)
+
+The engine in which a document can name a group (`put` with `group`, a scope of groups, `removeGroup`), on the same
+session files, on 2026-12-06, load average 22 to 40. `index-trial.mjs --kind all --targets-mb 2048 --groups`: as
+section 2, and every document names its session file as its group (by the file's ordinal). Then each search is
+asked narrowed to a set of groups and without a scope, the same queries, six times each, the one first in three
+rounds and the other first in the other three. Numbers only, as above; the index lived in a directory made with
+mkdtemp under `$XDG_RUNTIME_DIR` and was removed at the end. Three runs were made while the unit was built (with
+256, 64 and 32 chunks removed by a call of `removeGroup`); the tables are the last run's, and the earlier ones are
+named where they differ.
+
+**Building the index is as it was.** 1,025,634 documents, 1,775,036 chunks, 2,123 groups; `put` 2.58 MB of text a
+second (2.78 and 2.71 in the two earlier runs; 2.80 in section 2); index directory 2,278 MB, 1.11 bytes a byte of
+text; peak resident memory 372 MB.
+
+**Narrowed to the largest project** (the 10 session files of its project directory: 340,915 documents, 33.2 % of
+the index). First page of 10; ms, median / 90th percentile / longest. Allowed at the median: three times the call
+without a scope plus 10 ms.
+
+| | Without a scope | Narrowed to the groups | Allowed | The same project as a list of its keys |
+|---|---:|---:|---:|---:|
+| `words`, 30 queries of the project's own documents | 14.3 / 111 / 1,256 | **14.2** / 121 / 1,081 | 52.9 | 645 / 1,174 / 1,888 (section 2: 644 / 895 / 1,025) |
+| `words`, the 30 queries of the whole index | 31.8 / 173 / 336 | **29.4** / 185 / 453 | 105.5 | (section 2: 528 / 701 / 800) |
+| `literalCandidates`, own documents | 35.1 / 107 / 119 | **35.8** / 108 / 145 | 115.4 | 348 on average (section 2: 354 / 506 / 546) |
+| `literalCandidates`, the literals of the whole index | 18.5 / 83 / 190 | **18.6** / 78 / 176 | 65.4 | |
+| `words`, the pairs of frequent words | 1,882 / 2,565 / 2,746 | 1,573 / 2,021 / 2,278 | | (section 2: 2,276 / 2,920 / 2,920) |
+
+**Narrowed to one session of median size** (one group, 176 documents). Allowed at the median: the call without a
+scope.
+
+| | Without a scope | Narrowed to the group |
+|---|---:|---:|
+| `words`, 30 queries of the session's own documents | 33.0 / 147 / 312 | **30.1** / 121 / 226 |
+| `words`, the 30 queries of the whole index | 28.7 / 171 / 282 | **13.6** / 144 / 210 |
+| `literalCandidates`, own documents | 31.1 / 166 / 209 | **30.9** / 138 / 160 |
+| `literalCandidates`, the literals of the whole index | 17.9 / 82 / 148 | **18.1** / 73 / 120 |
+| `words`, the pairs of frequent words | 1,840 / 2,531 / 2,695 | 1,204 / 1,493 / 1,698 |
+
+- **One median is above what is allowed, by 0.2 ms:** `literalCandidates` of the whole index's literals narrowed to
+  the one session, 18.1 ms against 17.9 ms. In the two earlier runs the same pair was 29.1 against 30.2 ms and 26.7
+  against 25.5 ms; for the session's own literals the narrowed call was below in all three (35.3 against 39.3,
+  30.1 against 30.7, 30.9 against 31.1). The narrowed call does the work of the call without a scope (the same
+  candidates are found, each is then asked for its group) and returns fewer keys: the two cost the same, and which
+  median is lower is not decided by these runs.
+- Every other median is within what is allowed, in all three runs. `words` narrowed to one session is cheaper than
+  without a scope because no match outside the group is scored or sorted.
+- The filter does not make a search faster than its matches allow: the pairs of frequent words still take 1.2 to
+  1.6 s, because every matching chunk is still found and asked for its group.
+- A list of keys still costs what section 2 measured: 645 ms for the largest project.
+
+**The write lock.** Other writers wait 5 s for it. `removeGroup` of the group with the most documents (110,962
+documents, 171,195 chunks), call after call until nothing was left; ms a call.
+
+| A call removes documents of | Calls | Median | p90 | p99 | Longest | Above 1 s | Above 5 s | Together |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 chunks (first run) | 663 | 17.1 | 987 | | 7,700 | | at least 1 | 366 s |
+| 64 chunks (second run) | 2,597 | 11.8 | 256 | 2,256 | 2,682 | 170 | 0 | 385 s |
+| **32 chunks (as built)** | 5,093 | 1.2 | 104 | 1,133 | 1,261 | 132 | 0 | 342 s |
+| for comparison: a transaction of 256 `put`s while the index was filled | 5,177 | 142 | 275 | 436 | 801 | 0 | 0 | 795 s |
+
+- The removal costs about 1.2 ms a deleted row of the two FTS5 tables whatever a call removes: FTS5 merges its
+  segments while it commits deletions. Most calls do none of that work and a few do much of it, so the bound on a
+  call shortens the longest call less than in proportion.
+- After the removal a `words` query narrowed to the removed group counted 0, and the index held exactly the
+  group's 110,962 documents and 171,195 chunks fewer.
+- Not measured: a search or another writer while a removal runs; a group whose documents are spread over the whole
+  index in time; an index on a disk.
+

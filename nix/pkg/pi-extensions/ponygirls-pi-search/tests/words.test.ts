@@ -78,7 +78,7 @@ for (const place of places()) {
     let matched = 0;
     for (const query of QUERIES) {
       for (const scope of scopes) {
-        const expected: Set<string> = new Set(chunks.filter((chunk) => (scope.kind === 'all' || scope.keys.has(chunk.key)) && holds(chunk, query)).map((chunk) => chunk.place));
+        const expected: Set<string> = new Set(chunks.filter((chunk) => (scope.kind === 'all' || (scope.kind === 'keys' && scope.keys.has(chunk.key))) && holds(chunk, query)).map((chunk) => chunk.place));
         const { hits, total } = everyHit(index, query, scope, MAX_PAGE_LIMIT);
         assert.equal(total, expected.size, `the total of ${JSON.stringify(query)}`);
         assert.deepEqual(new Set(hits.map((hit) => `${hit.key} ${hit.start} ${hit.length}`)), expected, `the hits of ${JSON.stringify(query)}`);

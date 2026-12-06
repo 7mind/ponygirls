@@ -90,8 +90,34 @@ offset is beyond it or not by the rule of `words`; so a page that `words` refuse
 answered here. A query whose words no chunk holds is answered with an empty page. A query of one run that is one
 word is answered as `words` answers it.
 
-**Scope** restricts these searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
-stays `unnarrowed` under a scope.
+**Scope** restricts these searches, inside SQLite, to the documents whose keys it lists (`keys`) or to the
+documents of the groups it names (`groups`, below). An `unnarrowed` answer stays `unnarrowed` under a scope.
+
+**Groups.** A document can name one group: `put({ key, digest, text, group })`, a string within the bounds of a key
+(`name-not-storable` otherwise). A `put` without `group` says the document belongs to none. A `put` of a key with
+the digest held and another group, or none, changes the group and nothing else: the text is not read, no chunk is
+cut again and no vector is lost; with the same group too it writes nothing. A `put` of another digest replaces the
+document in the group that put names.
+
+`literalCandidates`, `words` and `anyWords` take `{ kind: 'groups', groups }`, a set of names. The narrowing is
+exact: the answer is the answer of the same call without a scope with the documents of other groups and of no group
+left out, in the same order and with the same scores; `total` and a page's `limit` count what is left. The scores
+are still those of the whole index. An empty set, and names that no document has, give the empty answer
+(`{ hits: [], total: 0 }`, `{ kind: 'narrowed', keys: ∅ }`); an offset above 0 is then refused as beyond any other
+total. The filter asks each match for its group and reads no list of keys, so a search narrowed to groups does
+the work of the same search without a scope and returns less (Limits, below).
+
+`removeGroup(group)` removes documents of the group with their chunks and vectors, as `remove` does for one. One
+call removes whole documents, in the order they were put, until those removed had 32 chunks together
+(`REMOVE_GROUP_CHUNKS`; a document without a chunk counts as one) or none is left, in one write transaction, and
+returns `{ removed, more }`: how many documents it removed, and whether documents of the group are left. `more`:
+call again. Another connection reads the state before a call or after it, and a call that fails removes nothing.
+The bound is there for the write lock (Limits). A name that is no group's removes nothing. Inside `transaction`
+the call is part of the caller's transaction, bound and all.
+
+The vectors, the graph and the search by meaning are not narrowed to groups: `Vectors.counts`, `Vectors.exact`,
+`VectorGraph.nearest`, `nearestHeld`, `semantic` and `hybrid` refuse a scope of groups (`scope-of-groups`) and never
+answer as if it were not there.
 
 **The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
 is none (its parent must exist) and sets the directory it created to mode 0700, whatever the process's umask. It
@@ -139,6 +165,14 @@ vectors, and a change of the chunk rule empties both. An index made before the s
 when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
 versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
 fails.
+
+**An index made before a document could name a group** (the engine up to commit `3ff457ff8`) gains the groups when
+it is opened and loses nothing: its table of documents gets one column, a table of group names and an index over
+the documents that have a group are added, no version changes, and every document of it has no group. A process of
+that earlier engine goes on working on an index that this one has opened, beside it or after it: it reads every
+document, grouped or not, and answers as this engine answers without a scope. What it writes it writes as it always
+did, so a document that it puts, or replaces with another text, has no group afterwards, also where the document
+replaced had one; a document it leaves alone, or puts again with the digest held, keeps its group.
 
 ## Vectors
 
@@ -208,7 +242,8 @@ vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after wh
 number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
 
 **Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
-one transaction or part of the caller's, and what one connection commits another reads.
+one transaction or part of the caller's, and what one connection commits another reads. A scope is everything or a
+set of keys: a scope of groups is refused (`scope-of-groups`).
 
 **Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory. It
 visits the vectors of every space of the index to find those of one, and those of every key to find those of a
@@ -352,6 +387,27 @@ above U+FFFF are among its characters).
 - A text of a script without spaces (Chinese, Japanese, Thai) is one word from punctuation to punctuation; the
   literal leg is the one that finds a term inside it.
 - Deleted entries of the FTS5 tables are removed by FTS5's own merges; nothing here compacts the database.
+- **A search narrowed to groups costs what it costs without a scope.** Measured on an index of 2,048 MB of session
+  text (1.03 million documents in 2,123 groups, 1.78 million chunks; a busy host; medians of 30 queries asked six
+  times): narrowed to the 10 groups of the largest project (341,000 documents) `words` took 14 and 29 ms where it
+  took 14 and 32 ms without a scope, and `literalCandidates` 19 and 36 ms where it took 19 and 35 ms; the same
+  project as a scope of its 341,000 keys took 645 ms and 348 ms. Narrowed to one group of 176 documents `words`
+  took 14 and 30 ms against 29 and 33 ms, and `literalCandidates` 18 and 31 ms against 18 and 31 ms. A narrowed
+  search is not faster than its matches allow: a pair of very frequent words took 1.2 s narrowed to that one group
+  and 1.8 s without a scope (`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-census-results.md`,
+  "The index by group").
+- **How long `removeGroup` holds the write lock.** One call deletes the rows of at most 32 chunks and their
+  documents, a document of more chunks whole; what takes the time is FTS5, which merges its segments while it
+  commits deletions, in bursts. Measured on the same index for a group of 111,000 documents with 171,000 chunks:
+  5,093 calls and 342 s together; a call took 1.2 ms at the median, 104 ms at the 90th percentile and 1.1 s at the
+  99th, the longest 1.3 s, and none came near the 5 s that another writer waits. With 64 chunks a call the longest
+  was 2.7 s, with 256 it was 7.7 s. A transaction of 256 `put`s on that index held the lock for 142 ms at the
+  median and 0.8 s at the longest. A single document of very many chunks is removed in one call, as `remove`
+  removes it, and holds the lock for as long as that takes. A caller that needs the lock between two calls gets
+  it: each call is its own transaction.
+- A group is kept by name while a document names it. A name that no document has any more (its last document was
+  removed, replaced or given another group) may stay in the table of names until `removeGroup` of that name;
+  nothing can be seen of it.
 - Nothing here asserts a time. On 35 million characters of this repository's sources, `put` took about ten seconds
   in memory.
 
@@ -366,6 +422,11 @@ out themselves. The tests of the graph run the real addon, which the check links
 seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
 exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
 runs a copy of the sources from which the addon cannot be resolved.
+
+`tests/groups.test.ts` holds every search narrowed to groups to the same search without a scope with the other
+documents left out, on every page. `tests/landed.test.ts` runs the store as it was before a document could name a
+group beside the present one, on one index; its sources are in `tests/landed-3ff457ff8/`, copied byte for byte from
+that commit and run as the tests run the present sources (it is not a package built by the flake).
 
 ## The embedding client
 
@@ -740,7 +801,8 @@ of chunks without a vector and stores the vectors that come back; lets the graph
   page means that nothing was ranked.
 - **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
   was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
-  `not-configured`; `held`;
+  `scope-of-groups` (a scope of groups: the search by meaning is not narrowed to groups, and does not ignore the
+  narrowing); `not-configured`; `held`;
   `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
   white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
   within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
