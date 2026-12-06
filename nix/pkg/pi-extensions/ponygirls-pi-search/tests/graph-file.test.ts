@@ -6,13 +6,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  GRAPH_FILE_FORMAT, IndexDirectoryNotPrivate, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, TAIL_EXACT_VECTORS, nodeGraphFiles, openSearchIndex,
+  GRAPH_FILE_FORMAT, IndexDirectoryNotPrivate, IndexVersionChanged, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, TAIL_EXACT_VECTORS, nodeGraphFiles, openSearchIndex,
   openVectorGraph, openVectors,
   type Scope, type VectorGraphReader,
 } from '../src/index.ts';
 import { openVectorGraphWriterOfFormat } from '../src/graph/graph.ts';
 import { openVectorGraphReaderOfFormat } from '../src/graph/reader.ts';
-import { DATABASE_FILE_NAME } from '../src/search-index.ts';
+import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions } from '../src/search-index.ts';
 import { EVERYWHERE, Random } from './support.ts';
 import {
   STOPPED_CLOCK, TO_THE_END, assertHitsRight, clusteredVectors, graphRefusal, keyOf, putCorpus, putDocumentInGroup, scoresOf, vectorsOnly,
@@ -449,6 +449,31 @@ test('a graph that is never asked for a file makes none, and a reader writes not
   assert.deepEqual(reader.nearest(given[7] as Float32Array, K, EVERYWHERE), fromMemory);
   witness.close();
   index.close();
+}));
+
+test('when the vectors are removed for other versions, the saved graph goes with them', () => withPlace((place) => {
+  const given = clusteredVectors(new Random(91), 80, DIMENSIONS, CLUSTERS);
+  const first = connect(place, SPACE);
+  putCorpus(first.index, first.vectors, 0, given);
+  const writer = writerOf(place, first, nodeGraphFiles());
+  writer.advance(TO_THE_END);
+  writer.save();
+  const reader = readerOf(place, connect(place, SPACE));
+  assert.equal(reader.state().mapped?.vectors, 80);
+  // A process of another form of the stored vectors opens the index: every table of the vectors goes.
+  openSearchIndexOfVersions(place.index, { ...INDEX_VERSIONS, vectorForm: INDEX_VERSIONS.vectorForm + 1 }).close();
+  assert.throws(() => reader.state(), IndexVersionChanged);
+  assert.throws(() => writer.save(), IndexVersionChanged);
+  openSearchIndexOfVersions(place.index, INDEX_VERSIONS).close();
+  const after = connect(place, SPACE);
+  assert.equal(after.vectors.counts(EVERYWHERE).withVector, 0);
+  assert.deepEqual(readerOf(place, after).state(), { mapped: null, unmapped: 'not-saved', newer: 0, lacking: 0 });
+  assert.equal(graphFiles(place).length, 1, 'a reader removes nothing');
+  putCorpus(after.index, after.vectors, 0, given.slice(0, 30).map((vector) => vector.map((value) => -value)));
+  const next = writerOf(place, after, nodeGraphFiles());
+  assert.deepEqual([next.state().saved, graphFiles(place)], [null, []], 'the writer that comes removes the file that no row names');
+  next.advance(TO_THE_END);
+  assert.deepEqual([next.save()?.generation, next.state().saved?.vectors], [1, 30]);
 }));
 
 test('a save is refused inside a transaction, a closed writer and reader refuse, and a directory that others can enter is refused', () => withPlace((place) => {
