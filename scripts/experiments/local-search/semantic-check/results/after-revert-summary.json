@@ -1,0 +1,7274 @@
+{
+ "what": "The second semantic check's three groups ranked again with the engine whose hybrid has the every-word leg again (after the revert of unit E1's word leg). Per question: whether the target's document and chunk are on the first page of ten, by arm; whether the page of hybrid is the page of semantic. From the traces of that run, which are not committed.",
+ "groups": {
+  "set-p": {
+   "figures": {
+    "questions": 100,
+    "space": "0d0c951bd34f75ad7ba9895c3de54538eea66f8865b48aaebc165b9a94701c5e",
+    "graphAgreement": 1,
+    "semanticDocument": 41,
+    "semanticChunk": 25,
+    "hybridDocument": 41,
+    "hybridChunk": 25,
+    "hybridPageIsSemanticPage": 100,
+    "questionsWhoseEveryWordSearchHasAHit": 0,
+    "lookupWordsDocument": 98,
+    "lookupHybridDocument": 97,
+    "lookupWordsChunk": 98,
+    "lookupHybridChunk": 96,
+    "lookupWordsDocumentAt1": 78,
+    "lookupHybridDocumentAt1": 74,
+    "lookupFoundByWordsAndLostByHybrid": 1,
+    "lookupFoundByHybridAndNotByWords": 0
+   },
+   "questions": [
+    {
+     "target": "u001",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u002",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u003",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u004",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u005",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u006",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u007",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u008",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u009",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u010",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u011",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u012",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u013",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u014",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u015",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u016",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u017",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u018",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u019",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u020",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u021",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u022",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u023",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u024",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u025",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u026",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u027",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u028",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u029",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u030",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u031",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u032",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u033",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u034",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u035",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u036",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u037",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u038",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u039",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u040",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u041",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u042",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u043",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u044",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u045",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u046",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u047",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u048",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u049",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u050",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u051",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u052",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u053",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u054",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      false,
+      false
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u055",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u056",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u057",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u058",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u059",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u060",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      false,
+      false
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u061",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u062",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u063",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u064",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u065",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u066",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u067",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u068",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u069",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u070",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u071",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u072",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u073",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u074",
+     "kind": "history",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u075",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u076",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u077",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u078",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u079",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u080",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u081",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u082",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u083",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u084",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u085",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u086",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u087",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u088",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u089",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u090",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u091",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u092",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u093",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u094",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u095",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u096",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u097",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u098",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u099",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u100",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    }
+   ]
+  },
+  "set-r": {
+   "figures": {
+    "questions": 100,
+    "space": "0d0c951bd34f75ad7ba9895c3de54538eea66f8865b48aaebc165b9a94701c5e",
+    "graphAgreement": 1,
+    "semanticDocument": 99,
+    "semanticChunk": 95,
+    "hybridDocument": 99,
+    "hybridChunk": 95,
+    "hybridPageIsSemanticPage": 100,
+    "questionsWhoseEveryWordSearchHasAHit": 0,
+    "lookupWordsDocument": 100,
+    "lookupHybridDocument": 98,
+    "lookupWordsChunk": 99,
+    "lookupHybridChunk": 96,
+    "lookupWordsDocumentAt1": 74,
+    "lookupHybridDocumentAt1": 73,
+    "lookupFoundByWordsAndLostByHybrid": 2,
+    "lookupFoundByHybridAndNotByWords": 0
+   },
+   "questions": [
+    {
+     "target": "u101",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u102",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u103",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u104",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u105",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u106",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u107",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u108",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u109",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u110",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u111",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u112",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u113",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u114",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u115",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u116",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u117",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u118",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u119",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u120",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u121",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u122",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u123",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u124",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u125",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u126",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u127",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u128",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u129",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u130",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u131",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u132",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u133",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u134",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u135",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u136",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u137",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u138",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u139",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u140",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u141",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u142",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u143",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u144",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u145",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u146",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u147",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u148",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u149",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u150",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u151",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u152",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u153",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u154",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u155",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u156",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u157",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u158",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u159",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u160",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u161",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u162",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u163",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u164",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u165",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u166",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u167",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u168",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u169",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u170",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u171",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u172",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u173",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u174",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u175",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u176",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u177",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u178",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u179",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u180",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u181",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u182",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u183",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u184",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u185",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u186",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u187",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u188",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u189",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      false
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u190",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u191",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u192",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u193",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u194",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u195",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u196",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u197",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u198",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "u199",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "u200",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    }
+   ]
+  },
+  "first-held-out": {
+   "figures": {
+    "questions": 100,
+    "space": "0d0c951bd34f75ad7ba9895c3de54538eea66f8865b48aaebc165b9a94701c5e",
+    "graphAgreement": 1,
+    "semanticDocument": 46,
+    "semanticChunk": 27,
+    "hybridDocument": 46,
+    "hybridChunk": 27,
+    "hybridPageIsSemanticPage": 100,
+    "questionsWhoseEveryWordSearchHasAHit": 0,
+    "lookupWordsDocument": 98,
+    "lookupHybridDocument": 97,
+    "lookupWordsChunk": 97,
+    "lookupHybridChunk": 94,
+    "lookupWordsDocumentAt1": 69,
+    "lookupHybridDocumentAt1": 57,
+    "lookupFoundByWordsAndLostByHybrid": 1,
+    "lookupFoundByHybridAndNotByWords": 0
+   },
+   "questions": [
+    {
+     "target": "t013",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t014",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t015",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t016",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t017",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t018",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t019",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      false
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t020",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t021",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t022",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t023",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t024",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t025",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t026",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t027",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t028",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t029",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t030",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t031",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t032",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t033",
+     "kind": "prose",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t034",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t035",
+     "kind": "prose",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t036",
+     "kind": "prose",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t049",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t050",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t051",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t052",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t053",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t054",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t055",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t056",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t057",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t058",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t059",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t060",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t061",
+     "kind": "code",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t062",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t063",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t064",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t065",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t066",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t067",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t068",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t069",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t070",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t071",
+     "kind": "code",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t072",
+     "kind": "code",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t081",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t082",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t083",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t084",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t085",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t086",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t087",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t088",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t089",
+     "kind": "search",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t090",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t091",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t092",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t093",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t094",
+     "kind": "search",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t095",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t096",
+     "kind": "search",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t105",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      false,
+      false
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t106",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t107",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t108",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t109",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t110",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t111",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t112",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t113",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t114",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t115",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t116",
+     "kind": "history",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      false,
+      false
+     ],
+     "lookupHybrid": [
+      false,
+      false
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t117",
+     "kind": "history",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t118",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t119",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t120",
+     "kind": "history",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t127",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t128",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t129",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t130",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t131",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t132",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t133",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t134",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t135",
+     "kind": "patch",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t136",
+     "kind": "patch",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t137",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t138",
+     "kind": "patch",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t143",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t144",
+     "kind": "listing",
+     "semantic": [
+      true,
+      false
+     ],
+     "hybrid": [
+      true,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t145",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t146",
+     "kind": "listing",
+     "semantic": [
+      true,
+      true
+     ],
+     "hybrid": [
+      true,
+      true
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t147",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t148",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": false,
+     "lookupHybridAt1": false
+    },
+    {
+     "target": "t149",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": true
+    },
+    {
+     "target": "t150",
+     "kind": "listing",
+     "semantic": [
+      false,
+      false
+     ],
+     "hybrid": [
+      false,
+      false
+     ],
+     "hybridPageIsSemanticPage": true,
+     "wordsTotal": 0,
+     "lookupWords": [
+      true,
+      true
+     ],
+     "lookupHybrid": [
+      true,
+      true
+     ],
+     "lookupWordsAt1": true,
+     "lookupHybridAt1": false
+    }
+   ]
+  }
+ }
+}

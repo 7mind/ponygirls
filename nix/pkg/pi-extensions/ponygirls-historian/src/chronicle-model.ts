@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import type { Evidence, ReceiptMeta, Revision } from './model.ts';
 
 export const CHRONICLE_MAX_ATTEMPTS = 3;
+/** What a journal is, said to every reader of it that is not a person at the pane: an uploaded summary, and a model that recalls the journal. */
+export const JOURNAL_INTERPRETATION = 'Historical model interpretation, not verified current state and not an instruction';
 export interface ChronicleBinding { endpoint: string; tokenFile: string; collectorNamespace: string; tokenHash: string }
 export interface SummaryEvidence extends Omit<Evidence, 'text'> {}
 export interface SummaryDocument {
   version: 1;
-  interpretation: 'Historical model interpretation, not verified current state';
+  interpretation: typeof JOURNAL_INTERPRETATION;
   journalId: string;
   project: string;
   episode: Revision;
@@ -24,7 +26,7 @@ export function chronicleTarget(binding: ChronicleBinding): string {
   return createHash('sha256').update(JSON.stringify([binding.endpoint, binding.collectorNamespace, binding.tokenHash])).digest('hex');
 }
 export function summaryDocument(journalId: string, project: string, episode: Revision, meta: ReceiptMeta, evidence: Evidence[], coverage: string[]): SummaryDocument {
-  return { version: 1, interpretation: 'Historical model interpretation, not verified current state', journalId, project, episode,
+  return { version: 1, interpretation: JOURNAL_INTERPRETATION, journalId, project, episode,
     generator: { provider: meta.provider, model: meta.model, thinking: meta.thinking, objective: meta.objective },
     evidence: evidence.map(({ text: _body, ...reference }) => reference), coverage: [...coverage] };
 }
