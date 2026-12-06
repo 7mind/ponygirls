@@ -78,6 +78,61 @@ object StoredVector {
     /** The key of the owner's lock (SV.R29): a transaction takes it as a job's staging lock is taken, by
       * `hashtextextended(key, 0)`. */
     def lock(owner: String): String = s"text-vectors:$space:$owner"
+    /** What the vector index and the references' index are built on and of: the start's statements and the
+      * operator's builds that a refused start names take them from here. */
+    private val indexDefinition = s"ON $vectors USING hnsw (embedding halfvec_cosine_ops)"
+    private val piecesIndexDefinition = s"ON $pieces(owner,text_key)"
+    /** The space's five objects (SV.R2), in the order in which they are made. The vector table refuses a key of
+      * another length than a SHA-256's and a vector of norm zero, which the index would leave out without an error;
+      * dead rows of it cost a scan of the index its budget, so it has the autovacuum options of ch_search_chunks
+      * (migration 026). The vector index has pgvector's default parameters and is the space's only one. A reference
+      * goes with its chunk; neither foreign key takes an action on a deleted vector, so a statement that would remove
+      * a vector to which a reference exists fails as a whole. */
+    private def definitions: List[String] = List(
+      s"CREATE TABLE $vectors(owner text NOT NULL,text_key bytea NOT NULL CHECK(octet_length(text_key)=32),embedding halfvec($dimensions) NOT NULL CHECK(l2_norm(embedding)>0),PRIMARY KEY(owner,text_key)) WITH (autovacuum_vacuum_scale_factor=0,autovacuum_vacuum_threshold=100000)",
+      s"CREATE INDEX $index $indexDefinition",
+      s"CREATE TABLE $pieces(chunk uuid PRIMARY KEY REFERENCES ch_chunks(id) ON DELETE CASCADE,owner text NOT NULL,text_key bytea NOT NULL,FOREIGN KEY(owner,text_key) REFERENCES $vectors(owner,text_key))",
+      s"CREATE INDEX $piecesIndex $piecesIndexDefinition",
+      s"CREATE TRIGGER $trigger AFTER DELETE ON $pieces FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('$space')")
+    /** What the catalog has of the five objects, each looked for by its name in the schema where the caller's
+      * connection makes its relations (`current_schema()`): the vector table, the state of its index (`valid`,
+      * `invalid`, `missing`), the reference table, the state of its index, the trigger. A read of the catalog: it
+      * asks for no lock of the tables. */
+    private def found(c: Connection): (Boolean,String,Boolean,String,Boolean) = {
+      def relation(name: String): String = s"(SELECT r.oid FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='$name' AND n.nspname=current_schema())"
+      def state(name: String): String = s"coalesce((SELECT CASE WHEN i.indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index i WHERE i.indexrelid=${relation(name)}),'missing')"
+      Sql.one(c,s"SELECT ${relation(vectors)} IS NOT NULL,${state(index)},${relation(pieces)} IS NOT NULL,${state(piecesIndex)},EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=${relation(pieces)} AND t.tgname='$trigger' AND NOT t.tgisinternal)")(r =>
+        (r.getBoolean(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getBoolean(5))).get
+    }
+    /** The space's five objects for a start that has registered the space, in the start's transaction (SV.R21 as
+      * the specification's section 17 amends it, A2). Where the catalog has none of them, they are made: the tables
+      * are empty, so nothing is scanned or built over rows. Where it has all five and both indexes are valid,
+      * nothing is executed and no lock of them is asked for. Any other state is refused and nothing is made, since
+      * the five are made in one transaction and a state with some of them is a hand's work or a concurrent build
+      * that failed. An index that is missing or invalid while both tables and the trigger are there:
+      * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
+      * space; a start that built it would do so over a filled table under its own statement timeout. A table or the
+      * trigger missing while another of the five is there: `internal`; a reference table given back empty would
+      * leave every vector of the space without a reference, and a missing trigger the erasure's queue without its
+      * rows. Before that: a second space of the form `text` whose id begins with the same digits would be named as
+      * this one is, and is refused, `internal`. */
+    def establish(c: Connection): Unit = {
+      Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
+        throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
+      }
+      val (vectorTable,vectorIndex,referenceTable,referenceIndex,queueing)=found(c)
+      val indexes=List((index,vectorIndex,indexDefinition),(piecesIndex,referenceIndex,piecesIndexDefinition))
+      if(!vectorTable && !referenceTable && !queueing && indexes.forall(_._2=="missing")) definitions.foreach(Sql.exec(c,_))
+      else {
+        Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
+        val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+        indexes.foreach { (name,state,definition) =>
+          val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
+          Check(state!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
+          Check(state=="valid","migration-required",s"index $name of the embedding space $space is missing; before starting this release, $psql $build;")
+        }
+      }
+    }
     /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
       * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
       * `invalid`, as `SearchPolicy.vector` refuses it); then the vector scaled to unit length, computed in 8-byte

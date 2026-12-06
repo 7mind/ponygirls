@@ -5,8 +5,11 @@ import scala.util.Using
 
 /** Migration 042 and the start by the form of the configured space
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it, and the
-  * negative cases N9 and N11). Each case on a database of its own, which nothing but the case starts: the catalog
-  * that a case takes back to the release before the migration is no other suite's. */
+  * negative cases N9 to N11): what the migration makes and what it locks; the gate of the index over the search rows
+  * by form; the five objects of a space of the form `text`, made where the catalog has none, found where it has all,
+  * and every other state refused. Each case on a database of its own, which nothing but the case starts: the catalog
+  * that a case takes back to the release before the migration, or takes an object out of, is no other suite's. A
+  * space of the form `text` is one whose row the case plants before the start: no start registers one yet. */
 final class TextFormStartTest extends munit.FunSuite {
   private val migration: String = Using.resource(getClass.getResourceAsStream("/042_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
   private val lockTimeout = "55P03"
@@ -62,6 +65,32 @@ final class TextFormStartTest extends munit.FunSuite {
     new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,Database.startupEmbeddingPartIndexBytes,bound)
       .start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
   }
+  /** The five objects of a space of the form `text` as the catalog has them: each with its relation or trigger id, an
+    * index also with whether it is valid; none where the catalog has none of the name. */
+  private def objects(db: Database,text: StoredVector.Text): List[String] = db.transaction { c =>
+    Sql.rows(c,"SELECT r.relname||' '||r.oid||coalesce(' valid='||i.indisvalid,'') FROM pg_class r LEFT JOIN pg_index i ON i.indexrelid=r.oid WHERE r.relname=ANY(?::text[]) ORDER BY 1",
+      List(text.vectors,text.index,text.pieces,text.piecesIndex).mkString("{",",","}"))(_.getString(1))++
+      Sql.rows(c,"SELECT t.tgname||' '||t.oid FROM pg_trigger t WHERE t.tgname=?",text.trigger)(_.getString(1))
+  }
+  private def text(config: Config): StoredVector.Text = StoredVector.Text(space(config).id,config.embedding.dimensions)
+  /** The row of the embedding space of `config` as a start registers a space of the form `text`. */
+  private def plantedText(db: Database,config: Config): Unit =
+    db.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",space(config).id,space(config).json.noSpaces); () }
+  /** The operator's psql session: autocommit, as CREATE INDEX CONCURRENTLY requires. */
+  private def operator(config: Config,statements: String*): Unit = OwnedDatabase.connected(config)(c => statements.foreach(execute(c,_)))
+  /** The statements that a refusal's text tells the operator to run, in its order. */
+  private def remedy(detail: String): List[String] = detail.drop(detail.indexOf("SET statement_timeout=0;")).split(';').toList.map(_.trim).filter(_.nonEmpty)
+  private val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+  /** A started database of the case's own with a second configuration, of another embedding space, whose row is
+    * planted in the form `text`, and the start under it made: the space's five objects are there. */
+  private def textSpace(run: (Config,Database,Config,StoredVector.Text) => Unit): Unit = started { (config,db) =>
+    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
+    plantedText(db,next)
+    start(next,Database.startupSearchIndexBytes)
+    assertEquals(objects(db,text(next)).size,5,objects(db,text(next)).toString)
+    run(config,db,next,text(next))
+  }
+  private def refused(code: String)(body: => Unit): String = { val error=intercept[DomainError](body); assertEquals(error.code,code,error.detail); error.detail }
   /** One published session of owner a on the case's database: a chunk and its search row. */
   private def published(config: Config,db: Database): Unit = {
     val store=new PostgresStore(config,IndexProfileCatalog.current(config),db)
@@ -169,6 +198,96 @@ final class TextFormStartTest extends munit.FunSuite {
     db.transaction(c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",space(next).id,space(next).json.noSpaces))
     start(next,0L)
     assertEquals((forms(db).toMap.get(space(next).id),indexed()),(Some("text"),None))
+    assertEquals(objects(db,text(next)).size,5,"the space's two tables, their indexes and its trigger")
+  }}
+
+  test("N10: a start under an unchanged identity on a database of the release before the migration registers no space of the form text and makes no table for the space: it keeps the form piece and its index over the search rows") { started { (config,db) =>
+    def relations(): List[String] = db.transaction(c => Sql.rows(c,"SELECT relname FROM pg_class WHERE relname ~ '^ch_text_(vectors|pieces)_' ORDER BY 1")(_.getString(1)))
+    def indexed(): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(?)",StoredVector.Piece.index(config.embedding.dimensions))(_.getBoolean(1)))
+    db.transaction(before042)
+    val index=indexed()
+    assertEquals(index,Some(true))
+    db.initialize()
+    assertEquals((forms(db),relations(),indexed()),(List((space(config).id,"piece")),Nil,index))
+    db.initialize()
+    assertEquals((forms(db),relations(),indexed()),(List((space(config).id,"piece")),Nil,index))
+  }}
+
+  test("SV.R21 as amended (A2): a later start under a space of the form text finds its five objects: it makes none of them again and asks for no lock of the two tables, beside a transaction that holds both exclusively") { textSpace { (_,db,next,text) =>
+    val found=objects(db,text)
+    OwnedDatabase.connected(next) { holder =>
+      holder.setAutoCommit(false)
+      execute(holder,s"LOCK TABLE ${text.vectors},${text.pieces} IN ACCESS EXCLUSIVE MODE")
+      start(next,Database.startupSearchIndexBytes)
+      holder.rollback()
+    }
+    assertEquals(objects(db,text),found)
+  }}
+
+  test("SV.R21 as amended (A2): a start under a space of the form text one of whose two indexes is missing, or invalid after an interrupted concurrent build, is refused, migration-required, with the operator's commands, and makes nothing; after them it starts") { textSpace { (_,db,next,text) =>
+    val builds=Map(text.index -> s"CREATE INDEX CONCURRENTLY IF NOT EXISTS ${text.index} ON ${text.vectors} USING hnsw (embedding halfvec_cosine_ops)",
+      text.piecesIndex -> s"CREATE INDEX CONCURRENTLY IF NOT EXISTS ${text.piecesIndex} ON ${text.pieces}(owner,text_key)")
+    builds.toList.sortBy(_._1).foreach { (index,build) =>
+      operator(next,s"DROP INDEX $index")
+      val left=objects(db,text)
+      assertEquals(left.size,4)
+      val missing=refused("migration-required")(start(next,Database.startupSearchIndexBytes))
+      assertEquals(missing,s"index $index of the embedding space ${text.space} is missing; before starting this release, $psql $build;")
+      assertEquals(objects(db,text),left)
+      // The operator's build waits for this open writer of the table until its lock timeout ends it: an invalid index.
+      val table=if(index==text.index) text.vectors else text.pieces
+      OwnedDatabase.connected(next) { writer =>
+        writer.setAutoCommit(false)
+        execute(writer,s"LOCK TABLE $table IN ROW EXCLUSIVE MODE")
+        intercept[SQLException](operator(next,"SET lock_timeout='100ms'",build))
+        writer.rollback()
+      }
+      val invalid=objects(db,text)
+      assert(invalid.exists(line => line.startsWith(s"$index ") && line.endsWith("valid=false")),invalid.toString)
+      assertEquals(refused("migration-required")(start(next,Database.startupSearchIndexBytes)),s"index $index is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $index; $build;")
+      assertEquals(objects(db,text),invalid)
+      operator(next,remedy(s"$psql DROP INDEX CONCURRENTLY $index; $build;")*)
+      start(next,Database.startupSearchIndexBytes)
+      assert(objects(db,text).exists(line => line.startsWith(s"$index ") && line.endsWith("valid=true")))
+    }
+  }}
+
+  test("SV.R21 as amended (A2): a start under a space of the form text one of whose tables, or whose trigger, is missing while another of its five objects is there is refused, internal, and makes nothing: neither an emptied reference table nor a trigger is given back") {
+    val incomplete: StoredVector.Text => String = text => s"the embedding space ${text.space} of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back"
+    List[StoredVector.Text => List[String]](text => List(s"DROP TRIGGER ${text.trigger} ON ${text.pieces}"),text => List(s"DROP TABLE ${text.pieces}"),
+      text => List(s"DROP TABLE ${text.vectors} CASCADE")).foreach { taken => textSpace { (_,db,next,text) =>
+      operator(next,taken(text)*)
+      val left=objects(db,text)
+      assert(left.nonEmpty && left.size<5,left.toString)
+      assertEquals(refused("internal")(start(next,Database.startupSearchIndexBytes)),incomplete(text))
+      assertEquals(objects(db,text),left)
+    }}
+  }
+
+  test("SV.R2: a second space of the form text whose id begins with the 32 digits of a registered one's is refused at its start, internal, and nothing of it is made") { textSpace { (_,db,next,text) =>
+    val other=text.space.take(32)+text.space.drop(32).map(digit => if(digit=='0') '1' else '0')
+    db.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",other,space(next).json.noSpaces); () }
+    val found=objects(db,text)
+    assertEquals(refused("internal")(start(next,Database.startupSearchIndexBytes)),s"two embedding spaces of the form text whose ids begin with the same 32 digits: ${text.space} and $other")
+    assertEquals(objects(db,text),found)
+  }}
+
+  test("a start under a space of the form text that fails at its commit leaves none of the space's five objects, and the space's row as it was; the start made again makes them") { started { (config,db) =>
+    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
+    plantedText(db,next)
+    val registered=forms(db)
+    // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
+    db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION text_form_test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted failure at the commit of a start'; END $$")
+      Sql.exec(c,"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON ch_embedding_space_changes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_form_test_fail_commit()")
+    }
+    val failure=try intercept[StorageFailure](start(next,Database.startupSearchIndexBytes)) finally db.transaction { c =>
+      Sql.exec(c,"DROP TRIGGER fail_commit ON ch_embedding_space_changes"); Sql.exec(c,"DROP FUNCTION text_form_test_fail_commit()")
+    }
+    assertEquals(failure.state,Some("P0001"),"the trigger ended the start at its commit")
+    assertEquals((objects(db,text(next)),forms(db)),(Nil,registered))
+    start(next,Database.startupSearchIndexBytes)
+    assertEquals((objects(db,text(next)).size,forms(db)),(5,registered))
   }}
 
   test("SV.R21 as amended (A1): a start whose registration leaves the configured space in another form than the start read before its migrations fails, internal, and leaves nothing") { started { (config,db) =>

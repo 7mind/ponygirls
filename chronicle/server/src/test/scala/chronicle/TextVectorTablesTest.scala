@@ -3,12 +3,30 @@ package chronicle
 import io.circe.Json
 import java.sql.{Connection,SQLException}
 
-/** What every space of the form `text` rests on (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md): a
-  * text's key (SV.R3), the stored type's rounding (SV.R4), the conversion of a query's vector (SV.R15), the names of
-  * a space's relations (SV.R25), and that a session's owner does not change (SV.R28). The values that PostgreSQL
-  * computes are asked of the suite's database. */
+/** The tables of a space of the form `text`, and what every such space rests on
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md): the space's two tables with their indexes and the
+  * trigger as a start makes them, and what the tables refuse (SV.R2); the queue that every reference leaves its key
+  * in when it goes (SV.R18, the negative case N14); the helper of invariant I1T (SV.R5); a text's key (SV.R3), the
+  * stored type's rounding (SV.R4), the conversion of a query's vector (SV.R15), the names of a space's relations
+  * (SV.R25), and that a session's owner does not change (SV.R28). On the suite's database, the configured space
+  * planted in the form `text` where a case needs its tables (PostgresAdapter.database with the form); the values
+  * that PostgreSQL computes are asked of that database. */
 final class TextVectorTablesTest extends munit.FunSuite {
   private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  /** A store whose configured space is of the form `text`, with the space. */
+  private def text(run: (PostgresStore,StoredVector.Text) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),SpaceForm.Text) { store =>
+    val space=store.db.transaction(StoredVector.of(_,EmbeddingSpaceDescriptor.from(store.config.embedding).id))
+    space match { case Some(text: StoredVector.Text) => run(store,text); case other => fail(s"the configured space of a store of the form text is $other") }
+  }
+  private def execute(c: Connection,sql: String): Unit = scala.util.Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
+  private def state(body: => Any): String = intercept[SQLException](body).getSQLState
+  /** A unit vector of the fixtures' dimensions, as a statement is given one. */
+  private def unit(dimensions: Int,at: Int): String = (0 until dimensions).map(i => if(i==at) "1" else "0").mkString("[",",","]")
+  /** Chunks of no generation, planted with `texts`: what a reference needs of a chunk is its row. */
+  private def chunks(c: Connection,texts: List[String]): List[java.util.UUID] = texts.map { text =>
+    Sql.one(c,"INSERT INTO ch_chunks(id,value,document,embedding,ordinal) VALUES(gen_random_uuid(),jsonb_build_object('text',?::text),to_tsvector('english',''),NULL,0) RETURNING id",text)(_.getObject(1,classOf[java.util.UUID])).get
+  }
+  private def queued(c: Connection): List[(String,String,String)] = Sql.rows(c,"SELECT space,owner,encode(text_key,'hex') FROM ch_text_erasures ORDER BY id")(r => (r.getString(1),r.getString(2),r.getString(3)))
   /** A connection to the suite's database, outside the service's pool: a statement's own SQLSTATE reaches the case. */
   private def connected(run: Connection => Unit): Unit = { PostgresAdapter.required(); OwnedDatabase.connected(Fixtures.config())(run) }
   private def bits(values: Seq[Float]): Vector[Int] = values.map(java.lang.Float.floatToIntBits).toVector
@@ -30,6 +48,128 @@ final class TextVectorTablesTest extends munit.FunSuite {
       assertEquals(Sql.exec(c,"UPDATE ch_sources SET owner='a',tombstone=tombstone WHERE id=?",session),1)
       assertEquals(owner(),Some("a"))
     }
+  }}
+
+  test("SV.R2: the start under a space of the form text makes its two tables, its index, the references' index and its trigger, as the specification has them, and a second start leaves them") { text { (store,text) =>
+    def made(): List[String] = store.db.transaction { c =>
+      def lines(sql: String,args: Sql.Param*): List[String] = Sql.rows(c,sql,args*)(_.getString(1))
+      List(text.vectors,text.pieces).flatMap { table =>
+        lines("SELECT ?||' '||a.attname||' '||format_type(a.atttypid,a.atttypmod)||' notnull='||a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass(?) AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",table,table)++
+          lines("SELECT ?||' '||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass(?) AND contype<>'n' ORDER BY 1",table,table)++
+          lines("SELECT ?||' '||array_to_string(reloptions,',') FROM pg_class WHERE oid=to_regclass(?) AND reloptions IS NOT NULL",table,table)++
+          lines("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid=to_regclass(?) AND NOT indisprimary ORDER BY 1",table)++
+          lines("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid=to_regclass(?) AND NOT tgisinternal AND tgname NOT LIKE 'text\\_vector\\_test%' ORDER BY 1",table)
+      }
+    }
+    def identities(): List[String] = store.db.transaction(c => Sql.rows(c,"SELECT r.relname||' '||r.oid FROM pg_class r WHERE r.relname=ANY(?::text[]) UNION ALL SELECT t.tgname||' '||t.oid FROM pg_trigger t WHERE t.tgname=? ORDER BY 1",
+      List(text.vectors,text.index,text.pieces,text.piecesIndex).mkString("{",",","}"),text.trigger)(_.getString(1)))
+    val (v,p,d)=(text.vectors,text.pieces,text.dimensions)
+    assertEquals(made(),List(
+      s"$v owner text notnull=true",s"$v text_key bytea notnull=true",s"$v embedding halfvec($d) notnull=true",
+      s"$v CHECK ((l2_norm(embedding) > (0)::double precision))",s"$v CHECK ((octet_length(text_key) = 32))",s"$v PRIMARY KEY (owner, text_key)",
+      s"$v autovacuum_vacuum_scale_factor=0,autovacuum_vacuum_threshold=100000",
+      s"CREATE INDEX ${text.index} ON public.$v USING hnsw (embedding halfvec_cosine_ops)",
+      s"$p chunk uuid notnull=true",s"$p owner text notnull=true",s"$p text_key bytea notnull=true",
+      s"$p FOREIGN KEY (chunk) REFERENCES ch_chunks(id) ON DELETE CASCADE",s"$p FOREIGN KEY (owner, text_key) REFERENCES $v(owner, text_key)",s"$p PRIMARY KEY (chunk)",
+      s"CREATE INDEX ${text.piecesIndex} ON public.$p USING btree (owner, text_key)",
+      s"CREATE TRIGGER ${text.trigger} AFTER DELETE ON public.$p FOR EACH ROW EXECUTE FUNCTION ch_queue_text_erasure('${text.space}')"))
+    val first=identities()
+    assertEquals(first.size,5,first.toString)
+    store.lifecycle.start(store.declaration(store.config),_ => ())
+    assertEquals(identities(),first)
+  }}
+
+  test("SV.R2: the vector table refuses a vector of other dimensions, a key of another length and a vector of norm zero; a vector to which a reference exists cannot be deleted, and without the reference it can") { text { (store,text) => connected { c =>
+    val (d,key)=(text.dimensions,StoredVector.key("a text"))
+    def vector(key: String,value: String): Int = Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES('a',decode(?,'hex'),?::${text.parameter})",key,value)
+    assertEquals(state(Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES('a',decode(?,'hex'),?::halfvec)",key,unit(d+1,0))),"22000","other dimensions")
+    assertEquals(state(vector(key.take(62),unit(d,0))),"23514","a key of 31 bytes")
+    assertEquals(state(vector(key+"00",unit(d,0))),"23514","a key of 33 bytes")
+    assertEquals(state(vector(key,(0 until d).map(_ => "0").mkString("[",",","]"))),"23514","norm zero")
+    assertEquals(state(vector(key,(0 until d).map(_ => "1e-30").mkString("[",",","]"))),"23514","norm zero as 2-byte floats")
+    assertEquals(Sql.one(c,s"SELECT count(*) FROM ${text.vectors}")(_.getInt(1)),Some(0))
+    assertEquals(vector(key,unit(d,0)),1)
+    val List(chunk)=chunks(c,List("a text"))
+    assertEquals(Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,'a',decode(?,'hex'))",chunk,key),1)
+    val List(other)=chunks(c,List("a text"))
+    assertEquals(state(Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,'b',decode(?,'hex'))",other,key)),"23503","the vector is another owner's")
+    assertEquals(state(Sql.exec(c,s"DELETE FROM ${text.vectors}")),"23503")
+    assertEquals(Sql.one(c,s"SELECT count(*) FROM ${text.vectors}")(_.getInt(1)),Some(1))
+    assertEquals(Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",chunk),1)
+    assertEquals(Sql.exec(c,s"DELETE FROM ${text.vectors}"),1)
+  }}}
+
+  test("N14, SV.R18: a reference that is deleted by hand, and one that goes with its chunk, leave their keys in the queue under their space and owner, in each of two spaces of the form text; the queue takes a key twice") { text { (store,first) =>
+    // A second space of the form text: its row as a start registers one, its tables by the fixture's registration.
+    val next=store.config.copy(embedding=store.config.embedding.copy(revision="text-vector-tables"))
+    val descriptor=EmbeddingSpaceDescriptor.from(next.embedding)
+    store.db.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",descriptor.id,descriptor.json.noSpaces); () }
+    store.register(next)
+    val second=StoredVector.Text(descriptor.id,next.embedding.dimensions)
+    assertNotEquals(first.pieces,second.pieces)
+    connected { c =>
+      val keys=List("one","two").map(StoredVector.key)
+      val expected=List(first,second).flatMap { text =>
+        val List(a,b,again)=chunks(c,List("one","two","one"))
+        List("a" -> keys(0),"b" -> keys(1)).foreach((owner,key) => Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES(?,decode(?,'hex'),?::${text.parameter})",owner,key,unit(text.dimensions,0)))
+        List((a,"a",keys(0)),(b,"b",keys(1)),(again,"a",keys(0))).foreach((chunk,owner,key) => Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",chunk,owner,key))
+        assertEquals(Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",a),1)
+        assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE id=?",b),1)
+        assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE id=?",again),1)
+        assertEquals(Sql.one(c,s"SELECT count(*) FROM ${text.pieces}")(_.getInt(1)),Some(0))
+        List((text.space,"a",keys(0)),(text.space,"b",keys(1)),(text.space,"a",keys(0)))
+      }
+      assertEquals(queued(c),expected)
+    }
+  }}
+
+  test("SV.R5: the helper of invariant I1T reads a published session of a text space as whole, and counts each break that is planted: a piece without a reference, a reference that outlives its piece's use, a reference under another key, under another owner, a vector in a chunk's row and in a search row, a reference of a chunk of another space, and an updated vector row") { text { (store,text) =>
+    store.archive.ingest("a",Fixtures.snapshot())
+    assert(ArchiveStateFixtures.switched(store,ArchiveStateFixtures.claim(store,"a")))
+    def broken(): List[String] = store.db.transaction(TextVectorInvariant.broken).map(_.takeWhile(_!=':'))
+    // The session's rows as a publication of a text space leaves them, whatever this build's publication wrote: no
+    // vector in a row, a vector row for each text of the owner and a reference for each piece.
+    store.db.transaction { c =>
+      Sql.exec(c,s"TRUNCATE ${text.pieces},${text.vectors}")
+      Sql.exec(c,"UPDATE ch_chunks SET embedding=NULL"); Sql.exec(c,"UPDATE ch_search_chunks SET embedding=NULL")
+      Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT 'a',keys.key,?::${text.parameter} FROM (SELECT DISTINCT sha256(convert_to(value->>'text','UTF8')) AS key FROM ch_chunks) keys",unit(text.dimensions,0))
+      Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT id,'a',sha256(convert_to(value->>'text','UTF8')) FROM ch_chunks")
+    }
+    assert(store.searchRows.entries>0)
+    assertEquals(broken(),Nil)
+    /** `planted`, in a transaction that is rolled back once the helper has read it. */
+    def counted(expected: List[String])(planted: Connection => Unit): Unit = {
+      store.db.transaction { c =>
+        val planting=c.setSavepoint()
+        planted(c)
+        assertEquals(TextVectorInvariant.broken(c).map(_.takeWhile(_!=':')).distinct,expected)
+        c.rollback(planting)
+      }
+      assertEquals(broken(),Nil)
+    }
+    val other=StoredVector.key("another text")
+    counted(List("a served, staged or held piece without a reference"))(c => { Sql.exec(c,s"DELETE FROM ${text.pieces}"); () })
+    counted(List("a reference of a piece that is neither served, staged nor held")) { c =>
+      Sql.exec(c,"UPDATE ch_sources SET published=NULL"); Sql.exec(c,"DELETE FROM ch_search_chunks"); ()
+    }
+    counted(List("a reference under another key than its text's")) { c =>
+      Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES('a',decode(?,'hex'),?::${text.parameter})",other,unit(text.dimensions,0))
+      Sql.exec(c,s"UPDATE ${text.pieces} SET text_key=decode(?,'hex')",other); ()
+    }
+    counted(List("a reference under another owner than its session's")) { c =>
+      Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT 'b',text_key,embedding FROM ${text.vectors}")
+      Sql.exec(c,s"UPDATE ${text.pieces} SET owner='b'"); ()
+    }
+    counted(List("a chunk with a vector in its row"))(c => { Sql.exec(c,"UPDATE ch_chunks SET embedding=?::vector",unit(text.dimensions,0)); () })
+    counted(List("a search row with a vector in its row"))(c => { Sql.exec(c,"UPDATE ch_search_chunks SET embedding=?::vector",unit(text.dimensions,0)); () })
+    counted(List("a reference of a chunk of another space")) { c =>
+      val uuid: java.sql.ResultSet => java.util.UUID = _.getObject(1,classOf[java.util.UUID])
+      val generation=Sql.one(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) SELECT gen_random_uuid(),s.id,s.revision,'a profile of no registered space','ContextAwareProblems',0,gen_random_uuid() FROM ch_sources s RETURNING id")(uuid).get
+      val chunk=Sql.one(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(gen_random_uuid(),?,jsonb_build_object('text','another text'),to_tsvector('english',''),NULL,0) RETURNING id",generation)(uuid).get
+      Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES('a',decode(?,'hex'),?::${text.parameter})",other,unit(text.dimensions,0))
+      Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,'a',decode(?,'hex'))",chunk,other); ()
+    }
+    counted(List("a vector row updated"))(c => { Sql.exec(c,s"UPDATE ${text.vectors} SET embedding=embedding"); () })
   }}
 
   test("SV.R3: a text's key is the SHA-256 of its bytes as UTF-8, 32 bytes as 64 hexadecimal digits: for generated texts it is the SQL hash of the text that a chunk's value holds") { connected { c =>

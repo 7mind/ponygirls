@@ -58,7 +58,19 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * not move: of another policy or descriptor, or on a profile that is not registered. `told` also receives, after the lines of the decision, one line for the
   * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
   * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
-  * retargeted and then failed in a later phase is told by the next start that succeeds. */
+  * retargeted and then failed in a later phase is told by the next start that succeeds.
+  *
+  * The first phase also acts by the form of the configured embedding space's stored vectors ([[StoredVector]];
+  * docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it). It reads
+  * the form once it has the start lock, before its first migration ([[configuredForm]]): the form of the space's row,
+  * or the one in which this start will register a space that has none. For a space of the form `piece` everything is
+  * as before: the gate of the vector index over the search rows and that index. For one of the form `text` the start
+  * asks for no index over the search rows and builds none; once the space is registered it makes the space's own two
+  * tables with their indexes and the trigger where the catalog has none of them, finds them where it has all, and is
+  * refused in any other state ([[StoredVector.Text.establish]]). The space's row is read again after the
+  * registration: a start that finds another form there than it decided on fails, `internal`, and leaves nothing.
+  * Migration 042 makes what a space of either form needs of the schema; a database on which no space is of the form
+  * `text` is one that the release before this migration serves. */
 final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
@@ -303,6 +315,12 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     // The configured space has a row now: in the form that the gate above was decided on.
     Check(StoredVector.of(c,space.id).contains(form),"internal","the configured embedding space is not registered in the form that the start read before its migrations")
+    // Of the form `text`: the space's two tables, their indexes and its trigger, made where the catalog has none of
+    // them and found where it has all; any other state refuses the start.
+    form match {
+      case text: StoredVector.Text => text.establish(c)
+      case StoredVector.Piece => ()
+    }
     val configured=declaration.users
     // Refused before a user is written (the phase leaves nothing either way): the rule of every store's start.
     DeclaredDirectoryRule(configured.map(user => user.id -> user.login))
