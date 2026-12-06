@@ -23,7 +23,7 @@ export interface RecallParts {
 }
 
 function descriptionOf(sources: readonly RecallSource[]): string {
-  return 'Search the records of earlier work with one query, put at once to every recall source of this session: ' +
+  return 'Search the records of earlier work with one query, put at once to those of these sources that this session has: ' +
     `${sources.map(source => `${source.id} (${source.holds})`).join('; ')}. ` +
     'Each source is searched by its own tool and answers under its own heading, in its own order; nothing is ranked across sources. ' +
     'Every source that gave no hits is listed after the groups with its status. Only "empty" means that it was searched and found nothing, in the mode and the place its line names; ' +
