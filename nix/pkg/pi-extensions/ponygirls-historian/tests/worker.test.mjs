@@ -67,6 +67,7 @@ test('every model gets the same request: no schema of the answer, no transport o
   const f = await fixture(t);
   const base = f.registry.find(config.provider, config.id);
   assert.notEqual(base, undefined);
+  const sent = [];
   for (const [provider, id, api, rejected] of [
     ['openai-codex', 'gpt-6.1-sol', 'openai-codex-responses', false],
     ['openai-codex', 'gpt-6.1-sol', 'openai-codex-responses', true],
@@ -76,7 +77,7 @@ test('every model gets the same request: no schema of the answer, no transport o
     const model = { ...base, provider, id, api }; let calls = 0; let captured;
     const registry = { find: () => model, hasConfiguredAuth: () => true,
       streamSimple(selected, context, options) {
-        calls++; captured = options;
+        calls++; captured = options; sent.push(JSON.stringify([context.messages.map(m => [m.role, m.content]), getCurrentTools(context.messages)]));
         const stream = createAssistantMessageEventStream();
         queueMicrotask(() => {
           const message = { role: 'assistant', content: [{ type: 'text', text: 'NOTHING' }], api, provider, model: id,
@@ -93,6 +94,8 @@ test('every model gets the same request: no schema of the answer, no transport o
     assert.equal(captured.transport, 'auto');
     assert.equal(captured.onPayload, undefined);
   }
+  assert.equal(sent.length, 4); assert.equal(new Set(sent).size, 1, 'the system prompt, the user message and the absence of tools are the same for every model');
+  assert.ok(sent[0].includes('You are Historian') && sent[0].includes('EVIDENCE\\ne1 | '));
 });
 
 test('an update names the episode by the id that the request gave it; the journal\'s identity and the expected revision come from the worker', async t => {
