@@ -648,6 +648,43 @@ class Corpus(Laid):
         self.assertFalse(os.path.exists(self.result_path()))
 
 
+class Empty(Laid):
+    """No pooled pair in any slice of real queries (the reviewer's check of the final test's code, finding 3): every
+    query of R, T and H has fewer candidates than a scored query needs, so the three slices' pools and rankings are
+    there and empty. The admission ended with an exception; the plan has the outcome "not shown either way"."""
+
+    def lay_out(self, **arguments):
+        # No session of the corpus ended before a call and no record was created before one: no query has a candidate.
+        frame = os.path.join(self.scan, "transcripts", "sessions.jsonl")
+        store.write_lines(frame, [dict(session, last_ms=final_prepare.WINDOW_END_MS) for session in store.read_lines(frame)])
+        records = os.path.join(self.data, "runs", "tuning", "haystack", "records.jsonl")
+        store.write_lines(records, [dict(record, created_ms=final_prepare.WINDOW_END_MS) for record in store.read_lines(records)])
+        return super().lay_out(**arguments)
+
+    def test_no_pooled_pair_is_the_outcome_not_shown_either_way_and_no_exception(self):
+        self.manifest()
+        self.rank_and_judge()
+        for run in ("final", "final-reserved"):
+            for name in ("R", "T", "H"):
+                table = store.read_lines(os.path.join(self.student, "runs", run, "queries", name + ".jsonl"))
+                self.assertTrue(table)
+                self.assertFalse(any(query["scored"] for query in table))
+                self.assertEqual(store.read_lines(os.path.join(self.student, "runs", run, "pool", name + ".jsonl")), [])
+                # A ranking holds a line for each scored query, as rank.py writes it: none.
+                for arm in os.listdir(os.path.join(self.student, "runs", run, "rankings", name)):
+                    store.write_lines(os.path.join(self.student, "runs", run, "rankings", name, arm), [])
+        # Two ordinary gradings that sent no pair, and a store without an answer.
+        for role, view in self.views.items():
+            self.assertEqual([record["pairs_sent"] for record in store.read_lines(os.path.join(view, "judge", "runs.jsonl"))], [0, 0])
+            self.assertEqual(store.read_lines(os.path.join(view, "judge", "grades.jsonl")), [])
+        out = self.score()
+        self.assertEqual(len(out["judges"]), 3)
+        for judge in out["judges"]:
+            self.assertEqual(judge["the_log_accounts_for"]["pooled_pairs"], 0)
+            self.assertEqual(judge["outcomes"], {"256": student_rule.NOT_SHOWN, "128": student_rule.NOT_SHOWN})
+        self.assertEqual({width: entry["verdict"] for width, entry in out["verdict"].items()}, {"256": student_rule.NOT_PROPOSED, "128": student_rule.NOT_PROPOSED})
+
+
 class Bound(Laid):
     """A store's answers are bound to the writer that appended them (the reviewer's check of the final test's code,
     finding 4). The store's log counts answers; the final run's own record says which bytes each of its jobs
