@@ -768,10 +768,11 @@ to the next one, in any order. A claim is its type (`OBJECTIVE`, `PROCEDURE`, `O
 `OUTCOME`, `HYPOTHESIS`, `LEARNING`, `DECISION`), the ids of the events that it rests on, a
 colon and a statement of one line. `STATUS` is required. `TITLE` and `KIND` are required for a
 new episode; an update that omits them keeps the episode's (a stored title that redaction made
-longer than the bound is kept as far as the bound, without a split character). An answer without entries is the word
-`NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300 characters in a title and 8,000
-in a statement. A line of the answer ends at every character that ends a line for some reader:
-line feed, carriage return, vertical tab, form feed, next line, line and paragraph separator.
+longer than the bound is kept as far as the bound, without a split character). An answer
+without entries is the word `NOTHING`. The bounds are 12 entries, 30 claims in an entry, 300
+characters in a title and 8,000 in a statement. A line of the answer ends at every character
+that ends a line for some reader: line feed, carriage return, vertical tab, form feed, next
+line, line and paragraph separator.
 
 **What code derives.**
 - The episode's identity and the revision that an update expects: those of the episode that
@@ -809,9 +810,10 @@ backslash of a quoted command escaped, inside three levels of brackets. Measured
 2026 with synthetic batches in the shape of Pi sessions: asked for JSON in the prompt alone,
 weaker models broke its syntax; with the same JSON enforced by the provider (Token Factory,
 constrained decoding), a model that wrote an unescaped quote closed the string there, the
-grammar closed the rest, and the claim was cut without any error, in 15 of 51 answers that
-validated. In lines there is nothing to escape, and an answer outside the contract is always a
-visible failure.
+grammar closed the rest, and the claim was cut without any error: in 23 of 75 answers that
+validated, at least one claim ended where a quoted literal would have begun (counted by that
+pattern, 38 of 426 claims). In lines there is nothing to escape, and an answer outside the
+contract is always a visible failure.
 
 ## Evidence and limitations
 
