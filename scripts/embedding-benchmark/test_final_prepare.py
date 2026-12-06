@@ -1,4 +1,5 @@
-"""Tests of the final test's gate and of the delivered directory. Run: python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'"""
+"""Tests of the final test's queries and written slices and of the delivered directory (the manifest and the scoring:
+test_final_run.py). Run: python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'"""
 
 import argparse
 import contextlib
@@ -16,8 +17,8 @@ import student_data
 import student_deliver
 
 
-def choice(identity="i", recipe="LK", seed=1, run="train/LK-s1", recorded_at="2026-12-06T00:00:00Z"):
-    return {"recorded_at": recorded_at, "chosen": {"recipe": recipe, "seed": seed, "run": run, "delivered_identity": identity}}
+def choice():
+    return {"recorded_at": "2026-12-06T00:00:00Z", "chosen": {"recipe": "LK", "seed": 1, "run": "train/LK-s1", "delivered_identity": "i"}}
 
 
 class Identity(unittest.TestCase):
@@ -35,31 +36,6 @@ class Identity(unittest.TestCase):
                          [("b", "other content"), ("c", "missing"), ("d", "not in the record")])
 
 
-class Manifest(unittest.TestCase):
-    DELIVERED = {"model.safetensors": "w", "tokenizer_config.json": "t", "1_Pooling/config.json": "p"}
-    INPUTS = {"scan": "s", "queries/R": "r", "corpus": "c"}
-
-    def test_the_manifest_names_the_choice_every_delivered_file_and_every_input(self):
-        made = final_prepare.manifest_of(choice(), self.DELIVERED, self.INPUTS)
-        self.assertEqual(made["choice"], {"recipe": "LK", "seed": 1, "run": "train/LK-s1", "recorded_at": "2026-12-06T00:00:00Z"})
-        self.assertEqual(made["delivered"]["files"], self.DELIVERED)
-        self.assertEqual(made["delivered"]["identity"], student_data.files_identity(self.DELIVERED))
-        self.assertEqual(made["inputs"], self.INPUTS)
-
-    def test_only_an_identical_manifest_is_a_resumed_run(self):
-        first = final_prepare.manifest_of(choice(), self.DELIVERED, self.INPUTS)
-        self.assertEqual(final_prepare.manifest_differences(first, final_prepare.manifest_of(choice(), dict(self.DELIVERED), dict(self.INPUTS))), [])
-        cases = [(choice(recipe="K"), self.DELIVERED, self.INPUTS, ["choice: recipe"]),
-                 (choice(seed=2, run="train/LK-s2"), self.DELIVERED, self.INPUTS, ["choice: run", "choice: seed"]),
-                 (choice(recorded_at="2026-12-07T00:00:00Z"), self.DELIVERED, self.INPUTS, ["choice: recorded_at"]),
-                 (choice(), {**self.DELIVERED, "tokenizer_config.json": "x"}, self.INPUTS, ["delivered: tokenizer_config.json: other content"]),
-                 (choice(), {**self.DELIVERED, "1_Pooling/config.json": "x"}, self.INPUTS, ["delivered: 1_Pooling/config.json: other content"]),
-                 (choice(), self.DELIVERED, {**self.INPUTS, "queries/R": "x"}, ["input: queries/R: other content"]),
-                 (choice(), self.DELIVERED, {**self.INPUTS, "queries/S": "n"}, ["input: queries/S: not in the record"])]
-        for chosen, delivered, inputs, expected in cases:
-            self.assertEqual(final_prepare.manifest_differences(first, final_prepare.manifest_of(chosen, delivered, inputs)), expected)
-
-
 def call(service, text, at, asked_in):
     return {"service": service, "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": asked_in, "other_arguments": {}}
 
@@ -70,7 +46,7 @@ class FinalQueries(unittest.TestCase):
     def run_rule(self, calls, held_out=(), tuning=(), tuning_texts=(), synthetic=(), training=(), campaign=("camp",)):
         ids = lambda items: {benchmark_data.query_id(service, text) for service, text in items}
         fold = lambda texts: {student_data.folded(text) for text in texts}
-        return final_prepare.final_queries(calls, set(campaign), ids(held_out), ids(tuning), fold(tuning_texts), fold(synthetic), fold(training))
+        return final_prepare.final_queries(calls, set(campaign), ids(held_out), ids(tuning), fold(tuning_texts), fold(synthetic), fold(training), final_prepare.LIMIT_MS)
 
     def test_the_window_is_the_ruling_s(self):
         self.assertEqual((final_prepare.LIMIT, final_prepare.WINDOW_END), ("2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z"))
@@ -129,7 +105,7 @@ class Synthetic(unittest.TestCase):
 
 
 class OnDisk(unittest.TestCase):
-    """The delivered directory and the gate on files, in a temporary private directory."""
+    """The delivered directory, in a temporary private directory."""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -143,8 +119,6 @@ class OnDisk(unittest.TestCase):
         self.write(os.path.join(self.run, "model", "tokenizer_config.json"), json.dumps({"model_max_length": 2048, "pad_token": "<pad>"}))
         self.write(os.path.join(self.run, "model", "model.safetensors"), "weights")
         self.write(os.path.join(self.run, "model", "1_Pooling", "config.json"), "{}")
-        self.query_table = os.path.join(self.temporary.name, "R.jsonl")
-        self.write(self.query_table, "{}\n")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -163,12 +137,6 @@ class OnDisk(unittest.TestCase):
         self.quiet(student_deliver.make, argparse.Namespace(student_dir=self.student, run="train/LK-s1", stock_dir=self.stock))
         return store.read_json(os.path.join(self.run, "delivered.json"))
 
-    def gate(self):
-        return self.quiet(final_prepare.manifest, argparse.Namespace(student_dir=self.student, input=["queries/R=" + self.query_table]))
-
-    def record_choice(self, identity):
-        store.write_json(os.path.join(self.student, "choice.json"), choice(identity=identity))
-
     def test_the_delivered_directory_is_the_model_with_the_stock_limit_and_every_file_recorded(self):
         record = self.deliver()
         self.assertEqual(sorted(record["files"]), ["1_Pooling/config.json", "model.safetensors", "tokenizer_config.json"])
@@ -184,40 +152,6 @@ class OnDisk(unittest.TestCase):
         self.deliver()
         self.write(os.path.join(self.run, "delivered", "1_Pooling", "config.json"), '{"pooling_mode": "other"}')
         self.assertEqual(student_deliver.delivered_record(self.run)[1], [("1_Pooling/config.json", "other content")])
-
-    def test_the_gate_refuses_without_a_choice_and_when_none_was_chosen(self):
-        self.deliver()
-        with self.assertRaises(SystemExit) as refusal:
-            self.gate()
-        self.assertEqual(str(refusal.exception), final_prepare.NO_CHOICE)
-        store.write_json(os.path.join(self.student, "choice.json"), {"recorded_at": "t", "chosen": None})
-        with self.assertRaises(SystemExit) as refusal:
-            self.gate()
-        self.assertEqual(str(refusal.exception), final_prepare.NO_CHOICE)
-
-    def test_the_gate_writes_a_manifest_once_and_goes_on_only_with_the_identical_run(self):
-        record = self.deliver()
-        self.record_choice(record["identity"])
-        self.assertFalse(json.loads(self.gate())["resumed"])
-        written = store.read_json(os.path.join(self.student, "final", "manifest.json"))["manifest"]
-        self.assertEqual(sorted(written["delivered"]["files"]), sorted(record["files"]))
-        self.assertTrue(json.loads(self.gate())["resumed"])
-        self.write(self.query_table, "{}\n{}\n")
-        with self.assertRaises(SystemExit) as refusal:
-            self.gate()
-        self.assertIn("input: queries/R: other content", str(refusal.exception))
-
-    def test_the_gate_refuses_a_delivered_directory_that_changed_or_that_the_choice_did_not_record(self):
-        record = self.deliver()
-        self.record_choice("another identity")
-        with self.assertRaises(SystemExit) as refusal:
-            self.gate()
-        self.assertIn("not the one the choice recorded", str(refusal.exception))
-        self.record_choice(record["identity"])
-        self.write(os.path.join(self.run, "delivered", "tokenizer_config.json"), "{}")
-        with self.assertRaises(SystemExit) as refusal:
-            self.gate()
-        self.assertIn("not as it was recorded", str(refusal.exception))
 
 
 class Fabricated(unittest.TestCase):
@@ -288,7 +222,7 @@ class Fabricated(unittest.TestCase):
 
     def lay_out(self, campaign_session="camp-sub", train="train"):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session=campaign_session, train=train, run="final"))
+            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session=campaign_session, train=train))
         return json.loads(out.getvalue())
 
 
@@ -450,9 +384,8 @@ class WrittenSlices(Fabricated):
 
     def write(self, name):
         import local_llm
-        run = "final" if name == "S2" else "final-reserved"
         with mock.patch.object(local_llm, "LocalModel", StubWriter), contextlib.redirect_stdout(io.StringIO()) as out:
-            final_prepare.write(argparse.Namespace(data_dir=self.data, student_dir=self.student, train="train", run=run, slice=name, model_dir=self.model))
+            final_prepare.write(argparse.Namespace(data_dir=self.data, student_dir=self.student, train="train", slice=name, model_dir=self.model))
         return json.loads(out.getvalue())
 
     def table(self, run):

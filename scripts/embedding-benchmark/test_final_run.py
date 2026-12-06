@@ -1,0 +1,407 @@
+"""Tests of the final test's one run, from the manifest to the result, over a fabricated run: the manifest's fixed
+list, the scoring that reads it and nothing else, the result that is written once, and the line between the final
+test and a rehearsal. Run: python3 -m unittest discover -s scripts/embedding-benchmark -p 'test_*.py'"""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import subprocess
+import unittest
+from unittest import mock
+
+import benchmark_eval
+import final_prepare
+import local_llm
+import store
+import student_deliver
+import student_judge
+import student_rule
+import test_final_prepare
+
+PROMPT = benchmark_eval.prompt_id(benchmark_eval.JUDGE_PROMPT)
+COMMIT = "c0ffee0000000000000000000000000000000000"
+ARMS = ["eg2-768", "eg2-256", "LK-s1-768", "LK-s1-256", "LK-s1-128", "student-256", "eg2-256>768", "reference-full", "random"]
+RANKINGS = sorted(["%s-%d" % (model, width) for model in ("eg2", "LK-s1", "student") for width in (768, 512, 256, 128)]
+                  + ["eg2-256>768", "eg2-128>768", "eg2-128>256", "reference-full", "random"])
+
+
+def fabricate_rankings(run, arms):
+    """Rankings and pools of a laid-out run for `arms`: an arm's top list of a query is three of its candidates,
+    which three depending on the arm. Returns the pooled pairs of the graded slices [(query id, piece id, place)]."""
+    pairs = []
+    os.makedirs(os.path.join(run, "pool"), exist_ok=True)
+    for name in ("R", "T", "H", "S"):
+        table = store.read_lines(os.path.join(run, "queries", name + ".jsonl"))
+        os.makedirs(os.path.join(run, "rankings", name), exist_ok=True)
+        pooled = set()
+        for offset, arm in enumerate(arms):
+            lines = []
+            for index, query in enumerate(table):
+                candidates = query["candidates"]
+                places = [candidates[(offset + index + step) % len(candidates)] for step in range(min(3, len(candidates)))]
+                lines.append({"id": query["id"], "top": [[place, place, 1.0 - 0.1 * rank] for rank, place in enumerate(places)]})
+                pooled |= {(query["id"], place) for place in places}
+            store.write_lines(os.path.join(run, "rankings", name, benchmark_eval.arm_file(arm)), lines)
+        if name != "S":
+            prefix = "k" if name == "H" else "c"
+            store.write_lines(os.path.join(run, "pool", name + ".jsonl"), [{"query_id": query, "piece": place, "piece_id": "%s%d" % (prefix, place), "query": "made up",
+                                                                           "passage": "a made up passage %d" % place, "summary": ""} for query, place in sorted(pooled)])
+            pairs.extend((query, "%s%d" % (prefix, place), place) for query, place in sorted(pooled))
+    return pairs
+
+
+class Laid(test_final_prepare.Fabricated):
+    """A final run laid out as the launcher lays it out: the queries, the reserved run, the two written slices
+    (a stub in the writer's place) and the audit of A2; then, by the tests, its manifest, its rankings and a
+    judge's view."""
+
+    def setUp(self):
+        super().setUp()
+        import student_audit
+        import student_runs
+        # The judge by whose grades the choice was made.
+        self.judge_dir = os.path.join(self.temporary.name, "judge")
+        os.makedirs(self.judge_dir)
+        for name in ("config.json", "model.safetensors.index.json"):
+            with open(os.path.join(self.judge_dir, name), "w") as handle:
+                handle.write("{}")
+        self.identity = local_llm.identity(self.judge_dir)
+        self.key = student_judge.judge_key(self.identity)
+        # The chosen run's delivered directory, and the choice that records it.
+        self.chosen = os.path.join(self.student, "train", "LK-s1")
+        os.makedirs(os.path.join(self.chosen, "model"))
+        stock = os.path.join(self.temporary.name, "stock")
+        os.makedirs(stock)
+        for path, text in ((os.path.join(stock, "tokenizer_config.json"), json.dumps({"model_max_length": 10 ** 30})),
+                           (os.path.join(self.chosen, "model", "tokenizer_config.json"), json.dumps({"model_max_length": 2048})),
+                           (os.path.join(self.chosen, "model", "model.safetensors"), "weights")):
+            with open(path, "w") as handle:
+                handle.write(text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_deliver.make(argparse.Namespace(student_dir=self.student, run="train/LK-s1", stock_dir=stock))
+        self.record_choice()
+        # The training passages the audit of A2 reads.
+        os.makedirs(os.path.join(self.student, "train", "pool"))
+        store.write_lines(os.path.join(self.student, "train", "pool", "passages.jsonl"), [{"t": "a made up training passage about a later one"}])
+        store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query", "row": 0, "held_out": False}])
+        store.write_lines(os.path.join(self.student, "train", "fq", "left_out.jsonl"), [])
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 1, "passages_in_the_table": 1, "queries_held_out_by_the_builder": 0})
+        self.lay_out()
+        os.makedirs(os.path.join(self.student, "chronicle"))
+        store.write_json(os.path.join(self.student, "chronicle", "list.json"), {"reserved_families": ["fam-r"], "family_of_corpus_producer": {
+            "p%d" % place: ("fam-r" if place < 22 else "fam-t") for place in range(25)}})
+        store.write_json(os.path.join(self.student, "chronicle", "kept.json"), {"sessions": {"t": {"family": "fam-t"}}})
+        self.unrelated = os.path.join(self.temporary.name, "unrelated")
+        with open(self.unrelated, "w") as handle:
+            handle.write("x")
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_runs.reserved(argparse.Namespace(student_dir=self.student, run="final", to="final-reserved", slices="R,T,H"))
+        os.makedirs(os.path.join(self.student, "final"), exist_ok=True)
+        store.write_json(os.path.join(self.student, "final", "synthetic-draw.json"), {"S2": [12, 13, 14, 15], "S2r": [0, 1, 2], "seeds": {}})
+        for name, slice_run in (("S2", "final"), ("S2r", "final-reserved")):
+            with mock.patch.object(local_llm, "LocalModel", test_final_prepare.StubWriter), contextlib.redirect_stdout(io.StringIO()):
+                final_prepare.write(argparse.Namespace(data_dir=self.data, student_dir=self.student, train="train", run=slice_run, slice=name, model_dir=self.judge_dir))
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_audit.queries(argparse.Namespace(student_dir=self.student, name="train", run="final", slices="R,T,H", workers=1))
+        # The scripts' commit: the tests' own directory is a work tree with changes.
+        patched = mock.patch.object(final_prepare, "scripts_commit", lambda: COMMIT, create=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def record_choice(self, **changes):
+        delivered = store.read_json(os.path.join(self.chosen, "delivered.json"))
+        chosen = {"recipe": "LK", "seed": 1, "run": "train/LK-s1", "delivered_identity": delivered["identity"],
+                  "delivered_files": {path: entry["sha256"] for path, entry in delivered["files"].items()}}
+        store.write_json(os.path.join(self.student, "choice.json"), dict({"recorded_at": "2026-12-06T00:00:00Z", "chosen": chosen, "judge": self.key, "judge_model": self.identity}, **changes))
+
+    def manifest(self):
+        # `input`: what the gate took before it had a fixed list (one unrelated file was the reviewer's whole input).
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            final_prepare.manifest(argparse.Namespace(student_dir=self.student, judge_dir=self.judge_dir, input=["unrelated=" + self.unrelated]))
+        return json.loads(out.getvalue())
+
+    def stored_manifest(self):
+        return store.read_json(os.path.join(self.student, "final", "manifest.json"))["manifest"]
+
+    def rank_and_judge(self, rankings=RANKINGS):
+        """Rankings of the final test's lists in both runs, their pools, the chosen model's records of vectors,
+        and the judge's view with a grade for every pooled pair."""
+        self.view = os.path.join(self.student, "judges", self.key)
+        os.makedirs(os.path.join(self.view, "judge"), mode=0o700)
+        os.chmod(self.view, 0o700)
+        store.write_json(os.path.join(self.view, "identity.json"), self.identity)
+        store.write_json(os.path.join(self.view, "judge", "exports.json"), {"chronicle": "x", "haystack": "y"})
+        grades = {}
+        delivered = os.path.join(self.chosen, "delivered")
+        for run, tables in (("final", ("chronicle/texts", "haystack/texts", "queries/R", "queries/T", "queries/H", "queries/S")), ("final-reserved", ("queries/S",))):
+            for query, piece_id, place in fabricate_rankings(os.path.join(self.student, "runs", run), rankings):
+                grades[(query, piece_id)] = (place * 7 + len(query)) % 4
+            for table in tables:
+                path = os.path.join(self.student, "runs", run, "vectors", "LK-s1", table + ".json")
+                os.makedirs(os.path.dirname(os.path.realpath(path)), exist_ok=True)
+                store.write_json(path, {"table": table, "model_path": delivered})
+            os.makedirs(os.path.join(self.view, "runs", run))
+            for name in student_judge.SHARED:
+                os.symlink(os.path.join(self.student, "runs", run, name), os.path.join(self.view, "runs", run, name))
+        store.write_lines(os.path.join(self.view, "judge", "grades.jsonl"), [{"prompt": PROMPT, "query_id": query, "piece_id": piece_id, "grade": grade, "answer": "made up"}
+                                                                            for (query, piece_id), grade in sorted(grades.items())])
+
+    def result_path(self):
+        return os.path.join(self.student, "final", "final.json")
+
+    def score(self, arms="LK-s1-256"):
+        # `judge`, `run`, `reserved`, `arms`, `meta`: what the scoring took before it read the manifest.
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_rule.final(argparse.Namespace(student_dir=self.student, judge=self.key, run="final", reserved="final-reserved", arms=arms, meta=None))
+        return store.read_json(self.result_path())
+
+    def refused(self, function, *arguments):
+        with self.assertRaises(SystemExit) as refusal:
+            function(*arguments)
+        return str(refusal.exception)
+
+
+class Manifest(Laid):
+    def test_the_manifest_is_a_fixed_list_and_a_member_that_is_absent_is_a_refusal_that_names_it(self):
+        # The reviewer's case (C1): the gate passed with one unrelated file named as its whole input.
+        table = os.path.join(self.student, "runs", "final-reserved", "queries", "S.jsonl")
+        os.rename(table, table + ".kept")
+        self.assertIn(table, self.refused(self.manifest))
+        os.rename(table + ".kept", table)
+        out = self.manifest()
+        stored = self.stored_manifest()
+        self.assertEqual((out["resumed"], stored["of"], stored["arms"], stored["rankings"], stored["scripts"]["commit"]), (False, final_prepare.KIND_FINAL, ARMS, RANKINGS, COMMIT))
+        self.assertEqual(sorted(stored["runs"]), ["final", "final-reserved"])
+        self.assertEqual((sorted(stored["runs"]["final"]), sorted(stored["runs"]["final-reserved"])), (sorted(final_prepare.WHOLE_MEMBERS), sorted(final_prepare.RESERVED_MEMBERS)))
+        self.assertEqual(sorted(stored["exclusion_tables"]), ["training", "tuning/H", "tuning/R", "tuning/S", "tuning/T"])
+        self.assertEqual(sorted(stored["inputs"]), ["dataset/queries.jsonl", "dataset/record.json", "export/chronicle/sessions.jsonl", "export/haystack/records.jsonl",
+                                                    "export/prepare.json", "scan/calls.jsonl", "scan/record.json", "scan/scanned-files.jsonl", "scan/sessions.jsonl"])
+        self.assertEqual(sorted(stored["delivered"]["files"]), ["model.safetensors", "tokenizer_config.json"])
+        self.assertEqual((stored["judge"]["key"], stored["judge"]["prompt"], stored["corpus_exports"]), (self.key, PROMPT, {"chronicle": "x", "haystack": "y"}))
+        self.assertNotIn("unrelated", json.dumps(stored))
+
+    def test_every_member_of_the_fixed_list_is_required(self):
+        scan, tuning, final = os.path.join(self.scan, "transcripts"), os.path.join(self.data, "runs", "tuning"), os.path.join(self.student, "runs", "final")
+        reserved = os.path.join(self.student, "runs", "final-reserved")
+        members = [os.path.join(self.student, "choice.json"), os.path.join(self.chosen, "delivered.json"), os.path.join(self.chosen, "delivered", "model.safetensors"),
+                   os.path.join(scan, "record.json"), os.path.join(scan, "scanned-files.jsonl"), os.path.join(scan, "calls.jsonl"), os.path.join(scan, "sessions.jsonl"),
+                   os.path.join(self.data, "transcripts", "queries.jsonl"), os.path.join(tuning, "prepare.json"), os.path.join(tuning, "chronicle", "sessions.jsonl"),
+                   os.path.join(tuning, "queries", "S.jsonl"), os.path.join(self.student, "train", "fq", "queries.jsonl"), os.path.join(self.student, "final", "synthetic-draw.json")]
+        members += [os.path.join(final, name) for name in final_prepare.WHOLE_MEMBERS if not name.startswith(("chronicle", "prepare"))]
+        members += [os.path.join(reserved, name) for name in final_prepare.RESERVED_MEMBERS if not name.startswith("prepare")]
+        for path in members:
+            os.rename(path, path + ".kept")
+            message = self.refused(self.manifest)
+            self.assertTrue(path in message or "choice" in message or "model.safetensors" in message, (path, message))
+            os.rename(path + ".kept", path)
+            self.assertFalse(os.path.exists(os.path.join(self.student, "final", "manifest.json")))
+        self.assertFalse(self.manifest()["resumed"])
+
+    def test_the_gate_goes_on_only_with_the_identical_run_and_names_what_differs(self):
+        self.assertFalse(self.manifest()["resumed"])
+        self.assertTrue(self.manifest()["resumed"])
+        table = os.path.join(self.student, "runs", "final", "queries", "R.jsonl")
+        with open(table, "a") as handle:
+            handle.write("\n")
+        self.assertIn("runs/final/queries/R.jsonl: differs", self.refused(self.manifest))
+
+    def test_a_member_that_changed_since_an_earlier_step_read_it_is_a_refusal(self):
+        with open(os.path.join(self.scan, "transcripts", "calls.jsonl"), "a") as handle:
+            handle.write("\n")
+        self.assertIn("scan/calls.jsonl", self.refused(self.manifest))
+
+    def test_the_gate_refuses_without_a_choice_a_changed_delivered_directory_and_another_judge(self):
+        with open(os.path.join(self.chosen, "delivered", "tokenizer_config.json"), "w") as handle:
+            handle.write("{}")
+        self.assertIn("not as it was recorded", self.refused(self.manifest))
+        with open(os.path.join(self.chosen, "delivered", "tokenizer_config.json"), "w") as handle:
+            json.dump({"model_max_length": 10 ** 30}, handle, indent=2)
+            handle.write("\n")
+        self.record_choice(judge="another-judge-000000000000")
+        self.assertIn("the judge is not the one", self.refused(self.manifest))
+        self.record_choice()
+        chosen = store.read_json(os.path.join(self.student, "choice.json"))["chosen"]
+        self.record_choice(chosen=dict(chosen, delivered_identity="another"))
+        self.assertIn("not the one the choice recorded", self.refused(self.manifest))
+        self.record_choice(chosen=None)
+        self.assertEqual(self.refused(self.manifest), final_prepare.NO_CHOICE)
+        os.remove(os.path.join(self.student, "choice.json"))
+        self.assertEqual(self.refused(self.manifest), final_prepare.NO_CHOICE)
+
+    def test_a_written_slice_that_is_not_of_the_draw_or_an_audit_of_other_queries_is_a_refusal(self):
+        draw = os.path.join(self.student, "final", "synthetic-draw.json")
+        store.write_json(draw, {"S2": [12, 13, 14], "S2r": [0, 1, 2], "seeds": {}})
+        self.assertIn("is not the slice S2 of the draw", self.refused(self.manifest))
+        store.write_json(draw, {"S2": [12, 13, 14, 15], "S2r": [0, 1, 2], "seeds": {}})
+        audit = os.path.join(self.student, "runs", "final", "results", "audit-queries.jsonl")
+        store.write_lines(audit, store.read_lines(audit)[1:])
+        self.assertIn("the audit of A2", self.refused(self.manifest))
+
+    def test_the_arms_are_the_plan_s_nine_the_lists_every_width_of_their_models_and_the_window_the_ruling_s(self):
+        self.assertEqual((final_prepare.final_arms("train/LK-s1"), final_prepare.final_rankings("train/LK-s1")), (ARMS, RANKINGS))
+        self.assertEqual(len(RANKINGS), 17)
+        self.assertEqual(tuple(final_prepare.FINAL), (None, "2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z", "final", "final-reserved", "final.json"))
+
+    def test_the_scripts_commit_is_refused_while_their_directory_has_uncommitted_changes(self):
+        repository = os.path.join(self.temporary.name, "repository")
+        os.makedirs(os.path.join(repository, "scripts"))
+        with open(os.path.join(repository, "scripts", "a.py"), "w") as handle:
+            handle.write("1\n")
+        for command in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "one"]):
+            subprocess.run(["git", "-C", repository] + command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        head = subprocess.run(["git", "-C", repository, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(final_prepare.commit_of(os.path.join(repository, "scripts")), head)
+        with open(os.path.join(repository, "scripts", "b.py"), "w") as handle:
+            handle.write("2\n")
+        self.assertIn("uncommitted", self.refused(final_prepare.commit_of, os.path.join(repository, "scripts")))
+        os.remove(os.path.join(repository, "scripts", "b.py"))
+        with open(os.path.join(repository, "scripts", "a.py"), "w") as handle:
+            handle.write("3\n")
+        self.assertIn("uncommitted", self.refused(final_prepare.commit_of, os.path.join(repository, "scripts")))
+
+
+class Scoring(Laid):
+    def setUp(self):
+        super().setUp()
+        self.manifest()
+        self.rank_and_judge()
+
+    def test_the_scoring_reads_the_manifest_and_scores_its_arms(self):
+        # The reviewer's case (C1): a scoring took whatever arms it was given, without the chosen arm.
+        first = self.score(arms="student-256")
+        self.assertEqual(sorted(first["arms"]), sorted(arm for arm in ARMS if arm != "eg2-768"))
+        self.assertEqual((first["of"], first["verdict"]["arm"], first["manifest_commit"], first["pairs_without_a_grade"]), (final_prepare.KIND_FINAL, "LK-s1-256", COMMIT, 0))
+        self.assertEqual(first["manifest_sha256"], student_deliver.sha256_of(os.path.join(self.student, "final", "manifest.json")))
+        self.assertIn("without the queries whose text a training passage holds", first["arms"]["LK-s1-256"]["primary_apart"])
+        self.assertEqual(sorted(first["arms"]["LK-s1-256"]["primary_apart"])[:3], ["Chronicle's queries", "Haystack's queries", "the cohort held-out"])
+
+    def test_a_run_is_scored_once(self):
+        # The reviewer's case (C1): a second scoring succeeded and replaced the first.
+        first = self.score(arms="student-256")
+        self.assertIn("scored once", self.refused(self.score, "eg2-256"))
+        self.assertEqual(store.read_json(self.result_path()), first)
+
+    def test_a_changed_input_is_a_refusal_that_names_it(self):
+        # One byte of a query table, of the chosen directory, of an exclusion table: each stops the scoring.
+        table = os.path.join(self.student, "runs", "final", "queries", "T.jsonl")
+        weights = os.path.join(self.chosen, "delivered", "model.safetensors")
+        exclusion = os.path.join(self.data, "runs", "tuning", "queries", "S.jsonl")
+        for path, named in ((table, "queries/T.jsonl"), (weights, "model.safetensors"), (exclusion, "tuning/S")):
+            with open(path, "rb") as handle:
+                kept = handle.read()
+            with open(path, "ab") as handle:
+                handle.write(b" ")
+            self.assertIn(named, self.refused(self.score))
+            with open(path, "wb") as handle:
+                handle.write(kept)
+            self.assertFalse(os.path.exists(self.result_path()))
+        os.remove(os.path.join(self.student, "final", "manifest.json"))
+        self.assertIn("manifest.json", self.refused(self.score))
+
+    def test_an_arm_without_a_ranking_and_a_ranking_of_another_arm_are_refusals(self):
+        ranking = os.path.join(self.student, "runs", "final-reserved", "rankings", "T", "student-256.jsonl")
+        os.rename(ranking, ranking + ".kept")
+        self.assertIn("without a ranking: student-256", self.refused(self.score))
+        os.rename(ranking + ".kept", ranking)
+        added = os.path.join(self.student, "runs", "final", "rankings", "S", "K-s1-256.jsonl")
+        store.write_lines(added, store.read_lines(os.path.join(self.student, "runs", "final", "rankings", "S", "eg2-256.jsonl")))
+        self.assertIn("not in the manifest: K-s1-256", self.refused(self.score))
+        self.assertFalse(os.path.exists(self.result_path()))
+
+    def test_vectors_of_the_chosen_model_that_are_not_of_the_delivered_directory_are_a_refusal(self):
+        record = os.path.join(self.student, "runs", "final-reserved", "vectors", "LK-s1", "queries", "S.json")
+        store.write_json(record, {"table": "queries/S", "model_path": os.path.join(self.chosen, "model")})
+        self.assertIn(record, self.refused(self.score))
+        os.remove(record)
+        self.assertIn(record, self.refused(self.score))
+
+    def test_a_judge_s_view_of_another_judge_or_of_other_runs_is_a_refusal(self):
+        store.write_json(os.path.join(self.view, "identity.json"), dict(self.identity, directory_name="another"))
+        self.assertIn("not of the manifest's judge", self.refused(self.score))
+        store.write_json(os.path.join(self.view, "identity.json"), self.identity)
+        link = os.path.join(self.view, "runs", "final", "pool")
+        os.remove(link)
+        os.symlink(os.path.join(self.student, "runs", "final-reserved", "pool"), link)
+        self.assertIn("not of the unit's run (pool)", self.refused(self.score))
+
+    def test_a_scoring_that_stopped_before_its_result_is_completed_only_over_the_files_it_began_with(self):
+        original = store.write_json
+
+        def stops_at_the_result(path, value):
+            if path == self.result_path():
+                raise test_final_prepare.Stopped()
+            original(path, value)
+
+        with mock.patch.object(store, "write_json", stops_at_the_result), self.assertRaises(test_final_prepare.Stopped):
+            self.score()
+        self.assertTrue(os.path.exists(os.path.join(self.student, "final", "final.started.json")))
+        self.assertFalse(os.path.exists(self.result_path()))
+        grades = os.path.join(self.view, "judge", "grades.jsonl")
+        lines = store.read_lines(grades)
+        store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=(lines[-1]["grade"] + 1) % 4)])
+        self.assertIn("judge/grades.jsonl", self.refused(self.score))
+        store.write_lines(grades, lines)
+        self.assertEqual(self.score()["verdict"]["arm"], "LK-s1-256")
+
+    def test_a_pair_that_can_still_be_asked_is_refused_before_the_scoring_begins(self):
+        grades = os.path.join(self.view, "judge", "grades.jsonl")
+        lines = store.read_lines(grades)
+        store.write_lines(grades, lines[:-1] + [dict(lines[-1], grade=None)])
+        self.assertIn("can still be asked", self.refused(self.score))
+        self.assertFalse(os.path.exists(os.path.join(self.student, "final", "final.started.json")))
+
+
+class Rehearsal(Laid):
+    SETTING = ("a", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z")
+
+    def test_a_rehearsal_has_a_window_runs_and_a_result_of_its_own(self):
+        setting = final_prepare.rehearsal_setting(*self.SETTING)
+        self.assertEqual((setting.whole, setting.reserved, setting.result, final_prepare.kind_of(setting)), ("rehearsal", "rehearsal-reserved", "rehearsal.json", "the rehearsal a"))
+        for arguments in (("", "2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z"), ("a", "2026-12-01T00:00:00Z", final_prepare.WINDOW_END), ("a", "2026-12-04T00:00:00Z", "2026-12-04T00:00:00Z")):
+            with self.assertRaises(ValueError):
+                final_prepare.rehearsal_setting(*arguments)
+
+    def test_a_rehearsal_is_refused_on_the_unit_s_and_the_benchmark_s_directories(self):
+        setting = final_prepare.rehearsal_setting(*self.SETTING)
+        for call in ((final_prepare.write_manifest, setting, self.student, self.judge_dir, ARMS, RANKINGS), (student_rule.final_reading, setting, self.student),
+                     (final_prepare.lay_out_queries, setting, self.data, self.student, self.scan, "camp-sub", "train"), (final_prepare.draw_slices, setting, self.data, self.student),
+                     (final_prepare.write_slice, setting, self.data, self.student, "train", "S2", None, None)):
+            self.assertIn("not a rehearsal's scratch copy", self.refused(*call))
+        # A scratch copy of the unit's directory alone is not enough: the dataset's queries are the benchmark's.
+        with open(os.path.join(self.student, final_prepare.REHEARSAL_MARK), "w") as handle:
+            handle.write("a\n")
+        self.assertIn("the benchmark's data directory", self.refused(final_prepare.lay_out_queries, setting, self.data, self.student, self.scan, "camp-sub", "train"))
+
+    def test_the_final_test_is_refused_on_a_rehearsal_s_copies_and_with_a_rehearsal_s_manifest(self):
+        self.manifest()
+        self.rank_and_judge()
+        setting = final_prepare.rehearsal_setting(*self.SETTING)
+        mark = os.path.join(self.student, final_prepare.REHEARSAL_MARK)
+        with open(mark, "w") as handle:
+            handle.write("a\n")
+        self.assertIn("rehearsal's scratch copy", self.refused(self.manifest))
+        self.assertIn("rehearsal's scratch copy", self.refused(self.score))
+        for function in (final_prepare.queries, final_prepare.draw, final_prepare.write):
+            self.assertIn("rehearsal's scratch copy", self.refused(function, argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session="camp-sub",
+                                                                                                 train="train", slice="S2", model_dir=self.judge_dir)))
+        # In the scratch copy a manifest of the final test is not a rehearsal's, and no rehearsal's result is made of it.
+        self.assertIn("the manifest is of the final test", self.refused(student_rule.final_reading, setting, self.student))
+        self.assertFalse(os.path.exists(os.path.join(self.student, "final", "rehearsal.json")))
+        # In the unit's directory a manifest of a rehearsal is not the final test's.
+        os.remove(mark)
+        path = os.path.join(self.student, "final", "manifest.json")
+        stored = store.read_json(path)
+        store.write_json(path, dict(stored, manifest=dict(stored["manifest"], of=final_prepare.kind_of(setting))))
+        self.assertIn("the manifest is of the rehearsal a", self.refused(self.score))
+        self.assertFalse(os.path.exists(self.result_path()))
+
+    def test_a_scan_made_for_a_rehearsal_s_window_does_not_pass_the_final_test_s_gate(self):
+        os.remove(os.path.join(self.student, "runs", "final", "queries", "record.json"))
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, until=self.SETTING[2], began_at="2026-12-04T00:00:01Z", written_at="2026-12-04T00:00:02Z"))
+        self.assertIn("the scan must be complete", self.refused(self.lay_out))
+
+
+if __name__ == "__main__":
+    unittest.main()
