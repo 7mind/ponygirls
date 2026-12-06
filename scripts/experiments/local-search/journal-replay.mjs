@@ -618,12 +618,17 @@ if (service !== null) {
 console.log('\nthe parts of a replay, seconds');
 console.log('journal    sizes     read     list  filling  answers');
 for (const row of rows.parts) console.log(row);
-/** A session that writes a journal makes and removes SQLite's own files beside it; the replay opens a journal read-only and makes none. */
-const OF_A_WRITING_SESSION = new Set(['-journal', '-wal', '-shm'].map((suffix) => `${JOURNAL_FILE}${suffix}`));
+/**
+ * The names that a running session makes and removes beside a journal: SQLite's own files of a write, the lock of a
+ * session, the journal's Markdown projection and its temporary file, the directory of the search index. The replay
+ * opens a journal read-only and keeps its index elsewhere, so it makes none of them.
+ */
+const OF_A_RUNNING_SESSION = [/^journal\.sqlite-(journal|wal|shm)$/, /^session-[0-9a-f]+\.lock\.sqlite(-journal|-wal|-shm)?$/, /^journal\.md(\.[0-9a-f-]+\.tmp)?$/, /^search$/];
 const besideSame = (before, after) => {
   if (same(before, after)) return 'true';
   const changed = [...before.filter((name) => !after.includes(name)), ...after.filter((name) => !before.includes(name))];
-  return changed.every((name) => OF_A_WRITING_SESSION.has(name)) ? `false (${changed.length} of SQLite's own files of a session that writes)` : `false (${changed.length} names, not all of them SQLite's own)`;
+  const others = changed.filter((name) => !OF_A_RUNNING_SESSION.some((kind) => kind.test(name))).length;
+  return `false (${changed.length} names came or went, ${others === 0 ? 'each of a kind that a running session makes' : `${others} of them of no kind that a session makes`})`;
 };
 console.log(`\nnames in a journal's directory the same after the replay as before it: ${besides.map(({ number, before, after }) => `${number.trim()}: ${besideSame(before, after())}`).join('; ')}`);
 console.log(`calls that threw, by kind, all journals: ${exceptions}`);
