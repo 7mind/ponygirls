@@ -79,6 +79,8 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   gives the lease up and tries again 5 s later) as well as for one file or one directory's project (it then
   goes on). So the pane shows it, as `failed 4m ago: <what was recorded>`, while nobody holds the lease or the
   failure is not older than the present holder's taking of the lease; an older one is of an earlier worker.
+  A limit of that: once the last worker has stopped and given the lease back, the last failure is shown again,
+  however old (its age is said), until a worker takes the lease.
 - `State`: the switch as the session's entry, the project's file and the account's file say now, with the scope
   that decides; then whether this session is offered the tool. A session follows the files at the end of its
   next turn: until then the fact says so.
