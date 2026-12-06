@@ -240,6 +240,18 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     Sql.one(c,s"EXPLAIN ($options,FORMAT JSON) "+statement.sql,statement.args*)(_.getString(1)).get
   }
 
+  /** Leaves no entry of the word index pending. A fixture whose cases compare the rows that a scan of the word
+    * index returned ends with this. The index takes new entries into a pending list first (`fastupdate`), which a
+    * manual `ANALYZE` leaves and an autovacuum worker moves into the index when it next visits the table. A scan
+    * that has read an entry in the list and meets it again in the index, moved there meanwhile, counts it twice
+    * (the bitmap holds it once): the plan's rows of the index scan are then more than the lists that match, by
+    * the worker's timing. Reproduced outside the suite on 2026-12-06 (PostgreSQL 18.7): with the list flushed
+    * while the scans ran, an index scan returned 9,000 rows for 8,760 lists in 26 of 30 rounds; with the list left
+    * alone, or flushed before, never. The second flush finds nothing to remove. */
+  private def settled(store: PostgresStore): Unit = store.db.transaction { c =>
+    Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+    assertEquals(Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)),Some(0L),"the word index's pending list was flushed and is not empty")
+  }
   private val word="manyword"
   /** Two further words that the rows of a generated archive may hold beside the word ([[worded]]). */
   private val alsoWord="alsoword"
@@ -540,6 +552,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
   private def bridges(store: PostgresStore): (UUID,UUID) = {
     val apart=session(store,"a","bound-apart",List.tabulate(8)(index => s"copper narrow bridge number $index"))
     val adjacent=session(store,"a","bound-adjacent",List("the copper bridge","plain tunnel","a copper bridge twice, the copper bridge","copper alone","bridge alone"))
+    // A case of this fixture compares the rows a scan of the word index returned.
+    settled(store)
     (apart,adjacent)
   }
 
@@ -957,6 +971,8 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     // which side of the one join inside `matched` is read once. The estimates are to be of these rows. Without this
     // they are of an earlier case's rows (the ANALYZE of the case of the two passes; TRUNCATE keeps the column
     // statistics) until autovacuum analyzes again, once a minute, and a case passed or failed by that timing.
+    // And a case of this fixture compares the rows a scan of the word index returned.
+    settled(store)
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     Probed(done,open,mixed,late)
   }
@@ -1794,7 +1810,9 @@ final class SearchManyMatchesTest extends munit.FunSuite {
         INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words) SELECT id,generation,session_id,revision,profile,ordinal,to_tsvector('english',text) FROM planned""",
         literal(dense++hidden),literal(sparse),literal(own++hidden),List.fill(SearchPolicy.dimensions(store.config)+1)(1).mkString("[",",","]"))
     }
-    // The planner's estimates are to be of these rows (as `probed` says).
+    // Cases of this fixture compare the rows a scan of the word index returned: no entry of it stays pending. And
+    // the planner's estimates are to be of these rows (as `probed` says).
+    settled(store)
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val made=Crowd(dense,sparse,bare,hidden)
     assertEquals((lists(store,"true"),lists(store,"words @@ websearch_to_tsquery('english',?)",word),lists(store,"words @@ websearch_to_tsquery('english',?) AND session_id=ANY(?::uuid[])",word,literal(own)),
