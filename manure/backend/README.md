@@ -315,11 +315,22 @@ or text of a request is in a reading, a stored value, a line or an answer.
   nothing: no recorder, no loop, and its answers read nothing of the store. Readings left from a time with the
   block stay until a server with the block expires them: at most two days of minutes and thirty days of hours.
   `migrate` runs no loop.
-- *Units of work.* The view's reads are transactions of the request admission, the loop's write and its probe of the
-  index transactions of the background admission, as a unit of the indexing worker is; where the pool has one shared
-  admission (`maxConnections` below 8, without the two keys) they share it with the requests. Each runs under the
-  root lease, as every unit of the store does, so while one runs no other unit of the process does. A statement of
-  a read and the probe's one statement are ended by PostgreSQL after 5 s.
+- *Units of work.* The view's units are four: its reads of the readings and its read of the ledger's history
+  (the adopted manifests), transactions of the request admission; the loop's write of a minute, with its settlement
+  and expiry, and its probe of the index, transactions of the background admission. Where the pool has one shared
+  admission (`maxConnections` below 8, without the two keys) the four share it with the requests. **None of them
+  takes the root lease** (`UnleasedTransactions`, which the graph gives `PostgresSearchStore` beside the
+  transactions that have the lease): they read and write rows of the shared adapter and count over the index, and
+  touch neither the catalogue nor a file of the payload root. So a write of the loop that waits for a lock, or a
+  slow probe, holds up no request of the process, and a body that holds the lease holds up none of the four; what
+  they share with the requests is the pool. A request for the view is admitted by an account read before the plane
+  and another after it, and those two are units under the lease like every account read. What bounds each: a
+  statement of a read of the readings is ended by PostgreSQL after 5 s (`ModelsPlane.ReadDeadline`) and the
+  probe's one statement after 5 s (`ModelReadingsWriter.ProbeDeadline`), each transaction tightening its statement
+  timeout; the read of the ledger's history and the loop's write run under the pool's configured limits
+  (`statementTimeoutMs`, `lockTimeoutMs`). At a stop the pool, opened after the lease, closes before it: it takes no
+  new unit and waits for those in flight, a write of the loop among them, which therefore neither waits for the
+  lease nor is waited for by the lease's close.
 - *What is not written* is a gap on the page ("not recorded"), never a zero. While the database does not take a
   minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
   and the server says so (`manure model readings: minute dropped …`, on standard error). A server that is killed
@@ -471,7 +482,8 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
 graph's `Gate`). The gate (`Gate.scala`) admits artifact operations and has two sides: `Artifacts` holds the mutating
 side through an operation's units and file work, the reading side from before a read's unit until its file is open.
 Its *single* kind is the gate as it was (both sides take the one permit); its *shared* kind admits readers together,
-a mutator alone and a waiting mutator before later readers. The root lease, under which every unit body runs, is
+a mutator alone and a waiting mutator before later readers. The root lease, under which every unit body runs but
+the four of the Models view ("Units of work" above), is
 *exclusive* (one body at a time) or *shared* (`manure/server`, "The root lease and its two kinds"); `RootDirectories`
 makes the kind it is given and closes a shared lease from a plain thread. PostgreSQL's wiring keeps the exclusive
 lease and the single gate. Whatever the kinds, every call of `Payloads` is made with a side of the gate held (the

@@ -119,23 +119,29 @@ private[manure] final class PostgresSearchTxn(c: Connection,engine: PostgresRetr
   * under the root lease; a step of `reproject` is one transaction of up to [[PostgresSearchStore.ReprojectBatch]]
   * artifacts, which also recomputes the catalogue's matching columns and tag rows.
   *
-  * It is also the store's [[ModelMeasurements]]: the view's reads of the readings and of the ledger are transactions
-  * of the request admission, the loop's write and its probe transactions of the background admission, as a unit of
-  * the worker is.
+  * It is also the store's [[ModelMeasurements]], and those units are transactions of `unleased`, the process's
+  * transactions WITHOUT the payload root's lease: the view's reads of the readings and of the ledger's history on
+  * the request admission, the loop's write (with its settlement and expiry) and its probe of the index on the
+  * background admission. They are rows of the shared adapter and counts over the index, neither the catalogue nor a
+  * file of the payload root, so none of them waits for a body that holds the lease, and none holds it while it
+  * waits for a lock of its own or for the index: a request of the process is not held up by the view or its loop.
+  * Every other unit here is one of `database`, which the process gives the lease.
   */
-final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,search: PostgresSearch) extends SearchStore,ModelMeasurements:
+final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,search: PostgresSearch,unleased: JdbcTransactions) extends SearchStore,ModelMeasurements:
   def transaction[A](body: SearchTxn => A): IO[A] = database.transaction(c => body(search.on(c)))
   override def read[A](body: SearchReads => A): IO[A] = database.transaction(c => body(search.reading(c)))
   private val background = new RetrievalTransactions:
     def transaction[A](f: Connection => A): IO[A] = database.background.transaction(c => root.run(f(c)))
   val indexing: RetrievalStore = search.units(background)
-  private val requests = new RetrievalTransactions:
-    def transaction[A](f: Connection => A): IO[A] = database.transaction(f)
-  val readings: ModelReadingsStore = PostgresSearch.modelReadings.units(requests)
-  val recording: ModelReadingsStore = PostgresSearch.modelReadings.units(background)
+  private val unleasedRequests = new RetrievalTransactions:
+    def transaction[A](f: Connection => A): IO[A] = unleased.transaction(f)
+  private val unleasedBackground = new RetrievalTransactions:
+    def transaction[A](f: Connection => A): IO[A] = unleased.background.transaction(f)
+  val readings: ModelReadingsStore = PostgresSearch.modelReadings.units(unleasedRequests)
+  val recording: ModelReadingsStore = PostgresSearch.modelReadings.units(unleasedBackground)
   val adoptions: AdoptionHistory = new AdoptionHistory:
-    def last(limit: Int): IO[List[AdoptedManifest]] = database.transaction(c => PostgresSearch.ledger.on(c).history(limit))
-  def probe(clock: IO[Instant]): IndexProbe = search.probe(background,clock)
+    def last(limit: Int): IO[List[AdoptedManifest]] = unleased.transaction(c => PostgresSearch.ledger.on(c).history(limit))
+  def probe(clock: IO[Instant]): IndexProbe = search.probe(unleasedBackground,clock)
   def adopted(): IO[Option[AdoptedManifest]] = database.transaction(search.adopted)
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(search.opening(opening))
   def reproject(): IO[Unit] =

@@ -15,6 +15,15 @@ final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends 
   def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run(body(c)))
   override lazy val background: JdbcTransactions = new RuntimeTransactions(database.background,root)
 
+/** The process's transactions WITHOUT the payload root's lease, on the same two admissions of its pool: the request
+  * admission, and `background` the background one. They are for units of work that touch neither the catalogue nor a
+  * file of the payload root, and the Models view's are the only ones ([[PostgresSearchStore]]): a unit here neither
+  * waits for a body that holds the lease nor makes one wait.
+  */
+final class UnleasedTransactions(database: JdbcDatabase) extends JdbcTransactions:
+  def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(body)
+  override lazy val background: JdbcTransactions = new UnleasedTransactions(database.background)
+
 /** The production graph's services. `metadata`, `searchStore` and `binding` are the storage ports the services and
   * start-up use; `database` and `postgres` are their PostgreSQL side, which the suites about PostgreSQL itself reach
   * through the started graph. `embedding` is the embedding service of the server and, from the end of its start on,
@@ -83,7 +92,9 @@ object ManurePlugin extends PluginDef:
   make[PostgresSearch].from((ledger: PostgresManifestLedger,config: Config,projection: SearchProjection) => new PostgresSearch(ledger,config.indexingPolicy,projection))
   make[Metadata].from[PostgresMetadata]
   // One object is the search side of the store and what the store keeps for the Models view.
-  make[PostgresSearchStore]
+  make[PostgresSearchStore].from { (database: JdbcTransactions,root: RootLease,search: PostgresSearch,pool: JdbcDatabase) =>
+    new PostgresSearchStore(database,root,search,new UnleasedTransactions(pool))
+  }
   make[SearchStore].using[PostgresSearchStore]
   make[ModelMeasurements].using[PostgresSearchStore]
   // The Models view on the process's own clock, with the loop's lines where the indexing events go.
