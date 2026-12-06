@@ -12,6 +12,10 @@ becomes a read-only file in Pi's configuration directory; in the package
 **Base:** the commit your worktree is at after the merge your task message names. Work only in that worktree;
 commit there (one commit per finished part); do not push.
 
+**Amended by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as amended):
+what the engine refuses of a configuration is refused when the profile is built, by the engine's own reader and
+client, and is not stated a second time in Nix; an evaluation asserts only what an evaluation alone can know.
+
 ## Purpose
 
 The engine can embed and search by meaning, bound to an embedding service by its manifest. Nothing tells a Pi
@@ -32,8 +36,17 @@ service" in silence; a credential that ends up in the Nix store.
 - **One file.** With the option set, Home Manager writes `<configDir>/search-defaults.json`:
   `{ "version": 1, "embedding": { ... } }`, the members of the block under their names. With the option null it
   writes no file (as `historian-defaults.json` is written only when an option of it is set).
-- **Assertions at evaluation**: `credentialFile` is an absolute path and is not in the Nix store (the precedent is
-  the assertion on `programs.pi.historian.chronicle.tokenFile`).
+- **Assertions at evaluation**, only while the option is set, and only these two: the identity rule; and
+  `credentialFile` is an absolute path in its one spelling, outside the Nix store, and a plain string that refers
+  to no store path (the precedent is the assertion on `programs.pi.historian.chronicle.tokenFile`; a string with
+  store context would make a store path an input of the file).
+- **A check when the profile is built.** The file that Home Manager links is the output of a derivation that
+  reads the written JSON with the engine's own `readSearchSettings` and gives the result to the engine's client
+  (`embeddingService`), with the package that the extensions' bundle is built from; it fails, with the engine's
+  reason, for a configuration the engine refuses (the shape of an address, a manifest address of another origin,
+  a bound, a declared identity, the size of the file), and otherwise its output is the JSON unchanged. So there
+  is one statement of what a configuration must be, the engine's, and a host cannot activate a profile whose
+  search settings the engine would refuse. The check reads no credential and makes no request.
 - **One reader**, in the engine package: `readSearchSettings(agentDirectory, dependencies)` gives
   `{ embedding: EmbeddingConfiguration | null }`.
   - No file: `embedding` is null. That is the one case of "no service".
@@ -53,8 +66,13 @@ service" in silence; a credential that ends up in the Nix store.
 
 1. **The module**: a Home Manager evaluation with the option set to a reported identity gives the file with
    exactly the expected content; the same for a declared identity; with the option null no such file is among the
-   home files; a credential file in the store fails the evaluation with the assertion's message; both ways of
-   stating an identity at once, and neither, fail it.
+   home files and the module adds no assertion; a credential file in the store, a relative one and one that
+   carries store context fail the evaluation with the assertion's message; both ways of stating an identity at
+   once, and neither, fail it.
+   **The build check**: for a few configurations that pass the evaluation and that the engine refuses (a batch
+   above the client's bound; a manifest address of another origin; a declared identity with an empty model), the
+   derivation of the file fails to build and its log names the engine's reason (`pkgs.testers.testBuildFailure`
+   or what the repository's tests use for an expected failure).
 2. **The file Home Manager writes is the file the reader accepts.** The flake check of the engine package gets the
    files that the evaluations of test 1 produced (reported and declared), and a test reads each with
    `readSearchSettings` and passes the result to `embeddingService`, which accepts it; the members read equal the
