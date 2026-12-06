@@ -175,4 +175,70 @@ final class DatabaseWaitSuite extends FunSuite {
       }
     }
   }
+
+  /** A login that opens a real connection and keeps it in `opened`. */
+  private def kept(opened: ListBuffer[Connection]): (String, Properties) => Connection = (url, properties) => { val connection = real(url, properties); opened += connection; connection }
+
+  test("connection waits as await does and returns the connection whose probe was answered: open, in autocommit, usable, and with the configured socket timeout where its login had the time the wait had left; await has closed its own") {
+    withConfig { config =>
+      // A refusal, then a login with 3 s of the bound left: its socket timeout is those 3 s, under the configured 5 s.
+      val bound = 4.seconds
+      val logins = List(("2.000", "2", "4"), ("2.000", "2", "3"))
+      val waited = List("database-wait code=jdbc-57P03", "database-wait ready seconds=1")
+      val (time, lines, opened) = (Time(bound), ListBuffer.empty[String], ListBuffer.empty[Connection])
+      val script = Logins(refused("57P03"), kept(opened))
+      Using.resource(DatabaseWait.connection(config, bound, lines += _, script, time.clock, time.sleep)) { handed =>
+        assertEquals((script.timeouts.toList, time.sleeps.toList, lines.toList), (logins, List(1.second), waited))
+        assert(opened.size == 1 && (handed eq opened.head), "the connection of the attempt that was answered")
+        assertEquals((handed.isClosed, handed.getAutoCommit, handed.getNetworkTimeout), (false, true, 5000))
+        assertEquals(PostgresFixture.integer(handed, "SELECT 41 + 1"), 42)
+      }
+      val (awaitTime, awaitLines, awaitOpened) = (Time(bound), ListBuffer.empty[String], ListBuffer.empty[Connection])
+      val awaitScript = Logins(refused("57P03"), kept(awaitOpened))
+      DatabaseWait.await(config, bound, awaitLines += _, awaitScript, awaitTime.clock, awaitTime.sleep)
+      assertEquals((awaitScript.timeouts.toList, awaitTime.sleeps.toList, awaitLines.toList), (logins, List(1.second), waited))
+      assertEquals(awaitOpened.map(_.isClosed).toList, List(true))
+    }
+  }
+
+  test("a wait that hands its connection over leaves none open when it returns none: a probe answered after the deadline, an interrupt while the probe is in flight, and a report that throws once the probe was answered") {
+    withConfig { config =>
+      // The virtual clock passes the bound while the probe runs: the answer does not count, and the wait ends at the bound.
+      val (time, late) = (Time(1.second), ListBuffer.empty[Connection])
+      val passing = Logins { (url, properties) =>
+        val connection = kept(late)(url, properties)
+        proxy(classOf[Connection], connection)({ case "createStatement" => time.now = 1.second.toNanos + 1; connection.createStatement() })
+      }
+      assertEquals(intercept[JdbcFailure](DatabaseWait.connection(config, 1.second, _ => (), passing, time.clock, time.sleep)), timedOut(None))
+      assertEquals((passing.timeouts.size, time.sleeps.toList, late.map(_.isClosed).toList), (1, Nil, List(true)))
+
+      // An interrupt while the probe stalls server-side: the wait ends with it, and the attempt's connection is aborted.
+      val (stalled, flying) = (ListBuffer.empty[Connection], new java.util.concurrent.CountDownLatch(1))
+      val stalling = Logins { (url, properties) =>
+        val connection = kept(stalled)(url, properties)
+        Using.resource(connection.createStatement())(_.execute("SET client_connection_check_interval='100ms'"))
+        proxy(classOf[Connection], connection)({ case "createStatement" =>
+          val statement = connection.createStatement()
+          proxy(classOf[Statement], statement)({ case "executeQuery" => flying.countDown(); statement.executeQuery("SELECT 1 FROM pg_sleep(30)") })
+        })
+      }
+      val ended = new java.util.concurrent.CompletableFuture[Either[Throwable, Connection]]()
+      val waiter = Thread.ofPlatform().daemon().start { () =>
+        ended.complete(try Right(DatabaseWait.connection(config, 30.seconds, _ => (), stalling, DatabaseWait.systemNanos, DatabaseWait.threadSleep)) catch { case error: Throwable => Left(error) })
+        ()
+      }
+      assert(flying.await(10, java.util.concurrent.TimeUnit.SECONDS), "the probe is in flight")
+      waiter.interrupt()
+      val interrupted = ended.get(10, java.util.concurrent.TimeUnit.SECONDS)
+      assert(interrupted.left.exists(_.isInstanceOf[InterruptedException]), interrupted.toString)
+      assertEquals(stalled.map(_.isClosed).toList, List(true))
+
+      // The line of a wait that ended is refused by its receiver: the wait ends with that failure, its connection closed.
+      val (reportTime, reported, refusal) = (Time(4.seconds), ListBuffer.empty[Connection], new IllegalStateException("synthetic report failure"))
+      val thrown = intercept[IllegalStateException](DatabaseWait.connection(config, 4.seconds, line => if (line.startsWith("database-wait ready")) throw refusal,
+        Logins(refused("57P03"), kept(reported)), reportTime.clock, reportTime.sleep))
+      assert(thrown eq refusal)
+      assertEquals(reported.map(_.isClosed).toList, List(true))
+    }
+  }
 }
