@@ -256,7 +256,7 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
   }
   if (params.action === "search") {
     const found = await runSearch(session, params, signal);
-    return { text: found.text, details: { ...found.details, ...searchMark(session) } };
+    return { text: found.text, details: { ...found.details, ...searchMark(session), ...GUARDED } };
   }
   const result = await session.client.roster(new RosterRequest(session.room), signal);
   const online = result.participants.filter((participant) => participant.presence === Presence.Online).length;
@@ -273,6 +273,14 @@ export interface SearchMark {
   owner: string | null;
   room: string;
 }
+
+/**
+ * What the details of a result say where its tool's extension may withhold its text from a provider: the handler of
+ * `context` does that for a search. Whoever copies tool results out of the context to a place where that handler
+ * cannot withhold them (the context archive) leaves such a result where it is. The handler itself does not read this
+ * member: a result of an earlier version, which lacks it, is guarded by its mark as before.
+ */
+export const GUARDED = { guarded: true } as const;
 
 function searchMark(session: ToolSession): SearchMark {
   return { v: STATE_VERSION, endpoint: session.endpoint, owner: session.owner, room: session.room };
