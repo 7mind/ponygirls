@@ -316,9 +316,10 @@ or text of a request is in a reading, a stored value, a line or an answer.
   block stay until a server with the block expires them: at most two days of minutes and thirty days of hours.
   `migrate` runs no loop.
 - *Units of work.* The view's reads are transactions of the request admission, the loop's write and its probe of the
-  index transactions of the background admission, as a unit of the indexing worker is; each runs under the root
-  lease, as every unit of the store does. A statement of a read and the probe's one statement are ended by
-  PostgreSQL after 5 s.
+  index transactions of the background admission, as a unit of the indexing worker is; where the pool has one shared
+  admission (`maxConnections` below 8, without the two keys) they share it with the requests. Each runs under the
+  root lease, as every unit of the store does, so while one runs no other unit of the process does. A statement of
+  a read and the probe's one statement are ended by PostgreSQL after 5 s.
 - *What is not written* is a gap on the page ("not recorded"), never a zero. While the database does not take a
   minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
   and the server says so (`manure model readings: minute dropped …`, on standard error). A server that is killed
