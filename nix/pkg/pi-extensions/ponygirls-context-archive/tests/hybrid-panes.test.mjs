@@ -373,7 +373,7 @@ test("a symbolic link at the path is shown as managed and is never replaced, rem
     await instance.close(settings.showing);
     // The status pane says whose the switch is, and does not say that the settings pane switches on what it cannot write.
     assert.equal((await instance.facts()).Hybrid, `${said.kind === "on" ? "on · the embedding has not begun in this session" : said.kind === "off" ? "off"
-      : `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${said.reason}`} · set by the host's configuration`);
+      : `off · ${HYBRID_SWITCH_FILENAME} is faulty: ${said.reason}`} · set by the host's configuration or by hand`);
     instance.shutdown();
   }
 
@@ -421,6 +421,9 @@ test("at 100 and 60 columns: a refused save gives its reason once, in the line o
     assert.equal(count("context-archive-hybrid.json is a link, set by the host's configuration or by hand, and is not written here."), 1, text);
     assert.deepEqual([count("link"), count("Nix store")], [1, 0], text);
     assert.equal(pane.render(width).map((line) => line.trimEnd()).filter((line) => line.includes("Embedding")).join("|"), `  Embedding   ${HOST}`, String(width));
+    // The fact of the switch says of the link what the row says.
+    const facts = shown(pane.render(width));
+    assert.ok(facts.includes("off in this session · on after /reload and in new sessions · set by the host's configuration or by hand Embedding"), facts);
   }
   pane.handleInput(ESCAPE); await ended(showing, "the status pane closes");
   await instance.close(settings.showing); instance.shutdown();

@@ -118,7 +118,7 @@ export function hybridFacts(state: HybridPaneState): Fact[] {
     if (!saved) mode.push({ text: "off after /reload and in new sessions" });
     if (place.read.kind === "faulty") mode.push({ text: `${HYBRID_SWITCH_FILENAME} is faulty: ${place.read.reason}`, state: "attention" });
   }
-  if (place.link) mode.push({ text: "set by the host's configuration" });
+  if (place.link) mode.push({ text: "set by the host's configuration or by hand" });
   const facts: Fact[] = [{ label: "Hybrid", value: mode }];
   if (embedding === null) return facts;
   const service: FactSegment[] = embedding.kind === "configured" ? [{ text: embedding.host }]
