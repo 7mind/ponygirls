@@ -391,7 +391,7 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
   (`CatalogueFormatChanged`), not converted.
 - `read(key)` opens the file and parses one line for each key; nothing is cached between calls.
 - A question pays for its process: it starts Node, loads the modules and opens the catalogue and both indices
-  each time.
+  each time, about 0.3 s on the trial's host, of which the process is about 0.1 s more than a thread would be.
 - The engine has no ranking of sessions: a page of `find` by words asks it once for each session of the page
   at worst, and each call visits every match of the query in the index.
 - Two files of one session id are two hits and two rows of a list.
