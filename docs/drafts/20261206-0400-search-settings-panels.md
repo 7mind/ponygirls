@@ -1,10 +1,14 @@
 # Search settings in the panes: what exists, and a proposal to confirm
 
-Status: phase 1 of an interface change. A study and a mockup; nothing is implemented. The owner decided: "Merge the
-mode with its switch off: it ships dormant (no change by default) and can be switched on per account for trials.;;
-add corresponding settings into the TUI panels". The first half is done (commit 3ff457ff8). This note prepares the
-second half and waits for the owner's confirmation of the mockup, as `~/.pi/agent/AGENTS.md` asks for an interface
-change.
+Status (2026-12-06): implemented. The owner looked at the mockup and answered: "Confirmed as proposed, with all six
+defaults." So the proposal below, with the proposed answer to each of its six questions, is what was built. Where
+the implementation differs from the text, or had to choose where the text says nothing, the last section says so.
+The text below is the proposal as the owner confirmed it and is otherwise unchanged; its "today" is the state before
+the implementation.
+
+The owner had decided: "Merge the mode with its switch off: it ships dormant (no change by default) and can be
+switched on per account for trials.;; add corresponding settings into the TUI panels". The first half was done in
+commit 3ff457ff8; this note prepared the second half, as `~/.pi/agent/AGENTS.md` asks for an interface change.
 
 The mockup is the Manure artifact `1daf0d5ad124e0d49cd3f7471a7b35c7` (public, no expiry; tags `mockup` and
 `series=search-settings-panels`). Its address is that id under `/view/` of the Manure instance. The address is not
@@ -233,3 +237,52 @@ Limits and what was not verified:
   happen today; the note is repeated in full under the rows. Not addressed here.
 - Before the account existed, `pi --help` and `pi --version` were run once in the author's own environment, which
   loaded the installed extensions. No session, journal, setting or credential was read by the author or shown.
+
+## As implemented (2026-12-06)
+
+The six questions were answered as proposed: 1a, 2a, 3a, 4 yes, 5 no, 6 as shown. Where the implementation differs
+from the text above, and what it chose where the text is silent:
+
+Differences:
+
+- **`Hybrid`, switch off and the path a link.** The fact reads `off · set by the host's configuration`, without
+  `an experiment: /context-archive settings switches it on`: the pane cannot switch a link on.
+- **The dot of a closed row** is drawn `dim`, and `muted` while its row is selected. The prototype drew it `dim`
+  always, which the shared pane avoids on the selection band (it is unreadable there).
+- **The words for refused search settings are doubled.** The engine's reader words its reason `the search settings
+  are refused: …`, so the fact reads `settings refused · the search settings are refused: …` and the description
+  `Its settings are refused (the search settings are refused: …)`. The reason is shown whole, as the reader gives
+  it. The reader does not give out the part after the colon by itself; that would be a change of the engine.
+
+Chosen where the text is silent:
+
+- **A hold.** After the service answers under another identity the engine refuses the mode for the session. The
+  fact then reads `on · mode hybrid is refused: held for this session (<kind>) · <counts>`, with `on` in the
+  attention colour. Without it the fact would read `on` in green while every hybrid find is refused.
+- **A switch file that becomes faulty while the session has the mode on.** The fact keeps what the session does
+  and ends with `off after /reload and in new sessions · context-archive-hybrid.json is faulty: <reason>`.
+- **Inheritance on a faulty file.** The row has no value there, so `r` is not offered. Saving a value replaces the
+  file; after that `r` removes it.
+- **The switch and another row saved together on the global tab.** The switch is written first, then the
+  archive's own settings. If the second write fails the first stays, and the pane says, as for every failed save,
+  that storage may already have changed.
+- **A link that appears between the look at the path and the rename.** The write looks at the path just before it
+  writes; the two are not one step, and the rename would then replace the link. A link that is there when the save
+  begins is never touched.
+- **Which settings the fact `Embedding` shows.** Those that `search-defaults.json` holds when the pane opens. The
+  session read the file earlier, once; after a change of the file the two can differ until the next start.
+- **The Historian's fact before the session has read the settings.** The pane has no fact `Hybrid` until then.
+- **The Historian's fact between the opening of the engine's half and the end of the first find.** It reads
+  `available · <host> · opened`, the word the status line has for that state.
+- **Outside the TUI.** `/context-archive settings` says what it said (`… requires interactive TUI mode.`) and reads
+  nothing.
+
+In the shared packages a field has the member `closed` (a sentence per tab), and a row carries the sentence for the
+selected tab. Without the member nothing changes for any pane.
+
+How it was checked: the tests `tests/hybrid-panes.test.mjs` of the context archive and
+`tests/recall-meaning-pane.test.mjs` of the Historian, and the tests of a closed row in the two shared packages.
+The real panes were then driven in a fixture account at 100 and 60 columns by `evidence.sh` beside this note
+(`evidence-page.py` builds the page); the captures are a Manure artifact with the tags `evidence` and
+`series=search-settings-panels`, which supersedes the mockup.
+
