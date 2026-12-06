@@ -185,7 +185,8 @@ function validateAsk(project: string, input: AskInput): void {
 function validateMarker(marker: unknown): void {
 	if (marker === null) return;
 	text(marker, "marker", INBOX_LIMITS.marker, true);
-	if (!marker.startsWith("/") || marker.endsWith("/") || /[\r\n]/.test(marker)) {
+	// One line in every reader's eyes: no control character and no Unicode line or paragraph separator.
+	if (!marker.startsWith("/") || marker.endsWith("/") || /[\u0000-\u001f\u007f\u2028\u2029]/.test(marker)) {
 		throw new InboxStoreError("validation", "marker must be the absolute path of a file, on one line");
 	}
 }
@@ -254,6 +255,14 @@ function checkRevision(item: InboxItem, revision: number): void {
 /** The revision of an item that nobody has resolved or reopened, and the one its closing on the marker gives it. */
 const FIRST_REVISION = 1;
 const MARKER_REVISION = FIRST_REVISION + 1;
+
+/** An operator action with a marker; one that `awaitsMarker` is still to be closed on it. */
+export type MarkedAction = OperatorAction & { marker: string };
+
+/** Whether an item is an operator action that its marker may close: one that nobody has resolved or reopened. */
+export function awaitsMarker(item: InboxItem): item is MarkedAction {
+	return item.kind === "action" && item.marker !== null && item.status === "pending" && item.revision === FIRST_REVISION;
+}
 
 /** What `closeOnMarker` makes of an item, or the error that says why this item is not closed so. */
 function markerClosure(item: InboxItem, updatedAt: string): OperatorAction {
@@ -430,8 +439,9 @@ function actionFromRow(row: Row): OperatorAction {
 		};
 		validateRequest(row.project as string, input);
 		validateActionState(row.status, row.note);
-		// The revision `closeOnMarker` wrote: any later change of the item leaves it behind.
-		const closedOnMarker = row.marker_revision !== null && row.marker_revision === row.revision;
+		// `closeOnMarker` writes one revision, and any later change of the item leaves it behind.
+		if (row.marker_revision !== null && row.marker_revision !== MARKER_REVISION) throw new Error("Invalid marker revision");
+		const closedOnMarker = row.marker_revision !== null && row.revision === MARKER_REVISION;
 		if (closedOnMarker && (row.status !== "done" || row.note !== null || input.marker === null)) throw new Error("Invalid marker closure");
 		return { ...input, ...rowBase(row, "action"), kind: "action", status: row.status as ActionStatus, note: row.note as string | null, closedOnMarker };
 	} catch (cause) {

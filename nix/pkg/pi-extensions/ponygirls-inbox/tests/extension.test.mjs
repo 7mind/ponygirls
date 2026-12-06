@@ -85,7 +85,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
     };
     const closeOnMarker = store.closeOnMarker.bind(store);
     store.closeOnMarker = (project, id) => {
-      if (hooks.beforeClose !== null) hooks.beforeClose();
+      if (hooks.beforeClose !== null) hooks.beforeClose(id);
       return closeOnMarker(project, id);
     };
     return store;
@@ -1140,6 +1140,9 @@ test("a marker closes no action of another session, none the user resolved or re
   f.tick(); f.tick();
   assert.deepEqual([external.get("project-a", "OA3").status, external.get("project-a", "OA3").revision], ["pending", 3], "the user reopened it: the marker that is still there does not close it again");
   assert.match(f.messages.at(-1).message.content, /ID: OA3[\s\S]*The user reopened this request/);
+  // A replay of the call that made it does not promise a closing that will not come.
+  const replayed = await f.call({ action: "request", request: "Closed, then reopened", marker: "/x/reopened.done" }, "reopened");
+  assert.match(replayed.content[0].text, /^OA3 created \(pending\)\. The user can report it done via \/inbox or chat;/);
 
   await f.call({ action: "request", request: "Requested, then automation goes off", marker: "/x/off.done" }, "off");
   await f.command("off");
@@ -1164,16 +1167,27 @@ test("the user's resolution that lands while the marker is being acted on stands
   assert.match(f.messages[0].message.content, /The user dismissed this request: the action was not performed\.[\s\S]*Cancelled it/);
 });
 
-test("a storage fault while closing on a marker is shown like any other, and the closing is made when storage is back", async (t) => {
+test("a closing that fails is shown once as a storage fault and keeps nothing else from being closed or delivered", async (t) => {
   const f = fixture(t); f.start();
-  await f.call({ action: "request", request: "Run it", marker: "/x/fault.done" }, "fault");
-  f.hooks.beforeClose = () => { throw new Error("test storage unavailable"); };
-  f.files.add("/x/fault.done"); f.tick();
+  await f.call({ action: "request", request: "Cannot be written", marker: "/x/fault.done" }, "fault");
+  await f.call({ action: "request", request: "Can be written", marker: "/x/fine.done" }, "fine");
+  await f.call({ action: "ask", question: "Answered elsewhere?" }, "question");
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "Yes" });
+  f.hooks.beforeClose = (id) => { if (id === "OA1") throw new Error("test storage unavailable"); };
+  f.files.add("/x/fault.done"); f.files.add("/x/fine.done"); f.tick();
+  assert.deepEqual([external.get("project-a", "OA1").status, external.get("project-a", "OA2").status], ["pending", "done"], "the action after the failing one is closed");
+  assert.deepEqual(f.messages.map(({ message }) => message.details.id).sort(), ["OA2", "Q1"], "what the store gives is delivered in the poll that failed to close");
   assert.deepEqual(f.notifications.map((item) => item.level), ["error"]);
   assert.match(f.notifications[0].message, /Inbox unavailable: test storage unavailable/);
+  f.tick(); f.tick();
+  assert.equal(f.notifications.length, 1, "the same fault is said once, and storage is not called available while it lasts");
+  assert.equal(f.messages.length, 2);
   f.hooks.beforeClose = null; f.tick();
-  assert.equal(f.messages.length, 1);
+  assert.equal(external.get("project-a", "OA1").closedOnMarker, true);
+  assert.deepEqual(f.messages.map(({ message }) => message.details.id).sort(), ["OA1", "OA2", "Q1"]);
   assert.match(f.notifications.at(-1).message, /available again/);
+  assert.equal(f.notifications.length, 2);
 });
 
 test("a request whose marker is there already is refused, and a replayed call still gets the item it made", async (t) => {
@@ -1201,7 +1215,11 @@ test("in a session with an exchange directory, a request that names a script of 
     { request: "Run the script", instructions: "Its output goes to /tmp/exchange/u/job-1.out.\n```bash\nbash /tmp/exchange/u/job-1.sh\n```" },
     { request: "In a host terminal, run /tmp/exchange/u/job-1.sh." },
     { request: "Run the script", instructions: "Review /tmp/exchange/u/job-1.sh, then run it." },
+    { request: "Run the script", instructions: "The copy at /var/tmp/exchange/u/job-1.sh is old; the user's script is '/tmp/exchange/u/job-1.sh" },
   ]) await assert.rejects(f.call({ action: "request", ...params }, "refused"), refusal, JSON.stringify(params));
+  // In quotes a name may hold a space: the script and its marker are named whole.
+  await assert.rejects(f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job 1.sh"' }, "spaced"),
+    /names the exchange script \/tmp\/exchange\/u\/job 1\.sh and gives no marker\. Pass marker with the file the script creates when it ends \(\/tmp\/exchange\/u\/job 1\.done by the environment skill\)/);
   assert.deepEqual((await f.call({ action: "list", status: "all" }, "list")).details.items, []);
 
   const made = await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"', marker: "/tmp/exchange/u/job-1.done" }, "marked");
@@ -1209,6 +1227,8 @@ test("in a session with an exchange directory, a request that names a script of 
   // What names no script of the directory is requested as before.
   assert.equal((await f.call({ action: "request", request: "Merge MR !12", instructions: "The notes are in /tmp/exchange/u/notes.txt; the script /opt/tools/run.sh is not ours." }, "other")).details.id, "OA2");
   assert.equal((await f.call({ action: "request", request: "Read /tmp/exchange/users.sh" }, "sibling")).details.id, "OA3");
+  // The directory's characters inside a longer path are another directory.
+  assert.equal((await f.call({ action: "request", request: "Run /var/tmp/exchange/u/job-1.sh, then ~/tmp/exchange/u/job-2.sh and x/tmp/exchange/u/job-3.sh" }, "elsewhere")).details.id, "OA4");
   // A call that is replayed gets its item, whatever is true of its script by then.
   assert.equal((await f.call({ action: "request", request: "Run the script", instructions: 'bash "/tmp/exchange/u/job-1.sh"' }, "marked")).details.id, "OA1");
 });
@@ -1282,10 +1302,10 @@ test("every argument that an action does not take is refused, and nothing is sto
     answer: { id: "Q1", revision: 1, answer: "Yes" }, done: { id: "OA1", revision: 1 }, dismiss: { id: "OA1", revision: 1 },
   };
   const takes = {
-    ask: ["question", "context", "options", "recommended", "recommendation"], request: ["request", "instructions", "context"],
+    ask: ["question", "context", "options", "recommended", "recommendation"], request: ["request", "instructions", "context", "marker"],
     list: ["status", "offset", "limit"], get: ["id"], answer: ["id", "revision", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
   };
-  const sample = { question: "Other?", request: "Other", instructions: "Steps", context: "Why", options: ["A"], recommended: [1], recommendation: "A",
+  const sample = { question: "Other?", request: "Other", instructions: "Steps", context: "Why", marker: "/x/other.done", options: ["A"], recommended: [1], recommendation: "A",
     id: "Q1", revision: 1, answer: "Yes", note: "Said so", status: "all", offset: 0, limit: 5 };
   const state = async () => JSON.stringify((await f.call({ action: "list", status: "all" }, "state")).details.items);
   const before = await state();
@@ -1298,7 +1318,7 @@ test("every argument that an action does not take is refused, and nothing is sto
       refused++;
     }
   }
-  assert.equal(refused, 7 * 14 - (5 + 3 + 3 + 1 + 3 + 3 + 3));
+  assert.equal(refused, 7 * 15 - (5 + 4 + 3 + 1 + 3 + 3 + 3));
   await assert.rejects(f.call({ action: "request", request: "Post the update", answer: "Yes", note: "n" }, "two"), /: answer, note belong to answer, done or dismiss, not to request$/);
   assert.equal(await state(), before, "no refused call stored or changed anything");
   // An argument given as null is one left out, as pi hands it over for an optional parameter.

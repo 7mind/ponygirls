@@ -1,6 +1,6 @@
 /** Texts the model reads about an item; the pane has its own. */
 import { TOOL_NAME } from "./delivery.ts";
-import type { InboxItem } from "./store.ts";
+import { awaitsMarker, type InboxItem } from "./store.ts";
 
 const origin = (item: InboxItem, sessionId: string): string => (item.sessionId === sessionId ? "current session" : "other session");
 
@@ -50,7 +50,7 @@ export const UNVERIFIED = `Inbox verification is unavailable. Historical answers
 export function created(item: InboxItem): string {
   return item.kind === "question"
     ? `${item.id} created (${item.status}). The user can answer via /inbox or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.`
-    : item.marker === null
+    : !awaitsMarker(item)
       ? `${item.id} created (${item.status}). The user can report it done via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`
       : `${item.id} created (${item.status}). When ${item.marker} appears, the inbox closes it and resumes this session: arm no other watcher for it and do not close it yourself. The user can also report it via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`;
 }

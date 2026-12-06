@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { SESSION_SETTING_TYPE } from "../index.ts";
 import { sessionEnabled } from "@ponygirls/pi-settings";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
@@ -540,10 +540,12 @@ test("real Pi: an action requested with a marker is closed when the file appears
   assert.ok(result.content[0].text.startsWith(`OA1 created (pending). When ${marker} appears, the inbox closes it and resumes this session`), result.content[0].text);
   const schema = JSON.parse(f.contexts[0]).messages.filter((m) => m.role === "system").flatMap((m) => m.toolsAdded ?? []).find((tool) => tool.name === "inbox");
   assert.match(schema.parameters.properties.marker.description, /^request: absolute path of a file that the action creates when it ends/);
+  // A directory of the marker's name is not the file the action creates.
+  mkdirSync(marker, { recursive: true });
   await new Promise((r) => setTimeout(r, 1300));
-  assert.equal(f.calls(), 2, "polls that find no marker wake nobody");
+  assert.equal(f.calls(), 2, "polls that find no marker file wake nobody");
 
-  mkdirSync(join(dir, "exchange"));
+  rmdirSync(marker);
   writeFileSync(marker, "");
   await eventually(() => f.calls() === 3, "the marker must wake the idle agent");
   await f.session.waitForIdle();

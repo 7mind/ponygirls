@@ -11,6 +11,7 @@ import {
 	InboxStoreError,
 	MemoryInboxStore,
 	SqliteInboxStore,
+	awaitsMarker,
 	type AskInput,
 	type InboxStore,
 	type OperatorAction,
@@ -365,7 +366,8 @@ for (const adapter of [
 			assert.deepEqual([marked.marker, marked.closedOnMarker, marked.status, marked.revision], ["/tmp/exchange/u/job 1.done", false, "pending", 1]);
 			assert.deepEqual(store.get("a", "OA1"), marked);
 			assert.deepEqual(store.list("a"), [marked]);
-			for (const marker of ["job.done", "./job.done", "", " ", "/tmp/exchange/u/", "/tmp/a\nb.done", "/tmp/a\rb.done", "/tmp/a\0b.done", `/${"m".repeat(INBOX_LIMITS.marker)}`, 7, undefined]) {
+			for (const marker of ["job.done", "./job.done", "", " ", "/tmp/exchange/u/", "/tmp/a\nb.done", "/tmp/a\rb.done", "/tmp/a\0b.done", "/tmp/a\tb.done", "/tmp/a\x7fb.done",
+				"/tmp/a\u2028b.done", "/tmp/a\u2029b.done", `/${"m".repeat(INBOX_LIMITS.marker)}`, 7, undefined]) {
 				assert.throws(() => store.request("a", request({ toolCallId: "invalid", marker } as Partial<RequestInput>)), errorCode("validation"), JSON.stringify(marker)?.slice(0, 40));
 			}
 			assert.equal(store.request("a", request({ toolCallId: "next" })).id, "OA2", "refused requests consume no number");
@@ -375,8 +377,12 @@ for (const adapter of [
 		test("an action that nobody resolved is closed on its marker, as done, without a note, and says so until it changes", (t) => {
 			const store = fresh(t);
 			const original = store.request("a", request({ marker: "/x/job.done" }));
+			assert.equal(awaitsMarker(original), true);
+			assert.equal(awaitsMarker(store.request("a", request({ toolCallId: "unmarked" }))), false, "an action without a marker waits for none");
+			assert.equal(awaitsMarker(store.ask("a", input())), false);
 			const before = store.generation();
 			const closed = store.closeOnMarker("a", "OA1");
+			assert.equal(awaitsMarker(closed), false);
 			assert.deepEqual(closed, { ...original, status: "done", note: null, closedOnMarker: true, revision: 2, updatedAt: closed.updatedAt });
 			assert.deepEqual(store.get("a", "OA1"), closed);
 			assert.notEqual(store.generation(), before);
@@ -387,6 +393,7 @@ for (const adapter of [
 			assert.deepEqual([reported.status, reported.closedOnMarker, reported.marker, reported.revision], ["done", false, "/x/job.done", 3]);
 			const reopened = asAction(store.resolve("a", "OA1", 3, pending));
 			assert.deepEqual([reopened.status, reopened.closedOnMarker, reopened.revision], ["pending", false, 4]);
+			assert.equal(awaitsMarker(reopened), false, "pending again, and the user's to close");
 			assert.throws(() => store.closeOnMarker("a", "OA1"), errorCode("conflict"), "a reopened action is the user's to close");
 			assert.deepEqual(store.get("a", "OA1"), reopened);
 		});
@@ -647,6 +654,8 @@ describe("SQLite durability and exact semantics", () => {
 			assert.throws(() => store.list("a"), errorCode("schema"), "closed on the marker with a note");
 			database.prepare("UPDATE operator_actions SET note = NULL, marker = NULL").run();
 			assert.throws(() => store.get("a", "OA1"), errorCode("schema"), "closed on a marker it does not have");
+			database.prepare("UPDATE operator_actions SET marker = '/x/job.done', revision = 3, marker_revision = 3").run();
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"), "a closing at a revision that no closing writes");
 		} finally { database.close(); }
 	});
 
