@@ -299,13 +299,14 @@ test('real Pi with both extensions: through recall a provider gets of a room\'s 
   assert.deepEqual(membershipOf(direct.details), ['search', 1, 'https://blabber.example', 'pavel', ROOM]);
 
   /**
-   * What the next request to the provider holds of the two results, and everything it holds that a provider is sent:
-   * the content of every message. A result's `details` are the session's and are not sent (pi's providers read the
-   * content alone); recall's hold the values of its answer, the excerpts among them.
+   * What the next request to the provider holds of the two results, and what it sends of every tool result: the
+   * content. A result's `details` are the session's and are not sent (pi's providers read the content alone);
+   * recall's hold the values of its answer, the excerpts among them. The message itself, which Blabber delivered to
+   * this session when it was posted, is no search result and follows Blabber's rule for deliveries.
    */
   const next = async () => {
     const request = await f.request();
-    return { own: resultIn(request, 'direct'), through: resultIn(request, 'through'), all: JSON.stringify(request.map(({ details: _details, ...sent }) => sent)) };
+    return { own: resultIn(request, 'direct'), through: resultIn(request, 'through'), all: JSON.stringify(request.filter(message => message.role === 'toolResult').map(message => message.content)) };
   };
   const shown = async label => {
     const { own, through, all } = await next();
@@ -318,7 +319,7 @@ test('real Pi with both extensions: through recall a provider gets of a room\'s 
     assert.deepEqual(own, WITHHELD, `${label}: the search's own result`);
     // The block of Blabber is replaced by the same text; the group of the other source is there as it was.
     assert.deepEqual(through, [archiveBlock, WITHHELD[0]], `${label}: the forwarded block, and the other source's group as it was`);
-    assert.equal(all.includes('quorum'), false, `${label}: nothing of the room's text is in what the request sends`);
+    assert.equal(all.includes('quorum'), false, `${label}: nothing of the room's text is in what the request sends of a tool result`);
   };
   await shown('under the membership of the searches');
   await f.command('disable');
