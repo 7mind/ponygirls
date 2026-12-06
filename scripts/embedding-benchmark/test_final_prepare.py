@@ -260,6 +260,43 @@ class QueriesOnDisk(Fabricated):
             self.lay_out(**arguments)
         return str(refusal.exception)
 
+    def with_calls(self, more):
+        """Adds calls to the scan's outputs."""
+        path = os.path.join(self.scan, "transcripts", "calls.jsonl")
+        calls = store.read_lines(path) + more
+        store.write_lines(path, calls)
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, calls=len(calls)))
+
+    def test_a_recorded_call_whose_filter_the_parser_refuses_is_no_query_and_is_counted_by_kind(self):
+        # The reviewer's check, finding 7: an otherwise eligible Chronicle call with a date-only bound ended the
+        # lay-out with benchmark_data.Malformed ("instant names no offset"), and a second scan would repeat it.
+        import benchmark_eval
+
+        def call(text, at, arguments):
+            return {"service": "chronicle", "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": "root-b", "asked_in_family": "root-b", "other_arguments": arguments}
+
+        date_only = call("a date-only bound", self.IN + 2, {"after": "2026-12-01"})
+        # The benchmark's rule for a call's candidates has no reading of it: the parser refuses the bound.
+        with self.assertRaises(benchmark_data.Malformed):
+            benchmark_eval.chronicle_candidate(date_only, {"last_ms": 1000, "families": ["old-root"], "project": "proj", "started_ms": 100}, True)
+        self.with_calls([date_only, call("a bound that is no instant", self.IN + 3, {"before": 7}), call("a bound with its offset", self.IN + 4, {"after": "1970-01-01T00:00:00Z"}),
+                         call("a later one", self.IN - 1, {"after": "2026-12-01"}),
+                         dict(call("a haystack call parses no bound", self.IN + 5, {"after": "2026-12-01"}), service="haystack")])
+        out = self.lay_out()
+        self.assertEqual(final_prepare.refused_filter(date_only), "after: instant names no offset")
+        self.assertEqual(out["counts"]["calls_whose_filter_the_parser_refuses"], {"after: instant names no offset": 2, "before: instant is not a string": 1})
+        self.assertEqual(out["counts"]["queries_asked_by_such_calls_alone"], {"held out by the benchmark": 0, "first asked in the window": 2, "other": 0})
+        run = os.path.join(self.student, "runs", "final")
+        table = {query["text"]: query for query in store.read_lines(os.path.join(run, "queries", "R.jsonl"))}
+        # A call with a bound the parser reads is a query, by the benchmark's rule; a query that a refused call
+        # and another call asked is the other call's.
+        self.assertEqual(sorted(table), ["a bound with its offset", "a later one"])
+        self.assertTrue(all(query["scored"] for query in table.values()))
+        self.assertEqual(out["counts"]["queries"]["later"], {"chronicle": 2, "haystack": 2})
+        every = [query["text"] for name in ("R", "T", "H") for query in store.read_lines(os.path.join(run, "queries", name + ".jsonl"))]
+        self.assertNotIn("a date-only bound", every)
+        self.assertIn("a haystack call parses no bound", every)
+
     def test_an_exclusion_table_that_is_not_there_is_a_refusal_that_names_it(self):
         # C3. The reviewer's case is the last: without the written training queries a known training query was scored.
         tuning = os.path.join(self.data, "runs", "tuning", "queries")
