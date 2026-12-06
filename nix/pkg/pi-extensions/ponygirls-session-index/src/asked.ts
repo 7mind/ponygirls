@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { MAX_PAGE_LIMIT, SearchRefusal, runs } from '@ponygirls/pi-search';
 import type { SessionFile } from './catalogue.ts';
 import { compareInstants, stampOf, type Instant } from './dates.ts';
@@ -93,15 +93,28 @@ function firstPrompt(index: SessionIndex, file: SessionFile, redaction: Redactio
   }
 }
 
-/** What a question needs beside the index: the rules of redaction, and the file of the session that asks. */
-export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly ownFile: string | null }
+/** Which file a path names now: its device and its number there, as the catalogue holds them of each session file. */
+export interface FileIdentity { readonly device: string; readonly inode: string }
+/** The identity of the file at a path, or null where there is none. */
+export function identityOfFile(path: string | null): FileIdentity | null {
+  if (path === null) return null;
+  try {
+    const status = statSync(path, { bigint: true });
+    return { device: String(status.dev), inode: String(status.ino) };
+  } catch { return null; }
+}
+
+/** What a question needs beside the index: the rules of redaction, and which file is that of the session that
+ *  asks. The file, not the session's id, which a second file may have too, and not its path, which may be written
+ *  in more than one way. */
+export interface Asking { readonly index: SessionIndex; readonly redaction: Redaction; readonly own: FileIdentity | null }
 
 function shown(asking: Asking, file: SessionFile): SessionShown {
   // A name is what a user typed: it is redacted as every text is, and a name that the rules cannot read is none.
   const name = file.name === null ? null : asking.redaction.text(file.name);
   return {
     session: file.session, name, prompt: name === null ? firstPrompt(asking.index, file, asking.redaction) : null, started: file.started, lastEntry: file.lastEntry,
-    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: asking.ownFile !== null && file.path === asking.ownFile,
+    bytes: file.size, project: file.project, origin: file.origin, governing: file.governing, own: asking.own !== null && file.device === asking.own.device && file.inode === asking.own.inode,
   };
 }
 

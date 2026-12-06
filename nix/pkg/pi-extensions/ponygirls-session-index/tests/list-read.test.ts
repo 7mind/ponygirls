@@ -29,7 +29,7 @@ test('list: newest first by the last entry, under every filter, on pages that ne
         const listed = [];
         let view: string | null = null;
         for (let offset = 0; ; offset += 4) {
-          const page = list({ index: bench.index, redaction: NO_REDACTION, ownFile: null }, { kind: 'list', filter, limit: 4, offset, setting: 'conversation-and-main-activity', ownFile: null, view });
+          const page = list({ index: bench.index, redaction: NO_REDACTION, own: null }, { kind: 'list', filter, limit: 4, offset, setting: 'conversation-and-main-activity', ownFile: null, view });
           assert.ok(page.kind === 'listed');
           view = page.view;
           assert.equal(page.total, expected.length, name);
@@ -82,7 +82,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
       const places = offsets.map((offset) => `${file.id}:${offset}`);
       assert.equal(places.length, 108);
       const ask = (place: string | null, direction: 'around' | 'before' | 'after'): ReadOut => {
-        const out = read({ index, redaction, ownFile: null }, { kind: 'read', session: 'long', place, direction, setting: 'everything', ownFile: null });
+        const out = read({ index, redaction, own: null }, { kind: 'read', session: 'long', place, direction, setting: 'everything', ownFile: null });
         assert.equal(out.kind, 'read');
         if (out.kind !== 'read') throw new Error('not read');
         return out;
@@ -90,7 +90,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
       const shownBytes = (shown: readonly EntryShown[]): number => shown.reduce((sum, entry) => sum + entry.parts.reduce((bytes, part) => bytes + Buffer.byteLength(part.text), 0), 0);
 
       // Around the hit of a find.
-      const found = find({ index, redaction, ownFile: null }, { kind: 'find', query: 'needle', mode: 'words', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED);
+      const found = find({ index, redaction, own: null }, { kind: 'find', query: 'needle', mode: 'words', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED);
       assert.ok(found.kind === 'found' && found.hits.length === 1);
       const around = ask(found.hits[0]!.place, 'around');
       const asked = around.entries.findIndex((entry) => entry.asked);
@@ -145,7 +145,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
 
       // Places that are none.
       const refused = (place: string | null, session: string): string => {
-        const out = read({ index, redaction, ownFile: null }, { kind: 'read', session, place, direction: 'around', setting: 'everything', ownFile: null });
+        const out = read({ index, redaction, own: null }, { kind: 'read', session, place, direction: 'around', setting: 'everything', ownFile: null });
         assert.equal(out.kind, 'refused');
         return out.kind === 'refused' ? out.reason : '';
       };

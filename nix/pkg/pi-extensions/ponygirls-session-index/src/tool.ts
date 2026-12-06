@@ -30,8 +30,8 @@ export const parameters = Type.Object({
   after: Type.Optional(Type.String({ description: `find, list: only sessions that started at this time or later: ${DATE_FORMS}` })),
   before: Type.Optional(Type.String({ description: 'find, list: only sessions that started before this time; as after' })),
   limit: Type.Optional(Type.Integer({ description: `find: hits; list: sessions (default ${DEFAULT_LIMIT}, at most ${MAX_LIMIT})` })),
-  offset: Type.Optional(Type.Integer({ description: 'find: hits to skip; list: sessions to skip (default 0)' })),
-  view: Type.Optional(Type.String({ description: 'find, list: with an offset above 0, the view that the first page gave; a page of an index that changed since is refused' })),
+  offset: Type.Optional(Type.Integer({ description: 'find: hits to skip; list: sessions to skip (default 0); above 0 it needs view' })),
+  view: Type.Optional(Type.String({ description: 'find, list: with an offset above 0, the view that the page before gave: each answer names the offset and the view of its next page. A page that would repeat or skip sessions, because the index changed, is refused' })),
   place: Type.Optional(Type.String({ description: 'read: where in the session, as a find hit or an earlier read gives it (default: the session\'s beginning); a hit\'s place shows its passage' })),
   direction: Type.Optional(Type.String({ description: 'read: "around" the place (default), or only the entries "before" it, or from it on ("after")' })),
 }, { additionalProperties: false });
