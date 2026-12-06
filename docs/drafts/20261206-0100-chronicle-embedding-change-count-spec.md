@@ -683,10 +683,10 @@ database, of a cold cache or of a deployment's processor. The measurement's tool
 tree that no suite runs; E12 binds it.
 
 **E6. A stop (CC.R13; ruling D9; R4).** "A command that is stopped … writes no last line" gains: a stop takes
-effect when the unit in hand has ended, and nothing is printed after it. The last line is written in a step of
-its own, after the totals and the lines that follow them: a stop that arrives while those are being written is
-observed before the last line, and the last line is then not written. The process ends with the status of its
-signal.
+effect when the step in hand has ended (a session's unit, or the writing of the lines that one step writes), and
+nothing is printed after that step. The last line is written in a step of its own, after the totals and the lines
+that follow them: a stop that arrives while those are being written is observed before the last line, and the
+last line is then not written. The process ends with the status of its signal.
 
 **E7. The `faulty` and the `notWalked` sessions are named (CC.R12, CC.R13, CC.R19; the build's open point; the
 review's point D).** CC.R4 wants a `faulty` session "resolved before a change", and no line said which session it
