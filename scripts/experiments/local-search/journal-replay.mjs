@@ -9,6 +9,12 @@
  *   search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
  *   node journal-replay.mjs --sdk "$sdk" --search "$search" PROJECTS_DIRECTORY
  *
+ * With the three options `--operation URL --manifest URL --credential FILE` (the embedding service's operation and
+ * manifest addresses and the path of its key file) it also tries the mode hybrid of `find` against that service: how
+ * the journal's texts are embedded by finds of that mode, and what the mode finds for questions made of the journal
+ * itself. The titles and claims of the latest revisions and the questions go to that service and nowhere else. The
+ * key file is read by the engine's client at each request and never by this script.
+ *
  * PROJECTS_DIRECTORY holds one directory a project with its `journal.sqlite` (the agent directory's
  * `historian/projects`). A journal is read where it is and nothing of it is changed: it is opened read-only with
  * node:sqlite and never through the store's constructor, which creates tables and migrates an older schema. The
@@ -30,7 +36,7 @@ import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = 'usage: node journal-replay.mjs --sdk PI_SDK_ROOT --search PI_SEARCH_PACKAGE PROJECTS_DIRECTORY';
+const USAGE = 'usage: node journal-replay.mjs --sdk PI_SDK_ROOT --search PI_SEARCH_PACKAGE [--operation URL --manifest URL --credential FILE] PROJECTS_DIRECTORY';
 const EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
 const JOURNAL_FILE = 'journal.sqlite';
 const SEED = 20261205;
@@ -50,6 +56,16 @@ const DRAW_ATTEMPTS = 500;
 const MAX_FILL_CALLS = 500;
 /** How often a comparison is made again because the journal gained a revision while it ran. */
 const MAX_REPEATS = 3;
+/** The bounds of a request to the embedding service: those the Home Manager option gives by default. */
+const EMBEDDING_BOUNDS = { deadlineMs: 30_000, maxBatch: 16, maxInputBytes: 16_384, maxRequestBytes: 1_048_576, maxResponseBytes: 1_048_576 };
+/** How often `find` of mode hybrid is called to embed a journal before the replay says that it does not end. */
+const MAX_HYBRID_FILL_CALLS = 200;
+/** The query of the finds that only embed; its hits are not looked at. */
+const HYBRID_FILL_QUERY = 'what happened';
+/** The first page of a question of the trial. */
+const TRIAL_PAGE = 10;
+const KNOWN_WORDS_CLAIMS = 50;
+const KNOWN_WORDS = 8;
 /** How long a statement waits for a session that is writing the journal. */
 const BUSY_TIMEOUT_MILLISECONDS = 5_000;
 const SCRATCH_PREFIX = 'journal-replay-';
@@ -58,11 +74,14 @@ function argumentsOf(argv) {
   const named = {};
   const positional = [];
   for (let at = 0; at < argv.length; at++) {
-    if (argv[at] === '--sdk' || argv[at] === '--search') named[argv[at].slice(2)] = argv[++at];
+    if (['--sdk', '--search', '--operation', '--manifest', '--credential'].includes(argv[at])) named[argv[at].slice(2)] = argv[++at];
     else positional.push(argv[at]);
   }
   if (named.sdk === undefined || named.search === undefined || positional.length !== 1) throw new Error(USAGE);
-  return { sdk: named.sdk, search: named.search, projects: positional[0] };
+  const service = [named.operation, named.manifest, named.credential];
+  if (service.some((value) => value !== undefined) && service.some((value) => value === undefined)) throw new Error(USAGE);
+  const embedding = named.operation === undefined ? null : { operationUrl: named.operation, manifestUrl: named.manifest, credentialFile: named.credential };
+  return { sdk: named.sdk, search: named.search, projects: positional[0], embedding };
 }
 const options = argumentsOf(process.argv.slice(2));
 
@@ -84,9 +103,10 @@ registerHooks({ resolve: (specifier, context, nextResolve) =>
 
 const { JournalStore } = await import(new URL('src/store.ts', EXTENSION).href);
 const { JournalSearch, SYSTEM_SEARCH_PORTS } = await import(new URL('src/journal-search.ts', EXTENSION).href);
-const { MAX_PAGE_ITEMS, recallTool } = await import(new URL('src/recall.ts', EXTENSION).href);
+const { JournalHybrid } = await import(new URL('src/journal-hybrid.ts', EXTENSION).href);
+const { MAX_PAGE_ITEMS, hybridRecallTool, recallTool } = await import(new URL('src/recall.ts', EXTENSION).href);
 const { JOURNAL_INTERPRETATION } = await import(new URL('src/chronicle-model.ts', EXTENSION).href);
-const { MAX_CHUNK_BYTES, parts, runs, words } = await import(PACKAGES.get('@ponygirls/pi-search'));
+const { MAX_CHUNK_BYTES, embeddingService, nodeEmbeddingDependencies, openSemanticSearch, parts, runs, words } = await import(PACKAGES.get('@ponygirls/pi-search'));
 
 const now = () => performance.now();
 const median = (values) => values.length === 0 ? Number.NaN : [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -130,6 +150,18 @@ function directorySize(directory) {
 function kindOf(error) {
   const message = error instanceof Error ? error.message : String(error);
   const reason = message.startsWith(`${JOURNAL_INTERPRETATION}\n`) ? message.slice(JOURNAL_INTERPRETATION.length + 1) : message;
+  // The refusals of the mode hybrid, the more particular first. A failure of the service is named by the kind that
+  // the engine's client gives it, one of a closed set of words.
+  const service = /\((configuration|credential|manifest|input|transport|deadline|cancelled|status|response-bound|stamp|not-json|output)\)/.exec(reason);
+  const failure = service === null ? '' : `: ${service[1]}`;
+  for (const [part, kind] of [['no manifest is adopted yet', `hybrid refused (the service's manifest was not learnt${failure})`],
+    ["failed a request for the journal's texts", `hybrid refused (a request for texts failed${failure})`],
+    ['the query could not be embedded', `hybrid refused (the query was not embedded${failure})`],
+    ['the word search refuses the query', 'hybrid refused (the query has no word, or a word too long)'], ['the query is blank', 'hybrid refused (the query is blank)'],
+    ['mode hybrid failed in this session', 'hybrid ended for the session'], ['mode hybrid needs the search index', 'hybrid refused (the text index failed)'],
+    ['the call was cancelled', 'hybrid refused (cancelled)'], ['semantic search refused', 'hybrid refused (another refusal of the engine)']]) {
+    if (reason.startsWith('find refused: ') && reason.includes(part)) return kind;
+  }
   for (const [prefix, kind] of [['Journal evidence unavailable', 'evidence unavailable'], ['Invalid evidence time', 'invalid evidence time'],
     ['Invalid evidence actor', 'invalid evidence actor'], ['Invalid evidence session', 'invalid evidence session'], ['read refused: the offset', 'read refused (offset)'],
     ['read refused: the episode has no revision', 'read refused (no such revision)'], ['read refused: this project', 'read refused (no such episode)'],
@@ -159,6 +191,11 @@ function readerOver(database) {
 /** The tool over a reader and a search; a call gives the details of its answer or throws its refusal. */
 function toolOver(journal, search) {
   const tool = recallTool(() => ({ journal, search }));
+  return async (params) => (await tool.execute('replay', params, undefined, undefined, undefined)).details;
+}
+/** The tool of a host with an embedding service, over a reader, a search and the search by words and meaning. */
+function hybridToolOver(journal, search, hybrid) {
+  const tool = hybridRecallTool(() => ({ journal, search, hybrid }));
   return async (params) => (await tool.execute('replay', params, undefined, undefined, undefined)).details;
 }
 async function outcome(run) {
@@ -212,7 +249,13 @@ console.log(`host: ${cpus().length} processors, load average ${load()} at the st
 console.log(`a find is asked for pages of ${MAX_PAGE_ITEMS}; times in ms; a text is a title or a claim of a latest revision`);
 
 const exceptions = new Tally();
-const rows = { sizes: [], read: [], fill: [], find: [], cost: [], hits: [] };
+const rows = { sizes: [], read: [], fill: [], find: [], cost: [], hits: [], embedded: [], proxy: [], known: [] };
+// The embedding service of the trial of the mode hybrid; no request is made here.
+const service = options.embedding === null ? null : embeddingService({ ...options.embedding, model: null, revision: null, dimensions: null, sendDimensions: null,
+  queryPrefix: null, documentPrefix: null, normalization: null, ...EMBEDDING_BOUNDS }, nodeEmbeddingDependencies());
+/** Set when the service did not answer: the trial of the mode stops, for every journal that follows too. */
+let serviceFailure = null;
+const trial = { episodes: 0, hybridOwn: 0, wordsOwn: 0, chanceAsked: 0, hybridNext: 0, wordsNext: 0, claims: 0, knownWords: 0, knownHybrid: 0, hybridTimes: [], wordsTimes: [] };
 const besides = [];
 
 /** The replay of one journal: a row of each table. */
@@ -363,6 +406,85 @@ async function replay(index, { path, bytes }) {
   rows.cost.push(`${number} ${ms(median(result.words.indexed)).padStart(11)} ${ms(median(result.words.scanned)).padStart(10)} ${ms(median(result.literal.indexed)).padStart(13)} ${ms(median(result.literal.scanned)).padStart(12)}`);
   rows.hits.push(`${number} ${String(checks.claims).padStart(10)} ${String(checks.readBegins).padStart(21)} ${String(checks.excerptHolds).padStart(18)} ${String(checks.titles).padStart(10)}`);
   for (const [kind, count] of readKinds.counts) for (let n = 0; n < count; n++) exceptions.add(`read: ${kind}`);
+  if (service !== null && serviceFailure === null) await hybridTrial(number, random, reader, search);
+}
+
+/** Whether a refusal says that the embedding service did not answer as it must. */
+const ofTheService = (kind) => kind.includes("the service's manifest") || kind.includes('a request for texts failed') || kind.includes('the query was not embedded') || kind.includes('ended for the session');
+
+/** The trial of the mode hybrid on one journal, through the tool: the embedding of its texts, and two sets of questions made of the journal itself. */
+async function hybridTrial(number, random, reader, search) {
+  const hybrid = new JournalHybrid(search, service, { service: async () => service, open: openSemanticSearch, epoch: () => Date.now() }, now);
+  opened.push(() => hybrid.close());
+  const ask = hybridToolOver(reader, search, hybrid);
+  const refused = new Tally();
+  /** One find: its answer or null, and its time. A refusal that is the service's stops the trial. */
+  const asked = async (params) => {
+    const started = now();
+    const answer = await outcome(() => ask(params));
+    if (answer.value === undefined) {
+      refused.add(answer.kind);
+      exceptions.add(answer.kind);
+      if (ofTheService(answer.kind)) serviceFailure = answer.kind;
+    }
+    return { value: answer.value === undefined ? null : answer.value, ms: now() - started };
+  };
+
+  // Filling: finds of the mode with one fixed query until nothing is pending and nothing unindexed.
+  const fill = { calls: 0, ms: 0, longest: 0, pending: null, unindexed: null };
+  while (fill.calls < MAX_HYBRID_FILL_CALLS && serviceFailure === null) {
+    const { value, ms: time } = await asked({ action: 'find', mode: 'hybrid', query: HYBRID_FILL_QUERY, limit: 1 });
+    fill.calls++; fill.ms += time; fill.longest = Math.max(fill.longest, time);
+    if (value === null) break;
+    fill.pending = value.pending; fill.unindexed = value.unindexed;
+    if (value.pending === 0 && value.unindexed === 0) break;
+  }
+  rows.embedded.push(`${number} ${String(fill.calls).padStart(5)} ${(fill.ms / 1000).toFixed(1).padStart(7)} ${(fill.longest / 1000).toFixed(1).padStart(14)} ${String(fill.pending).padStart(7)} ${String(fill.unindexed).padStart(9)}  ${refused}`);
+
+  // What meaning adds, a proxy: the question is an episode's title, and its own claims are what should be found. The
+  // level of chance is how often the page holds a claim of the next episode of the journal.
+  const latest = reader.latest();
+  const own = { asked: 0, hybrid: 0, words: 0, chanceAsked: 0, hybridNext: 0, wordsNext: 0, partial: 0 };
+  const times = { hybrid: [], words: [] };
+  const holdsClaimOf = (page, revision) => page.hits.some((hit) => hit.matched === 'claim' && hit.episodeId === revision.episodeId);
+  for (const [at, revision] of latest.entries()) {
+    if (serviceFailure !== null) break;
+    if (revision.title.trim() === '' || revision.claims.length === 0) continue;
+    const next = latest.length > 1 ? latest[(at + 1) % latest.length] : null;
+    own.asked++;
+    if (next !== null) own.chanceAsked++;
+    for (const mode of ['hybrid', 'words']) {
+      const { value, ms: time } = await asked({ action: 'find', mode, query: revision.title, limit: TRIAL_PAGE });
+      times[mode].push(time);
+      if (value === null) continue;
+      if (mode === 'hybrid' && (value.pending > 0 || value.unindexed > 0)) own.partial++;
+      if (holdsClaimOf(value, revision)) own[mode]++;
+      if (next !== null && holdsClaimOf(value, next)) own[`${mode}Next`]++;
+    }
+  }
+  rows.proxy.push(`${number} ${String(own.asked).padStart(8)} ${String(own.hybrid).padStart(10)} ${String(own.words).padStart(9)} | ${String(own.chanceAsked).padStart(8)} ${String(own.hybridNext).padStart(11)} ${String(own.wordsNext).padStart(10)} | ` +
+    `${ms(median(times.hybrid)).padStart(9)} ${ms(Math.max(0, ...times.hybrid)).padStart(9)} ${ms(median(times.words)).padStart(9)} ${ms(Math.max(0, ...times.words)).padStart(9)} ${String(own.partial).padStart(8)}`);
+
+  // Nothing lost for known words: the question is the first words of a claim, and that claim is what should be found.
+  const claims = latest.flatMap((revision) => revision.claims.map((claim, position) => ({ revision, position, query: runs(claim.text).slice(0, KNOWN_WORDS).join(' ') }))).filter(({ query }) => query !== '');
+  const drawn = [];
+  for (let left = [...claims]; drawn.length < KNOWN_WORDS_CLAIMS && left.length > 0;) drawn.push(...left.splice(random.below(left.length), 1));
+  const known = { asked: 0, words: 0, hybrid: 0 };
+  for (const { revision, position, query } of drawn) {
+    if (serviceFailure !== null) break;
+    known.asked++;
+    for (const mode of ['words', 'hybrid']) {
+      const { value } = await asked({ action: 'find', mode, query, limit: TRIAL_PAGE });
+      if (value !== null && value.hits.some((hit) => hit.matched === 'claim' && hit.episodeId === revision.episodeId && hit.claim === position + 1 && hit.revision === revision.revision)) known[mode]++;
+    }
+  }
+  rows.known.push(`${number} ${String(known.asked).padStart(7)} ${String(known.words).padStart(6)} ${String(known.hybrid).padStart(7)}  ${refused}`);
+
+  trial.episodes += own.asked; trial.hybridOwn += own.hybrid; trial.wordsOwn += own.words;
+  trial.chanceAsked += own.chanceAsked; trial.hybridNext += own.hybridNext; trial.wordsNext += own.wordsNext;
+  trial.claims += known.asked; trial.knownWords += known.words; trial.knownHybrid += known.hybrid;
+  trial.hybridTimes.push(...times.hybrid); trial.wordsTimes.push(...times.words);
+  hybrid.close();
 }
 
 const stopped = [];
@@ -390,7 +512,22 @@ for (const row of rows.cost) console.log(row);
 console.log('\nclaim hits of the first pages (through the index)');
 console.log('journal claim-hits read-begins-with-claim excerpt-holds-asked title-hits');
 for (const row of rows.hits) console.log(row);
+if (service !== null) {
+  console.log(`\nmode hybrid, filling: finds of the mode with one fixed query until pending and unindexed are 0, at most ${MAX_HYBRID_FILL_CALLS} calls`);
+  console.log('journal calls seconds longest-call-s pending unindexed  refused by kind');
+  for (const row of rows.embedded) console.log(row);
+  console.log(`\nmode hybrid, a proxy for what meaning adds: the question is an episode's title; counted is a first page of ${TRIAL_PAGE} that holds a claim of that episode, and, as the level of chance, one that holds a claim of the next episode`);
+  console.log('journal episodes hybrid-own words-own | of-these hybrid-next words-next | hybrid-ms   longest  words-ms   longest  partial');
+  for (const row of rows.proxy) console.log(row);
+  console.log(`\nknown words: the question is the first ${KNOWN_WORDS} words of a claim (up to ${KNOWN_WORDS_CLAIMS} claims a journal, drawn by the seed); counted is a first page of ${TRIAL_PAGE} that holds that claim`);
+  console.log('journal  claims  words  hybrid  refused by kind (the whole trial of the journal)');
+  for (const row of rows.known) console.log(row);
+  console.log(`\nall journals: titles ${trial.episodes}: hybrid ${trial.hybridOwn}, words ${trial.wordsOwn}; next episode, of ${trial.chanceAsked}: hybrid ${trial.hybridNext}, words ${trial.wordsNext}; ` +
+    `known words, of ${trial.claims}: words ${trial.knownWords}, hybrid ${trial.knownHybrid}; a title query, median and longest ms: hybrid ${ms(median(trial.hybridTimes))} and ${ms(Math.max(0, ...trial.hybridTimes))}, words ${ms(median(trial.wordsTimes))} and ${ms(Math.max(0, ...trial.wordsTimes))}`);
+  console.log(`the embedding service: ${serviceFailure === null ? 'answered every request the trial needed' : `did not answer as it must, and the trial of the mode stopped (${serviceFailure})`}`);
+}
 console.log(`\nnames in a journal's directory the same after the replay as before it: ${besides.map(({ number, before, after }) => `${number.trim()}: ${same(before, after())}`).join('; ')}`);
 console.log(`calls that threw, by kind, all journals: ${exceptions}`);
 console.log(`replays that stopped before their end: ${stopped.length === 0 ? 'none' : stopped.join('; ')}`);
 console.log(`host: load average ${load()} at the end; resident memory ${megabytes(process.memoryUsage().rss)} MB`);
+if (serviceFailure !== null) process.exitCode = 1;
