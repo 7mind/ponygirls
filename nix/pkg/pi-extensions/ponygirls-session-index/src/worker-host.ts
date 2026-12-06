@@ -11,6 +11,9 @@ export const STOP_GRACE_MILLISECONDS = 10_000;
 /** How much of what the worker wrote before it ended is kept for whoever asks why. */
 export const DIAGNOSTIC_BYTES = 8 * 1024;
 
+/** The variables of the starting process that the worker gets: where `git` is, and where Git's configuration is. */
+export const WORKER_ENVIRONMENT = ['PATH', 'HOME', 'XDG_CONFIG_HOME'] as const;
+
 export interface WorkerOptions {
   /** The index's directory; the worker makes it where there is none. */
   readonly root: string;
@@ -37,6 +40,8 @@ export interface WorkerHandle {
 export function startWorker(options: WorkerOptions): WorkerHandle {
   const child = fork(fileURLToPath(new URL('./worker-process.ts', import.meta.url)), [], {
     execArgv: [`--max-old-space-size=${WORKER_HEAP_MEGABYTES}`],
+    // The worker asks Git for projects and needs nothing else of the environment of the process that starts it.
+    env: Object.fromEntries(WORKER_ENVIRONMENT.flatMap((name) => { const value = process.env[name]; return value === undefined ? [] : [[name, value]]; })),
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   let diagnostics = Buffer.alloc(0);

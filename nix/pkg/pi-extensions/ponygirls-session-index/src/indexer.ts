@@ -29,6 +29,8 @@ export const BATCH_FILE_BYTES = 16 << 20;
 export interface Limits { readonly batchDocuments: number; readonly batchTextBytes: number; readonly batchFileBytes: number }
 export const LIMITS: Limits = { batchDocuments: BATCH_DOCUMENTS, batchTextBytes: BATCH_TEXT_BYTES, batchFileBytes: BATCH_FILE_BYTES };
 
+/** A new host has thousands of files to give a row: a request to stop is heard after this many. */
+const REGISTRATIONS_A_BREATH = 256;
 /** A file whose header does not end within this many bytes is no session file, as Pi's own scan has it. */
 export const HEADER_SCAN_BYTES = 1 << 20;
 
@@ -83,7 +85,7 @@ export interface PassResult {
   readonly complete: boolean;
 }
 
-interface Header { readonly session: string; readonly cwd: string | null; readonly started: string | null; readonly end: number; readonly skippedLines: number }
+interface Header { readonly session: string; readonly cwd: string | null; readonly started: string | null; readonly end: number; readonly skippedLines: number; readonly windows: Windows }
 interface Document { readonly offset: number; readonly part: Part }
 type Counter = { files: number; registered: number; retired: number; puts: number; textBytesPut: number };
 
@@ -104,14 +106,17 @@ const byOriginThenPath = (a: FoundFile, b: FoundFile): number =>
 
 function readHeader(descriptor: number, size: number): Header | null {
   let skippedLines = 0;
+  const windows = new Windows(Buffer.alloc(0), Buffer.alloc(0));
   for (const line of linesOf(descriptor, 0, Math.min(size, HEADER_SCAN_BYTES))) {
+    windows.extend(line.bytes);
+    windows.extend(LINE_FEED_BYTES);
     let parsed: unknown;
     try { parsed = JSON.parse(line.bytes.toString('utf8')); } catch { parsed = undefined; }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) { skippedLines += 1; continue; }
     const header = parsed as Readonly<Record<string, unknown>>;
     // As Pi reads a file: its first entry is the header, or the file is no session.
     if (header.type !== 'session' || typeof header.id !== 'string' || header.id === '') return null;
-    return { session: header.id, cwd: typeof header.cwd === 'string' ? header.cwd : null, started: typeof header.timestamp === 'string' ? header.timestamp : null, end: line.end, skippedLines };
+    return { session: header.id, cwd: typeof header.cwd === 'string' ? header.cwd : null, started: typeof header.timestamp === 'string' ? header.timestamp : null, end: line.end, skippedLines, windows };
   }
   return null;
 }
@@ -225,7 +230,11 @@ export class Indexer {
       this.#retire(file.id, counter);
       known.delete(file.path);
     }
-    for (const file of found.filter((candidate) => !known.has(candidate.path)).sort(byOriginThenPath)) {
+    for (const [at, file] of found.filter((candidate) => !known.has(candidate.path)).sort(byOriginThenPath).entries()) {
+      if (at % REGISTRATIONS_A_BREATH === REGISTRATIONS_A_BREATH - 1) {
+        await this.#ports.breathe();
+        if (control.stopped()) return { ...counter, complete: false };
+      }
       this.#beat('listing');
       const registered = this.#guarded(() => this.#registerPath(file, counter));
       if (registered !== null && registered !== undefined) known.set(file.path, registered);
@@ -237,8 +246,10 @@ export class Indexer {
 
     for (const file of found.sort(byModifiedDescending)) {
       if (control.stopped()) return { ...counter, complete: false };
-      const row = catalogue.fileAt(file.path);
-      if (row === null || !this.#needsWork(row, file.status, setting)) continue;
+      const listed = known.get(file.path);
+      if (listed === undefined || !this.#needsWork(listed, file.status, setting)) continue;
+      const row = catalogue.file(listed.id);
+      if (row === null) continue;
       const complete = await this.#guarded(() => this.#index(row, file, setting, control, counter));
       if (complete === false) return { ...counter, complete: false };
     }
@@ -333,7 +344,7 @@ export class Indexer {
     const registered = this.#step('registered', () => this.#asHolder(() => catalogue.register({
       path: file.path, device: status.device, inode: status.inode, origin: file.origin,
       session: header.session, cwd: header.cwd, started: header.started, project, governing: file.governing,
-      offset: header.end, size: status.size, skippedLines: header.skippedLines, ...Windows.read(descriptor, header.end).digests(),
+      offset: header.end, size: status.size, skippedLines: header.skippedLines, ...header.windows.digests(),
     })));
     counter.registered += 1;
     return registered;

@@ -61,7 +61,7 @@ test('a second worker gets the lease when the holder was silent for the expiry, 
       assert.equal(first.indexer.holding, false);
       assert.equal(first.indexer.acquire(), false);
       await second.pass('everything');
-      assert.ok(second.steps.includes('advanced'));
+      assert.ok(second.index.catalogue.files().every((file) => file.seen !== null && file.seen.size === file.size), 'the second worker read what was appended');
     } finally {
       first.close();
       second.close();
