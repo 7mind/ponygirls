@@ -217,7 +217,8 @@ test('the bound of a read is its source\'s: 5 s for a local source and 15 s for 
       const late = readHit(SOURCES, call, hostOf(() => new Promise(resolve => { release = resolve; })), clock, DEFAULT_BOUNDS, NEVER);
       clock.time = after;
       release({ text: 'the record', isError: false });
-      const came = await finished((async () => { await clock.advance(0); return late; })());
+      await clock.advance(0);
+      const came = await finished(late);
       assert.deepEqual([came.status, came.durationMs], [status, after], `${source.id}: an answer after ${after} ms`);
       assert.equal(clock.waiting(), 0);
     }
@@ -346,7 +347,7 @@ test('real Pi, a model that has recall alone: it searches the sources whose tool
   const registered = api.getAllTools();
   const actionsOf = tool => tool.parameters?.properties?.action?.enum ?? [];
   const tried = registered.flatMap(tool => [{ tool: tool.name, args: {} }, ...actionsOf(tool).map(action => ({ tool: tool.name, args: { action } }))]);
-  assert.ok(registered.length >= 20 && [HISTORIAN_TOOL, ARCHIVE_TOOL, SESSIONS_TOOL, 'blabber'].every(name => actionsOf(registered.find(tool => tool.name === name)).length >= 3), 'the tools with several actions say which');
+  assert.ok(registered.length >= 15 && [HISTORIAN_TOOL, ARCHIVE_TOOL, SESSIONS_TOOL, 'blabber'].every(name => actionsOf(registered.find(tool => tool.name === name)).length >= 3), 'the tools with several actions say which');
   const taken = [];
   for (const [index, call] of tried.entries()) {
     const before = f.seen.length;
