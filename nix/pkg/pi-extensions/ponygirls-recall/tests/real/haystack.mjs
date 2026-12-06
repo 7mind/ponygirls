@@ -68,7 +68,7 @@ try {
 
   const cases = await recordCases(HAYSTACK, HAYSTACK_CASES, session);
   verifyHaystack(cases);
-  writeFixture('haystack', executable, cases);
+  writeFixture('haystack', executable, cases, []);
   console.log(await session.recall({ query: 'kestrel gateway', sources: ['haystack'], scope: 'all', limit: 2 }));
   assert.deepEqual(session.errors, []);
 } finally {
