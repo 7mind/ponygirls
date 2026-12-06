@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
@@ -107,6 +108,24 @@ export async function startServer(name, command, args, ready, environment = {}) 
     throw new Error(`${error.message}\n${output.slice(-4000)}`);
   }
   return { output: () => output };
+}
+
+/**
+ * An embedding service for one run, as the services' own suites stand one up: it answers `route` with the vector that
+ * `vectorOf` gives for each input text. No model takes part.
+ */
+export async function embeddingStub(route, vectorOf) {
+  const server = createHttpServer(async (request, response) => {
+    const body = [];
+    for await (const chunk of request) body.push(chunk);
+    if (request.method !== 'POST' || request.url !== route) { response.writeHead(404); response.end(); return; }
+    const { input } = JSON.parse(Buffer.concat(body).toString());
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ data: input.map((text, index) => ({ index, embedding: vectorOf(text) })) }));
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  cleanups.push(() => new Promise(done => { server.close(done); server.closeAllConnections(); }));
+  return `http://127.0.0.1:${server.address().port}${route}`;
 }
 
 /** The commit of the checkout and whether it has changes that are not committed: what a fixture says it was made at. */

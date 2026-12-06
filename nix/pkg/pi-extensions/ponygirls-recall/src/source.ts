@@ -8,7 +8,8 @@ export const RECALL_SCOPES = ['project', 'all'] as const;
 export type RecallScope = typeof RECALL_SCOPES[number];
 
 /** The arguments of a tool call, as JSON. */
-export type ToolArguments = Readonly<Record<string, string | number | boolean | null>>;
+export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [member: string]: JsonValue };
+export type ToolArguments = { readonly [argument: string]: JsonValue };
 export interface ToolCall { readonly tool: string; readonly args: ToolArguments }
 
 /** What a source can apply of a query. The core asks nothing of a source that cannot apply what was chosen. */
@@ -23,13 +24,16 @@ export interface SourceAbilities {
   readonly longestQuery: number | null;
 }
 
-/** The repository of the session, as the extensions name a project; unknown where it could not be resolved. */
-export type RepositoryName = { readonly kind: 'named'; readonly name: string } | { readonly kind: 'unknown'; readonly reason: string };
+/**
+ * The repository of the session, as the extensions name a project: its name, and the root of its main checkout (the
+ * directory itself outside a repository). Unknown where it could not be resolved.
+ */
+export type SessionRepository = { readonly kind: 'named'; readonly name: string; readonly root: string } | { readonly kind: 'unknown'; readonly reason: string };
 /** The project of the session that calls: what a source that knows a project narrows a search to under the scope `project`. */
 export interface SessionProject {
   /** The session's working directory. */
   readonly directory: string;
-  readonly repository: RepositoryName;
+  readonly repository: SessionRepository;
 }
 
 /** One query as the core puts it to one source: every member is one that the source said it can apply. */
