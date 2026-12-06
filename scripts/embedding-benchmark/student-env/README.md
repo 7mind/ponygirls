@@ -9,7 +9,7 @@ directory (`student/src/`, its local branch `b3-domain-stage`).
 | File | What |
 |---|---|
 | `paths.sh`, `flags.sh` | the paths of the runs; the trainer's flags by arm (the plan's section 4) |
-| `cpu.sh`, `gpu.sh`, `detached.sh` | one script detached, with a log and a status file; `gpu.sh` takes a GPU only when `nvidia-smi` shows no memory in use on it, and never GPU 0 |
+| `cpu.sh`, `gpu.sh`, `detached.sh` | one script detached, with a log and a status file; `gpu.sh` takes a GPU (or several, for a model loaded on two) only when `nvidia-smi` shows no memory in use on it, and never GPU 0 |
 | `stage1_data.sh` | stage 1 without a GPU: the written queries merged, the table, the builder, the check of A8, the harness's tables |
 | `teacher.sh`, `tokcache.sh` | a shard of the teacher's vectors by the harness's `embed.py`; the token cache with control 7.1 |
 | `stage1_gpu7.sh`, `stage1_finish.sh`, `wrong.sh` | the queries' teacher vectors, the anchors and the controls' vectors; the teacher array and the controls A9 (i) to (iv); the deliberately wrong computations of the plan's 12.6 |
@@ -19,5 +19,33 @@ directory (`student/src/`, its local branch `b3-domain-stage`).
 | `stage2_tail.sh` | the end of stage 2 once every pooled pair has a grade: the check of A7, the measures of both runs, the reading |
 | `screen.sh`, `without_cudnn_attention.py` | control 7.4, the general screen of one model directory, run with the cuDNN attention backend off as the harness embeds |
 | `after_queue.sh` | the screen and the start's agreement report after the queue's last GPU job (it stopped with the queue on 2026-12-05; the jobs were started by hand) |
+| `stage3_jobs.py` | stage 3, the final test, as a list of jobs for `gpu_queue.py`; the same list for a rehearsal of it on scratch copies (`student_rehearsal.py`) |
+| `serving_check.sh` | the serving check of the chosen checkpoint (the plan's A10; `student_serving.py`): the texts, the launcher's weights directory, the harness's vectors, a start of the model server for each of 768, 256 and 128, the comparison |
 
 With `NAME=trial` the stage 1 launchers run on a trial corpus of 100 sessions: the rehearsal the plan's 12.6 names.
+
+## Stage 3: the final test, once
+
+By the coordinator's word and not before 2026-12-08T01:00:00Z, on the GPUs the coordinator names (never GPU 0).
+The plan's 12.8 says which command holds which sentence; this is what the operator does.
+
+1. The scripts' directory has no uncommitted change, and stays so: no commit is made between the manifest and the
+   scoring (the scoring refuses another commit of the scripts).
+2. The job list, with the number of instances of the judge of another family (each takes two GPUs; three on six
+   GPUs), and the queue:
+
+       python3 stage3_jobs.py $S/tmp/stage3-jobs.json final 3
+       nohup setsid python3 $S/env/gpu_queue.py $S/tmp/stage3-jobs.json 1,2,3,4,5,6 $S/logs/stage3-queue.status 4 &
+
+   The first job scans the transcripts; `final_prepare.py queries` refuses a scan that began before the window's
+   end. Every job has `$S/logs/final-<name>.log` and `.status`; the queue's lines are in its status file.
+3. A failed job stops the queue; a queue started again goes on after the jobs that ended 0. Nothing is deleted to
+   make a job pass, with one exception: a part of a judge's grading that stopped half-way leaves its part file
+   (`<view>/judge/parts/…`), which holds no line of the store and is removed before the part is graded again.
+4. The last jobs are the scoring (`student_rule.py final`: `$S/final/final.json`, written once) and its tables
+   (`final-tables.log`). A scoring that refuses is reported to the coordinator with its message; the result of a
+   scoring is never removed.
+
+A rehearsal runs the same list on scratch copies (`stage3_jobs.py <list> rehearsal <directory> <instances>` after
+`student_rehearsal.py scratch`); its five steps that are bound to a setting are the rehearsal's own, its runs are
+`rehearsal` and `rehearsal-reserved`, and its result is `rehearsal.json` in its own directory.
