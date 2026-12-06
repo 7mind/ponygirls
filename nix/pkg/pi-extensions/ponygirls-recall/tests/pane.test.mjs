@@ -340,7 +340,7 @@ test('at 60 columns the Sources tab is a record a source and the Stats tab drops
   for (const width of [40, 60]) for (const tab of [TAB, TAB]) { pane.handleInput(tab); assert.ok(pane.render(width).every(line => line.length <= width), `${width}`); }
   // At 100 the table is whole and names nothing.
   assert.equal(lines(pane, 100).some(line => line.includes('hidden at this width')), false);
-  assert.equal(lines(pane, 100)[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST           WHEN    LATENCY');
+  assert.equal(lines(pane, 100)[1], '  SOURCE           CALLS  OK  EMPTY  FAILED  TIMEOUT  N/A  LAST           WHEN      LATENCY');
   pane.handleInput(ESCAPE); await ended(showing, 'the command ends');
 });
 
