@@ -19,12 +19,17 @@ export function mayBeTarget(engine, text) {
   return new Set(plain).size >= MIN_PLAIN_WORDS && units(plain) >= MIN_PLAIN_SHARE * units(words);
 }
 
-/** The committed targets, each with its document and the text of its chunk; fails where a target is no chunk of
- *  the corpus as the engine cuts it now. */
+/** The committed targets of the first check. */
 export function committedTargets(documents, chunks) {
+  return targetsIn(TARGETS_FILE, documents, chunks);
+}
+
+/** The targets of a committed file, each with its document and the text of its chunk; fails where a target is no
+ *  chunk of the corpus as the engine cuts it now. */
+export function targetsIn(file, documents, chunks) {
   const byKey = new Map(documents.map((document) => [document.key, document]));
   const held = new Set(chunks.map(({ key, digest, start, length }) => JSON.stringify([key, digest, start, length])));
-  return readJson(TARGETS_FILE).map((target) => {
+  return readJson(file).map((target) => {
     if (!held.has(JSON.stringify([target.key, target.digest, target.start, target.length]))) throw new Error(`target ${target.id} is no chunk of the corpus`);
     return { ...target, text: chunkText(byKey.get(target.key), target) };
   });
