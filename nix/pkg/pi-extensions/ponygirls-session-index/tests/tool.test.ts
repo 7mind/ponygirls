@@ -6,7 +6,7 @@ import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import { queryOf } from '../../ponygirls-recall/src/tool.ts';
 import { answerText } from '../src/answer-text.ts';
 import { compareInstants, instantOf, stampOf } from '../src/dates.ts';
-import { QUESTION_THREAD, type Asking } from '../src/asking.ts';
+import { QUESTION_THREAD, WALL_CLOCK, type Asking } from '../src/asking.ts';
 import { QUESTION_BOUND_MILLISECONDS, type Found, type IndexState, type Listed, type SessionShown } from '../src/question.ts';
 import { DESCRIPTION, RECALL_TOOL, parameters, recallTool, requestOf, type RecallParameters } from '../src/tool.ts';
 
@@ -129,4 +129,29 @@ test('a call hands the question its session\'s file and, for the scope "project"
   root = null;
   await assert.rejects(call({ action: 'list' }), /Not answered: the session index is switched off in this session/);
   assert.equal(asked.length, 3, 'neither asked anything');
+});
+
+test('the tool asks every question under the production bound and by the wall clock', async () => {
+  const asked: Asking[] = [];
+  const listed: Listed = { kind: 'listed', sessions: [], total: 0, ownAmong: false, view: 'e3b0c44298fc1c14', state: WHOLE };
+  const tool = recallTool({ root: () => '/root-of-the-index', setting: () => 'everything', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
+  const context = { cwd: '/work/here', sessionManager: { getSessionFile: () => undefined } } as unknown as Parameters<typeof tool.execute>[4];
+  for (const params of [{ action: 'find', query: 'a' }, { action: 'find', query: 'abc', mode: 'literal', scope: 'all' }, { action: 'list' }, { action: 'read', session: 's' }]) await tool.execute('id', params as RecallParameters, undefined, undefined, context);
+  assert.equal(asked.length, 4);
+  for (const asking of asked) {
+    assert.equal(asking.bound, QUESTION_BOUND_MILLISECONDS);
+    assert.equal(asking.clock, WALL_CLOCK, 'the clock of a session is the host\'s');
+    assert.equal(asking.thread, QUESTION_THREAD);
+  }
+  assert.equal(QUESTION_BOUND_MILLISECONDS, 4_000);
+
+  // The wall clock is the host's: it comes when its time has passed, not before, and not at all once it is forgotten.
+  const started = performance.now();
+  await new Promise<void>((resolve) => { WALL_CLOCK(40, resolve); });
+  assert.ok(performance.now() - started >= 39);
+  let came = false;
+  const forget = WALL_CLOCK(10, () => { came = true; });
+  forget();
+  await new Promise<void>((resolve) => { WALL_CLOCK(60, resolve); });
+  assert.equal(came, false);
 });
