@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  EmbeddingError, GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, LEG_WINDOW, STALE_CHECK_MILLISECONDS, TAIL_EXACT_VECTORS, manifestId, nodeGraphFiles, openSearchIndex, openSemanticReader,
+  EmbeddingError, GRAPH_SAVE_AFTER_VECTORS, GRAPH_SAVE_INTERVAL_MILLISECONDS, LEG_WINDOW, TAIL_EXACT_VECTORS, manifestId, nodeGraphFiles, openSearchIndex, openSemanticReader,
   openSemanticSearch, openSemanticWriter, openVectors,
   type BoundEmbedder, type EmbeddingManifest, type EmbeddingService, type GraphSavePolicy, type Page, type Scope, type SearchIndex, type SemanticReader, type SemanticWriter,
 } from '../src/index.ts';
@@ -108,23 +108,30 @@ test('the steps of the writer save the graph when it has taken in enough vectors
   again.index.close();
 }));
 
-test('a graph that the writer builds again for its dead keys is not saved in the place of the saved one until it holds as much', () => withPlace(async (place) => {
-  const { index, writer, texts, graphClock } = writing(place, new ScriptedService(FIRST_MANIFEST), new Texts(), { afterVectors: 1, intervalMilliseconds: 0 });
+test('a save that is due counts the dead keys of the graph: a graph with too many is built again, and not saved in the place of the saved one until it holds as much', () => withPlace(async (place) => {
+  const { index, writer, texts } = writing(place, new ScriptedService(FIRST_MANIFEST), new Texts(), { afterVectors: 1, intervalMilliseconds: 0 });
   const keys = putNumbered(index, texts, 'n', 40);
   await stepsToTheEnd(writer, WHOLE);
   assert.deepEqual([writer.status().graph?.saved?.vectors, writer.status().graph?.unsaved], [40, 0]);
   const saved = writer.status().graph?.saved?.generation;
   index.transaction(() => { for (const key of keys.slice(0, 15)) index.remove(key); });
-  graphClock.advance(STALE_CHECK_MILLISECONDS);
-  // The step discards the graph and takes in ten vectors: enough for the policy, and fewer than the file holds.
+  // Steps without a new vector count nothing and save nothing.
+  assert.equal((await writer.step(WHOLE, NEVER_ABORTED)).more, false);
+  assert.deepEqual([writer.status().graph?.saved?.generation, writer.status().graph?.behind], [saved, false]);
+  // Two new vectors make a save due: it finds 15 dead keys of 42, discards the graph, and the step says there is more.
+  putNumbered(index, texts, 'm', 2);
+  const discarding = await writer.step({ vectors: 10, milliseconds: Number.MAX_VALUE }, NEVER_ABORTED);
+  assert.deepEqual([discarding.embedded, discarding.more], [2, true]);
+  assert.deepEqual([writer.status().graph?.saved?.generation, writer.status().graph?.unsaved, writer.status().graph?.behind], [saved, 0, true]);
   await writer.step({ vectors: 10, milliseconds: Number.MAX_VALUE }, NEVER_ABORTED);
   assert.deepEqual([writer.status().graph?.saved?.generation, writer.status().graph?.unsaved, writer.status().graph?.behind], [saved, 10, true]);
+  assert.equal(writer.save(), null, 'also a save that is asked for writes no graph that holds less than the saved one');
   const { index: readIndex, reader } = reading(place, new ScriptedService(FIRST_MANIFEST));
-  assert.deepEqual([reader.status().graph?.mapped?.vectors, reader.status().graph?.lacking], [40, 0], 'a reader still has the whole graph');
+  assert.deepEqual([reader.status().graph?.mapped?.vectors, reader.status().graph?.newer, reader.status().graph?.lacking], [40, 2, 0], 'a reader still has the whole graph');
   await stepsToTheEnd(writer, WHOLE);
   const rebuilt = writer.status().graph;
-  assert.deepEqual([rebuilt?.saved?.generation, rebuilt?.saved?.vectors, rebuilt?.unsaved, rebuilt?.behind], [(saved as number) + 1, 25, 0, false]);
-  assert.equal(reader.status().graph?.mapped?.vectors, 25);
+  assert.deepEqual([rebuilt?.saved?.generation, rebuilt?.saved?.vectors, rebuilt?.unsaved, rebuilt?.behind], [(saved as number) + 1, 27, 0, false]);
+  assert.deepEqual([reader.status().graph?.mapped?.vectors, reader.status().graph?.newer], [27, 0]);
   index.close();
   readIndex.close();
 }));
