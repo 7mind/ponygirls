@@ -9,7 +9,7 @@ import { find, list } from '../src/asked.ts';
 import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, type Question } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex } from '../src/session-index.ts';
-import { fixtures } from './recall-support.ts';
+import { FIRST_PAGE, fixtures } from './recall-support.ts';
 import { Corpus, bench, holdingBench, withScratch } from './support.ts';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 
@@ -26,7 +26,7 @@ test('the defaults: a question is ended after 4 s, and stops what it can leave a
   assert.equal(MAX_LIMIT, 20);
 });
 
-test('a question asked in its thread is answered as the same question asked in place, with the project told by Git', async () => {
+test('a question asked in its thread is answered as the same question asked in place', async () => {
   await withScratch(async (scratch) => {
     const corpus = new Corpus(scratch);
     const files = fixtures(corpus, scratch, 71);
@@ -37,19 +37,20 @@ test('a question asked in its thread is answered as the same question asked in p
       await built.pass('everything');
       const filter = { project: null, session: null, after: null, before: null };
       const questions: Question[] = [
-        { kind: 'find', query: 'alpha bravo', mode: 'words', filter, limit: 5, offset: 0, setting: 'everything' },
-        { kind: 'find', query: 'alpha bravo', mode: 'literal', filter, limit: 5, offset: 0, setting: 'everything' },
-        { kind: 'list', filter, limit: 5, offset: 0, setting: 'everything' },
+        { kind: 'find', query: 'alpha bravo', mode: 'words', filter, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE },
+        { kind: 'find', query: 'alpha bravo', mode: 'literal', filter, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE },
+        { kind: 'list', filter, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE },
       ];
       for (const question of questions) {
-        // Narrowed to the project of a working directory, which the thread asks Git for.
-        const outcome = await ask({ root, question, projectOf: files[0]!.project, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
-        const narrowed = { ...question, filter: { ...filter, project: files[0]!.project } };
-        const inPlace = narrowed.kind === 'find' ? find(built.index, redaction, narrowed as Extract<Question, { kind: 'find' }>, { over: () => false }) : list(built.index, redaction, narrowed as Extract<Question, { kind: 'list' }>);
+        const narrowed = { ...question, filter: { ...filter, project: files[0]!.project } } as Question;
+        const outcome = await ask({ root, question: narrowed, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+        const asking = { index: built.index, redaction, ownFile: null };
+        const inPlace = narrowed.kind === 'find' ? find(asking, narrowed, { over: () => false }) : narrowed.kind === 'list' ? list(asking, narrowed) : null;
+        assert.ok(inPlace !== null);
         assert.deepEqual(outcome, { kind: 'answered', answer: inPlace });
         assert.ok(inPlace.kind === 'found' ? inPlace.hits.length > 0 : inPlace.kind === 'listed' && inPlace.sessions.length > 0);
       }
-      const whole = await ask({ root, question: questions[2]!, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const whole = await ask({ root, question: questions[2]!, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
       assert.ok(whole.kind === 'answered' && whole.answer.kind === 'listed' && whole.answer.total === 16);
     } finally {
       built.close();
@@ -65,13 +66,13 @@ test('a question that takes longer than the bound is ended at the bound and answ
     const built = holdingBench({ root, agentDirectory: corpus.agentDirectory });
     await built.pass('everything');
     built.close();
-    const question: Question = { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything' };
+    const question: Question = { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE };
 
     // A timer of this thread, which a search that ran in this thread would hold.
     const ticks: number[] = [];
     const timer = setInterval(() => ticks.push(performance.now()), TICK_MILLISECONDS);
     const started = performance.now();
-    const outcome = await ask({ root, question, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
     const took = performance.now() - started;
     clearInterval(timer);
     assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
@@ -81,7 +82,7 @@ test('a question that takes longer than the bound is ended at the bound and answ
     assert.ok(ticks.length >= SHORT_BOUND_MILLISECONDS / TICK_MILLISECONDS / 2 && Math.max(...gaps) < SHORT_BOUND_MILLISECONDS / 2, 'the timer of the asking thread fired all the while');
 
     // The same slow thread under a bound that it meets is answered: the bound is what ended the other.
-    const patient = await ask({ root, question, projectOf: null, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const patient = await ask({ root, question, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
     assert.ok(patient.kind === 'answered' && patient.answer.kind === 'listed');
   });
 });
@@ -92,7 +93,7 @@ test('a question whose call is cancelled is ended at once', async () => {
     const root = join(scratch, 'index');
     const cancel = new AbortController();
     const started = performance.now();
-    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything' }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal });
+    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal });
     setTimeout(() => cancel.abort(), 50);
     assert.deepEqual(await pending, { kind: 'failed', reason: 'the call was cancelled' });
     assert.ok(performance.now() - started < 2_000);
@@ -105,9 +106,9 @@ test('what the index lacks is said: a root that no worker has built, files that 
     const corpus = new Corpus(scratch);
     fixtures(corpus, scratch, 71);
     const root = join(scratch, 'index');
-    const question: Question = { kind: 'find', query: 'alpha', mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything' };
+    const question: Question = { kind: 'find', query: 'alpha', mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE };
     const state = async () => {
-      const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const outcome = await ask({ root, question, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
       assert.ok(outcome.kind === 'answered' && outcome.answer.kind === 'found');
       return { ...outcome.answer.state, sessions: outcome.answer.sessions };
     };
