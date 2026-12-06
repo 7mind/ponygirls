@@ -34,7 +34,7 @@ Its annotations say that it only reads; `reachesTools` names the tools of the so
 
 The parameters are one flat object, and a `null` is an argument left out, as in the sources' own tools. A call
 is refused only for what is wrong with the call itself: a blank query, an unknown source id (the refusal names
-the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form.
+the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form or one that the calendar does not have.
 
 ### What a call does
 

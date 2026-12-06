@@ -12,6 +12,13 @@ export const DEFAULT_LIMIT = 3;
 export const MAX_LIMIT = 10;
 /** A calendar date, or a date and time with its zone. */
 const DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+const DAY_CHARS = 'YYYY-MM-DD'.length;
+/** Whether a text of the form above names a day of the calendar and a time of the clock: the parser alone takes 31 February for 3 March. */
+function isDate(value: string): boolean {
+  if (!DATE.test(value) || Number.isNaN(Date.parse(value))) return false;
+  const day = value.slice(0, DAY_CHARS);
+  return new Date(Date.parse(day)).toISOString().slice(0, DAY_CHARS) === day;
+}
 /** A signal that nothing aborts, for a call that pi gave none. */
 const NEVER_ABORTED = new AbortController().signal;
 
@@ -81,7 +88,7 @@ export function queryOf(params: RecallParameters, sources: readonly RecallSource
   if (mode === undefined) throw new Error(`mode must be one of: ${RECALL_MODES.join(', ')}`);
   const date = (name: 'after' | 'before'): string | null => {
     const value = given(params[name]);
-    if (value !== null && (!DATE.test(value) || Number.isNaN(Date.parse(value)))) throw new Error(`${name} must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z`);
+    if (value !== null && !isDate(value)) throw new Error(`${name} must be a date as YYYY-MM-DD, or a date and time with its zone as 2026-12-06T10:00:00Z`);
     return value;
   };
   const limit = given(params.limit) ?? DEFAULT_LIMIT;

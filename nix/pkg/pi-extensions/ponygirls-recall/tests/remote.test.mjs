@@ -260,6 +260,11 @@ test('the recorded answers as recall shows them: each source under its heading, 
   assert.ok(text.includes('   read: mcp__haystack__get {"key":"recall-fixture:decision-kestrel-gateway"}\n'));
   assert.ok(/   read: mcp__manure__get_artifact \{"artifact_id":"[0-9a-f]{32}"\}\n/.test(text));
   assert.ok(/   read: mcp__chronicle__read_message_context \{"sessionId":"[0-9a-f-]{36}","view":\{"revision":1,"generationId":"[0-9a-f-]{36}"\},"anchor":\{"messageId":"[a-z0-9-]+","start":\d+,"end":\d+\},"beforeBytes":2048,"afterBytes":2048\}\n/.test(text));
+  // The text that pi cuts above 20 KB is not what an MCP adapter reads: the structured answer is whole.
+  for (const source of [HAYSTACK, CHRONICLE, MANURE]) {
+    const cut = { ...recorded(source, GOOD[source.id]), text: 'mode: lex\n…20000 chars truncated…\n}' };
+    assert.equal((await asked(source, { mode: 'lexical' }, { [source.id]: cut })).result.status, 'answered', `${source.id}: read from the structured content`);
+  }
   // A source's own default is named by the mode it says it answered in.
   const own = await asked(HAYSTACK, { mode: null }, { haystack: recorded(HAYSTACK, 'its own default, the project') });
   assert.deepEqual([own.result.status, own.result.mode, own.result.modeChosen], ['answered', 'hybrid', false]);
