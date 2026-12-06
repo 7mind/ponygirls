@@ -11,7 +11,19 @@ import { RECALL_TOOL } from '../src/tool.ts';
 import { RECALL_FIRST_LINE } from '../src/answer.ts';
 import { EXTENSION_NAMES, archivableHistory, archive, journalOf, realSession } from './fixtures.mjs';
 
+// No call here names its sources: each is put to every source of the list, and a session of these tests has no MCP server.
 const recallCall = (id, args) => ({ id, name: RECALL_TOOL, arguments: args });
+const unregistered = (server, tool) => `its tool mcp__${server}__${tool} is not registered in this session: no MCP server ${server} is configured, or it has not connected in this session (/mcp shows which)`;
+/** The three remote sources as a session without their servers has them, in the order of the list. */
+const REMOTE_SILENT = [
+  { id: 'haystack', title: 'Haystack', status: 'not-installed', reason: unregistered('haystack', 'retrieve') },
+  { id: 'chronicle', title: 'Chronicle', status: 'not-installed', reason: unregistered('chronicle', 'search_sessions') },
+  { id: 'manure', title: 'Manure', status: 'not-installed', reason: unregistered('manure', 'search') },
+];
+const silentLine = ({ id, title, reason }) => `- ${title} (${id}): not installed; ${reason}\n`;
+const [HAYSTACK_SILENT, CHRONICLE_SILENT, MANURE_SILENT] = REMOTE_SILENT;
+/** The sources without hits of a call, in the order of the list: the remote ones with the local ones in their places. */
+const silentWith = ({ historian = [], archive = [] }) => [HAYSTACK_SILENT, ...historian, CHRONICLE_SILENT, ...archive, MANURE_SILENT];
 const journalWithAnEpisode = t => (agentDir, cwd) => journalOf(t, agentDir, cwd).begin('an-earlier-session', 'Gateway restart', ['The KESTREL gateway was restarted at noon', 'The restart cleared the queue']);
 
 test('real Pi: one recall reaches the Historian and the context archive, and a tool_call handler sees the nested calls with their parent', { timeout: 60000 }, async t => {
@@ -22,8 +34,10 @@ test('real Pi: one recall reaches the Historian and the context archive, and a t
   const text = message.content[0].text;
   assert.ok(text.startsWith(`${RECALL_FIRST_LINE}\n\n## Historian (historian): 1 of 1 hits, mode words (its own: none was chosen), searched this project's journal\n`), text);
   assert.ok(text.includes("\n## Context archive (archive): 1 of 12 hits, mode words (its own: none was chosen), searched the archived tool text of this session's branch\n"), text);
-  assert.equal(text.includes('Sources without hits'), false);
+  // The sources that this session does not have are named after the hits, each with its status.
+  assert.ok(text.endsWith(`\nSources without hits:\n${REMOTE_SILENT.map(silentLine).join('')}`), text);
   assert.deepEqual(message.details.groups.map(group => [group.id, group.hits.length]), [['historian', 1], ['archive', 1]]);
+  assert.deepEqual(message.details.silent, REMOTE_SILENT);
   // The model's call and the two calls it made, as a handler of another extension sees them.
   assert.deepEqual(f.seen.filter(call => call.tool !== 'bash').map(call => [call.tool, call.id, call.parent]), [
     [RECALL_TOOL, 'one', undefined], [HISTORIAN_TOOL, 'one/1', 'one'], [ARCHIVE_TOOL, 'one/2', 'one'],
@@ -34,7 +48,7 @@ test('real Pi: one recall reaches the Historian and the context archive, and a t
   assert.deepEqual(results.map(entry => entry.message.toolName), [RECALL_TOOL]);
   // What the model is told of the tool.
   const declared = f.declared.at(-1).find(tool => tool.name === RECALL_TOOL);
-  assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: historian ('));
+  assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: haystack ('));
   assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
   assert.deepEqual(f.errors, []);
 });
@@ -45,9 +59,9 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   await archive(f);
   const [withdrawn] = await f.turn([recallCall('withdrawn', { query: 'kestrel gateway', limit: 1 })]);
   assert.deepEqual(withdrawn.details.groups.map(group => group.id), ['archive'], 'the archive still answers');
-  assert.deepEqual(withdrawn.details.silent, [{ id: 'historian', title: 'Historian', status: 'unavailable',
-    reason: "its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode" }]);
-  assert.ok(withdrawn.content[0].text.endsWith("\nSources without hits:\n- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode\n"));
+  assert.deepEqual(withdrawn.details.silent, silentWith({ historian: [{ id: 'historian', title: 'Historian', status: 'unavailable',
+    reason: "its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode" }] }));
+  assert.ok(withdrawn.content[0].text.endsWith(`\nSources without hits:\n${silentLine(HAYSTACK_SILENT)}- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode\n${silentLine(CHRONICLE_SILENT)}${silentLine(MANURE_SILENT)}`));
   assert.deepEqual(f.seen.filter(call => call.parent === 'withdrawn').map(call => call.tool), [ARCHIVE_TOOL]);
   assert.deepEqual(f.errors, []);
 
@@ -56,9 +70,10 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   await bare.session.prompt('/context-archive off');
   const [nothing] = await bare.turn([recallCall('nothing', { query: 'kestrel gateway' })]);
   assert.equal(nothing.isError, false, 'a call that reaches no source is still an answer');
-  assert.equal(nothing.content[0].text, `${RECALL_FIRST_LINE}\n\nSources without hits:\n` +
-    '- Historian (historian): not installed; its tool historian_recall is not registered in this session\n' +
-    '- Context archive (archive): unavailable; its tool context_recall is withdrawn: the context archive offers it while it is on for this session or this branch has archives\n');
+  assert.equal(nothing.content[0].text, `${RECALL_FIRST_LINE}\n\nSources without hits:\n${silentLine(HAYSTACK_SILENT)}` +
+    // A tool that is no MCP server's is not registered, and no more is said.
+    `- Historian (historian): not installed; its tool historian_recall is not registered in this session\n${silentLine(CHRONICLE_SILENT)}` +
+    `- Context archive (archive): unavailable; its tool context_recall is withdrawn: the context archive offers it while it is on for this session or this branch has archives\n${silentLine(MANURE_SILENT)}`);
   assert.deepEqual(bare.seen.filter(call => call.parent !== undefined), [], 'nothing was called');
   assert.equal(nothing.nestedCalls, undefined);
   assert.deepEqual(bare.errors, []);
@@ -70,24 +85,23 @@ test('real Pi: a hook that refuses a nested call fails that source alone, and a 
   await archive(f);
   const [blocked] = await f.turn([recallCall('blocked', { query: 'kestrel gateway', limit: 1 })]);
   assert.deepEqual(blocked.details.groups.map(group => [group.id, group.hits.length]), [['archive', 1]]);
-  assert.deepEqual(blocked.details.silent, [{ id: 'historian', title: 'Historian', status: 'failed', reason: 'journal reads are not approved here' }]);
+  assert.deepEqual(blocked.details.silent, silentWith({ historian: [{ id: 'historian', title: 'Historian', status: 'failed', reason: 'journal reads are not approved here' }] }));
   // Pi lets a tool call a direct tool only while it is active.
   f.session.setActiveToolsByName(f.session.getActiveToolNames().filter(name => name !== ARCHIVE_TOOL));
   const [inactive] = await f.turn([recallCall('inactive', { query: 'kestrel gateway', limit: 1 })]);
-  assert.deepEqual(inactive.details.silent.map(source => [source.id, source.status, source.reason]), [
-    ['historian', 'failed', 'journal reads are not approved here'],
-    ['archive', 'unavailable', 'its tool context_recall is registered but not active in this session, so no tool can call it'],
-  ]);
+  assert.deepEqual(inactive.details.silent, silentWith({ historian: [{ id: 'historian', title: 'Historian', status: 'failed', reason: 'journal reads are not approved here' }],
+    archive: [{ id: 'archive', title: 'Context archive', status: 'unavailable', reason: 'its tool context_recall is registered but not active in this session, so no tool can call it' }] }));
   assert.deepEqual(f.seen.filter(call => call.parent === 'inactive').map(call => call.tool), [HISTORIAN_TOOL]);
   assert.deepEqual(f.errors, []);
 });
 
-test('real Pi: in a session that never calls recall the extension has registered the tool and done nothing else', { timeout: 60000 }, async t => {
+test('real Pi: in a session that never calls recall the extension has registered the tool and the command of its pane, and done nothing else', { timeout: 60000 }, async t => {
   const f = await realSession(t, { history: archivableHistory, prepare: journalWithAnEpisode(t) });
   const extension = f.loader.getExtensions().extensions.find(each => each.path.endsWith('ponygirls-recall'));
   assert.deepEqual([...extension.tools.keys()], [RECALL_TOOL]);
-  assert.deepEqual([extension.handlers.size, extension.commands.size, extension.flags.size, extension.shortcuts.size, extension.messageRenderers.size], [0, 0, 0, 0, 0],
-    'no handler of any event, no command, no flag, no shortcut, no renderer');
+  assert.deepEqual([...extension.commands.keys()], ['recall']);
+  assert.deepEqual([extension.handlers.size, extension.flags.size, extension.shortcuts.size, extension.messageRenderers.size], [0, 0, 0, 0],
+    'no handler of any event, no flag, no shortcut, no renderer');
   await archive(f);
   const [read] = await f.turn([{ id: 'own', name: HISTORIAN_TOOL, arguments: { action: 'list' } }]);
   assert.equal(read.isError, false, "a source's own tool works as before");

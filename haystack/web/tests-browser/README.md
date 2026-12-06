@@ -222,19 +222,32 @@ The leg ends with the scenarios of the dashboard's Models view (`models-scenario
 a server without the view (the page's one question answered 404 in the browser: no entry, no outlet, `#models`
 read as any unknown fragment, `#models?project=notes` as the old Browse link it then is), a server that does not
 say whether it has the view (the question answered 503, and not answered: the entry is offered and the view says
-what it could not read), the lexical-only server ("Not configured"), the navigation (a first load at `#models`,
+what it could not read), a server that never answers the question (on a page whose clock stands still: no entry
+and no outlet until the view module's own deadline of a request, `MODELS_REQUEST_TIMEOUT_MS`, a millisecond before
+it too; at it the page ends the request, offers the entry, and the view opens and reads the server itself), the
+lexical-only server ("Not configured"), the navigation (a first load at `#models`,
 the entries of the navigation, a scrolled list and a scrolled answer of Search that return after Back, the same
 outlet under the same parent, sign-out), an address that begins `#models` and reads as an old Browse link (the
 view is shown and the address stays, also while the server has not answered yet), and the shared module's own
 scenario (`shared/models-web/tests/e2e/view.mjs`, with the page's clock installed). Each asserts that the page's
 content security policy refused nothing; the lexical-only and the last scenario also that nothing in the outlet
-is styled inline. The last scenario is the only place where the server's own loop, its plane and the page meet:
-the card of the stub's model, the index line with every record of the leg embedded, and a recorded point of the
-hour in the Latency chart and its data. A server has no clock to move, so that scenario waits in real time for
-one minute boundary of the server, reopening the view as a reader would. Its bound is 90 s, one deadline from the
-first reading of the page to the reading that shows the point. It bounds the waits for the page, each of which is
-given what is left of it, and a point that shows late, which fails the scenario as one never shown does. It does
-not bound a read of the page that takes no timeout (a count, the texts the failure's own message quotes): a page
-that stops answering there is ended by the whole run's bound, as a failure of the run and not in the scenario's
-words. It is last so that the boundary mostly passes while the leg's other checks run. The whole run's bound is
+is styled inline. The last scenario is the only place where the server's own loop, its plane and the page meet.
+A server has no clock to move, so that scenario reads the view in real time until a minute boundary's write of
+the server shows. It reads the view first (its baseline, with the card of the stub's model), makes one search by
+meaning of its own through the page, so that the loop has a call to write, and then reopens the view as a reader
+would. What it observes: a later reading lists a recorded point with a call that the baseline reading did not
+list (a minute that is not among the baseline's recorded points, or is there with fewer calls), the Calls figure
+is higher, the Latency chart is not empty, and the index line counts every record of the leg as embedded. What
+that is taken to show, on a host whose clock does not step back between the two readings: the server's loop
+wrote a row of its readings after the server had read the store for the baseline reading, at a real boundary of
+its clock, and the page showed it. What it does not establish: which call the new point counts; whether the
+boundary came before or after the scenario's search; that the write came after the page had shown the baseline;
+anything on a host whose clock steps back, where the check can pass on a row that was written before. A point
+that the baseline reading lists with as many calls cannot satisfy it. Its bound is 90 s, one outer bound from the
+page open and signed in to the last check; the terms it allows each part (a reading, the search, the time to the
+next boundary, the loop's probe and write, the readings that show the point) stand beside the constant in
+`models-scenarios.mjs` and come to 80 s. Whatever stalls, the scenario ends at the bound, as a failure in its own
+words made of what it had noted until then: each step's time against its allowance, the step under way among
+them, whether the loop's write had shown, and the host's load as a figure. It waits for a boundary's write to
+show: at most the minute in progress and what the terms allow the loop and the readings. The whole run's bound is
 the script's (660 s), which this scenario does not change.
