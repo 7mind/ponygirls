@@ -4,6 +4,7 @@ import { estimateTokens, type ModelRegistry } from '@earendil-works/pi-coding-ag
 import { MAX_OUTPUT_CHARS, type Batch, type Proposal, type ReceiptMeta, type Revision } from './model.ts';
 import { constrainOutput, validateOutput } from './output.ts';
 import { attemptUsage, WorkerFailure, type AttemptMetrics, type FailureCode } from './attempt.ts';
+import { ProposalValidationError, type ResponseValidationDiagnostic } from './validation.ts';
 
 export interface WorkerModel { provider: string; id: string; thinking: ThinkingLevel }
 export interface WorkerResult { proposals: Proposal[]; meta: ReceiptMeta; metrics: AttemptMetrics }
@@ -39,7 +40,7 @@ export class HistorianWorker {
   }
   private async execute(batch: Batch, recent: Revision[], config: WorkerModel, focus: string, signal: AbortSignal): Promise<WorkerResult> {
     const metrics: AttemptMetrics = { responseChars: null, usage: null };
-    const failure = (code: FailureCode) => new WorkerFailure(code, metrics);
+    const failure = (code: FailureCode, validation?: ResponseValidationDiagnostic) => new WorkerFailure(code, metrics, validation);
     if (this.inFlight !== null) throw failure('busy');
     if (signal.aborted) throw failure('cancelled');
     const model = this.registry.find(config.provider, config.id);
@@ -88,9 +89,13 @@ export class HistorianWorker {
       const allowed = new Set(batch.evidence.map(e => e.ref));
       for (const r of recent) for (const c of r.claims) for (const ref of c.evidence) allowed.add(ref);
       let parsed: unknown;
-      try { parsed = JSON.parse(output); } catch { throw failure('invalid-json'); }
+      try { parsed = JSON.parse(output); } catch { throw failure('invalid-json', { rule: 'json-syntax', path: '$' }); }
       let proposals: Proposal[];
-      try { proposals = validateOutput(parsed, allowed); } catch { throw failure('invalid-proposals'); }
+      try { proposals = validateOutput(parsed, allowed); }
+      catch (error) {
+        if (!(error instanceof ProposalValidationError)) throw error;
+        throw failure('invalid-proposals', error.diagnostic);
+      }
       return { proposals, metrics, meta: { provider: model.provider, model: model.id, thinking: config.thinking,
         objective: OBJECTIVE_VERSION, usage: response.usage } };
     } catch (error) {
