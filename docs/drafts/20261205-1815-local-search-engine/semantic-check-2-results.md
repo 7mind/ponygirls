@@ -222,3 +222,51 @@ node scripts/experiments/local-search/semantic-check/run-2.mjs --search "$search
 node scripts/experiments/local-search/semantic-check/measure-2.mjs --group set-p     # from a committed trace
 node scripts/experiments/local-search/semantic-check/join-look.mjs --group set-p
 ```
+
+## 16. After the word leg was put back (added by the coordinator, 2026-12-06 01:35 UTC)
+
+Sections 1 to 15 are the run of the check and are its author's. On their figures the word leg of `hybrid` was put
+back to the search for every word (`words`), as it was before unit E1: commit `d46a9c2e0`, after which
+`src/semantic/semantic.ts` is byte for byte what landed with unit S2c. The same runner then ranked the same
+questions again with the engine built from that commit, against the same service (manifest id `0d0c951b…`, the
+graph in full agreement with the exact ranking); load average 45 at the start. The traces of that run are not
+committed; `scripts/experiments/local-search/semantic-check/results/after-revert-summary.json` holds, for each
+question, whether its target is on the first page of each arm.
+
+Target's document on the first page of ten (the chunk in brackets), of 100:
+
+| Group | `semantic` | `hybrid`, any-word leg (sections 3 and 5) | `hybrid`, every-word leg | Pages of `hybrid` that are the page of `semantic` |
+|---|---:|---:|---:|---:|
+| Set P | 41 (25) | 22 (9) | 41 (25) | 100 of 100 |
+| Set R | 99 (95) | 100 (99) | 99 (95) | 100 of 100 |
+| First check's held-out set | 46 (27) | 25 (5) | 46 (27) | 100 of 100 |
+
+For none of the 300 questions does one chunk hold every word, so the word leg is empty and the join is the ranking
+by meaning.
+
+The queries that quote their passage, target's document, of 100:
+
+| Group | `words`, first page | `hybrid`, any-word leg | `hybrid`, every-word leg | `words`, first hit | `hybrid`, every-word leg, first hit |
+|---|---:|---:|---:|---:|---:|
+| Set P | 98 | 83 | 97 | 78 | 74 |
+| Set R | 100 | 87 | 98 | 74 | 73 |
+| First check's held-out set | 98 | 78 | 97 | 69 | 57 |
+
+Of the 296 such queries that `words` answers on its first page, `hybrid` with the every-word leg loses 4; it finds
+none that `words` does not.
+
+What this says of the join as it now is:
+
+- For a question written as a sentence it is the ranking by meaning, neither better nor worse.
+- For a query of a few words that a chunk holds it is nearly the word search, a little worse: 1 to 2 documents of
+  100 fewer on the first page, and the target less often in the first place (the join puts the best hits of both
+  legs in turn, and the vectors' best hits are not the passage that was quoted).
+- In no group measured here is it better than its better leg. What it gives a caller is one call that serves both
+  kinds of query; a caller that knows which kind it has is served at least as well by `words` or by `semantic`.
+- A join that beats both legs was not found. The one form that was tried (any word, sections 1 to 9) is worse.
+  Whether any form is better on questions that share one to three words with their passage is not measured: set P
+  shares none and set R is found by words alone (section 10).
+
+Reproducing: `run-2.mjs` as in section 15 with the engine built from `d46a9c2e0` or later, then
+`python3 scripts/experiments/local-search/semantic-check/summary-of-run.py OUTPUT.json`, which reads the traces
+that run wrote (it overwrites `results/second-*.json`; restore the committed ones with `git checkout`).
