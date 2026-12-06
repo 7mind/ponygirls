@@ -5,8 +5,11 @@ test and cannot become it (final_prepare.py says how the two are kept apart).
 
 None reads a held-out query. A rehearsal's calls are made up (the lists below, and three texts taken from the
 exclusion tables so that they are dropped); its dataset of queries is made up; what it scores is those, or the
-tuning split's stored results. The benchmark's dataset of queries is opened by one step alone, `dress`, which reads
-of it what the tuning reading reads: the session each tuning query was asked in.
+tuning split's stored results. The benchmark's dataset of queries is opened by no step: `dress` takes the tuning
+queries' clusters from the table of the tuning rows alone (student_rule.clusters_of). The rehearsals of 2026-12-06
+ran before that: their `dress` called the lookup as it was then, which parsed the rows of the benchmark's dataset
+of queries in memory, held-out rows and their text among them, and used the tuning rows; of a held-out row nothing
+was embedded, ranked, graded, printed or written.
 
 Every step takes --to, the rehearsal's directory, and appends its outcome (counts, digests, names) to
 <to>/record.jsonl; a step whose check does not hold ends 1.
@@ -603,7 +606,7 @@ def dress(arguments):
     sources = {whole: os.path.join(frozen, FROZEN["whole"]), reserved_run: os.path.join(frozen, FROZEN["reserved"])}
     for source in sources.values():
         student_judge.checked_frozen(source)
-    # The cluster of a tuning query, as the tuning reading takes it (the one read of the benchmark's dataset).
+    # The cluster of a tuning query, as the tuning reading takes it: from the table of the tuning rows alone.
     clusters = student_rule.clusters_of(real_data, real_student, "scan-1")
     _, _, _, digests = final_prepare.known_texts(data, student, "train")
     tables, meta = {}, {}
