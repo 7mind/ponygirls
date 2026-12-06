@@ -232,16 +232,20 @@ view is shown and the address stays, also while the server has not answered yet)
 scenario (`shared/models-web/tests/e2e/view.mjs`, with the page's clock installed). Each asserts that the page's
 content security policy refused nothing; the lexical-only and the last scenario also that nothing in the outlet
 is styled inline. The last scenario is the only place where the server's own loop, its plane and the page meet.
-A server has no clock to move, so that scenario waits in real time for one minute boundary of the server. It
-reads the view first (its baseline, with the card of the stub's model), makes one search by meaning of its own
-through the page, and then reopens the view as a reader would until the hour's data lists a recorded point with
-a call of a minute that had not ended at the baseline read; the Calls figure is then higher than at the baseline
-read, the Latency chart is not empty, and the index line counts every record of the leg as embedded. It does not
-establish which call the new point counts: the leg's earlier calls of the same minute are written at the same
-boundary. What the loop recorded before the scenario began cannot satisfy it. Its bound is 90 s, one outer bound
-from the page open and signed in to the last check; the terms it allows each part (a reading, the search, the
-minute, the loop's probe and write, the readings that show the point) stand beside the constant in
+A server has no clock to move, so that scenario waits in real time for a minute boundary's write of the server.
+It reads the view first (its baseline, with the card of the stub's model), makes one search by meaning of its own
+through the page, so that the loop has a call to write, and then reopens the view as a reader would until a
+reading has both a recorded point with a call that the baseline read did not list (a minute that is not among the
+baseline's recorded points, or is there with fewer calls) and the index line that counts every record of the leg
+as embedded; the Calls figure is then higher than at the baseline read and the Latency chart is not empty. That
+establishes that after the baseline read the server's loop wrote at a real boundary and the page showed it, and
+nothing more: not which call the new point counts, and not whether the boundary came before or after the
+scenario's search (a call of the leg that the recorder held at the baseline read is written at the first boundary
+after it). A point that the baseline read lists cannot satisfy it. Its bound is 90 s, one outer bound from the
+page open and signed in to the last check; the terms it allows each part (a reading, the search, the time to the
+next boundary, the loop's probe and write, the readings that show the point) stand beside the constant in
 `models-scenarios.mjs` and come to 80 s. Whatever stalls, the scenario ends at the bound, as a failure in its own
-words made of what it had noted until then, with each part's time against its allowance and the host's load. It
-waits for the boundary that follows its own search, so it adds up to a minute to the leg. The whole run's bound
-is the script's (660 s), which this scenario does not change.
+words made of what it had noted until then: each step's time against its allowance, the step under way among
+them, whether the loop's write had shown, and the host's load as a figure. It waits for a boundary's write to
+show: at most the minute in progress and what the terms allow the loop and the readings. The whole run's bound is
+the script's (660 s), which this scenario does not change.
