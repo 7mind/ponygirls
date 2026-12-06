@@ -217,6 +217,23 @@ class IndexedSearchTest extends munit.FunSuite {
     } finally searches.close()
   }}
 
+  test("specified: the window of the statement for many matches changes no answer over 12,000 sessions of three owners in nontransitive groups, with and without a filter, in lexical and in hybrid mode") { corpus(testDimensions,corpusSize) { (config,db,archive,index) =>
+    val searches=new RankedSearches(config)
+    try {
+      val needle=emptyFilter.copy(project=Some("needle"))
+      // A session of this corpus has one piece, at ordinal 0: under every window the first step takes every matching
+      // piece of thousands of sessions and the second finds every session without one unfinished.
+      val windows=List(1,SearchPolicy.rankedWindow,RankedSearches.wide)
+      val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(corpusSize,1),(0,Int.MaxValue))
+      val totals=for((reader,mode,text,filter) <- List(("a",SearchMode.Lexical,"commonterm",emptyFilter),("b",SearchMode.Lexical,"commonterm",needle),("c",SearchMode.Lexical,"targetterm",emptyFilter),("a",SearchMode.Hybrid,"commonterm",emptyFilter))) yield
+        (reader,mode,text) -> searches.unchanged(reader,SearchQuery(text,mode,filter,resultSize,0),Nil,Option.when(mode==SearchMode.Hybrid)(vector(100,testDimensions)))(numbers,windows).view.mapValues(_._1).toMap
+      // The fixture's classes, as in the case above: reader `a` reads its own sessions and those of `b`.
+      val own=(1 to corpusSize).count(i => (i%ownerClasses==ownerA || i%ownerClasses==ownerB) && i%targetEvery!=0)
+      assertEquals(totals.toMap.apply(("a",SearchMode.Lexical,"commonterm")),numbers.map(_ -> own).toMap)
+      assert(totals.forall(_._2.values.forall(_>0)),totals.toString)
+    } finally searches.close()
+  }}
+
   test("Effectual-GoodCommunication: 2048-dimensional embeddings use halfvec HNSW while preserving float vectors and exact cosine scores") { corpus(2048,highDimensionCorpusSize) { (config,db,archive,index) =>
     val highQuery=query(SearchMode.Semantic)
     db.transaction { c =>

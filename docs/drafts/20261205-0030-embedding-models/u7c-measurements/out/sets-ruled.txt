@@ -1,0 +1,1 @@
+W2 walk, ruled order	started=03:33:11 UTC	load_before=44.83	load_after=49.75	seconds=195.2	status=0	statements=596050

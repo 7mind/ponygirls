@@ -1322,12 +1322,13 @@ counted.
   filter and no scope (a scope has no index on the lists): it decides which statement runs and never what a search
   returns, and every matching piece of every reader is among the lists counted.
 - *More, or no count:* the statement for many matches. `corpus` is the reader's sessions as the facets have them
-  (readable, the owner's indexing on, a published generation, the filter, the scope). `matched` is the list rows of
+  (readable, the owner's indexing on, a published generation, the filter, the scope). `picked` is the list rows of
   those sessions that match the text and are pieces of the session's published generation (`GenerationRows.piece`; in
-  hybrid of a compatible profile), taken without their lists. `picked` is all of them while they are at most 200,000,
-  else the first 8 of each session (`row_number()` over the session in the tie-break's order). Only the picked pieces'
-  lists are read, by key, and ranked; from there the statement is R65's. So a phrase or a negation whose words stand
-  together in more than 200,000 lists while at most 200,000 pieces match has every piece ranked, by this statement.
+  hybrid of a compatible profile), taken without their lists: all of them while they are at most 200,000, else the
+  first 8 of each session in the tie-break's order. How the statement finds them is R79 (since U9; before it every
+  matching piece was tested, sorted and numbered). Only the picked pieces' lists are read, by key, and ranked; from
+  there the statement is R65's. So a phrase or a negation whose words stand together in more than 200,000 lists while
+  at most 200,000 pieces match has every piece ranked, by this statement.
 - *The reader's access* is decided once a session here and once a piece in R65's statement. They admit the same
   pieces: the access test of a piece reads the metadata of the piece's own revision where the piece is the published
   generation's own row, and the corpus that of the generation's revision, which is the same revision in every row a
@@ -1364,6 +1365,21 @@ production's parameters, read-only; the reader who owns all 12,818 sessions of t
   count, where R65's scoped statement took 2.5 to 2.6 s, and hybrid mode 3.6 to 3.7 s, where it took 2.3 to 2.9 s.
   Before and after the unit a scoped search reads every matching list row of every owner: a scope has no index on the
   lists.
+- *Since U9* (R79; measured on 2026-12-06 with 6.2 million lists in 13,100 sessions, old and new statement in
+  alternating rounds without `EXPLAIN`; section 14, "Measured on production for U9"). The statement for many matches
+  took 7.0 to 10.4 s for the most frequent word tried (4.59 million matching pieces, 74 % of all lists) where the
+  statement of the bullets above took 11.7 to 16.4 s, 5.3 to 9.2 s against 7.7 to 13.2 s for a word in 2.4 million
+  pieces, 5.0 to 6.2 s against 6.1 to 9.0 s for one in 1.53 million, and 2.4 to 2.6 s against 2.7 to 4.2 s for one in
+  0.48 million; in hybrid mode 5.3 to 5.6 s against 7.4 to 9.3 s (1.53 million) and 10 s against 15 to 17 s (4.59
+  million). One statement's time varies by 2 to 3 s between runs there: in all 37 pairs of these searches the new
+  statement was the faster, at 0.47 to 0.89 of the old one's time. No difference outside the spread: a scope of three
+  sessions, a word just above the number (its pieces are counted), and the phrase of frequent words that matches few
+  pieces (`error message`, 72,008 pieces: 3.9 to 5.9 s against 4.5 to 4.6 s). What still grows with the matching
+  pieces: the one read of their rows, its join with the reader's sessions and the pass that counts them, 5.1 of 8.8 s
+  for the most frequent word, about 1.1 s a million. What grows with the sessions that hold the word: their rows below
+  the window (1.3 s) and the ranking of 8 lists a session (1.6 s). The deadline is 2.9 to 4.3 times that word's time
+  away, where it was 1.8 to 2.6 times away in the same rounds. The other limits above stand: a scope, the phrase, a
+  negation alone.
 
 **R77. Texts.** `CONTRACT.md`: the paragraph on lexical search and the one on Hybrid's lexical candidates each have a
 sentence of R74 with the two numbers, "counted inside the scope where the search has one". The tool description of
@@ -1384,6 +1400,57 @@ piece. `GenerationLineageTest` and `IndexedSearchTest`: that last property over 
 origin, superseded, staged and retired pieces, an unpublished head, another owner's pieces) and over 12,000 sessions
 of three owners, with and without a filter, in lexical and in hybrid mode. `TimingDefaultsTest`: the product's numbers
 as wired. `McpSearchGuidanceTest`: R77.
+
+**R79. The statement for many matches finds a session's first pieces in two steps** (unit U9; the owner's decision
+Q89; section 14). R74's rule and every answer are unchanged, at every value of the numbers; what changes is the work.
+Before U9 the statement tested, sorted and numbered every matching piece to keep 8 a session. Now, after `corpus`:
+- `matched` is the list rows of the reader's sessions that match the text (in hybrid of a compatible profile; the
+  compatible profiles are selected once a statement). It is the one scan of the lists' index and the one join with
+  `corpus`; the rows are taken without their lists and untested. A row has `own`: whether it is a row of its session's
+  published generation, which is a piece without a further test; a row of another generation carries its session's
+  lineage and version, which are all its test needs (`GenerationRows.piece`: a probe of the lineage's segments).
+- `many` decides whether the pieces number more than `rankedPieces`, exactly, by the cheapest of three ways in their
+  order. More own rows than that: they do, and no row was tested. No more rows of both kinds than that: they do not.
+  Between the two the pieces are counted: `whole` is every piece of `matched`, each row of another generation tested
+  once, and whatever follows reads `whole` and tests nothing again.
+- Not more: `picked` is every piece (`whole`).
+- More: two steps with a window W = `SearchPolicy.rankedWindow` = 64 (`LexicalRanking.window`; a literal of the
+  statement's text) and K = `rankedSessionPieces`. Step 1: `head` is each session's first K pieces at an ordinal below
+  W. `unfinished` is the sessions of the corpus with fewer than K rows in `head`, also those with none. Step 2: `rest`
+  is the pieces from W on of the unfinished sessions alone. `picked` is each session's first K of `head` and `rest`
+  numbered together in the tie-break's order.
+
+*The same pieces.* A session with K pieces below W has its first K pieces among them, and nothing of it is in `rest`.
+Any other session has all its pieces below W in `head` and all from W on in `rest`: together all its pieces, of which
+the first K are kept. So the two steps pick what numbering every piece picked, whatever W is; 64 was the faster of the
+two values measured on production (section 14).
+
+*What the statement does not do* (each held by a case that reads an executed plan): ask the lists' index more than
+once; test, sort or number a row from W on of a session that step 1 finished; read the list of a piece that is not
+picked; build a relation or a set whose size grows with K; join anything after `matched`.
+
+*Nothing after `matched` is left to the planner's estimates.* The lists' column has no statistics (R22), so the
+planner takes every word for rare and estimates a few rows where millions match. Whether a row's session is
+unfinished is therefore asked of a hashed set of ids inside a `CASE` (which is never made a join), the branches are
+gated by scalar subqueries of `many` (decided as the statement runs, so a cached generic plan does the same work),
+and what is tested is decided inside a `CASE`, after the row's ordinal and session have admitted it. The planner
+hashes the set while its estimate of the unfinished sessions, 40 bytes each, fits the hash memory (`work_mem` times
+`hash_mem_multiplier`): 3.3 million of them under a `work_mem` of 64 MB, 209,715 under PostgreSQL's default of 4 MB.
+
+*Tests of R79.* `SearchManyMatchesTest`, 16 further cases: a window below 1 is refused as a configuration error; a
+session is finished by its matches below the window, and only an unfinished session is read beyond it; each of the
+three ways of `many` (no row tested for the count; every piece ranked without a count, a row of another generation
+tested once; the pieces counted exactly, rows that a version holds and rows that none holds); the index asked once;
+what is sorted and numbered; no row from the window on of a finished session tested; nothing joined and the set
+hashed, under both memory settings; with 100,000 pieces a session no node returns more rows than the reader has
+matching rows and sessions; with the largest number of pieces a session the answers are those of the statement before
+the two steps, under every window; the lists of pieces that neither step picks are not ranked; and "the window
+changes no answer" over three generated archives and over sessions in every state a reader's corpus distinguishes
+(the answers compared with the statement before U9, kept in the test and checked equal to the base's text, and in
+lexical mode with a model). `GenerationLineageTest` and `IndexedSearchTest`: the window changes no answer over a
+lineage (held, superseded, staged and retired pieces, another owner's, hundreds of own pieces beyond the lineage's)
+and over 12,000 sessions of three owners, with and without a filter, in both modes. `TimingDefaultsTest`: 64 as
+wired.
 
 *Tests.* `WordRuleTest`: `websearch` on fixed values (R62). `WordRulePostgresTest`, "specified: the rewritten query
 keeps the query's operators": the property of R63 over generated texts, and the precedence cases as fixed values.
@@ -1421,9 +1488,10 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
 
 **Units added after this plan** (each in section 14): U2b (step 2 of the script under the start lock), U2c (a batch of
-the script reads only the lists of its range), U6 (R73), U7 (R74 to R77) and U8 (R78). The owner ordered U6 and U7
-after the measurement on production (decisions Q81 and Q82), and both precede the deployment. U8 follows it: the
-deployed release refused most pages whose rows show two places, and the owner chose the correction (decision Q87).
+the script reads only the lists of its range), U6 (R73), U7 (R74 to R77), U8 (R78) and U9 (R79). The owner ordered U6
+and U7 after the measurement on production (decisions Q81 and Q82), and both precede the deployment. U8 follows it:
+the deployed release refused most pages whose rows show two places, and the owner chose the correction (decision
+Q87). U9 is the owner's choice among the measured options for very frequent words in the MCP search (decision Q89).
 U5 keeps its gate.
 
 **Fixtures and harness scripts that write rows by SQL [C, read, not run].** From U2 on the trigger gives every inserted
@@ -1539,6 +1607,16 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
   without a place, the place computed in the database. The result's bound counts every character of U+007F to U+009F
   as six bytes where the charge counts one or two, so a text full of them can pass the one and fail the other; no
   stored text was examined for it.
+- **Very frequent words in the MCP search after U9 (R79).** The statement for many matches still reads the row of
+  every matching piece once, joins it with the reader's sessions and counts, so its time still grows with the archive
+  (R76, "Since U9"): for the most frequent word tried 7 to 10 s of the 30 s deadline on 2026-12-06, when 600 to 800
+  sessions with 230,000 to 340,000 pieces had started on each of the four days before. A scope gains nothing (it has
+  no index on the lists); a negation alone reads every list, as before. Step 1 sorts the rows below the window in
+  memory, 58 MB for that word: under a smaller `work_mem`, or in a larger archive, it sorts on disk. Not built:
+  reading only the rows below the window and those of the unfinished sessions through an index on session and ordinal,
+  and a record of each word's first pieces a session; both were measured on synthetic data and are with the owner as a
+  second proposal. Not measured: a filter, more than one word in hybrid mode, a generic plan of a prepared statement,
+  a cold cache, concurrent searches.
 - **Two costs this specification did not state** were measured on production after the rebuild (section 14, "Measured
   on production"): the semantic part of the archive statement scanned the reader's whole corpus for each of its 1,000
   candidates an operand, and the MCP search ranked every matching piece, so that one very frequent word ran into the
@@ -1937,3 +2015,113 @@ deployed release between 23:55 and 00:24 UTC: 4.0, 3.0 and 3.1 s under `EXPLAIN 
 its per-node timing switched off, the first run of each kind reading 170,000 and 287,000 blocks from disk. So the
 instrumentation does not explain the difference, and why two requests ended sooner than this statement runs alone is
 not established; a request that is answered leaves its time in the operation record.
+
+**After U8's deployment (2026-12-06, 01:45 UTC).** The owner published `main` with U8 and deployed it (decision Q90).
+What U8-H left open was then measured, read-only: the charges of a request, by the product's page statement with the
+reads that follow it, stay within 262,144 bytes on all 120 sample pages of the four searches of the table above (the
+largest 181,428 bytes; 36 of them would exceed the old 65,536), and the reads of the stored pieces that follow the
+page statement are key lookups of under a millisecond together. Three searches of the search view from the owner's
+browser were then answered by the service, in 1.5, 2.2 and 2.1 s by its operation record. The page statement took 2.1
+to 4.1 s over that night's runs, so the 2.2 s of the two refused requests lie inside its spread and nothing is left
+to explain. One setting of the coordinator's measuring scripts was not the deployed release's: they set
+`hnsw.ef_search` to 200, as the tree they were extracted from, and the deployed release sets 1000 since another
+campaign's change in `shared/retrieval`; the coordinator had compared one directory of the two trees and not every
+input of the service. Repeated with 1000, the page statement and the sample pages are the same within the spread
+(2.9 and 3.0 s; the largest of 30 pages 128,822 bytes).
+
+**The MCP search finds a session's first pieces in two steps (U9, 2026-12-06).** After U7 the search for a very
+frequent word was answered, in 9 to 19 s of the 30 s deadline, and its time grew with the archive. The owner asked for
+a measured proposal on durable headroom (decision Q84) and chose from it (decision Q89): build the two-step statement
+now, which needs no stored data, and prototype two further designs before anything is stored on production. The
+coordinator's brief fixed the requirements before any code (the same answers at every value of the numbers; one read
+of the lists; the count of R74 kept exact; four kinds of work the statement must not do). An independent reader
+blocked the unit once, on a setting only a test can give, and passed its correction
+(`…/campaign/review-u9/REVIEW-1.md`, `CHECK-2-result.md`). Its tests were run against a list of deliberate faults that
+was fixed before its code existed, twice: before the correction (a positive control and 23 entries) and after it (the
+same with two entries remapped, one adjusted and three added for the corrected pick: 26). No fault survived either
+run. In the second, 20 were noticed by a compared answer, 4 by a plan or count assertion alone, as foreseen for work
+that changes no answer, and 2 by the assertions on the numbers themselves; four entries could only be realized as the
+nearest change to the code as built. The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U9-A | The form as built: `matched` (one scan of the lists' index, one join with the corpus, rows untested), `whole`, `many`, `win`, `head`, `unfinished`, `rest`, `picked`; the window a literal of the text. The author's departures from the brief's sketch, accepted: after `matched` nothing joins (the planner estimates a few rows where millions match, so a join's method would be chosen blind); `whole` is a relation of its own, made only where a branch reads it; `win` and `rest` are not materialized; the compatible profiles of hybrid are selected once a statement | R79 | the author's report; review 1, answers 1 to 5 and 8 |
+| U9-B | The count of R74 stays exact. The coordinator's proposal to the owner had said that the test "at most 200,000 matching pieces of this reader" would move before the visibility test and become an upper bound, so that a few answers could differ; the brief asked for the exact count by three ways instead, and for the most frequent words no row is tested for it. No answer changes and `CONTRACT.md` is untouched. The owner was told | R79, R74 | the brief; decision Q89 |
+| U9-C | Review 1 blocked on one input. The pick asked whether a numbered row of step 2 had one of the places its session had left, of a set of K minus the session's rows in `head` for every unfinished session; with a K that only a test gives (`LexicalRanking(0,Int.MaxValue,-1,1)`) the set would have K places for every such session and, by the reviewer's reading (not run), could not be built, where the statement before the unit answers. Corrected by removing the set: `head` and `rest` are numbered together and the first K kept. A plan case with 100,000 pieces a session failed first on the uncorrected tree (a node returned 499,997 rows against a bound of 25); answer cases with the largest K ran on the corrected tree only | R79 | review 1; `…/campaign/rulings/U9-CORRECTIONS-1.md`; check 2 |
+| U9-D | The case that holds "the set is hashed" pins both memory settings (64 MB and 4 MB of `work_mem`, `hash_mem_multiplier` 2). One commit of the coordinator's after the review, three lines of wording: a comment and a clue had called 64 MB "the service's" `work_mem`; it is one deployment's setting for the service's role (the coordinator's own wording in the corrections) | R79 | corrections 1, item 2; the landing |
+| U9-E | Recorded, not corrected: `matched` joins every matching row with the reader's sessions, which `own` and the exact count need, and is read three times (the count, step 1, step 2); a cheaper exact form may exist (the matching rows grouped by session and generation before the join) and was neither built nor measured. On production the read, the join and the count are 5.1 of 8.8 s for the most frequent word | R76, section 13 | review 1, answer 9; "Measured on production for U9" |
+| U9-F | The on-demand check `test-ann-budget.sh` was not run for this unit. By its script (read, not run) its searches match 5,000 pieces, so they take R65's statements and the count, which are byte for byte those of the release before (the extraction at the unit's head against the one before it: `…/campaign/measure4/STATEMENTS.md`); the unit changes no semantic leg, budget or second pass of them | section 12 | the extraction; `chronicle/README.md` |
+| U9-G | Known limits, not corrected: R76, "Since U9", and section 13 | R76, section 13 | the measurement |
+| U9-H | Not verified by this unit: the request through the service after a deployment (before it, by the operation record: 15.3 s, 9.7 s and 6.5 s for `test`, `file` and `error` in lexical mode and 7.1 s for `error` in hybrid mode); a filter; a negation; a generic plan at production's size; a cold cache; concurrent searches | section 13 | `…/campaign/measure-run/RESULTS-mcp-whole-request-baseline-before-u9.md` |
+
+**Measured on production for U9 (2026-12-06, 03:35 to 04:45 UTC).** Read-only, through the guarded wrapper, each new
+statement planned without execution first. "Before": the statement for many matches of the deployed release. "U9":
+the product's statement at the unit's head, extracted from the product's own calls by an agent without access to
+production, twice: before the correction of U9-C and after it (`…/campaign/measure3`, `measure4`; results
+`…/campaign/measure-run/RESULTS-u9-product-statements.md`). The reader owns all 13,099 sessions of the corpus.
+
+*The same answers.* In one snapshot (one read-only transaction at repeatable read) the three statements, before the
+unit, the unit before its correction and the corrected unit, pick the same pieces (their number, their sessions and
+a digest of their ids). The counts are of the minute of each run; the archive is written to all the time.
+
+| Text | The way `many` takes | Rows of the reader that match (of them own) | Picked pieces, of sessions |
+|---|---|---|---|
+| `test` | more own rows than 200,000: two steps | 4,588,844 | 97,811 of 12,533 |
+| `file` | the same | 2.4 million | 97,584 of 12,670 |
+| `error` | the same | 1,528,438 (1,380,240) | 93,379 of 12,337 |
+| `subagent` | the same; the window finishes 1,727 of the corpus's 13,099 sessions | 484,177 | 38,971 of 12,753 |
+| `rollout` | between: the pieces are counted, more than 200,000: two steps over the counted rows | 224,886 (166,681) | 25,232 of 5,220 |
+| `proxy` | no more rows of both kinds than 200,000: every piece ranked | 199,896 (175,467) | 199,896 of 8,727 |
+| `cursor` | the same | 173,982 | 173,982 of 6,916 |
+| the phrase `error message` | the same | 72,008 (66,386) | 72,008 of 6,613 |
+| `error`, hybrid mode | two steps | | 93,387 of 12,338 |
+
+The whole page (the total and the 20 hits with their scores) of the statement before the unit and of the corrected
+one in one snapshot: equal for `test`, `error`, `rollout` and `cursor`.
+
+`many` (R79) can end in four ways, and these texts take three of them: more own rows than the number; no more rows
+of both kinds than the number; the pieces counted and more than the number. The fourth, the pieces counted and at
+most the number, needs a text whose matching rows exceed the number by fewer than those of them that are no visible
+pieces. For `rollout` every matching row was a visible piece in that minute (`whole` returned as many rows as
+`matched`), and no text tried reached the fourth way; `SearchManyMatchesTest` holds it. For `proxy` and `cursor` the
+product itself sends R65's statement: the count of R74 is 199,896 and 173,984 for them, under 200,001. The statement
+for many matches was run on them to take its second way, which the product takes for the phrase (the count of R74
+stops at 200,001 lists that hold both words).
+
+*Times*, plain execution (no `EXPLAIN`; the page reduced to a count and a digest), old and new in alternating rounds:
+old first for every search, and new first as well for `test`, `file` and `error` in lexical mode with the corrected
+statement. All runs of the unit before and after its correction are together (17 and 20 of the 37 pairs of the first
+six rows; the two statements differ in one sort of 133,300 rows):
+
+| Search | Before | U9 | Pairs in which U9 was the faster; U9 / before |
+|---|---|---|---|
+| lexical `test` | 11.7 to 16.4 s (8 runs) | 7.0 to 10.4 s (9 runs) | 8 of 8; 0.47 to 0.89, median 0.62 |
+| lexical `file` | 7.7 to 13.2 s (8 runs) | 5.3 to 9.2 s (8 runs) | 7 of 7; 0.55 to 0.77, median 0.67 |
+| lexical `error` | 6.1 to 9.0 s (9 runs) | 5.0 to 6.2 s (9 runs) | 9 of 9; 0.56 to 0.83, median 0.72 |
+| lexical `subagent` | 2.7 to 4.2 s (6 runs) | 2.4 to 2.6 s (6 runs) | 6 of 6; 0.61 to 0.89, median 0.73 |
+| hybrid `error` | 7.4 to 9.3 s (5 runs) | 5.3 to 5.6 s (5 runs) | 5 of 5; 0.60 to 0.75, median 0.66 |
+| hybrid `test` | 15.2, 17.0 s | 10.0, 10.2 s | 2 of 2 |
+| lexical `cursor` (every piece ranked; the product sends R65's statement for this word, see above) | 5.0 to 5.9 s (3 runs) | 2.7 to 4.6 s (3 runs) | 3 of 3; 0.47 to 0.92 |
+| lexical `rollout` (the pieces counted) | 1.5 to 2.0 s (3 runs) | 1.5 to 1.6 s (3 runs) | 2 of 3: no difference outside the spread |
+| the phrase `error message` | 4.5 to 4.6 s (3 runs) | 3.9 to 5.9 s (3 runs) | 2 of 3: no difference outside the spread |
+| lexical `error` and `test` in a scope of three sessions | 1.4 to 3.2 s (4 runs) | 1.5 to 2.3 s (4 runs) | 2 of 4: no difference outside the spread |
+
+*The corrected statement's plan for `test`* (`EXPLAIN ANALYZE`, 8.8 s): one scan of the lists' index; the read of
+4,588,844 rows 2.3 s, with the join and the pass that counts 5.1 s; step 1 sorts 588,701 rows in memory (57.8 MB) and
+tests 31,806 rows of another generation; 1,562 sessions are unfinished; step 2 takes 37,207 of the later rows and
+tests 2,984; the pick sorts 133,300 rows and keeps 97,836; `whole` is never executed; every membership is a hashed
+subplan; the rows of `matched` take 0.3 GB of temporary files, where the statement before the unit wrote 0.6 GB (the
+rows and their sort) and tested 483,000 rows of another generation.
+
+Not run: a negation alone (it reads every list and cannot finish at this size, as before), a filter, two words that
+are no phrase, a phrase that matches more pieces than the number. Four runs sent nothing: one was refused by the
+wrapper's guard, and three ended at the wrapper's first read, whose message is not kept (the guard's refusal is the
+likely cause). The earlier comparison of this section's kind (in the first proposal to the owner: 15.4 to 16.9 s
+against 8.7 to 10.1 s for the most frequent word) was two runs of each form under `EXPLAIN ANALYZE`, with the
+coordinator's own derivation of the statement, which did not count: it gave the same direction. Whether the
+instrumentation adds to a statement's time there was not established, and the times above are without it.
+
+Four sentences of this section were corrected on 2026-12-06 after an agent had read the coordinator's texts against
+their sources: the first version said "in both orders" of every search, "four runs were refused by the guard", "the
+set cannot be built" as if it had been run, and nothing of the fourth way of the count or of the two words that the
+product answers with its other statement.

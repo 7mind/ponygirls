@@ -11,6 +11,7 @@ import {
 	InboxStoreError,
 	MemoryInboxStore,
 	SqliteInboxStore,
+	awaitsMarker,
 	type AskInput,
 	type InboxStore,
 	type OperatorAction,
@@ -41,6 +42,7 @@ function request(overrides?: Partial<RequestInput>): RequestInput {
 		request: "Merge MR !12 into trunk",
 		instructions: "1. Open the merge request.\n2. Press **Merge**.",
 		context: "The assistant may not merge; the next part waits on it.",
+		marker: null,
 		sessionId: "session-1",
 		toolCallId: "request-1",
 		...overrides,
@@ -292,7 +294,7 @@ for (const adapter of [
 			store.ask("a", input());
 			const first = store.request("a", payload);
 			assert.deepEqual(first, {
-				...payload, kind: "action", id: "OA1", number: 1, project: "a", status: "pending", note: null,
+				...payload, kind: "action", id: "OA1", number: 1, project: "a", status: "pending", note: null, closedOnMarker: false,
 				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt,
 			});
 			assert.equal(store.ask("a", input({ toolCallId: "call-2" })).id, "Q2");
@@ -356,6 +358,61 @@ for (const adapter of [
 			assert.equal(store.request("a", request({ toolCallId: "next" })).id, "OA2", "refused requests consume no number");
 			const exact = store.request("a", request({ request: "r".repeat(INBOX_LIMITS.request), instructions: "i".repeat(INBOX_LIMITS.instructions), toolCallId: "exact" }));
 			assert.equal(exact.instructions.length, INBOX_LIMITS.instructions);
+		});
+
+		test("an action keeps the marker it was requested with, and a marker that is no absolute file path is refused", (t) => {
+			const store = fresh(t);
+			const marked = store.request("a", request({ marker: "/tmp/exchange/u/job 1.done" }));
+			assert.deepEqual([marked.marker, marked.closedOnMarker, marked.status, marked.revision], ["/tmp/exchange/u/job 1.done", false, "pending", 1]);
+			assert.deepEqual(store.get("a", "OA1"), marked);
+			assert.deepEqual(store.list("a"), [marked]);
+			for (const marker of ["job.done", "./job.done", "", " ", "/tmp/exchange/u/", "/tmp/a\nb.done", "/tmp/a\rb.done", "/tmp/a\0b.done", "/tmp/a\tb.done", "/tmp/a\x7fb.done",
+				"/tmp/a\u0085b.done", "/tmp/a\u009fb.done", "/tmp/a\u2028b.done", "/tmp/a\u2029b.done", `/${"m".repeat(INBOX_LIMITS.marker)}`, 7, undefined]) {
+				assert.throws(() => store.request("a", request({ toolCallId: "invalid", marker } as Partial<RequestInput>)), errorCode("validation"), JSON.stringify(marker)?.slice(0, 40));
+			}
+			assert.equal(store.request("a", request({ toolCallId: "next" })).id, "OA2", "refused requests consume no number");
+			assert.equal(store.request("a", request({ toolCallId: "exact", marker: `/${"m".repeat(INBOX_LIMITS.marker - 1)}` })).marker?.length, INBOX_LIMITS.marker);
+		});
+
+		test("an action that nobody resolved is closed on its marker, as done, without a note, and says so until it changes", (t) => {
+			const store = fresh(t);
+			const original = store.request("a", request({ marker: "/x/job.done" }));
+			assert.equal(awaitsMarker(original), true);
+			assert.equal(awaitsMarker(store.request("a", request({ toolCallId: "unmarked" }))), false, "an action without a marker waits for none");
+			assert.equal(awaitsMarker(store.ask("a", input())), false);
+			const before = store.generation();
+			const closed = store.closeOnMarker("a", "OA1");
+			assert.equal(awaitsMarker(closed), false);
+			assert.deepEqual(closed, { ...original, status: "done", note: null, closedOnMarker: true, revision: 2, updatedAt: closed.updatedAt });
+			assert.deepEqual(store.get("a", "OA1"), closed);
+			assert.notEqual(store.generation(), before);
+			assert.throws(() => store.closeOnMarker("a", "OA1"), errorCode("conflict"), "closed once");
+			assert.deepEqual(store.get("a", "OA1"), closed);
+			// The user's later word replaces the closing: a note, and then a reopening.
+			const reported = asAction(store.resolve("a", "OA1", 2, done("Ran it; it failed on the second step.")));
+			assert.deepEqual([reported.status, reported.closedOnMarker, reported.marker, reported.revision], ["done", false, "/x/job.done", 3]);
+			const reopened = asAction(store.resolve("a", "OA1", 3, pending));
+			assert.deepEqual([reopened.status, reopened.closedOnMarker, reopened.revision], ["pending", false, 4]);
+			assert.equal(awaitsMarker(reopened), false, "pending again, and the user's to close");
+			assert.throws(() => store.closeOnMarker("a", "OA1"), errorCode("conflict"), "a reopened action is the user's to close");
+			assert.deepEqual(store.get("a", "OA1"), reopened);
+		});
+
+		test("the user's word comes first: a resolved action, one without a marker and a question are not closed on a marker", (t) => {
+			const store = fresh(t);
+			const dismissedFirst = store.request("a", request({ marker: "/x/first.done" }));
+			const stays = store.resolve("a", dismissedFirst.id, 1, { status: "dismissed", note: "Not needed" });
+			assert.throws(() => store.closeOnMarker("a", "OA1"), errorCode("conflict"));
+			assert.deepEqual(store.get("a", "OA1"), stays);
+			const unmarked = store.request("a", request({ toolCallId: "unmarked" }));
+			assert.throws(() => store.closeOnMarker("a", unmarked.id), errorCode("validation"));
+			assert.deepEqual(store.get("a", unmarked.id), unmarked);
+			const question = store.ask("a", input());
+			assert.throws(() => store.closeOnMarker("a", question.id), errorCode("validation"));
+			assert.deepEqual(store.get("a", question.id), question);
+			assert.throws(() => store.closeOnMarker("a", "OA9"), errorCode("not_found"));
+			assert.throws(() => store.closeOnMarker("b", "OA1"), errorCode("not_found"));
+			assert.throws(() => store.closeOnMarker("a", "oa1"), errorCode("validation"));
 		});
 
 		test("the list holds both kinds oldest first, each kind in the order of its numbers", (t) => {
@@ -534,6 +591,72 @@ describe("SQLite durability and exact semantics", () => {
 		const before = readFileSync(foreign);
 		assert.throws(() => new SqliteInboxStore(foreign), errorCode("schema"));
 		assert.deepEqual(readFileSync(foreign), before, "the columns added before the refusal are rolled back");
+	});
+
+	// The table as the store created it before actions had markers; sessions started then keep writing it so.
+	const ACTIONS_BEFORE_MARKERS = `CREATE TABLE operator_actions (
+		project TEXT NOT NULL REFERENCES projects(project), number INTEGER NOT NULL CHECK(number > 0), request TEXT NOT NULL, instructions TEXT NOT NULL,
+		context TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending', 'done', 'dismissed')), note TEXT, revision INTEGER NOT NULL CHECK(revision > 0),
+		created_at TEXT NOT NULL, updated_at TEXT NOT NULL, session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL,
+		PRIMARY KEY(project, number), UNIQUE(project, session_id, tool_call_id),
+		CHECK(note IS NULL OR (status IN ('done', 'dismissed') AND length(trim(note)) > 0))) STRICT`;
+
+	test("a database from before the markers gets their columns once; its actions have none, and the earlier code keeps writing it", (t) => {
+		const path = databasePath(t);
+		new StoreV1(path).close();
+		const database = new DatabaseSync(path);
+		t.after(() => database.close());
+		database.exec("ALTER TABLE projects ADD COLUMN next_action_number INTEGER NOT NULL DEFAULT 1 CHECK(next_action_number > 0)");
+		database.exec(ACTIONS_BEFORE_MARKERS);
+		const earlierInsert = (number: number, toolCallId: string) => database.prepare(
+			"INSERT INTO operator_actions (project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id) VALUES ('p', ?, 'From before', '', '', 'pending', NULL, 1, '2026-12-04T15:00:00.000Z', '2026-12-04T15:00:00.000Z', 'old', ?)").run(number, toolCallId);
+		database.exec("INSERT INTO projects(project, next_number, next_action_number) VALUES ('p', 1, 2)");
+		earlierInsert(1, "old-1");
+
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		const columns = () => database.prepare("SELECT name FROM pragma_table_info('operator_actions')").all().map((row) => row.name);
+		assert.deepEqual(columns().slice(-2), ["marker", "marker_revision"]);
+		assert.deepEqual([asAction(store.get("p", "OA1")).marker, asAction(store.get("p", "OA1")).closedOnMarker], [null, false]);
+		assert.throws(() => store.closeOnMarker("p", "OA1"), errorCode("validation"));
+		const marked = store.request("p", request({ marker: "/x/job.done" }));
+		assert.equal(marked.id, "OA2");
+		// A session of the earlier code: it names its twelve columns and resolves by them.
+		database.exec("UPDATE projects SET next_action_number = 4 WHERE project = 'p'");
+		earlierInsert(3, "old-3");
+		assert.equal(asAction(store.get("p", "OA3")).marker, null);
+		store.closeOnMarker("p", "OA2");
+		database.prepare("UPDATE operator_actions SET status = 'done', note = 'Reported from an old session', revision = revision + 1 WHERE number = 2").run();
+		assert.deepEqual([asAction(store.get("p", "OA2")).closedOnMarker, asAction(store.get("p", "OA2")).note, store.get("p", "OA2").revision], [false, "Reported from an old session", 3]);
+		const before = columns();
+		new SqliteInboxStore(path).close();
+		assert.deepEqual(columns(), before, "opening again adds nothing");
+	});
+
+	test("a closing on the marker survives a reload, and a stored one that no code path writes is a schema fault", (t) => {
+		const path = databasePath(t);
+		let store = new SqliteInboxStore(path);
+		store.request("a", request({ marker: "/x/job.done" }));
+		const closed = store.closeOnMarker("a", "OA1");
+		store.close();
+		store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.deepEqual(store.get("a", "OA1"), closed);
+		const database = new DatabaseSync(path);
+		try {
+			assert.throws(() => database.prepare("UPDATE operator_actions SET marker = ''").run(), /CHECK constraint/);
+			assert.throws(() => database.prepare("UPDATE operator_actions SET marker_revision = 1").run(), /CHECK constraint/);
+			database.prepare("UPDATE operator_actions SET marker = 'relative.done'").run();
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"));
+			database.prepare("UPDATE operator_actions SET marker = '/x/job.done', status = 'dismissed'").run();
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"), "closed on the marker and dismissed");
+			database.prepare("UPDATE operator_actions SET status = 'done', note = 'a note nobody wrote'").run();
+			assert.throws(() => store.list("a"), errorCode("schema"), "closed on the marker with a note");
+			database.prepare("UPDATE operator_actions SET note = NULL, marker = NULL").run();
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"), "closed on a marker it does not have");
+			database.prepare("UPDATE operator_actions SET marker = '/x/job.done', revision = 3, marker_revision = 3").run();
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"), "a closing at a revision that no closing writes");
+		} finally { database.close(); }
 	});
 
 	test("a failed insert of an action rolls back its number and leaves the question sequence alone", (t) => {

@@ -1,0 +1,3 @@
+read_at_utc	published_heads_without_an_epoch	of_them_above_version_0	stored_snapshot_bytes	median_stored_snapshot_bytes	p99_stored_snapshot_bytes	largest_stored_snapshot_bytes	windows	windows_times_stored_bytes	largest_windows_times_stored_bytes	most_windows
+2026-12-06 03:25:57.182753	3115	0	2523944745	293740	8734941	88136992	29001	343983981823	79080698725	911
+(1 row)
