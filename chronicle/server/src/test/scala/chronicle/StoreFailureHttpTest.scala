@@ -79,7 +79,7 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
     val failures=new ArmedFailures; val log=new WorkerLog
     val auth=new Auth(db,config)
     val collectors=new CollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
-    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,db,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
     val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
     (for {
       tools <- Resource.eval(McpTestFixtures.ordinaryTools)
@@ -88,7 +88,7 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
       http = new Http(config,auth,app,new FailingArchive(store.archive,failures),new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),log.logger,Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
-        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(db,pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))
+        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))
       plane <- http.accountPlane
       ws <- Resource.eval(WebSocketBuilder2[IO])
     } yield http.routes(ws,plane).orNotFound).use { routes => IO.blocking {

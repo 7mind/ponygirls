@@ -473,6 +473,14 @@ object ClickHouseStorageAdapter extends StorageAdapter {
   /** Counted below the ports, on the wire: see [[Observed.counts]]. */
   def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = database.flatMap(observed).map((store, wire) => store -> IO(wire.counts))
 
+  /** ClickHouse only: a store whose engine's units last `duration` at the most and whose collection passes remove
+    * what is `horizon` old by the server's clock, stages included once they are twice that old; and the database. For
+    * the case that runs a pass in real time. */
+  def collecting(duration: FiniteDuration, horizon: FiniteDuration): Resource[IO, (TestDatabase, Store)] = for {
+    db <- database
+    engine <- ClickHouseEngine.resource(Engines.collecting(db, duration, horizon, horizon)).evalTap(_.createTables(Nil))
+  } yield (db, new Store(engine, None, db))
+
   /** ClickHouse only: `count` stores over one database, each with an engine of its own, as that many server processes
     * have, with the wires of their engines; and the database, for what a case reads below the ports. */
   def processes(count: Int): Resource[IO, (TestDatabase, Vector[(Store, Observed)])] = for {

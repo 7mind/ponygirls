@@ -27,7 +27,7 @@ final class DashboardOperationsTest extends munit.FunSuite {
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO { calls.incrementAndGet(); throw new AssertionError("metadata operation invoked embedding") }
       def query(owner: String,text: String): IO[List[Double]] = IO { calls.incrementAndGet(); throw new AssertionError("metadata operation invoked embedding") }
     }
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     try f(Context(app,auth,archive,db,config,owner,calls)) finally db.close()
   }

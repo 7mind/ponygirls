@@ -7,8 +7,8 @@ import java.time.Clock
 import java.util.UUID
 
 /** PostgreSQL-only: every case runs through Application (which operation asks a model, which scope a read needs, what
-  * is validated before an embedding), and Application takes Database and Auth until slice F5. The archive's own
-  * answers are ArchiveIndexContract's on both stores. */
+  * is validated before an embedding), and Application takes an Auth, which is built on Database until the owner's
+  * mutations have their port (slice C3c). The archive's own answers are ArchiveIndexContract's on both stores. */
 class ArchiveApplicationTest extends munit.FunSuite {
   private final class FailingEmbedder extends Embedder {
     var queries=0
@@ -24,7 +24,7 @@ class ArchiveApplicationTest extends munit.FunSuite {
       PostgresAdapter.unregistered(c,config)
     }
     val archive=new PostgresArchive(db,config); val embedder=new FailingEmbedder
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     try f(config,db,archive,app,embedder) finally db.close()
   }
   private val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")

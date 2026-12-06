@@ -88,7 +88,9 @@ object Main extends IOApp:
     case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
   /** Acquisition order is security-critical: physical root claim and service lease
     * precede JDBC/migrations/recovery/HTTP/workers. Release reverses that order,
-    * awaiting uncancelable JDBC and streamed file cleanup before releasing claim.
+    * awaiting uncancelable JDBC and streamed file cleanup before releasing claim:
+    * the files of answers that were made and never read are closed by [[Http.end]],
+    * first of all that is released here.
     */
   def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError)
   private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider),SearchEmbedding.Watch.production,standardError)
@@ -124,6 +126,11 @@ object Main extends IOApp:
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
     opening <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
     _ <- services.embedding.bind(opening).adaptError(staged("embedding"))
+    // The files that answers still hold open are closed here (`Http.end`): after whatever served the answers has
+    // stopped, since a server is used inside this resource and ends before it, and before the graph, the pool and
+    // the payload root are released, which is the order of this list reversed. The root refuses to close while a
+    // file of it is open.
+    _ <- Resource.onFinalize(services.http.end)
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the verification of the payload root

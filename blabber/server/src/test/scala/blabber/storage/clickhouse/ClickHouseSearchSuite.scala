@@ -45,7 +45,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     ClickHouseBlabberStorage.index(Projection, Option.when(embedded)(ScriptedEmbedding.space), policy)
   /** A storage over `engine`, laid out: a process's, with a memory of its own of where retention's parts stopped. */
   private def built(engine: ClickHouseEngine, shape: StoreShape = ClickHouseAdapter.Shape, index: ClickHouseRetrieval = index(IndexingPolicy.defaults, embedded = false)): IO[ClickHouseBlabberStorage] = {
-    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape)
+    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape, ClickHouseAdapter.Admissions, StepHook.None)
     storage.migrate.as(storage)
   }
   private def recorded: Resource[IO, (ClickHouseEngine, RecordingWire)] = ClickHouseAdapter.database.flatMap(ClickHouseAdapter.recorded(_))
@@ -110,7 +110,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
         unchanged = List("opening read", "several reads", "range of blabber.message", "index: range of retrieval.source", "index: range of retrieval.publication")
         _ = assertEquals((names(everything).count(_ == "index: staged insert"), names(everything).count(_ == "block")), (batch + beyond, 2), "each message's chunks are staged, and each batch is one block")
         _ = assertEquals(units(nothing), List(
-          List("opening read", "statement over the messages' columns"), List("opening read", "range of blabber.room"),
+          List("opening read", "statement over the messages' columns", "engine: floor"), List("opening read", "range of blabber.room"),
           unchanged, unchanged, List("opening read", "several reads", "range of blabber.message")),
           "the two reads; the room's two batches, each the room, a range of its messages and the index's two ranges; the unit that finds no more")
         _ = assertEquals((names(one).count(_ == "index: staged insert"), names(one).count(_ == "block")), (1, 1),
@@ -432,7 +432,8 @@ final class ClickHouseSearchSuite extends ChatSuite {
       // reads (the poll is the store's own claim); the claim; two units that only read (what the job has accepted,
       // and its chunks); the acceptance, which stages the vectors; the publication.
       _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((0, 0), (1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
-      _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == "block"))), List((2, 0)), units(poll).toString)
+      // The poll is its opening read, the index's statement over its queue and the engine's statement after it.
+      _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == "block"))), List((3, 0)), units(poll).toString)
       _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
       _ = assertEquals(e.embedding.sent, Vector("harbour kestrel in the room"))
       _ = assert(!e.events.asScala.exists(_.line.contains("harbour")), "no event of the worker holds a message's text")

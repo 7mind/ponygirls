@@ -100,7 +100,7 @@ let
   # HM-level wiring for subagentsWorktreeRoot: relative or empty values
   # trip the absolute-path assertion. Same narrow leaf stubs as above;
   # the standalone pi module never references yolo options (only
-  # documents the explicit extraReadWritePaths binding).
+  # documents the explicit read-write grant).
   evalPiWithModules = extraModules: piExtra: historian: (nixpkgs.lib.evalModules {
     specialArgs = { pkgs = import nixpkgs { inherit system; }; };
     modules = [
@@ -244,6 +244,7 @@ assert !(limitsDefault.programs.pi.settings.retry.provider ? timeoutMs);
 assert limitsDefault.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 assert observerExtensions == [ "ponygirls-subagents" "ponygirls-historian" ];
 assert builtins.elem "ponygirls-cuckoo" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
+assert builtins.elem "ponygirls-session-index" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
 assert builtins.elem "ponygirls-compaction" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
 assert compactionSettings == { enabled = true; reserveTokens = 100000; keepRecentTokens = 20000; summaryTokens = 30000; };
 assert builtins.attrNames compactionDefaults == [ "compactAtTokens" "version" ] && compactionDefaults.version == 1;

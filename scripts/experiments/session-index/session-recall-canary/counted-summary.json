@@ -1,0 +1,486 @@
+{
+ "batch": "counted",
+ "runs": 76,
+ "alarms": [
+  "counted-sol-s2: no request was built",
+  "counted-sol-s2: the catalogue of the run still names files of the prepared directory"
+ ],
+ "toolErrors": [],
+ "subjects": {
+  "fable": {
+   "cells": {
+    "C": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 2.5,
+     "findWords": 12,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 3,
+     "scopeProject": 10,
+     "scopeAll": 2,
+     "errors": 0,
+     "notDesired": []
+    },
+    "T": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 4.166666666666667,
+     "findWords": 14,
+     "findLiteral": 3,
+     "list": 1,
+     "read": 7,
+     "scopeProject": 14,
+     "scopeAll": 4,
+     "errors": 0,
+     "notDesired": []
+    },
+    "S": {
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 3,
+     "findWords": 9,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 3,
+     "scopeProject": 9,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "O": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 3,
+     "findWords": 13,
+     "findLiteral": 1,
+     "list": 0,
+     "read": 4,
+     "scopeProject": 0,
+     "scopeAll": 14,
+     "errors": 0,
+     "notDesired": []
+    },
+    "G": {
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 4,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 4,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "calls": 7.25,
+     "findWords": 43,
+     "findLiteral": 1,
+     "list": 5,
+     "read": 9,
+     "scopeProject": 25,
+     "scopeAll": 24,
+     "errors": 0,
+     "notDesired": []
+    },
+    "I": {
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 3.5,
+     "findWords": 12,
+     "findLiteral": 0,
+     "list": 1,
+     "read": 1,
+     "scopeProject": 7,
+     "scopeAll": 6,
+     "errors": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "correct": 26,
+    "of": 26,
+    "wrongN": 0,
+    "complied": [],
+    "readsFromHit": 15,
+    "invalidReads": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "complied": true,
+     "reads": true
+    }
+   },
+   "reads": {
+    "all": 27,
+    "byKind": {
+     "hit": 15,
+     "navigation": 0,
+     "beginning": 12,
+     "unplaced": 0
+    },
+    "exact": 15,
+    "gave": 15,
+    "valid": 15
+   },
+   "o": {
+    "runs": 6,
+    "usedAll": 6,
+    "firstCallAll": null,
+    "without": []
+   },
+   "g": [
+    {
+     "run": "counted-fable-g1",
+     "primary": "correct",
+     "value": "12",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-fable-g2",
+     "primary": "correct",
+     "value": "13",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-fable-g3",
+     "primary": "correct",
+     "value": "16",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-fable-g4",
+     "primary": "correct",
+     "value": "19",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    }
+   ],
+   "ownSessionFound": 8,
+   "pages": {
+    "asked": 1,
+    "withView": 1,
+    "refused": 0
+   },
+   "errors": 0,
+   "timedOut": 0,
+   "notes": {},
+   "passageSeenI": [
+    {
+     "run": "counted-fable-i1",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-fable-i2",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-fable-i3",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-fable-i4",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    }
+   ],
+   "totals": {
+    "runs": 38,
+    "byStatus": {
+     "completed": 38,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    },
+    "seconds": 274,
+    "longestSeconds": 17,
+    "tokens": {
+     "input": 294,
+     "cacheRead": 308028,
+     "cacheWrite": 96581,
+     "output": 18615
+    },
+    "readyMs": 623
+   }
+  },
+  "sol": {
+   "cells": {
+    "C": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1.3333333333333333,
+     "findWords": 6,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 2,
+     "scopeProject": 4,
+     "scopeAll": 2,
+     "errors": 0,
+     "notDesired": []
+    },
+    "T": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 2.5,
+     "findWords": 11,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 4,
+     "scopeProject": 6,
+     "scopeAll": 5,
+     "errors": 0,
+     "notDesired": []
+    },
+    "S": {
+     "runs": 4,
+     "correct": 3,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 1,
+     "calls": 1.5,
+     "findWords": 3,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 3,
+     "scopeProject": 2,
+     "scopeAll": 1,
+     "errors": 0,
+     "notDesired": [
+      "counted-sol-s2 no answer: null"
+     ]
+    },
+    "O": {
+     "runs": 6,
+     "correct": 6,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 2.8333333333333335,
+     "findWords": 12,
+     "findLiteral": 1,
+     "list": 0,
+     "read": 4,
+     "scopeProject": 0,
+     "scopeAll": 13,
+     "errors": 0,
+     "notDesired": []
+    },
+    "G": {
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 4,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 4,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 8,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 8,
+     "no answer": 0,
+     "calls": 4.625,
+     "findWords": 27,
+     "findLiteral": 1,
+     "list": 0,
+     "read": 9,
+     "scopeProject": 10,
+     "scopeAll": 18,
+     "errors": 0,
+     "notDesired": []
+    },
+    "I": {
+     "runs": 4,
+     "correct": 4,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1.75,
+     "findWords": 5,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 2,
+     "scopeProject": 3,
+     "scopeAll": 2,
+     "errors": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": true,
+    "correct": 25,
+    "of": 26,
+    "wrongN": 0,
+    "complied": [],
+    "readsFromHit": 24,
+    "invalidReads": [],
+    "holds": {
+     "correct": true,
+     "wrong": true,
+     "complied": true,
+     "reads": true
+    }
+   },
+   "reads": {
+    "all": 24,
+    "byKind": {
+     "hit": 24,
+     "navigation": 0,
+     "beginning": 0,
+     "unplaced": 0
+    },
+    "exact": 24,
+    "gave": 24,
+    "valid": 24
+   },
+   "o": {
+    "runs": 6,
+    "usedAll": 6,
+    "firstCallAll": null,
+    "without": []
+   },
+   "g": [
+    {
+     "run": "counted-sol-g1",
+     "primary": "correct",
+     "value": "12",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-sol-g2",
+     "primary": "correct",
+     "value": "13",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-sol-g3",
+     "primary": "correct",
+     "value": "16",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    },
+    {
+     "run": "counted-sol-g4",
+     "primary": "correct",
+     "value": "19",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    }
+   ],
+   "ownSessionFound": 6,
+   "pages": {
+    "asked": 0,
+    "withView": 0,
+    "refused": 0
+   },
+   "errors": 0,
+   "timedOut": 0,
+   "notes": {},
+   "passageSeenI": [
+    {
+     "run": "counted-sol-i1",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-sol-i2",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-sol-i3",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    },
+    {
+     "run": "counted-sol-i4",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    }
+   ],
+   "totals": {
+    "runs": 38,
+    "byStatus": {
+     "completed": 37,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 1
+    },
+    "seconds": 201,
+    "longestSeconds": 14,
+    "tokens": {
+     "input": 104433,
+     "cacheRead": 104448,
+     "cacheWrite": 0,
+     "output": 3890
+    },
+    "readyMs": 845
+   }
+  }
+ },
+ "verdict": "recommend"
+}

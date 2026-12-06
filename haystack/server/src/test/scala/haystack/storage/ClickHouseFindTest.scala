@@ -12,6 +12,8 @@ class ClickHouseFindTest extends FindContract(ClickHouseStorageAdapter) {
   /** The statement of the index that answers one page of a search: over its sources, its publications and the
     * accounts' indexing preferences. */
   private val IndexPage = Observed.tables("retrieval.source", "retrieval.publication", AccountKinds.IndexingPreference)
+  /** The engine's own statement, which it sends after every statement of an adapter: the recorded floor, read again; by the beginning of its text. */
+  private val EngineFloor = "SELECT (SELECT throwIf(max(n1) > {head:UInt64}, "
   check("X2: one find opens one unit of the engine, which only reads: it sends what search sends for the items and the accounts' indexing preferences, and one statement of the index for each page of a nearest set, and it answers while a unit that writes holds the writers' queue") {
     val indexing = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
     val records = Vector(
@@ -56,7 +58,7 @@ class ClickHouseFindTest extends FindContract(ClickHouseStorageAdapter) {
         assertEquals(sent.head, Observed.Opening)
         assertEquals(times(searched)(Observed.key(AccountKinds.IndexingPreference)), 2, "each of the two accounts is asked once")
         // Three nearest in pages of two: two pages of the one nearest set.
-        assertEquals(times(sent), times(searched) + (IndexPage -> 2))
+        assertEquals(times(sent), times(searched) + (IndexPage -> 2) + (EngineFloor -> 2))
       }
     })
   }

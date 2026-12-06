@@ -38,9 +38,17 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   *                          `IllegalArgumentException`, so every admitted read would fail
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
-  *                       server's value); the bound here leaves 4 KiB for the row's own columns and names */
-final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
-  require(answerBytes >= 4096 && stagedRowBytes >= 4096, "invalid storage limits")
+  *                       server's value); the bound here leaves 4 KiB for the row's own columns and names
+  * @param maintenanceRows the most rows of recorded parts that one unit of a retirement, of the sweep of staged
+  *                        generations or of the removal of discarded pieces changes ([[Retiring]]): 500 in
+  *                        production; a case gives a small number
+  * @param lineageSegments the most open segments of its lineage that the switch of an incremental version may meet
+  *                        ([[Publication.openSegments]]): 16 384 in production. A switch that would meet more is
+  *                        refused `unit-too-large` (state `lineage-segments`) and nothing of it exists: each such
+  *                        segment is a row or three of the switch's block */
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, maintenanceRows: Int = StorageLimits.MaintenanceRows,
+  lineageSegments: Int = StorageLimits.LineageSegments) {
+  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
   require(admittedStatement <= statement,
     s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
@@ -55,6 +63,13 @@ object StorageLimits {
   /** The most bytes of one staged row as it travels: the server's bound of a JSON object, less 4 KiB for the row's own
     * columns and names. */
   val StagedRowBytes: Long = 536870912L - 4096L
+  /** The most rows of recorded parts that one unit of the maintenance changes: a block of some 150 KiB, and the
+    * parts of 250 000 pieces. */
+  val MaintenanceRows: Int = 500
+  /** The most open segments of its lineage that an incremental version's switch may meet. A switch closes each one
+    * it meets and puts at most two parts of it again: at most some 50 000 row versions of about 700 bytes by the
+    * engine's measure beside its own ranges, a sixth of a block's bytes. */
+  val LineageSegments: Int = 16384
   /** The most a statement's own time bound may be on an engine of these bounds of a statement: how long its server
     * lets any statement run and, where that is less, its client's wait for an answer less the margin for the server's
     * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
@@ -173,8 +188,20 @@ private[clickhouse] object Units {
   val AcceptAnnotation = "acceptAnnotation"
   val Checkpoint = "checkpoint"
   val WindowWork = "windowWork"
+  /** The unit of `windowDecision` that records the run's reference to a decision of another run. */
+  val WindowDecision = "windowDecision"
   val DiscardCheckpoints = "discardCheckpoints"
   val CollectorReport = "collectorReport"
+  /** A publication's units: its start, the record of a part of the passages and of the pieces, the removal of the
+    * recorded parts of discarded pieces, its switch. */
+  val PublishStart = "publishStart"
+  val PublishPassages = "publishPassages"
+  val PublishPieces = "publishPieces"
+  val PublishRewrite = "publishRewrite"
+  val PublishSwitch = "publishSwitch"
+  /** A unit of a retirement, and of the sweep of the staged generations. */
+  val Retire = "retire"
+  val SweepStaged = "sweepStaged"
 }
 /** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
   * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
@@ -184,6 +211,9 @@ private[clickhouse] object Units {
 trait UnitSeam {
   def unit[A](name: String, work: WriteView => A): WriteView => A
   def left(name: String): Unit
+  /** Runs inside the unit that records `part` of a publication, once the part's authority is decided and before
+    * anything of it is written: a case fails the part here, and nothing of it exists. */
+  def part(part: StagedPart): Unit = ()
 }
 object UnitSeam {
   val none: UnitSeam = new UnitSeam {
@@ -217,16 +247,28 @@ private[clickhouse] trait StorageUnits {
 /** Chronicle's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the one
   * object that is to implement every storage port of Chronicle, as the in-memory archive does, over the kinds of
   * [[ChronicleKinds]] in the database's `control` table and the staged tables of [[ChronicleTables]]. So far (slices A0
-  * and A1 of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
-  * [[ArchiveLifecycle.start]], `ingest` of [[SessionArchive]], and of [[SessionReads]] the description of a session,
-  * its messages, where a message stands and the status page; the members of the two ports that later slices build
-  * raise [[NotBuilt]] ([[UnbuiltPorts]]). No configuration selects it.
+  * to A4a of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
+  * [[ArchiveLifecycle.start]], `ingest` of [[SessionArchive]], the claims and the operations of a claimed job
+  * ([[ClaimPorts]], [[ClaimOperations]], [[FailureRecords]], [[CheckpointPorts]]), publications
+  * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
+  * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
+  * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). What
+  * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
+  * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
+  * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
+  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
+  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
+  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
+  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the
+  * two counts of imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
   * reads, which waits for no unit that writes, of this process or another. An `ingest` is a unit that reads, the
-  * staging of its rows, and the unit that writes ([[Ingest]]); a read that can return indexed content ends with a
-  * second unit that reads the indexing epoch again.
+  * staging of its rows, and the unit that writes ([[Ingest]]); a publication is a unit for its start, one for each
+  * part, whose rows are staged before it, and one for its switch ([[Publication]]); a read that can return indexed
+  * content ends with a second unit that reads the indexing epoch again.
   *
   * '''Order.''' One engine for a process and a database: in the process, units that may write run one at a time, in
   * the order they arrive. Between processes nothing waits: of two units that read the same head, whatever they name,
@@ -260,7 +302,8 @@ private[clickhouse] trait StorageUnits {
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts {
+  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  with PublicationPorts with SearchPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
@@ -279,6 +322,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     answer
   }
   private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
+  protected def deployment: Config = config
+  protected def executable: IndexProfileCatalog = catalog
+  protected def storageLimits: StorageLimits = limits
+  private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
+  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows)
+  /** The store's upkeep of what publications leave ([[ClickHouseMaintenance]]). */
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring)
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
@@ -320,43 +370,57 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     if (indexed) Check(reading(view => if (view.head == head) epoch else Epochs.indexing(view)) == epoch, "unavailable", "indexing policy changed during read; retry the request")
     answer
   }
+  private[clickhouse] def indexed[A](work: ReadView => (A, Long)): A = answered(indexed = true)(work)
   private def count(name: String, value: Int): Long = JsonUtf8Size(Json.obj(name -> Json.fromInt(value)))
   /** The time bound of a statement of the storage's own in a read under `budget`: an admitted read's statement is
     * ended after [[StorageLimits.admittedStatement]]; an unrestricted read's runs under the engine's bound. */
   private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.admittedStatement) }
-  /** The source and the view of a read of a session that takes a selector, with the indexing epoch of the unit's
-    * state, in the port's order: whether the reader may read the source, by one statement that answers nothing of a
-    * revision; the session's view charged; the view refused. What the read then needs of the view's revision it asks
-    * afterwards: its extent ([[paged]]) or, for a description alone, its row ([[described]]). */
-  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Long) = {
+  /** The source and the view of a read of a session that takes a selector, with the row of the view's generation and
+    * the indexing epoch of the unit's state, in the port's order: whether the reader may read the source, by one
+    * statement that answers nothing of a revision; the session's view charged; the view refused. What the read then
+    * needs of the view's revision it asks afterwards: its extent ([[paged]]) or, for a description alone, its row. */
+  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], Long) = {
     val (source, epoch) = Reads.source(view, reader, id)
-    budget.admit(Reads.viewCharge(source))
-    (source, Reads.selected(source, selector), epoch)
+    budget.admit(Reads.viewCharge(source, owners.allowed))
+    val (selected, generation) = Reads.selected(view, source, selector, owners.allowed)
+    (source, selected, generation, epoch)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
     * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
     * page charges: a page never fetches it. */
-  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, RevisionExtent, Long) =
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) =
     paged(view, reader, id, selector, budget, bound(budget))
   /** [[paged]] with `statement` for the time bound of the extent's statement: a read that bounds its statements
     * whatever its budget (Find) bounds this one too. */
-  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, RevisionExtent, Long) = {
-    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
-    (source, selected, Reads.extent(view, id, selected.revision, statement), epoch)
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) = {
+    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    (source, selected, generation, Reads.extent(view, id, selected.revision, statement), epoch)
   }
-  /** The description of a view without a generation, which has no chunks: a generation is none of this store's until
-    * publications are built (slice A3). The revision's row, with the envelope, is fetched last: once the reader may
-    * read the source and, in an admitted read, once the description is charged by its stored cost (one statement that
-    * answers no body). */
-  private def described(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (SessionInfo, Long) = {
-    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
-    if (budget != ReadBudget.Unrestricted) budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
-    Reads.info(source, selected, Reads.revision(view, id, selected.revision)) -> epoch
+  /** A page of the chunks of `generation`, at the ordinals from `offset`, at most `limit` and no further than its
+    * pieces, with what it charges: the stored costs of the page's rows and the count, by a statement that fetches no
+    * chunk; `fetch` then fetches the chunks. A view without a generation has no chunks and charges nothing. */
+  private def chunkPage(view: ReadView, source: StoredSource, generation: Option[StoredGeneration], offset: Int, limit: Int, budget: ReadBudget): (Long, Int, () => List[chronicle.api.Chunk]) =
+    generation match {
+      case None => (0L, 0, () => Nil)
+      case Some(stored) =>
+        val held = Generations.Held.version(source.owner, stored, chronicle.GenerationRows.Kind.Piece)
+        val until = math.min(stored.pieces.toLong, offset.toLong + limit)
+        val charge = if (budget == ReadBudget.Unrestricted) 0L else Generations.costs(view, held, offset.toLong, until, bound(budget)).foldLeft(count("count", stored.pieces))(Math.addExact)
+        (charge, stored.pieces, () => Generations.chunks(view, held, offset.toLong, until, bound(budget)).toList)
+    }
+  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true) { view =>
+    val (source, selected, _, epoch) = viewed(view, reader, id, None, ReadBudget.unrestricted)
+    Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed) -> epoch
   }
-  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true)(described(_, reader, id, None, ReadBudget.unrestricted))
+  /** The description of the view and the first page of its chunks. The revision's row, with the envelope, and the
+    * chunks are fetched last: once the reader may read the source and, in an admitted read, once the description,
+    * by its stored cost, and the chunks, by theirs, are charged in one charge (statements that answer no body). */
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = answered(indexed = true) { view =>
-    val (info, epoch) = described(view, reader, id, selector, budget)
-    SessionResult(info, Nil) -> epoch
+    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    val (charge, _, chunks) = chunkPage(view, source, generation, 0, 100, budget)
+    if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
+      RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, Reads.published(source, owners.allowed).map(_.revision))))
+    SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed), chunks()) -> epoch
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
@@ -367,7 +431,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget, pageBytes: Long): MessagesResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (source, selected, revision, epoch) = paged(view, reader, id, selector, budget)
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, selector, budget)
       val held = Content.Held(source.owner, revision)
       val asked = if (offset >= revision.messages) Vector.empty else Content.sizes(view, held, offset, math.min(revision.messages.toLong, offset.toLong + limit).toInt, bound(budget))
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
@@ -376,20 +440,45 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       MessagesResult(Content.values(view, held, page, bound = bound(budget)).map(Content.message).toList, revision.messages, offset, selected) -> epoch
     }
   }
-  /** A view without a generation has no chunks: the empty page, a `total` of 0, and a charge of nothing after the
-    * session's view. The chunks of a generation come with publications (slice A3). */
+  /** A page of the chunks of the view's generation ([[chunkPage]]); a view without a generation has none. */
   def pageChunks(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): ChunksResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (_, selected, _, epoch) = paged(view, reader, id, selector, budget)
-      budget.admit(0L)
-      ChunksResult(Nil, 0, offset, selected) -> epoch
+      val (source, selected, generation, _, epoch) = paged(view, reader, id, selector, budget)
+      val (charge, total, chunks) = chunkPage(view, source, generation, offset, limit, budget)
+      budget.admit(charge)
+      ChunksResult(chunks(), total, offset, selected) -> epoch
+    }
+  }
+  /** A page of the passages of the view's generation, by their ordinals; a view without a generation has none. It
+    * takes no budget (`PassageReader`). */
+  def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): chronicle.api.PassagesResult = {
+    Check.contentPage(offset, limit)
+    answered(selector.forall(_.generationId.nonEmpty)) { view =>
+      val (source, selected, generation, _, epoch) = paged(view, reader, id, selector, ReadBudget.unrestricted)
+      generation.fold(chronicle.api.PassagesResult(selected, chronicle.api.PassageFormat.Unindexed, Nil, 0, offset)) { stored =>
+        val held = Generations.Held.version(source.owner, stored, chronicle.GenerationRows.Kind.Passage)
+        chronicle.api.PassagesResult(selected, chronicle.api.PassageFormat.ContextAwareProblems,
+          Generations.passages(view, held, offset.toLong, math.min(stored.passages.toLong, offset.toLong + limit)).toList, stored.passages.toLong, offset)
+      } -> epoch
+    }
+  }
+  /** A page of the spans of the passage of the id `passageId` that the view's generation holds, by their ordinals. */
+  def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): chronicle.api.PassageSpansResult = {
+    Check.contentPage(offset, limit)
+    answered(selector.forall(_.generationId.nonEmpty)) { view =>
+      val (source, selected, generation, _, epoch) = paged(view, reader, id, selector, ReadBudget.unrestricted)
+      val stored = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
+      val passage = Generations.passage(view, Generations.Held.version(source.owner, stored, chronicle.GenerationRows.Kind.Passage), passageId).getOrElse(throw DomainError("not-found", "passage not found"))
+      val spans = Generations.spans(view, Generations.Held.version(source.owner, stored, chronicle.GenerationRows.Kind.Span), passageId, passage.ordinal, offset.toLong,
+        math.min(passage.spanCount, offset.toLong + limit))
+      chronicle.api.PassageSpansResult(selected, passageId, spans.toList, passage.spanCount, offset) -> epoch
     }
   }
   def locateMessage(reader: String, id: UUID, selector: ContentView, messageId: String): MessageLocation = {
     Check.text(messageId, 256)
     answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), ReadBudget.unrestricted)
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, Some(selector), ReadBudget.unrestricted)
       val position = Content.locate(view, Content.Held(source.owner, revision), messageId).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, position, revision.messages) -> epoch
     }
@@ -410,7 +499,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     SessionMessageSearchPolicy.validate(literal, cursor, limit)
     val statement = Some(limits.admittedStatement)
     ended("message search")(answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), budget, statement)
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, Some(selector), budget, statement)
       val after = searchCursors.decode(reader, id, selected, literal, cursor)
       val held = Content.Held(source.owner, revision)
       val found = Find.matches(view, held, TextFold.fold(SnapshotProjection.text(literal)), after, limit + 1, statement)
@@ -430,7 +519,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     MessageContextPolicy.validate(anchor, beforeBytes, afterBytes)
     val bounded = MessageContextPolicy.budget(budget)
     ended("context")(answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), bounded)
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, Some(selector), bounded)
       Find.context(view, Content.Held(source.owner, revision), id, selected, anchor, beforeBytes, afterBytes, bounded, Some(limits.admittedStatement)) -> epoch
     })
   }

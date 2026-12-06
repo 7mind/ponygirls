@@ -57,6 +57,42 @@ final class StagedSuite extends ServerSuite {
     })
   }
 
+  // Slice X9, item 5. A stage opened outside a unit takes its id's clock from the server, and read it by a statement
+  // for each stage: a staging call that opens the five stages of a revision sent five of them (Chronicle's ingest).
+  // One reading serves a call: the stages of a call count as older than they are by what the call has lasted, which
+  // is what a stage opened inside a unit does by its unit's opening read.
+  store.test("a staging call outside a unit reads the server's clock once, where it opens its first stage: every stage of the call carries that reading in its id, a call that opens no stage reads nothing, the next call reads the clock anew, and the stages are recorded as ever") { db =>
+    val wire = new RecordingWire(db.wire())
+    def clocks: Int = wire.requests.count(request => new String(request.body, StandardCharsets.UTF_8).startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp"))
+    run(engine(db, wire).use { engine =>
+      for {
+        before <- IO(clocks)
+        opened <- engine.staging { staging =>
+          val first = staging.open(Chunks, "ns", "one")
+          first.insert(List(chunk(0)))
+          Thread.sleep(30)
+          val others = List(staging.open(Chunks, "ns", "two"), staging.open(Vectors, "ns", "three"))
+          others.head.insert(List(chunk(1)))
+          first :: others
+        }
+        after <- IO(clocks)
+        _ <- engine.staging(_ => ())
+        idle <- IO(clocks)
+        _ <- IO.sleep(30.millis)
+        later <- engine.staging(_.open(Chunks, "ns", "four"))
+        last <- IO(clocks)
+        named <- engine.write { unit => opened.take(2).map(stage => unit.record(stage)).zip(List("one", "two")).map((id, source) => { unit.put(row("head", source, id)); id }) }
+        seen <- List("one", "two").traverse(visible(engine, _))
+      } yield {
+        assertEquals((after - before, idle - after, last - idle), (1, 0, 1), "the clock's statements: of a call with three stages, of one with none, of the next call")
+        assertEquals(opened.map(_.id.take(13)).distinct.size, 1, s"one reading for the call's stages: ${opened.map(_.id)}")
+        assertEquals(opened.map(_.id).distinct.size, 3, "each stage has an id of its own")
+        assert(later.id.take(13) > opened.head.id.take(13), s"the next call's reading is a later one: ${later.id} after ${opened.head.id}")
+        assertEquals((named, seen.map(_.map(_.ordinal))), (opened.take(2).map(_.id), List(Vector(0L), Vector(1L))))
+      }
+    })
+  }
+
   store.test("a stage is used once: two stages of one source hold their rows apart, and a reader sees those of the stage its head names") { db =>
     run(engine(db, db.wire()).use { engine =>
       for {
@@ -210,5 +246,38 @@ final class StagedSuite extends ServerSuite {
         assertEquals(db.rows(s"SELECT count() AS rows FROM control WHERE body = '$dropped'").map(_.whole("rows")), Vector(0L), "no row names the abandoned stage")
       }
     })
+  }
+
+  // The independent review's finding 5: a `Stage` keeps the client of the engine that opened it, and a unit of another
+  // engine recorded it all the same, and committed a row that names rows its own database does not hold.
+  store.test("a unit records only a stage that its own engine opened: one opened through an engine over another database is refused before anything is sent, and stays that engine's to record") { db =>
+    val other = new TestDatabase(db.server)
+    try {
+      val (here, there) = (new RecordingWire(db.wire()), new RecordingWire(other.wire()))
+      run((engine(db, here), engine(other, there)).tupled.use { (mine, foreign) =>
+        for {
+          // Rows staged and acknowledged in the other engine's database, under the same table's name.
+          stage <- foreign.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 3).map(chunk)); stage }
+          sent <- IO((here.requests.size, there.requests.size))
+          recorded <- mine.write { unit =>
+            val refused = scala.util.Try(unit.record(stage)).toEither.left.map(error => error.getClass.getSimpleName -> error.getMessage)
+            // What a unit does with the id of a stage it recorded; the unit goes on after a refusal.
+            refused.foreach(id => unit.put(row("head", "source", id)))
+            unit.put(row("item", "a", "the unit goes on"))
+            refused
+          }
+          during <- IO((here.requests.drop(sent._1).map(Sent.of).collect { case commit: Sent.Commit => commit.rows.size }, there.requests.size - sent._2))
+          named <- mine.read(unit => unit.get("head", "source").map(head => unit.staged(Chunks, "ns", "source", head.body, 0, 1000).size))
+          // The stage is as it was: the engine that opened it records it, once.
+          theirs <- foreign.write { unit => unit.put(row("head", "source", unit.record(stage))) }.attempt.map(_.left.map(_.getMessage))
+          found <- visible(foreign, "source")
+        } yield {
+          // The unit sent one block, of its header and the one row it wrote after the refusal; no row of its state names the stage.
+          assertEquals((recorded, during, named, theirs), (Left("IllegalArgumentException" -> "requirement failed: a stage is recorded by a unit of the engine that opened it"), (List(2), 0), None, Right(())),
+            "a unit of another engine recorded the stage and committed a row that names it: a reader of that row finds that many of its three rows, and the stage's own engine can record it no more")
+          assertEquals((found, count(other, Chunks), count(db, Chunks)), ((0 until 3).map(chunk).toVector, Map(stage.id -> 3L), Map.empty[String, Long]))
+        }
+      })
+    } finally other.close()
   }
 }

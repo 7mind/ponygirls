@@ -66,6 +66,18 @@ final class ClientSuite extends munit.FunSuite {
     assertEquals(wire.requests.map(_.within), List(40.millis))
   }
 
+  test("a statement that is prepared reaches the wire only when its sender hands it over: nothing is sent before, the request is then the one a command sends, and it is handed over once") {
+    val wire = new ScriptedWire(_ => answer(200, None, ""))
+    val insert = Statement("INSERT INTO t FORMAT JSONEachRow", Nil, List("insert_deduplication_token" -> "slot-1"), Payload.Rows("{\"x\":1}\n".getBytes(StandardCharsets.UTF_8)))
+    val prepared = client(wire).prepared(insert, 40.millis)
+    assertEquals(wire.requests, Nil, "a request reached the wire before it was handed over")
+    assertEquals(prepared.send(), Answer.Done(Vector.empty))
+    def shape(request: WireRequest): (List[(String, String)], String) = (request.query, new String(request.body, StandardCharsets.UTF_8))
+    assertEquals((wire.requests.map(shape), wire.requests.map(_.within)), (List(shape(sent(insert))), List(40.millis)))
+    intercept[IllegalStateException](prepared.send())
+    assertEquals(wire.requests.size, 1, "the statement was sent a second time")
+  }
+
   test("a wire that loses the request is an answer, not an exception") {
     val lossy = client(new ScriptedWire(_ => throw WireLost(WireLost.Reason.Deadline)))
     assertEquals(lossy.execute(Statement("SELECT 1", Nil, Nil, Payload.Alone)), Answer.Lost(WireLost.Reason.Deadline))
@@ -116,10 +128,105 @@ final class ClientSuite extends munit.FunSuite {
     assertEquals(read(answer(500, None, "Constraint `lease` for table d.control is violated")), Answer.Failed(500, None))
   }
 
+  // The second review of slice X8, its third round (`unmatched-query-id-can-refuse-live-snapshot`). A read answered
+  // with code 395 ends its unit `unit-too-long`, and one with a bound of its own answered 159 likewise: an answer of
+  // another statement, an expired read's that an intermediary returns to a read at a live head, ended a unit whose
+  // snapshot nothing was wrong with.
+  test("the refusal of a snapshot (395) and a statement's end at its time bound (159) are told only by an answer that names the statement's query id: under another statement's id, or under none, the failure has no code; any other code is told as it was") {
+    def told(status: Int, code: String, queryId: Option[String]): Answer[Record] =
+      Answer.of(WireAnswer(status, Some(code), None, queryId, s"Code: $code. DB::Exception: told".getBytes(StandardCharsets.UTF_8)), Asked)(Record.lines)
+    val others = List(None, Some("of-another-statement"), Some(""))
+    assertEquals((told(500, "395", Some(Asked)), told(408, "159", Some(Asked)), told(200, "395", Some(Asked))), (Answer.Failed(500, Some(395)), Answer.Failed(408, Some(159)), Answer.Failed(200, Some(395))))
+    assertEquals(others.map(told(500, "395", _)), List.fill(3)(Answer.Failed(500, None)), "a refusal of a snapshot that is not this statement's")
+    assertEquals(others.map(told(408, "159", _)), List.fill(3)(Answer.Failed(408, None)), "an end at a time bound that is not this statement's")
+    assertEquals(others.map(told(200, "395", _)), List.fill(3)(Answer.Failed(200, None)), "the same under status 200")
+    // A code that ends no unit says what it said: a failure, with the code for whoever reads the failure.
+    assertEquals((told(500, "241", Some(Asked)) :: others.map(told(500, "241", _))).distinct, List(Answer.Failed(500, Some(241))))
+  }
+
+  // The reviews of the combined tree (`adapter-throwif-is-not-a-snapshot-refusal`, then
+  // `adapter-error-can-still-masquerade-as-snapshot-refusal`). Code 395 is the code of `throwIf`, the engine's and
+  // anybody's, and the words of the engine's checks are words that an adapter's message can hold: an adapter's
+  // statement that throws of its own, on a snapshot that nothing is wrong with, was told as the snapshot's refusal.
+  test("the refusal of a snapshot is the engine's own check as this sending carried it: an answer that names the statement's query id, with code 395 and a text that begins with exactly the message made for the sending; the words alone, another sending's mark, a longer message, the message further in, the message of a check the statement does not carry, and any 395 to a statement without a check are the statement's own error") {
+    def told(text: String, queryId: Option[String], refusals: List[String]): Answer[Record] =
+      Answer.of(WireAnswer(500, Some("395"), None, queryId, text.getBytes(StandardCharsets.UTF_8)), Asked, refusals)(Record.lines)
+    val mark = "0b9b6c1e-5d0c-4c7e-9f0a-3f5a8f1d2c4b"
+    val (deadline, floor) = (s"snapshot-expired $mark", s"snapshot-collected $mark")
+    val both = List(deadline, floor)
+    // As 26.10.4.207 writes them: the message of `throwIf` first, then where it was thrown (probe p01 of X9-2).
+    def thrown(message: String): String = s"Code: 395. DB::Exception: $message: while executing 'FUNCTION throwIf(greater(max(__table1.n1), _CAST(5_UInt64, 'UInt64'_String)) :: 3, " +
+      s"'$message'_String :: 2) -> throwIf(greater(max(__table1.n1), _CAST(5_UInt64, 'UInt64'_String)), '$message'_String) UInt8 : 1'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.10.4.207)\n"
+    assertEquals(both.map(message => told(thrown(message), Some(Asked), both)), List(Answer.Expired, Answer.Expired))
+    // The message ends where the server's frame begins, and nowhere else: the same text without the frame, or with
+    // another continuation, is not the server's answer to the engine's check.
+    assertEquals(List(s"Code: 395. DB::Exception: $deadline", s"Code: 395. DB::Exception: $deadline. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)", s"Code: 395. DB::Exception: $deadline\n",
+      s"Code: 395. DB::Exception: $deadline: While processing throwIf", s"Code: 395. DB::Exception: $deadline: while executing")
+      .map(told(_, Some(Asked), both)), List.fill(5)(Answer.Failed(500, Some(395))))
+    // As the server cuts a long description short: the frame is there, and what follows it is not read.
+    assertEquals(told(s"Code: 395. DB::Exception: $floor: while executing 'FUNCTION throwIf(greater(max(__table1.n1), _CAST(5_UInt64, 'UInt64'_String)) :: 3, '$floor'_String :: 2) -> " +
+      "throwIf(greater(max(__table1.n1), _CAST(5_UInt64, 'UInt64'_String)), 'snapshot-collected 0b9b6c1... UInt8 : 1'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.10.4.207)\n", Some(Asked), both), Answer.Expired)
+    // The refusal is of a check that the statement carries: the floor's message to a statement with the deadline's
+    // check alone, and either message to a statement without a check, is the statement's own error.
+    assertEquals((told(thrown(floor), Some(Asked), List(deadline)), told(thrown(deadline), Some(Asked), Nil), told(thrown(floor), Some(Asked), Nil)),
+      (Answer.Failed(500, Some(395)), Answer.Failed(500, Some(395)), Answer.Failed(500, Some(395))))
+    // An adapter's messages: its own words; the words of the engine's checks, alone and first; the mark of another
+    // sending; a longer message that begins with this sending's, whatever it goes on with (a character of a mark,
+    // a space, a colon, another punctuation mark); this sending's further in; and with a space before it.
+    val others = List("missing document", "snapshot-expired", "snapshot-collected", "snapshot-collected: missing document", "no document; is the unit snapshot-expired?",
+      "snapshot-expired 0b9b6c1e-5d0c-4c7e-9f0a-3f5a8f1d2c4c", deadline + "0", deadline + "-x", deadline + "_", deadline + " missing document", deadline + ": missing document",
+      deadline + ";", deadline + ")", deadline + ". ", "no document: DB::Exception: " + deadline, " " + deadline)
+    assertEquals(others.map(message => told(thrown(message), Some(Asked), both)), List.fill(others.size)(Answer.Failed(500, Some(395))), others.toString)
+    // The message is at the head of the text, where the server writes the message of a `throwIf`, and nowhere else.
+    assertEquals((told("Code: 60. DB::Exception: " + deadline, Some(Asked), both), told("Received: " + thrown(deadline), Some(Asked), both)), (Answer.Failed(500, Some(395)), Answer.Failed(500, Some(395))))
+    // And it is the server's answer to this statement: under another query id, or none, it is no answer of the statement's.
+    assertEquals(List(None, Some("of-another-statement"), Some("")).flatMap(id => both.map(message => told(thrown(message), id, both))), List.fill(6)(Answer.Failed(500, None)))
+  }
+
+  test("a statement that carries a check of the engine's own is sent with that check's message, made anew for each sending from the check's word and a mark; one that names no check is sent none, and an error with the message of an earlier sending is the statement's own") {
+    val checked = Statement("SELECT 1 AS one WHERE (SELECT throwIf(0, {snapshot_expired:String})) = 0 FORMAT JSONEachRow", List("n" -> Parameter.Whole(1)), Nil, Payload.Alone)
+    val both = Statement("SELECT (SELECT throwIf(0, {snapshot_expired:String})) + (SELECT throwIf(0, {snapshot_collected:String})) AS one FORMAT JSONEachRow", Nil, Nil, Payload.Alone)
+    val plain = Statement("SELECT 'snapshot_expired, { snapshot_expired : String }' AS one FORMAT JSONEachRow", Nil, Nil, Payload.Alone)
+    def marks(request: WireRequest): List[(String, String)] = request.query.filter(_._1.startsWith("param_snapshot_"))
+    // The server refuses each sending by the message of the sending before it: the first by a message nobody sent.
+    var last = "snapshot-expired of-no-sending"
+    val wire = new ScriptedWire(request => {
+      val told = answer(500, Some("395"), s"Code: 395. DB::Exception: $last: while executing 'FUNCTION throwIf(...)'.")
+      marks(request).headOption.foreach((_, message) => last = message)
+      told
+    })
+    var drawn = 0
+    val counting = new ClickHouseClient(wire, "db", limits, () => Asked, marks = () => { drawn += 1; s"mark-$drawn" })
+    assertEquals(List(checked, checked, both, plain).map(counting.rows(_)(_.whole("one"))), List.fill(4)(Answer.Failed(500, Some(395))))
+    assertEquals(wire.requests.map(marks), List(List("param_snapshot_expired" -> "snapshot-expired mark-1"), List("param_snapshot_expired" -> "snapshot-expired mark-2"),
+      List("param_snapshot_expired" -> "snapshot-expired mark-3", "param_snapshot_collected" -> "snapshot-collected mark-3"), Nil))
+    // The message travels after the statement's own parameters, and a mark is drawn only for a sending that carries a check.
+    assertEquals((wire.requests.head.query.takeRight(2), drawn), (List("param_n" -> "1", "param_snapshot_expired" -> "snapshot-expired mark-1"), 3))
+    // The message of this sending is the engine's refusal of it; and a client of production draws marks that differ.
+    val honest = new ScriptedWire(request => answer(500, Some("395"), s"Code: 395. DB::Exception: ${marks(request).head._2}: while executing 'FUNCTION throwIf(...)'."))
+    val production = client(honest)
+    assertEquals(List(checked, checked).map(production.rows(_)(_.whole("one"))), List(Answer.Expired, Answer.Expired))
+    val made = honest.requests.flatMap(marks).map(_._2)
+    assert(made.distinct.size == 2 && made.forall(_.matches("snapshot-expired [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")), made)
+  }
+
   test("an error status, a timeout of the server, and a 200 that carries an exception code are failures") {
     assertEquals(read(answer(408, Some("159"), "Code: 159. DB::Exception: Timeout exceeded")), Answer.Failed(408, Some(159)))
     assertEquals(read(answer(503, None, "")), Answer.Failed(503, None))
     assertEquals(read(answer(200, Some("395"), "{\"x\":1}\n")), Answer.Failed(200, Some(395)))
+  }
+
+  test("a 200 whose body is beyond the statement's own bound is told as that only when it names the statement's query id; an error so cut short is the failure its code names, and a statement is sent with the bound it was given") {
+    def cut(status: Int, code: Option[String], id: Option[String]): Answer[Record] = Answer.of(WireAnswer(status, code, None, id, Array.emptyByteArray, beyond = true), "asked")(Record.lines)
+    assertEquals(List(cut(200, None, Some("asked")), cut(200, None, None), cut(200, None, Some("of-another-statement"))), List(Answer.Beyond, Answer.Unreadable, Answer.Unreadable))
+    assertEquals(List(cut(500, Some("60"), Some("asked")), cut(500, Some("469"), Some("asked")), cut(200, Some("395"), Some("asked"))),
+      List(Answer.Failed(500, Some(60)), Answer.Failed(500, Some(469)), Answer.Failed(200, Some(395))))
+    val wire = new ScriptedWire(request => WireAnswer(200, None, None, Engines.asked(request), "{\"x\":1}\n".getBytes(StandardCharsets.UTF_8), beyond = request.most.exists(_ < 8)))
+    val client = new ClickHouseClient(wire, "d", StatementLimits(20, 25.seconds), ServerSuite.queryIds)
+    val statement = Statement("SELECT 1 AS x FORMAT JSONEachRow", Nil, Nil, Payload.Alone)
+    assertEquals((client.bounded(statement, 8)(_.whole("x")), client.bounded(statement, 7)(_.whole("x")), client.rows(statement)(_.whole("x"))), (Answer.Done(Vector(1L)), Answer.Beyond, Answer.Done(Vector(1L))))
+    assertEquals(wire.requests.map(_.most), List(Some(8L), Some(7L), None))
+    intercept[IllegalArgumentException](client.bounded(statement, 0)(_.whole("x")))
   }
 
   test("JSONEachRow is read exactly: 64-bit integers as numbers and as strings, text with NUL, arrays") {

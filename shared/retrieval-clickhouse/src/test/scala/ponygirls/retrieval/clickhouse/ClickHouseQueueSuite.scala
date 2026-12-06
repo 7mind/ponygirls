@@ -175,9 +175,10 @@ final class ClickHouseQueueSuite extends ServerSuite with SentStatements {
       } })
     }
     val small = measured(10, 0)
-    assertEquals(small._1, List("opening read", key(Names.Layout), s"statement over ${Names.Job}", s"statement over ${Names.Due}"), "the first claim of an index over a namespace without a layout row")
-    assertEquals(small._2, List("opening read", s"statement over ${Names.Due}"))
-    assertEquals(small._3, List("opening read", s"statement over ${Names.Due}", s"keys of ${Names.Job},${Names.Source}", "block", "read-back"))
+    // After each statement over declared tables the engine reads the recorded floor of collection: every read checks it.
+    assertEquals(small._1, List("opening read", key(Names.Layout), s"statement over ${Names.Job}", Floor, s"statement over ${Names.Due}", Floor), "the first claim of an index over a namespace without a layout row")
+    assertEquals(small._2, List("opening read", s"statement over ${Names.Due}", Floor))
+    assertEquals(small._3, List("opening read", s"statement over ${Names.Due}", Floor, s"keys of ${Names.Job},${Names.Source}", "block", "read-back"))
     assertEquals(measured(10000, 0), small)
     assertEquals(measured(10, 100), small)
   }
@@ -267,7 +268,8 @@ final class ClickHouseQueueSuite extends ServerSuite with SentStatements {
         _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
         lost <- store.unit(_.claim(30, t0)).attempt
         _ <- IO.blocking { Engines.await(killed); db.server.start() }
-        beside <- Engines.engine(db, Engines.Units).allocated.flatTap(opened => second.set(Some(opened))).map(_._1)
+        // Of the service's own configuration: an engine starts only on a `control` whose bound its units make.
+        beside <- Engines.engine(db, short).allocated.flatTap(opened => second.set(Some(opened))).map(_._1)
         again <- index("in-doubt").units(beside).unit(_.claim(30, t0))
         backend = new ClickHouseBackend(db, beside)
         held <- IO.blocking(backend.queue("in-doubt"))

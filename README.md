@@ -68,6 +68,7 @@ implemented by the shared `@ponygirls/pi-ui` kit.
 | `ponygirls-subagents` | **Supervisor/worker subagents** (`/agents`): durable asynchronous delegation to child agents running in separate processes, with an inspector screen showing the agent tree and live transcripts, attributed messaging, interruption/resumption, optional reviewer validation gates, per-child tool brokering (direct or in a bubblewrap sandbox), and Git worktree workspaces. |
 | [`ponygirls-historian`](nix/pkg/pi-extensions/ponygirls-historian/README.md) | Opt-in, tool-less journal worker for significant research, experiments and discoveries. Shared project journals live outside repositories; default OFF, switched on per session, trusted project or globally with an explicitly selected provider and model; evidence-linked revisions and coverage gaps. |
 | [`ponygirls-recall`](nix/pkg/pi-extensions/ponygirls-recall/README.md) | One **`recall` tool over the recall sources of a session**: the model makes one query, and the tool puts it at once, under bounds of time, to every source that is installed and available by calling that source's own tool (Haystack's, the Historian's, Chronicle's, the context archive's and Manure's). The answer lists each source's hits under its own heading, never merged into one ranking, each hit with the call that reads it, and gives a status for every source that gave none. No client, credential, setting or state of its own. |
+| [`ponygirls-session-index`](nix/pkg/pi-extensions/ponygirls-session-index/README.md) | A **local index of this host's Pi sessions** and the tool **`session_recall`** over it: find by words or by an exact text (one hit a session, with one passage of it), list, and read around a hit, in this session's project or in every project of the host. Default OFF, switched on per session, trusted project or globally; a session without the switch on gets no tool, no worker and no file. One worker for the host keeps the index, as a process of its own at the lowest priority; every question runs in a thread of its own under a bound of 4 s; texts are redacted by the Chronicle collector's and the Historian's rules. |
 | [`ponygirls-chronicle`](nix/pkg/pi-extensions/ponygirls-chronicle/README.md) | The local **Chronicle collector daemon in Pi**: a row in `/pony` and the `/chronicle` pane with its state (collecting, paused, not running, failing), the last scan, the queue and whether the current project is collected; `/chronicle pause`, `resume`, `exclude` and `include` are the collector's own durable controls. It reaches the daemon only by running `chronicle-collector`, and shows a quiet row where no collector is installed or configured. |
 | `ponygirls-bg-tasks` | **Background shell tasks**: a `bg_task` tool for long-running commands, a `/bg` screen to read their terminal output, and completion notices that wake an idle session. |
 | `ponygirls-tokemon` | Provider quota info *inside* Pi: a `tokemon` tool for the model (how many credits are left before it plans a big refactor) and a `/tokemon` pane, plus a small quota widget on the input border (top right). Covers the providers the running Pi is configured for. The tool lists the latest model generations with `include_models: true`; add `include_older_models: true` for the full list. |
@@ -316,9 +317,9 @@ The main knobs (all under `smind.hm.dev.llm`):
 - **`notify.*`** — Matrix notifications for long background turns in Codex,
   Claude Code, and Pi. Completion alerts require at least 60 seconds and an
   unfocused terminal by default; headless runs count as background.
-- **`yolo.*`** — sandbox policy: extra read-only / read-write paths, device
-  binds (e.g. GPU render nodes), prompt fragments and pre-start hooks keyed by
-  suppression tags, session and secret variables (secrets are composed into a
+- **`yolo.*`** — sandbox policy: filesystem grants (`yolo.mounts`), prompt
+  fragments and pre-start hooks keyed by suppression tags, session and secret
+  variables (secrets are composed into a
   single file bound into the sandbox, never passed through argv), extra
   packages on the sandbox `PATH`, the optional **KVM VM capability**
   (`yolo.vm.enable`) — QEMU and cloud-image utilities inside the sandbox plus
@@ -422,12 +423,46 @@ installed. This does not delete existing unmanaged configuration or credentials.
 Claude Code and Codex `mutableSettings` must remain disabled in this mode.
 
 Integrations can extend `programs.mcp`, override `programs.<agent>.package`,
-contribute settings and files, and append generic yolo paths. (Our own CQ
-integration uses exactly those extension points from its own Home Manager
+contribute settings and files, and append to `yolo.mounts`. (Our own CQ
+integration uses the same kinds of extension points from its own Home Manager
 module; ponygirls does not import CQ code or take a CQ flake argument.)
 
 Users with the harness enabled are enrolled in the container socket's access
 group automatically.
+
+### Filesystem grants: `smind.hm.dev.llm.yolo.mounts`
+
+```nix
+smind.hm.dev.llm.yolo.mounts = [
+  {
+    path = "/srv/agent-scratch";
+    access = "rw";
+    tags = [ "scratch" ];
+    instruction = "Use for disposable build intermediates. Keep deliverables in the worktree.";
+  }
+  { path = "/srv/reference"; access = "ro"; } # no instruction
+];
+```
+
+Declarations from multiple Home Manager modules are combined. Each exposes an
+existing absolute host path at the same path in the sandbox. A missing path is
+skipped; yolo does not create, expire, or clean up scratch directories. Use
+`device` for Linux device nodes (skipped on macOS). On macOS, `ro` adds a
+Seatbelt read grant; it does not revoke write permissions already granted by
+another rule.
+
+`yolo --disable=scratch pi` skips the tagged declaration and its note. It does
+not revoke access granted independently, for example by the working-directory
+bind. If set, `instruction` is trusted text appended to the Claude and Pi
+system prompts along with the path and access mode. Unavailable or superseded
+grants are not advertised. Codex and non-agent launches still get the path
+grants but not the instructions. Do not put secrets in instruction text.
+
+`mounts` replaces `extraReadOnlyPaths`, `extraReadWritePaths`, and
+`extraDevicePaths`: use one entry per path with `access = "ro"`, `"rw"`, or
+`"device"` respectively. Regular entries are applied in list order before
+CLI overlays. On Linux, device entries stay in the device passthrough phase.
+Built-in mounts and CLI flags are unchanged.
 
 ### Forge tokens: `smind.hm.dev.llm.yolo.forgeTokens`
 

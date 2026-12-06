@@ -3,7 +3,7 @@ package blabber.support
 import blabber.auth.Standing
 import blabber.http.{Backend, StorageLeg, TestClock}
 import blabber.storage.{BlabberStorage, ChatStore}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StoreShape}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions, StoreShape}
 import cats.effect.{IO, Resource}
 import java.time.Clock
 import ponygirls.auth.IndexingPolicy
@@ -49,19 +49,39 @@ object ClickHouseAdapter extends StoreAdapter {
     Resource.eval(IO(new RecordingWire(database.wire()))).flatMap(wire => Engines.over(database, Engines.Units, wire).map(_ -> wire))
   /** The index without an embedding profile under `indexing`: the server without an endpoint. */
   def index(indexing: IndexingPolicy): ClickHouseRetrieval = ClickHouseBlabberStorage.index(Fixtures.Projection, None, indexing)
+  /** The admissions of a storage in the suites. Its engine's two are production's of an engine, which the suites'
+    * engines are built with ([[config]]): 8 units that only read at once and 64 waiting, 64 units that may write
+    * waiting. The storage's own two are small, so that a case reaches them: 64 pulls at once (a step of one room's
+    * sessions takes 127, which the case of a step at its size raises this for), and 4 places for the background's
+    * units that only read, 64 waiting for one. A serving process's are `StoreAdmissions.production`, held by the
+    * storage's own suite. */
+  val Admissions: StoreAdmissions =
+    StoreAdmissions(AdmissionConfig(8, 64, 30.seconds), AdmissionConfig(1, 64, 30.seconds), pulls = 64, background = AdmissionConfig(4, 64, 30.seconds))
   /** The storage over `engine`, not yet laid out. */
   def storage(engine: ClickHouseEngine, standing: Standing, indexing: IndexingPolicy = IndexingPolicy.defaults, clock: Clock = Clock.systemUTC(),
-    shape: StoreShape = Shape): ClickHouseBlabberStorage = new ClickHouseBlabberStorage(engine, index(indexing), standing, clock, shape)
+    shape: StoreShape = Shape, admissions: StoreAdmissions = Admissions, hook: StepHook = StepHook.None): ClickHouseBlabberStorage =
+    new ClickHouseBlabberStorage(engine, index(indexing), standing, clock, shape, admissions, hook)
   /** A storage of a test without an account system, laid out, on a database and an engine of its own. */
   def migrated(indexing: IndexingPolicy, shape: StoreShape = Shape): Resource[IO, ClickHouseBlabberStorage] =
     database.flatMap(engine(_)).evalMap { engine => val built = storage(engine, NoAccounts, indexing, shape = shape); built.migrate.as(built) }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = migrated(indexing).map(_.chat)
+  /** The test store under the storage's steps and under every unit of work the case's service makes
+    * ([[HeldSteps.held]]): the storage writes the acknowledgements of its pulls in steps, so a failure that a case
+    * arms for a unit of work that may write meets a step, as on the legs of the test store. Nothing holds the
+    * steps. */
+  override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
+    database.flatMap(engine(_)).evalMap(ClickHouseHeld.built(_)).map { (storage, steps) => val held = steps.held(storage.chat, inside); (held, held.inner) }
 
   /** The storage composition over `engine` as the routes of a case stand on it: laid out by its own `migrate`, on the
     * routes' clock, judging by the routes' published configuration. */
   def backend(engine: ClickHouseEngine): Backend = new Backend {
     def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
       Resource.eval { val built = storage(engine, standing, clock = clock); built.migrate.as(built) }
+  }
+  /** The same composition with `steps` in the steps of its pulls. */
+  def backend(engine: ClickHouseEngine, steps: HeldSteps): Backend = new Backend {
+    def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
+      Resource.eval { val built = storage(engine, standing, clock = clock, hook = steps); steps.of(built); built.migrate.as(built) }
   }
   /** How many rows of one account kind a page of [[accountRows]] holds: more than a case leaves. */
   private val AccountPage = 1000

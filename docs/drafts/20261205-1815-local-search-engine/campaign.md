@@ -33,6 +33,16 @@ the check run again on new held-out questions (E1, then S5a2), and the second st
 archive's hybrid mode behind a switch that is off, then S5b2 the comparison of models). Still to be briefed:
 a status pane, after a mockup the owner confirms.
 
+H1 (`unit-h1-historian-find-scaling.md`, 6 December 2026): the engine has `wordKeys(query, scope)` (the keys that
+all pages of `words` name, unranked, one statement) and `digests()` (every key's digest, one statement), both read
+only. The Historian's `find` asks all digests once where the index holds every latest revision and once more, in
+the read transaction of its question, where it does not (the coordinator amended point 2 of the unit's brief so on
+6 December); it asks `wordKeys` once, puts the episodes that the index does not hold however many it holds,
+counts among the 64 of a call only those it put itself, and checks the word rule on a text's words before it cuts
+its parts. A `find` for the widest word of a synthetic journal of 17,000 episodes takes about 230 ms (7 s
+on the base, with four fifths of the journal never indexed); on the largest real journal 63 ms where it took
+2.2 s. The measurements are in `journal-replay-results.md`, the sections of 6 December.
+
 Known limits of what has landed, each to be removed before the unit named with it:
 
 - **The graph counts its live keys at every `advance`** (S2b2: one join over the space's vectors, about 2
@@ -53,6 +63,10 @@ Known limits of what has landed, each to be removed before the unit named with i
   resumed session ranks nothing by meaning until enough boundaries have passed, and the largest sessions would
   need thousands. The comparison (S5b2) embeds everything before it asks, so it does not see this. A policy for
   stepping is a unit of its own if the owner's answer is to embed.
+- **`historian_recall` reads and parses every latest revision of the journal at every `list` and `find`** (H1
+  measured it and did not change it: `JournalStore.latest`, 23 ms at 1,700 episodes, so about a quarter of a
+  second at 17,000). The index does not help it. Before a journal of tens of thousands of episodes the reader
+  would have to give a `find` the texts without the rest of a revision, or keep what it parsed between calls.
 - **The context archive's index has no switch of its own** (S4): it is on wherever the extension is loaded, and
   turns itself off for a session after a second failure. No setting is planned: nobody has asked for one.
 

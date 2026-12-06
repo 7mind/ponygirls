@@ -1959,6 +1959,410 @@ and `members` as statements (S2-B4); whether the bound of 512 rooms and the sear
 (S2-B5, with the six seconds); the native lanes (S2-B6); the migration (S2-BM), whose import writes `blabber.due`
 rows with the server stopped, which is what a start's empty memory is for.
 
+### 9.18 Blabber's pull on ClickHouse in two parts, its acknowledgements in steps, and the storage's admissions (slice S2-B2, 2026-12-03)
+
+Branch `agent/blabber-pull-in-steps`, base `7a0d4ccfe`. The specification is the Blabber ClickHouse design: 2.3, 2.5,
+2.6 (a) and (b), 2.7, 3.2, 3.3, 4.2, 4.3 with the amendments 13.4, 13.5, 15 (as 18 restates it), 16 (i) and (ii), 17
+and 18. No sentence of a port changed, `shared/` is untouched, no statement of PostgreSQL changed, the in-memory store
+and the test store that writes later are as they were. No kind is added and no row's form changes: the layout number
+stays 3 (the count `n2` of a participant's description was written since S2-B1 and is read now). Evidence:
+`.local/storage-ports/evidence/blabber-pull-in-steps/` (`verification.txt` is its index).
+
+**1. The pull in two parts** (`blabber.storage.clickhouse.PullSteps`). The answer is `PullRule.atSnapshot` in a unit
+that only reads, with the participant's mark as that state has it; what was decided waits in the storage; a step is
+one unit that may write, and steps run one at a time, driven by a fiber that the first waiting pull starts and that
+ends when nothing waits. A step takes what waits *when its work begins on the writer's thread* (what came while its
+unit waited for its turn is in it), reads every row it decides from in one statement before it decides anything, and
+records each pull inside a scope of the unit by `PullRule.Decided.written`. A pull is cancelable while it reads its
+answer and not from then to its step's end. A step's failure is each of its pulls'. A step whose unit never began
+(refused by the queue of units that write, or it waited there too long) has taken nothing: it then takes what waits
+at that moment, as far as a step reaches, and fails those pulls with its failure, so that no pull is taken by two
+steps, no step runs while nothing waits, and a pull that came when `n` waited before it is answered or failed by the
+`n + 1`-th step after its arrival.
+
+Every sentence of 2.5's table for a pull holds by the mechanism named there, with two differences from the design:
+
+- *A step's size.* 2.3 has a step of 256 pulls read in one `getAll` of 1 024 keys; the engine's bound is 256 keys a
+  call. A step takes as many pulls as the keys of one call hold (`PullSteps.StepKeys`: four rows a pull, shared where
+  pulls have them in common: 127 pulls of one room's sessions, 64 of sessions of 64 rooms; and 127 pulls at the
+  most, see "After the first review"), chosen against 256 pulls
+  in three calls by measurement: 2 120 against 2 170 pulls a second, half the hold of the queue, and one statement
+  for a group commit to declare.
+- *Where the queue's bound is counted.* The storage holds as many pulls as the service has connections from a
+  pull's beginning, not from its answer: one beyond them is refused before it reads.
+
+**2. The mark** (2.6 (a)) is the participant's id with the count `n2` of its description row, read in the answer's
+snapshot and in the step. Equal: `Since.OnlyAcknowledgements`, the answer stands whatever the head has become, and
+the reach is written. Otherwise (`Since.Written`; also where the participant is gone or another has the session): the
+pull is decided again. The storage never passes `Since.Unknown`, so it never compares the head. 13.5's three points:
+(i) the standings of a step's pulls are counted, not read together (the README's figures: three statements and 22 ms
+a pull that is decided again; reading them together is the shared account adapter's to offer); (ii) a step fails a
+pull `conflict-with-writer` in one process where it would be decided again with more than a page above its cursor,
+without judging its caller again, and the README lists it; (iii) the gate is a constructor hook, below.
+
+**3. The hook** (`StepHook`, a constructor value of the storage and no part of a port; `Main` names
+`StepHook.None`, which is `transaction(work)` and nothing else). `unit(transaction)(work)` runs the unit of work of
+one step: a suite waits there for its gate, so a step is held before its unit arrives in the queue of units that may
+write, with nothing of the engine held, and a suite puts `FailingChatStore` there so that a failure armed for a pull
+is the step's. `taken(pulls)` is told how many pulls a step whose unit ended well took, those that came out empty
+among them. It holds nothing inside a step: what falls there is shown by the engine's fixtures (a second engine, the
+server killed, the queue full).
+
+**4. The admissions** (3.3; `StoreAdmissions`) are constructor values of the storage that `Main` derives from
+`maxConnections`, with no member of the configuration: 32 units that only read at once (by measurement: the server
+answers 32 of a pull's reads at once as fast as one, 18 ms against 16, and 64 half as slow again) and as many
+waiting as there are connections; as many units that may write waiting, and 16 more for what no connection waits
+for; as many pulls; and for `background` an admission of its units that only read, 8 of the 32 places with as many
+waiting, which refuses as the engine's admissions do. `background` is therefore another object than `chat` in front
+of the same store; nothing in main sources relied on the two being one. What each caller of `background.read` does
+with such a refusal is what it did with the engine's: the hub's dispatcher logs a line and offers the batch to the
+sockets without the members' read; a socket's authorisation of a hint raises and the socket closes; a sweep's pass
+ends and is made at the next interval; a start's projection ends the start.
+
+**5. Existing cases that pinned what this slice replaces**, each restated in a commit of its own after its failing
+run was kept (`failing-first/`), by the owner's standing rule for a case of the ClickHouse leg alone that pins how
+the adapter runs an operation (Q358): `ClickHouseStorageSuite`'s pull held across a second engine's detach (old: the
+pull fails `conflict-with-writer`; new: it is decided again in its step, judged twice, and answers empty), whose old
+assertion a new case shows for a step that is open across the other process's commit; the same suite's pinned
+statements of a pull (old: four and five; new: the reading unit's and the step's, six and seven);
+`ClickHouseBlabberStorageSuite`'s "background is chat" (old: `background eq chat`; new: a read through `background`
+of what a request stored through `chat`), with the admission's own case in `ClickHouseStorageSuite`. And one fixture
+change by the owner's rule for a case whose store moves into a fixture (Q359): `BatchingPullCases` and the routes'
+held case take their store through `HeldStore`, three lines of one case among it; the legs of the test store ran the
+same 30 cases with the same results before and after (`fixture/by-leg.txt`).
+
+**6. Cases.** On the adapter with its steps held: `ClickHouseHeldPullSuite` (the 15 cases of the form that goes by
+the store's mark, the cursor beyond the head and the failed step with both failure points among them) and
+`ClickHouseHeldRoutesSuite` (1). `ChatPullContract`, `StoreFailureContract` and `StoreFailureHttpContract` on this
+leg with the failing store under the steps. `ClickHousePullSuite` (11): two pulls of one participant in one step; an
+attach of the session and messages in the gap, with more than a page above the cursor `conflict-with-writer`, and
+through the routes `503` with `Retry-After: 1`; an archive and the absence sweep in the gap; a pull's work that
+throws after it wrote; a step refused by the queue of units that write; a pull beyond those the storage holds; the
+server killed after a step's block landed and before it is whole; two engines on one database, each way; a step at
+its size. `ClickHouseStorageSuite`: the background's admission and the production admissions.
+
+**7. The design's 16 (i) and (ii).** The port states each of the three sentences, so each is now a case of a
+contract on every leg, and passes on PostgreSQL and in memory as they are: a second message of one sender and request
+id is refused and nothing of its unit exists (`ChatStoreContract`); every participant of a room of sixteen sessions
+and a person is read, by session, in the roster and in the room list's counts (`ChatStoreContract`); a pull far
+behind its room with a limit below what lies above its cursor answers the newest and counts the others
+(`ChatPullContract`). On the ClickHouse leg they cross the request row's read, three pages of participants and the
+count over the buckets' typed columns; the mutations that only `ClickHouseStorageSuite` caught fail them now.
+
+**8. Measured** (`blabber/README.md`, "The pull, in steps, and the admissions", with the loads): a step of 127 pulls
+of one room 66 ms; a post beside 64 waiting sessions 167 ms and beside 256 249 ms, where it is 115 ms alone and where
+S2-B1's pulls put 2.4 to 24 s of units before the next post; 371 and 518 pulls recorded a second in those rooms;
+256 attaches at once all served within 10.4 s, of 1 000 a quarter refused after the queue's 30 s; the standings of a
+step of 127 pulls decided again 2.8 s; the worker's look 65 to 72 ms at 3 000 parked or expired jobs, a claim 192 ms.
+The figures confirm that the report as an operation of the port (2.8, item 7) is needed for the reason the design
+gives (each report is a unit of the queue); its size was not measured (one person reported).
+
+**Mutations** (`mutations/summary.txt`; 17, each applied alone and reverted, each failing a case on the ClickHouse
+leg). The three of 2.6 (a) as they apply here: the cursor written in place of the reach; the mark not compared, which
+takes the place of "the head not compared", since the storage never passes `Since.Unknown`; the mark not raised by a
+`reattach` that changes nothing. Those of 9.9's follow-up that apply: an answer returned before its step; every pull
+of a step given the first one's outcome; a failed step answered as success for one of its pulls; a pull cancelable
+between its answer and its step. And: a step that takes one more than its size; pulls of one participant written out
+of their order; a step that fails before its work leaving its pulls waiting; a `background` without its admission; a
+pull decided again reading beyond a page inside the queue; no scope around a pull of a step, and a dropped scope not
+forgotten by the unit; and the three that only `ClickHouseStorageSuite` caught before (a page of participants that
+drops its last row, the count of a pull far behind counting its own messages, the request row not read before a
+message is stored), which fail the contracts' new cases on this leg.
+
+**PostgreSQL unchanged.** No main source outside `blabber.storage.clickhouse` changed but a Scaladoc of `ChatService`
+and `Main`'s ClickHouse branch. The statement trace by the method of 9.5 (`trace/`), four suites at the base
+`7a0d4ccfe` and at `d9cc962d0` without this slice's three contract cases: `PostgresChatSuite` identical (14 828 units,
+111 shapes); `PostgresChatStoreSuite` (51 shapes), `PostgresChatPullSuite` (24) and `PostgresSemanticsSuite` (65) the
+same shapes, their counts differing only for units of cases that race (a pull beside posts, the pool's resets of a
+connection, the probe for a waiting lock), as two runs of one tree differ (9.9).
+
+**After the first review** (two required changes, both built; their failing runs on `2eb443ee1` are
+`failing-first/02-…`). (1) *A step is bounded twice*: by the rows it reads and by the pulls it takes
+(`PullSteps.StepPulls`, 127). The rows did not bound pulls of one session, which share all four, and a step decides
+each pull that the mark tells again by itself: three hundred pulls of one session and an attach of it were one step,
+and a writer that arrived as it began waited behind all of them. The number is chosen from the worst step that was
+measured, every pull decided again with a credential in the account rows and 200 messages above its cursor: 4.7 s
+for 127 at a load of 28, a sixth of the queue's 30 s and a thirteenth of a unit's 60 s, at the lightest rows (what
+that figure does not bound is (3) of "After the second review"). The case holds three hundred such pulls in
+steps of 127, 127 and 46 with a unit that arrived during the first step stored after that one step. So "any number
+of one session" is withdrawn where 1 above and the README said it. (2) *Nothing a step fails with ends the steps
+while pulls wait*: what the hook or the storage throws where the unit's effect is made is the step's failure as a
+failed effect is, what the hook throws when it is told what a step took is not heard, and the steps go on whatever
+a step failed with. Two cases with a hook that throws in the call; three mutations more (the bound by pulls
+removed; each of the hook's two calls not deferred), 20 in all.
+
+**After the second review** (slice S2-B2-2, by a second author: two required changes, both about cancellation, and
+the text of one advisory; the integration branch merged at `04cedd83f`; evidence in `round-3/` of the slice's
+directory).
+
+(1) *The background's admission is one state* (`Places`). It was the shared runtime's expression, a semaphore's
+`acquire` under `timeoutTo` inside a resource's masked acquisition, and there the caller stays masked while it
+waits: a poll unmasks only in the fiber that made it, and `timeoutTo` runs its source in a fiber of the race.
+Reproduced on `cd8029f86` by a probe with one place and one unit that may wait (`round-3/probes/`; loads 41 to 54):
+in 20 rounds of 20 a waiting unit that was cancelled was still counted 200 ms later, one more unit was refused
+`admission-full`, and whoever cancelled it returned when the wait's time had passed (after 1.97 to 1.99 s of a wait
+of 2 s) or when a place was given (after 1.00 s). *That a place is lost where the wait's time meets a place being
+given did not show*: 15.9 million rounds in ten minutes, the place given back as the wait's time ended and the
+waiting unit having it in half of the rounds, and no place lost (57 times a unit waited its 2 ms in vain for a
+free place that a later unit had at once: pauses of the process, at a load that rose from 51 to 361). By the
+library as the build has it, cats-effect 3.7.1, it does not happen: `IO.timeoutTo` cancels its source, joins it
+and returns the value of a source that had one (`IO.scala` 851 to 856); a fiber whose program has ended ends as
+succeeded whatever cancellation it had not observed (`IOFiber.scala` 1493); and a waiter of the semaphore that is
+cancelled in the instant in which it is given its permit gives the permit back (`Semaphore.scala` 188 to 193). The
+expression was safe by those three properties of that version and by nothing of its own.
+
+As built, the free places and the line of the units that wait are one value (`Places.Line`), and each change of it
+is one atomic step: a unit arrives (it has a place, or stands in the line, or is refused); a place is given back,
+and the first of the line has it and stands in the line no longer; a wait ends by its time or by a cancellation,
+and the unit leaves the line where it still stands in it, or passes on the place it was given in that instant
+where it does not. So who has a place and who has left is decided once, in that value, and a place is held by a
+unit that runs, or free, whichever of two endings was first. The wait is cancelable in the caller. The order of
+arrival, the two codes and what the count counts are as they were. The same probes on it: in 20 rounds of 20
+whoever cancelled returned within 6 ms, the unit was counted no longer, and one more unit was admitted to the
+line; 17.9 million rounds by the wait's time and 65 million by a cancellation that meets the place given back, no
+place lost, and no unit waited in vain for a free place (a free place is taken without a timer).
+
+Cases. `PlacesSuite` (5; the admission by itself, without a server, with the suites of no store): a waiting unit
+cancelled while every place is held (whoever cancelled it has returned, it is counted no longer, one more is
+admitted where it stood and has the place given back first); a wait that runs out, and not before, and leaves the
+line; the order of arrival of eight, the third cancelled; a unit cancelled as its work begins; and the two endings
+made to meet, 2 000 rounds by the wait's time and 2 000 by a cancellation, each earlier after a round in which the
+unit had the place and later after one in which it had not, with the places counted after each round (about 3 s of
+the case's 60 at a load of 35). `ClickHouseStorageSuite`, through the storage: a read of the background that waits
+and is cancelled, and its replacement admitted while both places are held by open units. On `cd8029f86` two of
+`PlacesSuite`'s five and the storage's case fail (`round-3/failing-first/`); the rounds pass there, as the probe
+says they must on this build: what they hold now is the passing on of a place, which a mutation shows.
+
+*The shared runtime's admission is the same expression* (`ponygirls.runtime.Admission.run`: under the PostgreSQL
+pools and under the engine's readers), and it is not changed here. The same probes on it: 20 rounds of 20 (one
+more unit refused `admission-full`; whoever cancelled returned after 1.98 s of 2 s, or after 1.00 s where a place
+was given), and 16.2 million rounds in ten minutes with no place lost. So a read of the engine that is cancelled
+while it waits for a reader's place keeps its place in that line until it is given one or its wait has passed, a
+pull's read among them. Told to the integrator, for its owner.
+
+(2) *A step ends its pulls whatever ends it.* A cancellation raised inside the effect of a step's unit, or inside
+the one in which the hook is told what a step took, cancelled the fiber of the steps (`attempt` catches none): the
+pulls of that step and every later pull waited for ever, masked, each holding its place among the pulls the
+storage holds. Now the fiber of the steps runs neither of a step's two effects itself: each runs in a fiber of its
+own, whose end the steps read (a value, an error, a cancellation). *The failure of a cancelled step is
+`outcome-unknown`*, for the pulls it took and, where its work had not begun, for what waits for it: the engine's
+sentence is that a unit which runs runs to its end whatever becomes of its caller, so the block of a step that was
+cancelled may yet be written, and the storage cannot say that nothing of it exists; what waits for a step whose
+work had not begun when it was marked over is not written and is told the same, less than is known and safe.
+*What a step took and that the step is over are one state* (`PullSteps.State`: the step's number, and what its
+work took): the work of a step that is over, where its unit runs on and the work begins only then, takes no pull
+and fails before it reads or writes, so no unit takes a pull whose step no longer answers for it. The hook's
+hearing of what a step took, cancelled, is not heard, as one that throws is not.
+
+*Who can cancel the fiber of the steps, and what a close does.* Nothing holds that fiber (it is started by the
+first pull that waits and is no child of that pull's caller), so nothing outside it cancels it, and it runs no
+effect of a hook or of the storage itself, so nothing inside does. The storage has no close of its own. When the
+engine is closed, the units that wait are refused `runtime-closed` and so is every later one: each step fails
+with that and fails what waits, step by step, and a pull that is made afterwards fails so where it reads. No pull
+is left waiting; a case holds it, and it passes on `cd8029f86` too: a close strands no pull, before or after.
+
+Cases, through the fixture's hook (`HeldSteps.cancelAtUnit`, `cancelAtTaken`), each with the affected pulls'
+outcome and a later pull taken by a later step: the unit's effect cancelled where no unit was asked for; cancelled
+while its unit is open and before the step's work began in it (the pull that waits fails at once; the unit runs on
+and its work, which begins when the step is over, takes neither that pull nor the one that waits by then, which
+the step after it records); cancelled after the step's work is done in the open unit (both pulls fail at once,
+nothing of them written yet; the unit runs to its end and their acknowledgements are read afterwards; a pull that
+came meanwhile is recorded by the step after it); the hook's hearing cancelled after the unit ended well (the
+pulls answered as recorded). And the engine closed while pulls wait. On `cd8029f86` the four cancellations fail,
+each with a pull that is never answered.
+
+(3) *The worst step was measured at the lightest rows* (the first family's advisory; text only). The 4.7 s for 127
+pulls were taken with 200 messages of about 30 bytes, without recipients and without outlooks. A pull that is
+decided again reads a range of messages that costs what a page weighs, and a page is bounded by weight, up to one
+answer of the engine: a step of many such pulls over heavy pages can last longer than a unit that may write waits
+for its turn (those units are then answered `admission-timeout`) and longer than a unit may last (the step then
+fails `unit-too-long` with every pull it took; nothing of them exists, and made again they read outside the
+queue). The README ("The worst step"; "What is not there yet") and the Scaladoc of `PullSteps.StepPulls` say so,
+and "at the most" is gone. Nothing bounds what a step spends on the pulls it decides again, and no step over heavy
+pages was measured: both are the slice's that sizes this store under load (S2-B4), binding before the store is
+called fit for production.
+
+**Mutations of the second review** (`round-3/mutations/summary.txt`; 14, each applied alone and reverted, each
+failing a case). Of the admission: a unit that leaves the line still counted there; the place of a unit that has
+left not passed on (the rounds fail at their eighth); a wait that runs out leaving its unit in the
+line; a unit not cancelable while it waits; a place given back to the last of the line; a unit cancelled with its
+place keeping it. Of the steps: the pulls of a cancelled unit told nothing; a step's effects run in the fiber of
+the steps; the work of a step that is over taking what waits; the hook's hearing run in the fiber of the steps.
+And four of the earlier twenty whose lines this round rewrote, in the lines as they now are (every pull given the
+first one's outcome; a failed step answered as success for one pull; a step that fails before its work leaving
+its pulls waiting; a step's effects not deferred where they are made). 34 in all.
+
+**Where the design and the code differ** (the code holds): 2.3's step of 256 pulls and 1 024 keys (above); 2.3's
+"the queue admits" counted from a pull's beginning; 3.3's `background` "is the same store as `chat`" is the same
+store behind an admission, another object; 2.5 and 3.2 say a unit is refused `conflict-with-writer` only while a
+second process writes (13.5 (ii) already corrects it); 4.2's `a` and `b` of a step are 33 ms and 0.26 ms a pull,
+not 50 and 0.33; 13.5 (i)'s "several seconds at W = 256" is 2.8 s for the 127 pulls a step takes.
+
+**Left**: the report as an operation and the reads in few statements (S2-B4); a bound on what a step spends on the
+pulls it decides again, with the measurement of a step over heavy pages (S2-B4; binding before production); the
+shared runtime's admission, in whose line a cancelled waiter stays until its wait ends (its owner's); the route
+table measured again (Q327); whether the 30 s of the queue becomes a member of the configuration; the standings of
+a step's pulls in one statement (shared); group commit, in which a step is one member with its one read declared.
+
+### 9.19 One participant's pulls are written in the order in which they reached the storage (slice S2-B2-5b, 2026-12-04, owner decision Q405)
+
+Branch `agent/blabber-pull-order`, base `4a03f15a3`. The diagnosis is D4
+(`.local/storage-ports/evidence/blabber-pull-report-order/REPORT.md`); what is built is its form "per participant"
+(its 5 (a)), by the owner's decision Q405, the part that is this slice's: "(b), an adapter correction in Blabber's
+ClickHouse chain, no test changed: the reports of one session's overlapping pulls are written in the order in which
+the pulls reached the store, as before S2-B2." The decision's other part, the waiting condition of the contract's
+R34 case, is another slice's and is not in this slice's base. No sentence of a port changed, nothing under `shared/`
+changed, no existing case changed, and no statement is added, removed or reordered on either store: the pinned
+lists of `ClickHouseStorageSuite` and `ClickHousePullSuite` stand. Main sources: `PullSteps.scala` (39 lines of code
+added, 10 removed), and an accessor in `ClickHouseChatStore` and in `ClickHouseBlabberStorage`. Evidence:
+`.local/storage-ports/evidence/blabber-pull-order/` (`STATE.md` is its index).
+
+**What was wrong.** Since S2-B2 (9.18) a pull took its place in the steps' queue when its answer *had been read*.
+The reads of several pulls run at once and end in no order, so of two pulls of one session that overlapped the later
+one could be written first, and the earlier one's sight and activity then stood: within the port's sentence, which
+promises no order among the pulls of one participant, and against the wire contract's comment ("so that the report
+that arrived last stands"). D4 measured the contract's R34 case failing in 50 and in 55 of 200 unforced runs on the
+two trees that have S2-B2, and in none of 200 on the tree before it.
+
+**What is built.** A pull stands in the *line* of its participant from the moment it is admitted, before it reads
+anything: the line of the room, the owner and the session key it names, under the number it came as. (Not under the
+storage's key of a participant, which is refused for parts that no key holds: a pull of such parts finds no
+participant, and has its line as every pull has.) When its answer is read it joins the queue once every pull that
+stood in that line before it has joined or has ended without an answer: it answered empty, it failed, or it was
+cancelled while it read. Until then it waits in the line with what it decided, outside the queue, and the
+participant's later pulls behind it. The lines are in the one `State` with the queue (`PullSteps.State.lines`: for
+each participant that has a pull outside the queue, those pulls by their numbers, each with what it decided once
+its answer is read), and every change of a line is one step of that state, in which the pulls whose turn has come
+with the change join the queue in their order: those of the line whose answers are read, up to the first that
+reads still (`turned`). So who joins, and after whom, is decided once, with the change that lets them, and not by
+which fiber ran first afterwards. Four things change a line: a pull comes; its answer is read; it ends without one;
+it is cancelled where it waits. The queue, the steps, a step's two bounds and what a step does with what it took
+are as 9.18 has them, and "in the order in which they came" is true of the calls again where the pulls are one
+participant's.
+
+**Cancellation.** A pull that waits in its line is cancelable there, and leaves nothing: it stands in the line no
+longer, and whoever cancelled it returns at once. A pull that is cancelled in the instant in which it joins the
+queue has joined: in the one state it either still stood in its line, and left it, or it did not, and then it waits
+for its step, as a pull that is cancelled in the queue always did. 9.18's "not cancelable from its answer to its
+step's end" is now "from the moment it joins the queue".
+
+**What a waiting pull holds, and for how long.** Its place among the pulls the storage holds
+(`StoreAdmissions.pulls`), and nothing of the engine: its unit that only reads has ended, so it has no reader's
+place, and it is not in the queue, so no step takes it. It waits for as long as the pulls before it read, and a
+read is bounded as every unit that only reads is: in a serving process 30 s for a reader's place
+(`StoreAdmissions.Wait`), then a unit that reads within 60 s of its opening read (`EngineConfig.production`), each
+statement, the opening one too, awaited 25 s: about two minutes at the most, were a read to spend all of it. That
+an earlier pull is cancelled does not shorten the wait: see "Found, and not changed", 1. So a slow read holds back
+the later pulls of its own session, which are that client's own overlapping requests, and no other session's.
+
+**What is not promised.** Nothing of pulls of different participants: each joins the queue when its answer is
+read, whatever a pull of another participant does, as since S2-B2. The form that orders all pulls (D4's 5 (a) "as
+asked") was not taken: there a slow read at the head holds back every later pull of every session for up to that
+bound, while the pulls the storage holds fill up. And nothing new of the port: `ChatStore.pull` says "in an order
+that is the store's and need not be that of their calls" as before, and the test store that writes later
+(`BatchingPullStore`) keeps the order of its reads' ends; it no longer models the adapter in this one respect.
+
+**Cases** (8, appended to `ClickHousePullSuite`, which has 27; the ClickHouse leg alone). Nothing holds the steps in
+them, so a pull that is in the queue is written and answered. An earlier pull's read is held by a judgement at
+which its unit that only reads stays open, or by a unit of the case's own in the engine's one reader's place, each
+bounded by the engine fixtures' wait. No case sleeps to let something happen: what a case waits for is a state of
+the storage (`ClickHouseBlabberStorage.pullsLined`: how many pulls read still, and how many have read and wait in a
+line), by the suite's own bounded poll, and a pull is awaited the same way, so each fails by an assertion.
+
+1. *Two pulls of one participant, the earlier one's read open.* The later one reads its answer and waits in the
+   line: not answered, nothing in the queue, no step, nothing written. When the earlier read ends one step takes
+   the two, the earlier first: one version of the acknowledged state in one block, with the earlier pull's
+   sequence and the later pull's sight and activity.
+2. *The earlier pull answers empty* (it read a state in which the session had no participant; the session attaches
+   while its unit is open): the later pull joins the queue when it has ended, and its report stands.
+3. *The earlier pull fails* (its judgement throws): the same, and nothing of the earlier pull exists.
+4. *The earlier pull is cancelled while it reads*, its unit waiting for the engine's one reader's place: it ends
+   when the place is given to it, its caller never judged; the later pull then reads, joins and is answered, and
+   nothing of the earlier one exists. The case asks for the cancellation before it has the place given, by the
+   first, synchronous step of the fiber's `cancel` (`syncStep`): whoever calls `cancel` returns only when the fiber
+   has ended, and that is what the case then brings about ("Found, and not changed", 1 and 2).
+5. *A pull that waits in its line is cancelled.* Whoever cancelled it has returned while the earlier pull reads
+   still, the line holds the earlier pull alone, and nothing of the cancelled pull is written, then or later; a
+   third pull of the participant waits for the earlier one alone, and one step writes those two.
+6. *The order is each participant's own.* While a pull's read is open, a pull of another session of the same
+   account in the room and a pull of another account's session are each written by a step and answered.
+7. *Three pulls of one participant whose reads end in the reverse of the order in which they were admitted.* The
+   third and the second wait in the line with their answers; one step then writes the three in the order of
+   admission: of the six orders in which a step could write them, the one that leaves the sight and the activity
+   the case reads.
+8. *What a waiting pull holds.* With two pulls held at once and two readers' places: while the earlier pull reads
+   and the later one waits, a pull of another participant fails `admission-full` before it reads, and a unit that
+   only reads has the second reader's place at once.
+
+**Mutations** (`mutations/summary.txt`; 11, each applied alone to `PullSteps.scala` and reverted, with
+`ClickHousePullSuite` and `ClickHouseHeldPullSuite` run on each, 42 cases; the numbers are the cases' above). The
+six that were asked for: *the registration left out* (a pull that comes stands in no line, and so joins the queue
+when its answer is read: the behaviour before this slice) fails case 1, where the later pull is written and
+answered while the earlier read is open, and the seven other cases with it; *the release after an empty answer left
+out* fails case 2 and no other; *after a failure*, case 3; *after a cancellation while it reads*, case 4: in each
+of the three the later pull is never answered; *the waiting pull's own cancellation leaving its place in the line*
+fails case 5, and with it the held suite's pull that is cancelled while it waits for its step; *the order made
+global*, one line for all pulls, fails case 6, where the other participants' pulls wait. Five more: a pull that
+waits in its line not cancelable there (case 5); a pull that is cancelled when it has joined the queue not waiting
+for its step (the held suite's case, which S2-B2's mutation of the same failed: 9.18); the line without the session
+key (case 6); a change of a line letting its first pull join and not those behind it (cases 1, 5, 7 and 8, and the
+existing case of three hundred pulls of one session, whose pulls then never all reach the queue: that case crosses
+the lines too, and passes); the pulls that join with one change joining in the reverse of their order (cases 1, 5
+and 7, each by the values it reads at its end).
+
+**Found, and not changed.**
+
+1. *"A pull is cancelable while it reads" is true of less than it says* (9.18, and the Scaladoc until this
+   slice). A pull's read is the engine's `read`: the shared runtime's `Admission.run` over a blocking effect. By
+   the library as the build has it, cats-effect 3.7.1 (the bytecode of `IOFiber`, kept in the evidence), a fiber
+   acts on a cancellation where its runloop takes its next effect unmasked, and not where a masked region ends;
+   from the end of the blocking effect through the admission's two brackets to the pull's own continuation there is
+   no such place. So a cancellation that arrives *while the pull's unit runs* is not acted on in the read: the unit
+   runs to its end and the pull goes on, masked. Before this slice it then waited for its step as a pull that is
+   cancelled after its answer; now it does that where it has joined the queue, and where it waits in its line it is
+   cancelled there and leaves nothing. A cancellation that arrives *while the unit waits for a reader's place* is
+   acted on when the admission gives the place or when that wait has passed (9.18, "the shared runtime's admission
+   is the same expression"), and then the unit never runs. A probe without a store, on the shape of a pull's
+   read, shows both (`probe/CancellationProbe.scala`, `runs/probe-2-cancellation.*`): asked for while the unit
+   ran, in 500 rounds of 500 the unit ran to its end, the read's own finalizer did not run and the effect went on
+   after the read; asked for while the unit waited for the admission's one place, in 200 rounds of 200 the unit
+   never ran and the read's finalizer ran. The Scaladoc's paragraph on cancellation says it now. Nothing of it is
+   against the port, which lets a store defer a cancellation.
+2. *Whoever cancels a fiber cannot know when the cancellation is asked for*: `cancel` returns when the fiber has
+   ended. With the cancellation started in a fiber of its own and the cancelled fiber let go at once, the fiber
+   was past its next poll in 119 and in 130 of 2 000 rounds (the same probe, its two runs); asked for through
+   `syncStep`, which runs the first step of `cancel`, the one that marks the fiber, on the calling thread, in none
+   of 2 000. So the fourth case asks so; were another version of the library to mark the fiber later, the case
+   would find the cancelled pull's caller judged, and fail.
+3. *The contract's R34 case can still be made to fail, on every leg*: held before `ChatStore.pull` is called, its
+   condition "the older pull waits" already holds and the newer pull reaches the store first (D4, 2.1). That is the
+   case's waiting condition, the other part of Q405.
+4. *"The first pull that waits starts them"* (the Scaladoc's "Who runs the steps") is as it was. The steps begin
+   when a pull joins the queue while none runs, and the fiber that makes it join can now be that of an earlier
+   pull of its participant, whose end let it; the steps run in a fiber of their own either way.
+
+**After the review of `01555432b`** (two required changes, both built; rulings `s2-b2-5b`, 1 to 3).
+
+(1) *A pull reaches the storage in one instant* (`admission-order-race`). As first built, a pull reserved its place
+among the pulls the storage holds and then took its place in its participant's line, two atomic operations of one
+fiber: a pull that had reserved first could take its place second, behind a later pull of its participant, and be
+written after it. The eight cases could not see it, since each holds the earlier pull in its read, past both. Now
+admission is one step of the one state (`PullSteps.came`, one update of `State`): the pull is refused there, as one
+beyond the pulls the storage holds, and nothing of it is there; or it is counted among them (`State.held`, which
+replaces the counter beside the state), is given its number and stands in its line, all at once. The order in which
+the pulls of one participant reached the storage is the order of that step, which is the order of their numbers.
+The capacity, the refusal before any read, when a pull's place among the storage's pulls is given back (when the
+pull has ended, whatever it ended with) and everything else are as they were. *No case is added: the property holds
+by construction.* After the change no state exists between the two that a case could hold a pull in, without a
+hook in the main sources or a sleep; what a case could show of the order from admission on, the eight show.
+
+(2) *What stands of the sight and of the activity* (`activity-without-report`; text). The Scaladoc's "One
+participant's pulls" and the README's part on one session's pulls said that the sight and the activity that stand
+are those of the pull that came last. The pull that is recorded last supplies the sight; the activity is replaced
+only by a recorded pull that carries a report of one, and a pull without one keeps what was there, as the seventh
+case shows (the third pull reports none, and the second pull's activity stands under the third's sight). Both
+places say that now.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
@@ -3299,3 +3703,2470 @@ engine, section 17). Three sentences of this section are superseded by it:
 The ports' own files no longer name PostgreSQL: `Metadata.scala` and `Auth.scala` import nothing of `java.sql`, and
 the adapters stand in `JdbcTransactions.scala`, `PostgresMetadata.scala` and `PostgresAuth.scala` (a move of text;
 the statement trace of 14.7's suites is equal: 255 cases, 11,930 units).
+
+## 15. Chronicle's publications on a third store (slice A3, 2026-12-03)
+
+Branch `agent/chronicle-clickhouse-publication`, base `ad96fc32d`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-publication/`. The slice builds the publication of Chronicle's
+storage on ClickHouse (the design `20261201-1717-chronicle-clickhouse-design.md`, slice A3 of its section 7):
+`publishProblems`, `publicationParent` and `retire` of `SessionArchive`, the passages and chunks of `SessionReads`,
+`sweepStaged` and `retire` of `StorageMaintenance`. **No sentence of a port is changed, and no statement of
+PostgreSQL.** What changed beside the storage: the registrations of contract cases, one property of a backend and
+one part of a store (15.2).
+
+### 15.1 The sentences, and what keeps them on this store
+
+| Sentence (`SessionArchive`, ''Publications'' and ''Retirement''; `StorageMaintenance`) | Kept by |
+|---|---|
+| "No reader reads anything of a staged generation … a view that names the staged generation is not found" | a staged row is a generation's only through a `ch.batch` row, which a reader reaches only through a segment of a published version; the generation's row is `staged` until its switch, and a view asks for `published` |
+| "One atomic unit makes the staged generation the source's published one … and its job Complete" | the switch is one unit: one block, or nothing |
+| "The claim must be current when the unit ends: a lease that ends inside it leaves nothing of it" | the unit reads the claim's authority at its head and relies on the lease: the server refuses the block once the lease has ended by its clock |
+| "never by one of an older revision … its job ends superseded" | `PublicationRules.switch` over the source's row as the switch's unit reads it, which names the published generation's revision |
+| "a part is written whole, together with the step at which a repeat starts, or not at all" | the record's unit; a part whose staging or record failed is named by nothing |
+| "a store keeps a row as first written, and a passage's final values when it closes" | a part records the range of points it adds, above the last point a recorded part added; an open passage's row is not staged |
+| "A publication of another run of the job … continues nothing: what the job had staged before is abandoned at its start" | the start's unit deletes every other staged generation of the job, each a step of the security epoch |
+| "Embedding parts of the run that are discarded make its staged pieces be written again from the first step" | `discardCheckpoints` reads the run's staged generation in its unit and marks it; the publication deletes the recorded parts of its pieces in bounded units |
+| "A store that records a part only under a current claim … never raises LeftoverStaging" | so here: a part's record needs the claim's job Running under its fence and run with the lease not ended, at the unit's head and at its commit |
+| "A store that makes a piece searchable as it stages it … has no last phase, and its resume hint names nothing" | so here (`StoreAdapter.lastPhase` is false for this backend) |
+| "At the switch the parent must still be the source's published generation: otherwise nothing is published and the staged generation is abandoned" | the switch's unit; the abandoned one is deleted by the job's next start or by `sweepStaged` |
+| "A version reads as a root of the same revision … reads" | the version's own ranges replace what its parent held there (`PublicationRules.ownRanges`), by segments as PostgreSQL's |
+| `retire`: "It may fail or be interrupted at any step and be repeated; the store's maintenance completes what it leaves" | each unit reads its entry again; an entry is deleted by the unit that finds nothing left of it |
+| `StorageMaintenance`, ''Bounded'' | a unit changes at most 500 recorded parts (`StorageLimits.maintenanceRows`) and one row more |
+| ''The security epoch tells of one step'' | `sweepStaged` advances it in the unit that deletes a staged generation; `retire` puts no counter |
+| ''Safe beside writers'' ("never with a run continuing a generation that is being removed") | the sweep's unit reads the staged generation and its job again at its own head: it and a claim of that job are two units of one queue |
+
+### 15.2 The contract suites
+
+- **A backend's property, `StoreAdapter.lastPhase`** (true unless a backend says otherwise; false for
+  `ClickHouseAdapter`). The cases of a publication's last phase are defined for the stores that have it (the
+  design's C9): in `PublicationContract` the value "search entries" of the two loops ("nothing of a generation is
+  read before its switch…", "a repeat continues and publishes once…"), "the resume hint…", and two cases whose
+  fixture stops a publication between its last part and its switch by a fault of that phase
+  (`StoreOperation.SearchEntries(0)`): "a staged step is progress…" and "discarded embedding parts make a stopped
+  publication write its staged pieces again…". The design had expected the last one on every store (its 2.4, the
+  cases that hold points 3 to 5); `ClickHousePublicationTest` holds both by a stop at the switch.
+- **A part, `StorePart.Uploads`** (A6), for the four upload cases of `StorageMaintenanceContract`: no part named
+  uploads, and the cases fail `NotBuilt` there.
+- **Legs added** (ten): `PublicationContract`, `StorageMaintenanceContract`, `TransientRecordContract`,
+  `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `AnnotationContinuationContract`
+  (and its rerun under the waiting order), `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`.
+  Their cases were registered by `test`; each is now registered by the parts its body uses (`on(parts)(name)`), a
+  case that needs content, jobs and publications alone with those three. Bodies and assertions are unchanged.
+- **Registrations that name more than those three**, each found by a run of the leg in which the case failed
+  `NotBuilt` for the other part (or, for two, hid it: the stub's callback of "Fenced record: the owner's indexing
+  turned off while the call runs…" calls the owner's choice inside a model call):
+  - `StorePart.Accounts`: of `PublicationContract` "an incremental generation reads as a full one…" (it retries
+    the last job), "the parent of a publication…", "a claim that is no longer current publishes nothing…", "an
+    explicit rebuild's publication retires…", "a claim that its owner's indexing no longer admits…"; of
+    `TransientRecordContract` "a transient failure of the publication holds the job with back-off…"; of
+    `ClaimOrderReplayContract` "T10 (24 Nov shape)…" and both "T10 (25 Nov STARVATION)…"; of
+    `AnnotationContinuationContract` "G2-T5…" and "SWITCH (iii) off then on…"; of `ProviderHoldContract` both
+    "Fenced record: the owner's indexing…" and the three "Retry: …"; of `StorageMaintenanceContract` "a pass
+    changes no answer…", "a second pass right after a pass…" (both also Find and Context), "the loop runs the
+    store's steps…", "what a purge left of a source…", "a staged generation whose job ended is removed by
+    sweepStaged, and the job's retry publishes afresh"; and of `StoreFailureContract` "a maintenance pass whose
+    step the store fails…", which purges a source and reads what the purge left: **it waits for A5**.
+  - `StorePart.Find` and `StorePart.Context`: of `StorageMaintenanceContract` "every step of a store without work
+    succeeds…" and "a retirement that nothing ran after the switch is completed by retire…" (the fixture's reads
+    include Find and the context of a message), and "what ended upload attempts received…" (also Uploads).
+  - `StorePart.Uploads`: the four upload cases of `StorageMaintenanceContract`.
+- **Bounds on the ClickHouse leg** (owner decision Q328; each stated beside its case with the measurement, and
+  each case seen to pass there when run to its end under a scratch bound of 30 minutes): `ClaimOrderLargeContract`
+  "T11 (25 Nov restart), flag on…", 15 minutes (282.6 s at a load of 29 to 58, mean 42; 268.0 s at 27 to 39; its
+  registration gained a tag by which the leg's bound finds it, as the flag-off case has one);
+  `ClaimOrderLargeContinuationContract`'s one case, "U4c large…", 15 minutes (274.0 s at a load of 38 to 87, mean
+  59; the leg's class states the bound of its suite, which is that one case).
+- **Counts** (the lane's run on the merged tree, `legs.txt` and `not-on-clickhouse.txt` of the evidence): 37 suites
+  on the leg; the registrations that waited for `StorePart.Publications` (78 by A2's count, over 16 contracts) run
+  or name the part they still wait for. Waiting now, over 25 contracts: Accounts 67, Find 11, Context 9, Uploads 4.
+
+### 15.3 Where the design and the code differed, and what was built
+
+- **Keys.** `ch.batch` is `<lineage>/<kind of row>/<origin>/<n>` and `ch.lseg`
+  `<lineage>/<kind of row>/<since>/<lo major>/<lo>` (the design: `<generation>/<phase>/<n>` and
+  `<lineage>/<kind>/<origin>/<lo>`): a read's one statement declares the lineage's segments and recorded parts of
+  one kind of row, and a segment that a later version closes and its remaining part have one origin and one lower
+  end. `ch.lver`, `<lineage>/<version>`, is new: the latest version of a lineage, and the run of each version for
+  the reuse of accepted work. `ch.retire` is `<source>/<what>/<id>`.
+- **A stage is one table** (the engine's): a part of the passages names up to three stages and a part of pieces two
+  (pieces, vectors), one `ch.batch` row for each kind of row; the design had one stage a part.
+- **The generation's row** is written with the last part of the passages (staged, with the counts and the cut),
+  not by the start: nothing reads it earlier, and the staged generation's row is rewritten at every part.
+- **An open passage's row is not staged**, as the design read the port; what the design had not seen: the spans
+  that later steps release of it name it by its id alone, and a repeat is not given its row again. The staged
+  generation's row keeps the id and ordinal of the passages open at its step.
+- **The source's row names its published generation with that generation's revision, lineage and version**: the
+  session's view, the switch's monotonic rule, the lineage a root replaces and the published lineage of a reuse
+  are read with the authority and cost no statement.
+- **Retirement on this store** has no search entries to remove (a piece is searchable through the published
+  generation alone). `retire` takes the names of the vectors' stages of a replaced lineage; the design's list
+  (`ch.batch`, `ch.lseg`, `ch.gtag`, `ch.ltag` of what a switch left without a reader) is the retirement of the
+  generations that an explicit rebuild retires, which comes with rebuilds (A5).
+- **Not built, and said so in the README**: the tag counts and the search's scope row (`ch.ltag`, `ch.gcount`,
+  `ch.gtag`, `ch.pub`), which no port reads before search (A4b); in the reuse of accepted work the precedence of a
+  checkpoint that the published lineage's root took by reference, which PostgreSQL has and no contract case holds.
+
+### 15.4 Evidence
+
+`verification.txt` indexes it: the lane's reports with `legs.txt` (every case of the leg with its time) and
+`not-on-clickhouse.txt` (every registration that waits, by part); `bound/` (the two cases run to their end under a
+scratch bound, with the load every 15 s); `mutations/` (15 mutations of the storage, each reverted, each failing a
+case of the leg: among them a part's record that decides from an authority read earlier, a generation visible before
+its switch, rows read of another origin, a stale claim that starts, a retired generation left readable, a sweep
+that deletes a live run's staged generation, a unit of the maintenance beyond its bound, the lineage's precedence
+reversed); the costs printed by `ClickHousePublicationCostsTest`.
+
+### 15.5 Found, and not changed
+
+- `AnnotationContinuationContract`'s rerun under the waiting order had legs on two stores; the third has one now.
+- The paragraph "Tests" of Chronicle's README still stated the legs' counts of slice A1; it states today's.
+- A piece's `words` (the text index of `ch_pieces`) holds the fold of the piece's text, summary and tags, as
+  PostgreSQL's document does: the lexical rule over it is A4b's to settle (Q254), and with it what the column holds.
+- The vectors of the pieces that a later version of a lineage wrote again keep their stage's name until the lineage
+  is replaced: a stage is named whole.
+- A read of what a version holds declares the lineage's segments and recorded parts of one kind of row: it grows
+  with the lineage's versions and parts (the engine reads every version of a declared kind's prefix), not with the
+  archive. A long lineage's reads are for the measurements of A7.
+
+### 15.6 The merges with the integration branch (2026-12-03)
+
+At `d0c47dc4c` (A2-2: the sentence of `JobClaims` on what a claim ends on its way; a start that ends an older
+unfinished job clears the stage of its last failure) nothing met: git merged `ClaimOrderLargeTest.scala`, where A2-2
+had written beside the declared bound of the flag-off case and this slice below it, and Chronicle's README. At
+`069d20b7c` (G3+, S2-B1-3, the provider's notice) the slice met G3+ in this file alone: each had appended a section
+12. Both are kept, G3+'s as 12 and this one after it; the resolution left one line of the conflict's markers in
+this section, which the merge at `0bcdd29d7` found and removed. At `4f8306468` (H12, the collector's spool wait;
+S2-ML; S2-B5) nothing met: nothing of it is under Chronicle's server or `shared/`. At `0bcdd29d7` (R4, the worker's
+poll as a call of the retrieval store; S2-B5-4) the slice met R4 in this file alone, each with a section 13: R4's
+is 13 and this one was 14 from then until the merge at `ae090e53c` (15.7), which made it 15. Chronicle's layout
+number on the integration branch was 4 at the four merges: this slice's is 5.
+
+### 15.7 After the first review, and the merge with A4a and C2a (slice A3-2, 2026-12-03)
+
+The slice's second author; the first one's candidate was `fd86dc4b6`. One review family approved with five
+advisories, the other required five changes; the integrator ruled on all ten. **No sentence of a port is changed.**
+Evidence: `round-2/` under the slice's evidence.
+
+**The merges.** At `21c960fe1` (A4a, C2a, S2-B3) the slice met A4a in its own package and C2a in the start. Four
+files conflicted, and both sides' work stays whole in each:
+
+| File | From this slice | From the integration branch |
+|---|---|---|
+| `UnbuiltPorts.scala` | the publications and the passages taken out | Find and the context of a message taken out; no member is left, and the trait says so |
+| `ClickHouseStorage.scala` | the units of a publication and of the maintenance in `Units`; `paged` answers the generation's row | `Units.CollectorReport`; `paged` takes the bound of the extent's statement (git merged this part of the file, and it did not compile: A4a's two callers take the tuple of five) |
+| `ClickHouseAdapter.scala` (test) | `StorePart.Publications`, `lastPhase`, the names of the statements over a generation | `StorePart.Find`, `StorePart.Context`, the names of A4a's statements |
+| `chronicle/README.md` | "What is not built": the sentences of publications | the same paragraph: Activity's reads, the hints and Find's index |
+
+This file merged without a conflict there. At `096b4a0f1` (A4a-2, S2-B3-2, the ninth
+landing) the README alone conflicted, in four places: the cost table's lead-in, "What is not built", and twice in
+"Tests.", which A4a-2 had given the form of two tables made by `chronicle/scripts/clickhouse-legs.py`. That form is
+kept, with this slice's parts, its sentences of a publication's last phase and of the declared bounds, and its two
+suites in the list; the tables are the script's output over the lanes of the final tree. At `4c840fbd8` (other
+sessions' work on `main`, the plan's Log) nothing met. At `ae090e53c` (S2-PM, Manure's ports for a second store)
+this file conflicted: S2-PM had landed with a section 14 of its own. Both sections are whole, Manure's
+first as 14 and this one after it as 15; its subsections and the references to them inside it follow (15.2 in the
+head of the section and in the paragraph of the registrations below, 15.7 in 15.6), and nothing outside this file
+named them. The layout number is 5 (A4a added no kind).
+
+**Cases that began to run.** One run of the lane on the first merged tree (`b4cc10199`): 46 suites, 447 cases, one
+failure. Eight cases run there because both parts are on the store now. Seven pass: of
+`SessionMessageSearchContract` "historical text pin charges current view metadata without following HEAD",
+"published annotations and generated tags are excluded from selected text find" and "full generation pin echoed,
+old source and indexed pins survive append and replacement"; of `MessageContextContract` "exact old source and
+indexed pins survive append and republication; foreign pins never fall back"; of `SessionReadsContract` "an id the
+reader may not read is answered as an id that names no session, by every read, and nothing is charged for it"; of
+`StorageMaintenanceContract` "every step of a store without work succeeds…" and "a retirement that nothing ran
+after the switch is completed by retire, and the replaced generation's view reads as before". The eighth failed:
+`ExpressionHintsContract` "Archive uses authorized live HEAD metadata plus the published tag union, independent of
+clauses", at `ExpressionHintsTest.scala:75`, `assertEquals(labels(f,"a",archive,"tag:"),List("head-tag",
+"published-tag"))`, with `List("head-tag")`: it needs the tags of a head's published generation, which neither
+slice built (the tag rows of a publication are the search's, A4b; the hints read a head's description alone; the
+fixture plants no such tag). It is no defect of the publication and none of A4a's code.
+
+**Registrations changed (two), and one part added.**
+
+- `StorePart.Search` (A4b: the search index and what it keeps of a published generation, its tag counts and the
+  scope row), which the in-memory and the PostgreSQL store have as they have every part. The hints' case above is
+  registered `on(StorePart.Publications, StorePart.Search)`: it waited before, for publications, and goes on
+  waiting for the part it needs. No other case is under Search.
+- `PublicationContract` "a claim that is no longer current publishes nothing…" (the review's advisory A3) was
+  registered with Accounts alone, and its second half arms a part of a publication's last phase
+  (`StoreOperation.SearchEntries(0)`), which this store's fixture refuses: its registration is guarded by
+  `adapter.lastPhase`, as the three of 15.2 are. It is listed under the last phase and under Accounts.
+
+**The five required changes.**
+
+1. *A record formed before a rewrite passed after it* (`stale-batch-after-rewrite`): **built.** A unit of a
+   publication that writes for a part compares the staged generation's row at its head with the row its call
+   holds, whole, before it records a stage or puts a row (`Publication.held`, `SGenRow.same`); the switch takes the
+   staged generation by the same comparison; the row carries `invalidations`, which every invalidation advances
+   (`Publication.invalidate`). Comparing without the count is not enough: a call that has recorded no piece holds
+   the very row that a removal of no discarded piece leaves. No caller overlaps two publications of one claim
+   today; the unit is where the decision is made, so it is closed there. Cases: `ClickHousePublicationTest`, "a
+   unit of a publication writes only on the staged generation as its call holds it…", in five places of an overlap
+   (the first call held before its record of the passages; before its first record of pieces, the case of the
+   count; before its last, the reviewer's schedule; before a removal of discarded pieces; before its switch). On
+   `fd86dc4b6` all five fail (`round-2/repro-fd86dc4b6/`): the held call answers true, or an `internal` refusal
+   where the passages were recorded under it, and in the reviewer's schedule a page of the published generation
+   reads `projection`. The layout number stays 5: no store of that layout exists outside the slice's suites.
+2. *A switch in doubt is visible* (`ambiguous-switch-visible`): **not a defect; nothing built.** A unit whose
+   outcome is unknown is whole or absent, which is the engine's guarantee and what a commit with a lost answer is on
+   PostgreSQL, and the port says what the call does: "A failure of the store inside a part is a [[StorageFailure]];
+   whatever its class, the parts written before it stay staged." There is no reconciliation inside the call. Held
+   by three cases of `ClickHousePublicationTest`: "a switch whose block landed while its answer was lost, the
+   server away beyond the unit's deadline…" (the caller is told `OutcomeUnknown`; the generation, the view and the
+   job Complete are read through another engine, whole; the claim made again answers false and writes no block),
+   "a switch whose block never reached the server…" (found absent, and the claim made again switches), and, added
+   here, "a switch whose block landed while its answer and the answer to its repeat are withheld, the server there
+   all the time…" (the reviewer's schedule: the other engine's reader reads the generation whole before the caller
+   is told anything; then `OutcomeUnknown`; a further call through either engine answers false and sends no
+   block).
+3. *A lost answer is not recognised* (`lost-answer-not-recognised`): **not a defect; nothing built.** The port:
+   "False as well when an earlier call of the claim already switched (the claim is no longer current then): the
+   answer does not tell these apart." `PublicationContract`'s case "a repeat continues and publishes once: after a
+   failed part of its … a publication's next attempt asks its rows from the step the store kept, writes no
+   finished phase again, calls no model and switches to the staged generation; a further call of the claim
+   publishes nothing" asserts it on every leg (`assert(!store.archive.publishProblems(repeated.claim,
+   repeated.rows))` after the switch).
+4. *A retired generation stays readable* (`retired-generation-remains-readable`): **not a defect; nothing
+   built.** Two things are called retirement, and this is the place of this record that tells them apart. A
+   *retirement* (`retire` of the port, `retire` of the maintenance, `Retiring`, and every sentence of this section
+   that says "retire" of a lineage, of parts or of stages) removes what the switches left without a reader:
+   ''Retirement'' in `Core.scala`, "Neither changes what a read of a session or of a raw file answers, nor a hit of
+   a search". `StorageMaintenanceContract`'s case "a retirement that nothing ran after the switch is completed by
+   retire, and the replaced generation's view reads as before" asserts it, on this leg too since the merge. A
+   generation is *retired*, and unreadable (`indexed-view-retired`), only under the marker `retired` of its row,
+   which the switch of an explicit rebuild's publication sets (A5); a reader's unit reads the marker with the view
+   it selects (`Reads.selected`; "a reader's answer is of one state while a generation is retired beside it").
+5. *The joins take the server's default strictness* (`implicit-join-strictness`): **built.** Both joins of
+   `Generations.Held` state `ALL`. Case: "what a generation holds is read the same whatever strictness the
+   server's profile gives a join that states none…": over a wire that adds `join_default_strictness = ANY` to
+   every request, a page across the boundary of two recorded parts of a root and every page of its passages, spans
+   and chunks read as under the normal profile, also once the root's pieces are held in two segments (the outer
+   join's case: a stage in several ranges). On `fd86dc4b6` it fails: `projection`. The package has no other join.
+   Its `IN` subqueries (a claim's statement, the segments of a revision's content, the stages and the ordinals of
+   a generation's rows) compare columns that hold no `NULL`, and its `UNION`s say `ALL`. A4a's statements have no
+   join, no `IN` subquery and no `UNION`; their windows state their frames. **The engine pins no setting of this
+   kind**: `join_default_strictness`, `join_use_nulls`, `union_default_mode` and `transform_null_in` travel with no
+   request, and its README leaves them to the adapter's statement ("An adapter's own statement"). Nothing under
+   `shared/` is changed; whether the engine should send them for every adapter's statement is for its list.
+
+**The advisories.** A3: the registration above. A4: two cases of `ClickHousePublicationTest` for the answers of
+the switch that no case reached on this leg, arranged through the fixture (`storePublication`, `plant`): "a
+publication that meets a published generation of a newer revision at its switch publishes nothing and its job ends
+superseded…" and "a version whose parent is no longer the source's published generation at its switch publishes
+nothing and its staged generation is abandoned…" (the next attempt deletes it at its start with one step of the
+security epoch and publishes a root). A1 (the reuse's second precedence) and A2 (the tag counts and the scope row):
+no code; the README's "What is not built" names A1 as a precondition of rebuilds on this store (A5) and A2 as work
+of the search's slice (A4b), which changes a part's record and the switch, raises the layout number and moves the
+pinned costs. A5: `PublicationContract`'s "a repeat continues and publishes once: after a failed part of its
+passages…" keeps the leg's 5 minutes: 220.1 s in the lane on the first merged tree (load 16 to 54).
+
+**Mutations.** 24, each failing its cases on the leg and reverted (`round-2/mutations/`): the first candidate's
+fifteen, three of them made again because the text they change was changed (the record's comparison, the join,
+the invalidation), and nine new: the record of the passages, of the pieces, the removal of discarded pieces and the
+switch each taking the staged generation whatever its row; an invalidation that does not advance the count (the
+case of a call that has recorded no piece alone fails of it); each of the two joins without `ALL`; a switch that
+does not see a newer published revision; a replaced parent that leaves the staged generation unmarked.
+
+**Found, and not changed.** `ChronicleHints`' Scaladoc and the fixture of the hints said that the tags of a
+published generation "come with publications (slice A3)"; by the ruling they come with the search's rows (A4b). The
+fixture's comment and the README say so now; the Scaladoc is A4a's main source and is as it was. The lane is one
+runner under the fixture's bound of an hour for its command (`nix/tests/with-owned-clickhouse.py`): 2 711 s on the
+first merged tree.
+
+### 15.8 After the second review (slice A3-2, 2026-12-03)
+
+Candidate `03d1b92b7`. One required change, built; two advisories of text and evidence.
+
+**A parent's rows read after its lineage was retired** (`retirement-breaks-in-flight-parent-read`). An incremental
+publication reads rows of its parent between its units (`ProblemRows.Stored.carried` and `members`). A root of the
+same source that switches meanwhile moves the source's pointer and leaves the parent's lineage to a retirement,
+which takes the names of that lineage's vectors away; the lineage's latest version does not move. The read then
+passed the claim's check and the check of the latest version, found the parent's pieces and no vector, and ended
+`projection`, before the switch could answer false and abandon. **Built**: a read of the parent checks, in its own
+snapshot and beside the latest version, that the parent is still the source's published generation (the source's
+row is read with the claim's authority: no statement more), before it reads a name. A retirement clears a lineage's
+names only in a unit that reads the source's pointer off that lineage (`Retiring.step`), so a snapshot that shows
+cleared names shows the moved pointer. Where the parent is no longer published the read stops the parts
+(`Publication.Replaced`) and the publication goes to its switch, which decides at its own head as for any
+publication: the port's sentence, "otherwise nothing is published and the staged generation is abandoned (the job's
+next attempt asks for its parent again)". There is one implementation of abandonment, the switch's. That path
+cannot publish: a generation is published once, under an id of its own, so the pointer never returns to the parent;
+and the step of the pieces is below the publication's steps, which a completed switch refuses.
+
+Case, `ClickHousePublicationTest`: "a version whose parent a root replaced while its publication was under way
+reads nothing of a retired lineage and publishes nothing…", once with `retire` of the port and once with the
+maintenance's `retire`: the version is paused before its first read of the parent's pieces (the rows it is given
+are wrapped, as the contract's cases wrap them); another job of the source switches to a root by the port's own
+`publishProblems`; the retirement runs; the read goes on with the claim current and the lease intact. The call
+answers false, the staged generation is abandoned, the job is Running under its claim, nothing of the version is
+published or held by a version, and a reader reads the root. On `03d1b92b7` both end `projection`
+(`round-3/repro-03d1b92b7.log`); with the check removed (mutation m25) both end `projection` again.
+
+**How the second job comes to be claimed today.** By no operation of a port on this store: `ClaimRule.blocked`
+keeps one Running job for a source and a profile, and a job of the same source under another profile needs the
+owner's target to change, which is the owner's profile switch (A5); a rebuild's new run makes the old claim's
+reads stale before it could publish. So the case arranges it by the fixture: the first job's row is set Running
+again under the claim it had (`plant`), and that claim's root switch and the retirement are the ports' own. The
+slice that makes the schedule real is A5.
+
+**PostgreSQL in the same schedule** (read, not run; nothing changed): `PassageStorage.retireLineageStep` queues
+the replaced lineage's generations for the retirement of their search rows (`ch_generation_retirements`, `payload`
+false) and deletes `ch_lineage_tags`; `members` and `carried` read `ch_chunks` (`value`, `embedding`) through the
+lineage's segments, which that retirement leaves. The reads go on answering and the publication ends at its
+switch, abandoned, as the port says.
+
+**The first review of this candidate** (lost for its form; its verdicts were read): the README's bullet of
+`SessionReads` said the default view is the head revision and that a view naming a generation is not found "since
+this store has published none": it says what `Reads.selected` does since A3. The evidence's `legs.txt` left out the
+rerun leg `ClaimOrderAnnotationContinuationClickHouseTest` (12 cases): its script lists both legs of the contract.
+`retired-parent-still-readable` (the marker set on a published parent by the tests' hook) is ruled no defect: the
+port sets the marker only in a rebuild's switch, which makes another generation the published one in the same unit.
+
+## 16. Manure's replies when the store fails, and a file's answer (slice M-R1, 2026-12-03)
+
+Record of slice M-R1, branch `agent/manure-store-replies`, from `0c88d6159`. Section 14 pinned what each caller of
+Manure does when a unit of the store fails, changed no reply, and left three replies to the owner (14.1, 14.9). He
+decided them: Q354 ("every `503` for a failure of the store carries `Retry-After: 5`, on the account plane too, and
+a recovering finish answers `503` with it when the store failed"), Q355 ("open before answering"), and, on what
+the slice found while it built them, Q371 (one line of an existing case) and Q373 (one rule for the account plane,
+and the admission at a recovering finish). This slice builds them and nothing else: no ClickHouse code, no port's
+signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5),
+but for one flow since 16.10: a document navigation that its first authorisation refuses `password-required` takes
+one unit of work where it took two (16.11).
+Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index. A second
+round after the two reviews (slice M-R1-2, 2026-12-04, by a second author) built two more decisions, Q378 and Q379,
+and five corrections: 16.9, and the sentences of 16.3, 16.4 and 16.7 that it changed.
+
+### 16.1 One word for a failure of the store
+
+The service already knew a failure of the store from every other failure where a later part of an operation fails
+(`LaterParts`, 14.4): the four classes, and the failure type the wiring names for its store
+(`StorageWiring.laterParts`; `JdbcFailure` on PostgreSQL). `LaterParts.ofStore` asks that word. A refusal of the
+store's admission (`RuntimeFailure` `admission-full`, `admission-timeout`, `runtime-closed`: PostgreSQL's pool, and
+the engine's writers' queue and readers' admission) is no failure of the store by it, on either store; where it is
+answered like one, it is named beside it (`Artifacts.AdmissionRefusals`).
+
+### 16.2 The account plane's `503` (Q354, Q373)
+
+Before any line changed, every way in which a route of the account plane answers `503` was listed by cause and
+observed on both stores (`part-a/account-plane-503-by-cause.md`: 14 requests, each unit of work of each failed with
+11 causes, and the causes that are no unit's failure; 300 observations a leg, the legs equal). Nine causes. Q354
+decided the first, and Q373, on the list, the rest: "One rule for the plane: every `503` of the account plane
+carries `Retry-After` (the account protocol's value, 5, as its sign-in route sends), whatever raised it, as every
+`503` of the service's other routes already does."
+
+| Cause | At the base | Now |
+|---|---|---|
+| A failure of the store at any unit of the request (the session's or the credential's, the operation's) | no `Retry-After`; on the sign-in route the protocol's | the protocol's `Retry-After`, on every route (Q354) |
+| The request's time; a refusal of the pool's admission; a declared user's password-hash file that is no hash; a refusal `config` or `unavailable` of the account rules outside the dispatcher; a defect | none; on the sign-in route the protocol's | the same (Q373) |
+| The credential gate full; the account rules' `unavailable` inside the dispatcher | the protocol's | as before |
+| The connection admission (`max_connections`), answered outside the app in the routes' envelope | `Retry-After: 5` | as before |
+
+`Http.planeAnswer` is the rule and the one place that says it: every answer of the plane passes it on its way out
+of `Http.app`, the answers a route builds itself included (the dispatcher's replies, a sign-in the credential gate
+refused), which carry the header already. The value is the plane's own, through the function its sign-in route
+used (`AccountReplies.unavailableRetryAfter`, `ImperativeAccountApi.UnavailableRetryAfterSeconds`): 5. The other
+routes of the service send a literal of their own, also 5 (`Http.failure`); the two are equal and nothing makes
+them one. An account path under a content host is no route of the plane and has the routes' envelope, as before.
+The probe run again on the slice (`part-a/account-503-before-and-after.tsv`): of the 600 observations 422 changed,
+all from `503` without `Retry-After` to `503` with `5`; no `503` is left without it.
+
+### 16.3 A finish that finds its artifact `publishing` (Q354, Q373, Q378)
+
+`Artifacts.finish` recovers such an artifact and answers by what became of the recovery. One predicate decides,
+`Artifacts.handedOn`: whether the recovery could not be made now.
+
+| The recovery | The finish | The artifact |
+|---|---|---|
+| succeeded | `state-conflict`: the conflict is real, this finish completed another publication's work | `ready` (or `uploading`, where no tree was whole) |
+| failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing` when the unit was refused; what the unit made it when the unit committed and its answer was lost |
+| failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing`; `ready` where the file error came after the recovery's unit had committed (the removal of the stage) |
+
+**The lost answer** (Q378). The first brief said of this `503` that "the artifact stays `publishing`" without
+exception, and the three texts repeated it; a unit of the recovery that committed behind a lost answer has made the
+artifact `ready`. The owner: "Accept it and say it: after a 503 of a recovering finish the artifact is `publishing`
+when the store refused the recovery's unit, and may be `ready` when the unit committed and its answer was lost; the
+client cannot tell and makes the finish again, which answers the ready artifact or recovers it. Nothing is retried
+or undone in place." No line of `Artifacts` changed for it. The Scaladoc of `Artifacts.finish`, the backend
+README's bullet and `CONTRACT.md`'s amendment (2) say it, and one thing more that follows from the same sentence:
+a recovery that takes the artifact back to `uploading` (no tree of it was whole) leaves it `uploading` behind a
+lost answer likewise, and the finish made again is then the publish of an upload.
+
+### 16.4 A file's answer (Q355, Q379, Q383)
+
+**The routes.** Every route that answers the bytes of an artifact's file goes through `Http.serveFile`: the
+management download (with a credential after `downloadable`, without one after `contentInfo`), and under the
+artifact's own origin the file's path (a directory's index and the one file of a file artifact included),
+`/__manure/raw/…`, `/__manure/files/…/content`, and `/__manure/view/…` when the request has a `Range` or no viewer
+is configured. No other route does: the viewer's page, a directory's listing, the unlock page and the dashboard's,
+the shell's and the viewer's own assets are no file of an artifact, and those assets are read whole before their
+answer. No file route answers a `HEAD`.
+
+**The order.** The route takes the two units it took, in their order, and makes its head when the second, the
+open, has ended. What the open refuses is the route's answer: `404 not-found` for an artifact that was deleted
+between the two units, `503` with `Retry-After: 5` for a failure of the store in the second. A file that was opened
+is sent whole, also when its artifact is deleted before or while the body is read. A path the manifest lacks and a
+range that cannot be served (`416`) are answered before the open: neither opens.
+
+**A refusal of the open's authorisation** (Q379). The open authorises again, so an artifact that was made internal,
+or whose external password was rotated, between the two units is refused by the open: `grant-required`,
+`password-required`. Two fallbacks stood around the whole request and so, since the open is part of it, around the
+open: the navigation's exchange of a dashboard session for a grant (`Http.contentNavigation`), which answered the
+first with a `303`, two cookies, three further units and two grants written, and the unlock page's mapping of a
+path that is not under `/__manure/` (`Http.content`), which answered the second with the unlock page for the root
+and `404` for a file's path. The owner: "A refusal of the open is the route's failure answer: `401` with the
+refusal's code (`password-required`, `grant-required`), no unlock page, no grant exchange, no further unit; the
+fallbacks stay for a refusal of the first unit." Both fallbacks now follow a refusal of the request's first unit and
+nothing that is raised after it.
+
+**The authorisation between the two (Q383).** Some requests have a unit between the first and the open: a
+request that offers `X-Manure-Password` beside its grant is authorised once more, with the password, before its
+file is opened (at a path that is not under `/__manure/`, and at a navigation of `/__manure/view/…`). It can refuse
+only after the same change between two units. Q379's words name the open and the first unit, not this one, and the
+round put it to the owner with what was built. At the base and at `dd38e828d` its refusal entered the fallbacks as
+the first unit's does: the unlock page for the root and `404` for a file's path, or, for `grant-required` at a
+navigation, the exchange of the session for a grant. The owner: "The same as the open, as built: a refusal of any
+unit after the first is the route's failure answer (`401` with its code, no unlock page, no grant exchange, no
+further unit)." So the fallbacks belong to the request's first unit and to nothing after it, which is what the two
+places of the code say; a case of its own holds it on the three legs.
+
+**The owner of the open file.** An answer is a value: a server, a middleware, or the request's time in the same
+instant may drop it without running a line of its body. So the open file is never handed to the answer.
+`HeldContent` gives each open an owner, a fiber that holds the file inside its `Resource.use` from before the open
+until one of four ends:
+
+| End | Who closes | Shown by |
+|---|---|---|
+| The body ends: read to its end, failed, cut by `interruptAfter(requestTimeout)`, left by a client that went away | the body's finalizer tells the owner and waits for the close | `HeldContentSuite`; `HttpContract`: every route, a reader that stops and one that is ended, a slow reader; through a server's socket |
+| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 5 s through the configuration: seen open a second before that time has passed since the open, and closed in the end |
+| The answer was not made: the request ended while the open was in progress, or what makes the answer failed | the owner is ended at once | `HeldContentSuite`; `HttpContract`, the request's time during the open |
+| The service ends: `Http.end`, which `Main.buildResources` runs first of all it releases | every owner is ended, whatever its body does, and the end waits; a second call beside it waits as long | `HeldContentSuite` (also at the step after an owner told its content, and a second end beside a first: 16.9); `HttpContract`, with the request's time at its 30 s; `RuntimePostgresSuite` through `Main.resources` |
+
+Whether the body began or may not begin any more is one decision, the completion of one `Deferred`. A body that
+began keeps the file until it ends, and the time is nothing to it; a body that comes after the owner gave up, and a
+second run of a body, fails `unavailable` without a read of the file. The owner takes its side of the decision on
+every way out, and stands inside that guarantee before it tells the content to its request (16.9). While a body is sent the request holds the
+open file and its owner: no unit of work, no connection, and no side of the gate, which `Artifacts.openContent`
+holds "from before its unit until its file, if any, is open", as before (a case deletes the artifact through the
+same service, so through the same gate, while an answer is unread). The production value of the time is the
+request's, 30 s where the configuration names none (a case).
+
+**What a line cannot close at once.** When the request's time runs out in the instant in which the answer is
+made, `timeoutTo` discards the answer; so does a server that drops an answer before its first pull. Such a file has
+its owner and is closed when the request's time has passed once more.
+
+**What the server does with a body** (http4s Ember 0.23.38; read in the jar, and shown through a socket by a case
+of `HttpContract`, the first in Manure's suites that serves the app so). `Encoder.responseToBytes` appends the
+response's body for every method, `HEAD` included, and, where the response has a `Content-Length`, pulls it through
+`chunkMin` before the head is written: the body of every answer it sends is begun. A body that fails ends
+`ServerHelpers.send` with its failure (`onError`), and the connection with it.
+
+**The fixture's interlock** is as it was: `ConfinedDirectory.close` refuses while a file is open, and the fixture
+closes the root at the end of every case. One existing case took a file's answer and never read it (16.6, Q371).
+
+### 16.5 PostgreSQL: the statement trace
+
+S2-PM's trace (14.7) of the same twelve suites, the base `0c88d6159` twice and the slice twice (the tools copied
+unchanged; the three cases whose names the slice changed are paired under their old names,
+`trace/under-the-old-names.py`). The base against itself: 255 cases, 250 identical, 3 with the same statements in
+another order (14.7), 2 that differ by run: `HttpPostgresSuite`'s deletion beside readers, whose readers race the
+deletion, and `PostgresAdmissionSuite`'s "runtime role is least privilege …", which polls. Base against slice
+(the base twice against `e39af4275` twice and, after Q373 and the merge of the integration branch, against
+`357aefc2c` twice; the same in every pair): every case of the base is identical or in another order as in the base's own control, but those two
+and one: **"files of text types are served …" has one transaction more**, `BEGIN; SELECT pg_advisory_xact_lock;
+SELECT * FROM manure.artifacts WHERE id=$1 FOR UPDATE; COMMIT`, with its checkout. It is the open of the download
+whose body that case dropped: at the base the open was the body's first step and never ran; now it precedes the
+answer. So the route's two units and their statements are equal for every request whose body is read, which is
+every other traced request of a file (the range and download cases, the two cases that count a file's
+transactions, the viewer's and the listing's, the 56 other answers of that case); a request whose body nobody
+reads takes its second unit where it took one. Fifteen cases are only in the slice at `357aefc2c`. The account plane's
+cases and the recovering finish's are identical: neither decision changes a unit.
+
+### 16.6 Existing cases, new cases, mutations
+
+**The existing cases that changed**, each in a commit of its own that gives the old and the new assertion and the
+decision; before them the untouched cases were run on the new code (`failing-before/`): of 857 cases 12 did not
+pass, the first five below on their three legs each but the third, which passes untouched, and after Q373 the
+sixth on its three legs. Each failed by the reply its decision changes and by nothing else.
+
+| Case | What changed | Decision |
+|---|---|---|
+| `AccountHttpContract`, "a unit that the store fails is answered 503 unavailable at the account plane …" | the account read and the sign-out: `Retry-After` `Nil` → the plane's | Q354 |
+| `ArtifactsContract`, "a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict …" | its name; the recovering finish: `fails("state-conflict", …)` → `raises(cause, …)` | Q354 |
+| `HttpContract`, "a deletion beside readers of the same artifact … or 200 whose body ends not-found …" | its name; the third end of an answer, its match and its place in the assertion are gone | Q355 |
+| `HttpContract`, "a unit that the store fails … a file whose head was answered ends its body with the failure of its second unit" | its name; the second unit: `200`, `Content-Length`, no `Retry-After`, a body that ends with the failure → `503 unavailable`, `Retry-After: 5` | Q355 |
+| `HttpContract`, "files of text types are served as text/plain on their direct and raw URLs" | one added line: the body of the download it had dropped is read to its end | Q355, Q371 |
+| `AccountHttpContract`, "an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route" | its name; the account read and the indexing read: no `Retry-After` → `5` | Q373 |
+
+**New cases**, 57; the lane has 47 suites and 914 cases, from 46 and 857. `AccountHttpContract`, two on its three
+legs: every endpoint of the plane, as the account library lists them, at the first unit of its request and nine
+requests at the operation's unit, for the store's four classes; and every other cause of a `503` (the admission's
+refusals, `JdbcFailure`, `config`, `unavailable`, a defect) outside the dispatcher and inside it, with the request's
+time. `PoolWiringSuite`, one: the pool's own refusal at an account route. `ArtifactsContract`, two on its three
+legs: the three answers of a recovering finish, the admission's refusals among them; the wiring's word on a failure
+of the store. `HttpContract`, eleven on its three legs: the recovering finish at the route; every route that
+answers a file's bytes opens before it answers and holds no side of the gate; nothing is opened for a refused
+range, a path the manifest lacks and a `HEAD`; the deletion between the units and the store's failure in the unit
+that opens the file, on each route; a reader that goes away; an answer nobody reads; a slow reader; the request's
+time during the open; the end of the service; and two through a server's socket. `HeldContentSuite`, ten, a suite
+of its own for the owner (the claim in both orders and together). `RuntimePostgresSuite`, one: `Main.resources`
+ends its answers before it releases the root.
+
+**Mutations** of main sources, each failing a case and taken back (`mutations/summary.txt`: 20 on `0e17b541a`,
+after a first round of 18 before Q373). Of the account plane: the header left off the account read; the header on
+the sign-in route alone. Of the recovering finish: the conflict for a failure of the store; `unavailable` for a
+recovery that succeeded; a file error handed on; the conflict for a refusal of the admission; every refusal of the
+runtime handed on. Of a file's answer: the head made before the open; the file not released when its reader goes;
+the body not cut at the request's time; an answer nobody reads keeping its file; a refused range opening the file;
+a deletion after the open ending the body; a body that reads whatever the claim says; an end of the service that
+closes nothing. Each of these fifteen fails a case on the three legs of its contract. Five more fail the owner's
+own suite or the start's: the backstop cutting a body that is being read, a request that ends leaving its open
+running, an answer that fails keeping its content, an owner that is never forgotten, a start that does not end its
+answers.
+
+### 16.7 What 14.1's rows and 14.9's items become
+
+- 14.1, "A file's second unit (`Http.serveFile`)": the row is gone. The second unit is the route's last, and its
+  failure is the routes' `503 unavailable` with `Retry-After: 5`, as the first row says of every unit (Q355).
+- 14.1, "The account plane": `503 unavailable` with the account protocol's `Retry-After` on every route, for a
+  failure of the store (Q354) and for every other cause of a `503` there (Q373); on the sign-in route no cookie, also
+  when the session was made behind a lost answer; a refused sign-out leaves the session live.
+- 14.1, "A publication, a deletion": "the next `finish` answers `state-conflict` once and completes" holds when that
+  finish's recovery succeeds; and "A finish that finds the artifact `publishing`": recovers it and answers
+  `state-conflict` when the recovery succeeded or failed with a file error or a refusal that is neither the store's
+  nor its admission's; when the store failed the recovery (Q354) or its admission refused the recovery's unit
+  (Q373), the finish fails with what was raised, which a route answers `503 unavailable` with `Retry-After: 5`. The
+  artifact stays `publishing` when the unit was refused, and a later finish completes it; behind a lost answer of a
+  unit that committed it is what the unit made it, and a later finish answers it (Q378, 16.3).
+- 14.9, first and fourth item (the account plane's other routes): decided and built, 16.2.
+- 14.9, second item (the file route answers a file's head before it opens the file): decided and built, 16.4. The
+  design's 2.8, "a deletion beside readers of the same artifact answers `200` or `404`, never a failure", is now true
+  of the response; the case states two ends.
+
+### 16.8 Found, and not changed
+
+- **The request's time and an answer made in the same instant** (16.4): the answer is discarded by `timeoutTo` and
+  its file closed by its owner one request's time later, not at once. Closing it at once needs the request's time
+  to be raced by the route itself, which is a change of `Http.app` for every route.
+- **A file request whose body nobody reads takes its second unit** (16.5), where at the base it took one.
+- **The body's own time ends a body quietly**, as at the base: `interruptAfter(requestTimeout)` ends the stream
+  without a failure, so a slow reader has a head whose `Content-Length` is not met and, under Ember, a connection
+  that stays open until its idle time. A body that fails ends the connection.
+- **Ember sends a body in answer to a `HEAD`** (16.4). No file route answers one, so Manure's answer to a `HEAD` is
+  a `404` envelope with its body; the framing is the server's.
+- **The design's 2.1 names `RuntimeFailure` among the engine wiring's own failures** (`StorageWiring.failure`). The
+  admission's refusals are `RuntimeFailure`s on both stores and are no failure of the store by PostgreSQL's wiring;
+  since Q373 both places that answer a client treat them like one in any case, so what is left of the difference
+  is the stage of a failed start and a later part's line (`LaterParts`), for the storage slice to settle.
+- `manure/docs/account-auth.md` says "Every `503` of `/login` carries `Retry-After`", which is true and is now true
+  of every route of the plane; the document is not in this slice's files. The client library repeats a publish
+  that is answered `state-conflict` and raises `unavailable` to its caller; no sentence of the client or the CLI
+  states one of the three replies.
+
+### 16.9 The second round (slice M-R1-2, 2026-12-04)
+
+By a second author, on the two reviews of `dd38e828d`: one family approved with three advisories, the other
+required five changes, of which two needed the owner (Q378, Q379); a third question, which the round raised, he
+decided as it was built (Q383, 16.4). It began with the merge of the integration head `66aa31bf1`, with which this
+section became 16; nothing under `manure/`, `shared/` or the build came with that merge. Seven items. Evidence:
+`round-2/` of the evidence directory, with `round-2/verification.txt` as its index.
+
+**1. A late pull after the service's end.** In `HeldContent.open` the owner of an open that succeeded told the
+content to its request before it entered the guarantee that settles the claim. An owner that was ended in between
+(`Http.end` beside a request between its open and its answer) closed the content with the claim undecided, and the
+body's first pull then won the claim and read closed content, where the class says such a body fails `unavailable`
+without a call of the content. `Main` runs `Http.end` when the server has stopped, so the service itself did not
+meet it. The guarantee now stands around the telling: every end of the owner after the telling decides the claim
+before the content is closed, and an owner that is ended before it has told nobody, so that its request is answered
+`unavailable`.
+
+The gap is one step of the owner's run loop, and no effect of a case stands in it. The first author's case reached
+for it by repetition (5,000 rounds, the answer beginning the end) and did not fail once in ten runs on the old code:
+from the telling to the cancellation the request takes seventeen steps of its run loop (counted) and, on the
+service's runtime, a wake-up on another thread before them; the owner takes one step to its guarantee. That case is
+not kept. `HeldContentSuite` has a runtime of its own for the order of two fibers' steps,
+`Stepwise`: every fiber gives way after each step, the calling thread takes all the steps, and of the fibers that
+can take one the fiber seen first takes it. The request was begun before its owner, so from the step in which the
+owner tells the content it stands still until the request has its answer and waits, in `end`, for the owner.
+`Stepwise` rests on how cats-effect 3.7.1 runs fibers (a `cancelationCheckThreshold` of 1 and an
+`autoYieldThreshold` of 2 make a fiber take one step a turn and hand itself back to the executor), so the case
+asserts first where it stands, from what the runtime itself shows (16.10): a fiber that has told an older one
+takes no step into a guarantee before the older one ends it; by the runtime's record of turns the owner took none
+between its telling and the request of the end; the request has the open content, and the owner's wait was not
+begun. On the main code of `dd38e828d` the case fails in ten runs
+of ten, the late body reading closed content (`ClosedChannelException`); on the new code it passes ten of ten.
+Nothing was added to production code for the case.
+
+**2. A refusal of the open** (Q379; the authorisation between the two, Q383): 16.4. Three cases of `HttpContract`
+on its three legs: an artifact made internal between a document navigation's authorisation and the open (`401
+grant-required`, no `Location`, no cookie, two units; the store of these cases remembers the grants its units put,
+and the case reads the store for them: none after the refused navigation, two after the exchange that still
+follows a refusal of the first unit); an external password rotated between the two units, at the root, at a
+navigation of the root and at the file's path (`401 password-required`, two units; after the rotation the first
+unit refuses and the unlock page answers as before); and the authorisation between the two (Q383: `401
+password-required` in two units of three, nothing opened). Run first on
+the main code of `dd38e828d`, the three fail on the three legs: `303` with a `Location` in five units; `200
+text/html`, the unlock page, twice.
+
+**3. The lost answer of a recovering finish** (Q378): 16.3. One case of `HttpContract` on its three legs, beside
+the route's case of a recovery that the store refuses: the store's outcome unknown after the commit of the
+recovery's unit is `503 unavailable` with `Retry-After: 5`, the artifact `ready`, the finish made again `200`. The
+service's case is as it was.
+
+**4. Four cases raced the store against the request's time.** `HttpContract`'s cases of an unread answer (1 s), of
+a slow reader (2 s), of the request's time during the open (0.5 s) and of a late body through a socket (0.5 s) gave
+their requests that time for everything, the route's own units of work included. On a loaded host the units do not
+end inside it: the request is answered `503` before it opens, and the case fails for the load, one of them after
+waiting twenty seconds for an open that never comes. The request's time is real time in the service (the request's
+`timeoutTo`, the owner's wait from the open, the body's `interruptAfter`), and nothing of the adapter lets a case
+complete it by an effect. So the four share one time, 5 s, seconds more than the units take, and each counts what
+it times from its own event: the unread answer and the late body from the open, which the payloads of the case
+note, where they counted from before the request; the slow reader from its first block; the request's time during
+the open holds the open, once it is seen begun, for that time and a second. The assertions keep their kind: closed
+not before the time, cut at it, `503`, closed in the end. A leg of `HttpContract` takes about 16 s longer for it.
+
+**5. The count of owners after a refused open.** The owner of a refused open tells its request the refusal and
+leaves the count after that; `HeldContentSuite`'s case asked for the count at once. It now waits for the count to
+reach zero, within the suite's bound, and says why that order is right: a refused open holds no content, and the
+end of the service waits for every owner that is still counted. The production path is unchanged.
+
+**6. A second `end` beside a first** found no owner left and returned at once, before the first had closed
+everything. Every call of `HeldContent.end` now returns when everything is closed; `Main.buildResources` makes the
+service's one call. A case on `Stepwise` holds the first end inside a content's close and has the second return
+when that close has ended.
+
+**7.** The bound of `HttpContract`'s `eventually` is a named constant, where it was a default that no caller
+overrode.
+
+**Cases.** The lane has 47 suites and 928 cases, from 914, and its list differs from the first round's by
+additions only: two of `HeldContentSuite` (the end at the step after the telling; a second end beside a first) and
+four of `HttpContract` on its three legs (the visibility change, the password rotation, the authorisation between
+the two, the lost answer at the route). No case that is on the integration branch changed. Of the slice's own
+cases, four have another request's time and count from their event (item 4), and one waits where it asked at once
+(item 5); none changed its name.
+
+**Mutations** of main sources, each failing a case and taken back (`round-2/mutations/summary.txt`): twenty-four
+on the round's main code. The first round's twenty, whose texts the round did not move, each fail every case they
+failed in the first round, and six of them cases of this round besides. Four are the round's: the claim's
+guarantee entered after the telling (the case of item 1 fails as on the old code, the late body reading closed
+content); the navigation's fallbacks following a refusal after the first unit (the visibility change, and the
+rotation at its navigation, fail on the three legs); the unlock page's mapping following one (the rotation at the
+root and the authorisation between the two fail on the three legs); a second end that returns at once (its case
+fails).
+
+**PostgreSQL: the statement trace**, as in 16.5, of the round's code at `896ee33ef` (the commits after it change
+comments and sentences; the trace of the final commit is in the round's verification) and, beside it, of the first
+round's delivery `dd38e828d` traced again on the same day and host. **Against that control every case of the first
+round is identical** (271 cases, 13,042 units before and after: 268 identical, 3 in another order as in the base's
+own control, none different), and the round's four cases of `HttpPostgresSuite` are only in the round. Against the
+base's two traces of the day before: 255 cases, 11,933 units before and after; every case of the base is identical
+or in another order as in the base's own control, but "files of text types are served …" with its one transaction
+more (16.5; Q355, Q371) and three cases that differ by run: the deletion beside readers (identical to the base's
+second trace, not to its first) and two cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait
+is seen, "runtime role is least privilege …" (which differs between the base's own two traces) and "real PG sweep
+revalidates stale idle page …", which made one poll in the seven traces of the day before and two in this trace and
+in the control of the first round's code; a later trace of the round made one again, so its count is the run's and
+no code's. Twenty cases are only in the slice. No unit of an
+existing case changed up to that commit: of these changes of main code only the fallbacks' (item 2) can change
+which units a request takes, and only for a request that is refused after its first unit, which no earlier case
+makes. The change of 16.10 does change the units of one existing case (16.11).
+
+**Found, and not changed.**
+
+- **A refused open's `401` names its refusal where a refused first unit hides it.** A request for a file's path of
+  a locked artifact that its first unit refuses is answered `404` (the locked-path contract: an unknown file and a
+  locked one look alike). The same request refused by its open is `401 password-required`, as Q379 decides: it
+  tells a client whose grant was good one unit earlier that the path is a file of the artifact.
+- **`Stepwise` rests on the run loop of cats-effect 3.7.1** (item 1). The first case's standing check fails under a
+  schedule that lets the owner past its telling before the end is asked (16.10); the owner's place inside its own
+  step it does not show, and the second case's first assertion shows only that the content is open in the first
+  end's close. The mutations of items 1 and 6 are the guards of both.
+- **The request's time and an answer made in the same instant** (16.8) still has no case of its own.
+- **The request's time cannot be completed by a case** (item 4): `Http` takes it from the configuration alone, so
+  the four cases about it wait 5 to 6 s each in real time.
+
+### 16.10 After the review of `ceae6c3a2` (slice M-R1-2, 2026-12-04)
+
+One family required three changes; the governor ruled each to be built (`rulings/m-r1.md` of the storage-ports
+work), the third as far as the test's own runtime can show it.
+
+**The first authorisation alone chooses a fallback, also where the route enters its content again** (Q383). A
+document navigation whose first authorisation was refused entered `Http.content` again in two places, and the
+content then authorised once more with its fallback enabled: after `grant-required` with a credential that is no
+session to exchange (a bearer), and after `password-required`. A later authorisation so chose the fallback: an
+internal artifact made external between the two was answered the unlock page (`200` at the root, `404` at a file's
+path). `Http.content` now takes what the navigation's authorisation found (`First`): nothing asked (the content's
+own authorisation is the request's first, with its fallback, as before); authorised; refused `password-required`
+(at a path that is not under `/__manure/` the unlock page's policy answers by that refusal, and the content is not
+asked again: the ordinary locked landing page, in one unit of work where it took two, also in the existing case
+of 16.11; the viewer's path authorises once more with an offered password); refused with nothing leading on (every authorisation of the content
+is a later unit, whose refusal is `401` with its code). Looked at for other re-entries of an authorisation in the
+route, and found none: the viewer's branch and `serveFile` (their refusals were raised already), the exchange's own
+units (`createGrant`, `redeem`: raised), the content's commands and `/__manure/password` (each its request's first
+unit). One case of `HttpContract` on its three legs, the reviewer's schedule at the root and at the file's path,
+beside the same navigation unchanged (`401 grant-required` in the same units) and the locked landing in one unit;
+on the main code of `ceae6c3a2` it fails on the three legs with `200 text/html`.
+
+**"Not before the request's time" is a look** (`r4-time-lower-bound`). The cases of an unread answer and of a late
+body through a socket took the time when a poll had noticed the close, the second at the client's end of file: a
+file closed just before the time passed them. Each now looks at the file a second before the request's time has
+passed since the open, finds it open, and asserts that the look had ended before that time; in the socket's case
+the app that holds the answer back makes the look, so the server has not been given the answer then, and it notes
+when it hands the answer on. The five seconds, the close in the end and the late body's failure are as they were,
+and the cases wait no longer than they did.
+
+**Where the case of the telling stands** (`r1-stepwise-standing-check`). Its standing assertion saw that the
+owner's wait was not begun, which a schedule that lets the owner past its telling leaves true. `Stepwise` now keeps
+a record of which fiber took each turn, and the case asserts first: that on this runtime a fiber which has told an
+older one takes no step into a guarantee before the older one ends it (a question the suite puts to the runtime
+with a fiber of the shape the owner's line had while the guarantee stood after the telling); that the turn before
+the request went on was its owner's, and every turn from there until the end was asked the request's own; and, as
+before, that the request has the open content and the owner's wait was not begun. No hook stands in main sources,
+and the case rests on no more of the library than it did. What the checks do not show is the owner's place inside
+its own step; the mutation that moves the guarantee back is the guard of that, as the mutation of a second end
+that returns at once is the guard of the second case.
+
+Beside them, one sentence of the first round made true (an advisory of the other family): after `state-conflict`
+for a recovery that failed with a file error the artifact is `publishing`, or `ready` where the file error came
+after the recovery's unit had committed (16.3; the Scaladoc of `Artifacts.finish`).
+
+### 16.11 After the review of `57b470b5e` (slice M-R1-2, 2026-12-04)
+
+**An owner that is ended before its first step** (one family's required change). The owner's cleanup, the answer
+`unavailable` to the request that waits for the open and the owner's leaving of the registry, was the owner's own
+guarantee, and a fiber that is ended before its first step runs nothing of itself. A request ended while its owner
+was still queued left the owner counted until the service ended; the end of the service over a queued owner left a
+request waiting for its open until its own time. `HeldContent.open` now has one effect for each open that ends it
+from outside: the owner is ended, the request is answered, the owner is forgotten, and each part does nothing when
+it was done. The request's end, an answer that fails and the end of the service run it, the last through the
+registry, which holds that effect for each owner; the owner's own guarantee stays for its own ends. An owner ended
+before its first step opens nothing. Two cases of `HeldContentSuite` on `Stepwise`, each asserting first what the
+runtime's record shows of where it stands (only the case, the request and the other side of a pair have taken a
+turn; nothing opened; one owner counted): ended by the pair, the request leaves no owner counted; ended by the
+service, its request is answered `unavailable`. On the main code of `57b470b5e` both fail (the owner stays counted;
+the request waits for ever), and so they do under the two mutations that end the owner alone.
+
+**The statement trace after 16.10** (the other family's advisory: the record denied a difference). One trace of
+`8d6d0b1e5`, the last commit that changes a source, against the trace of `ceae6c3a2`: 275 cases, 270 identical and
+3 in another order as in the controls; two differ, and the new case of 16.10 is only in the later one. The first is
+the change of 16.10 in an existing case: "locked external document navigation retains packaged and builtin password
+pages and missing-path controls" has 43 units where it had 53 (291 statements for 351), one transaction fewer for
+each of its ten navigations that the first authorisation refuses `password-required`; what it is answered is as it
+was. The second is the deletion beside readers, which differs by run (16.5). Nothing else differs.
+
+**Not built in this round**, by the governor's ruling, and on the follow-up list: the two mutations of 16.9 that
+move a fallback back behind the open name texts that 16.10 rewrote; given the new texts they are to be run again.
+
+## 17. Manure on ClickHouse: the skeleton and the two root ports (slice S2-M1, 2026-12-04)
+
+Record of slice S2-M1, branch `agent/manure-clickhouse-skeleton`, from `6081211b2` (the integration branch merged
+into the branch of the combined engine). It builds the first part of Manure's storage on ClickHouse, the row S2-M1
+of `docs/drafts/20261202-0009-manure-clickhouse-design.md` ("the design" below), section 9: the package
+`manure.storage.clickhouse` with the kinds, the codec of the rows it uses, the layout, the store's number and the
+mark of a start; the two root ports, `RootBindingStore` and `RootMigrationStore`; `engine.laidOut` in
+`shared/clickhouse-runtime`; the ClickHouse leg of the fixture for those two ports; a lane and the check
+`manure-clickhouse-jvm`. No wiring reaches the storage and no configuration can select it: `Main`, `Config`,
+`StorageWiring`, the PostgreSQL adapters, `manure/server`, the ports' signatures and sentences and
+`BackendFixture.scala` are as they were. Of the existing tests three lines changed, the registrations of three
+cases of `RootBindingContract` (17.5). On PostgreSQL the units of work and their statements are as they were (17.6).
+Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/`, with `verification.txt` as its index.
+The slice's first review asked for six changes; 17.11 records the round after it (slice S2-M1-2), and the sentences
+of 17.1 to 17.8 that it changed are brought up to it and point there. 17.12 records the round after the review of
+that one.
+
+### 17.1 What the storage is
+
+- **Rows** (`ManureKinds`, `ManureRows`). The names of all the kinds of the design's 3.2. Of them this build reads and
+  writes: `manure.layout` / `version` (the layout's number, `1`); `manure.store` / `identity` (the number the store
+  has for itself: 63 bits, never 0, in decimal digits) and `manure.store` / `start` (the mark of a start: the
+  server's clock at the opening read of the unit that wrote it); `manure.root` / `binding` (the binding's bytes,
+  hexadecimal), `receipt` (the plan's bytes in base64, their hash and the plan's two bindings as a JSON object; `s1`
+  the status, `s2` the hash again) and `destination` (the record of an offline import as a JSON object; this build
+  writes none). A row is read strictly: nothing absent is a default, and a body that is not what the storage writes
+  is refused (17.3 says with what), and so is a row with anything in a typed column that its kind does not use
+  (17.11). The mark's key does not collide with the identity's (the integrator's ruling 3).
+- **`migrate`** is `engine.createTables(Nil)` and then one unit of the engine that writes the layout's row and the
+  store's number in a store that has neither (`StoreLayout.settle`); a store that has the layout's row and no number
+  is refused (17.11). Made again it writes nothing and takes no slot.
+  The store counts as laid out by the layout's row and not by the tables: a call that failed after it had made the
+  tables leaves a store that every unit treats as not laid out (the port's "the store counts as laid out as it
+  was; a store may keep what the call had prepared").
+- **`observe`** asks `engine.laidOut` and answers the empty state on a database without the engine's log (neither
+  table, or `incarnation` alone: 17.11); with both tables it is one unit that only reads, whose four reads (the
+  destination record, the binding, whether a row of
+  `manure.artifact` exists, the receipt) are one statement at one state, made inside `root.run`.
+- **`initialize`** is one unit that may write: it reads the layout's row and the binding by one statement, runs
+  `work` inside `root.run`, validates the root once more when `work` has returned, and always writes the mark of
+  the start, also where the binding is stored and `work` adopts nothing. `adopt` writes only in a unit that read no
+  binding. Neither the index nor the accounts are prepared here: their adapters are bound into the storage with
+  `Metadata` (S2-M2; ruling 5), and the backend depends on the engine alone.
+- **`RootMigrationStore`**: the view (the layout's row, the store's number, the binding, the destination record,
+  the receipt) is one statement at the unit's head; `snapshot` and `read` are a unit that only reads, after
+  `engine.laidOut`; `exclusive` is a unit that may write, which ends with a second read where it wrote nothing
+  (17.11). No lease, no sample of clients, no fence. The store's
+  identity is the address, the account and the database of the engine's endpoint, as configured, and the store's
+  number; nothing reads `Config`.
+- **`engine.laidOut: IO[EngineTables]`** (`shared/clickhouse-runtime`; the design's M-5, which names a Boolean:
+  17.11): which of `control` and `incarnation` are in the endpoint's database, by one statement over
+  `system.tables`. It makes nothing and goes by the two names; the one table it judges is an `incarnation` that
+  stands alone (17.12). Every operation of the two ports begins with it; what the storage answers in each of the
+  four states is in 17.11. Two cases of `TablesSuite` hold it.
+
+### 17.2 What keeps each sentence of the two ports, and where the store cannot equal PostgreSQL
+
+The Scaladoc of `ClickHouseRootBinding` and of `ClickHouseRootMigration` states it sentence by sentence, as
+`MemoryRootBinding`'s does for the in-memory store. In short:
+
+| Sentence of the port | What keeps it here |
+|---|---|
+| A store holds at most one binding; no operation of the start-up port replaces or removes one | one key; `adopt` puts only where the unit read none; nothing else of that port writes the key |
+| `observe` changes nothing and is valid on a store without a schema | `laidOut`, then a unit that only reads; no table is made |
+| `migrate` binds nothing and may be repeated; a refused call leaves every reader what it found | the layout's unit writes two rows of the store's own, once; a refusal is thrown before any put, and a call that the storage refuses has made no table (17.11) |
+| Of `migrate` calls at once one takes effect; another takes effect after it or fails `conflict-with-writer` | both units read the same head; one block lands in the slot after it |
+| `initialize`: all of it takes effect together or not at all; a failure of `work` leaves nothing | one unit of the engine, one block |
+| Of two units that adopt at once at most one stores its binding | the slot; the other fails `conflict-with-writer`, and started again sees the stored binding |
+| `observe` and `initialize` run under the validated root lease | `root.run` around the observation's reads and around `work`; the root validated again after `work`, before the block is sent |
+| The view is what a unit's first reads found; `snapshot` sees one state | one statement at the unit's head, for `read` as well |
+| `exclusive`: no change another unit makes to the binding or the receipt takes effect between its first read and its end | a unit that wrote: its block names the head it read and lands only in the slot after it; a unit that wrote nothing: a second read of the two rows at its end, compared with the first (17.11) |
+| One receipt for ever, `pending` then `applied` | the storage writes the key twice at the most (`begin`, `finish`) and has no other write of it |
+| `finish`: both changes in one unit, each a compare-and-set | the binding and the receipt as the unit read them are compared; both rows are in the unit's one block |
+
+Where it cannot equal PostgreSQL: the unit's bound covers a start's `work` (17.7); `observe` reads one state where
+PostgreSQL reads each of the four as it is committed; the layout is one row and `migrate` is not one unit with the
+making of the tables; nothing waits, a unit that loses fails `conflict-with-writer`; the store cannot be in the
+half-states of an offline import without its record or of two bindings; the commands have no sample of the connected
+clients (owner decision Q301: the operator stops every server of the store before a root command; the fence comes
+with the units of `Metadata`, S2-M2); the receipt has no guard of the store's own (owner decision Q303); a store of
+another layout is refused by every unit that reads the layout's row, where PostgreSQL's units do not read the
+ledger. Both of the owner's decisions are in `manure/backend/README.md`.
+
+**The mark of a start** (the design's 3.5). A block that a process sent is sent for the slot after the head its unit
+read. So a start's unit of the binding always writes one row and takes the next slot: once it has landed, a block
+that an earlier process of the deployment had left on its way cannot land any more, and where such a block lands
+first, between the unit's opening read and its commit, the unit fails `conflict-with-writer`, the start ends, and
+the next start reads what landed. Two cases hold it with the engine's fault proxy: an earlier engine's block is taken
+by the server without its last bytes and its repeat waits in the proxy; a start's unit on the stored binding, which
+adopts nothing, commits; the block is completed, the server refuses it by its check of the head (`follows_head`,
+since the engine's slice X7; before it the block was answered `200` and dropped under its slot's token), and it is
+not in the store; and, in the other case,
+the block is completed while the start's unit is inside `work`, and that unit fails.
+
+### 17.3 The store's own failures (the integrator's ruling 4)
+
+No failure of the JDBC runtime comes out of this storage. Where a port names a refusal by a domain code, that code
+is raised, as PostgreSQL's adapter raises it. Where a port says "the store's own failure", or PostgreSQL's adapter
+fails with a failure that is no `DomainError`, the failure is the engine's own or `StoreRefusal`: one final type of
+the storage's package, no `DomainError` and of no class, thrown inside the unit's `work` before anything of the
+refused call is written (one reason, a store that is partly there, is told before any unit: 17.11), whose reasons
+are one enumeration, each with the sentence of the port it serves, and whose
+message is the reason's code and nothing of a row. The wiring that selects the store (S2-M4) gives it its word
+beside the engine's failures, as `StorageWiring.failure` names `JdbcFailure` for PostgreSQL today; with that goes
+16.8's open item on `RuntimeFailure`.
+
+| Situation | PostgreSQL | In memory | This store |
+|---|---|---|---|
+| `observe` on a store without a schema | the empty state (each read skipped where its table is not there) | the empty state | the empty state (`engine.laidOut` finds no `control`); no table is made |
+| any operation on a database that holds the engine's log and not `incarnation` (17.11) | cannot arise | cannot arise | `StoreRefusal` `store-partly-there`, before any unit; nothing made |
+| any operation on a database whose only table of the engine's names is an `incarnation` that is not the engine's (17.12) | cannot arise | cannot arise | the engine's `store-layout`, from the question, before any unit; nothing made |
+| `initialize` on a store without a schema | `JdbcFailure` with the statement's SQLSTATE (the relation is not there) | `MemoryStoreFailure` | no tables: the engine's `ClickHouseFailure` `store-unavailable` with the server's code 60, nothing made; tables that `migrate` has not laid out: `StoreRefusal` `store-not-laid-out` |
+| `migrate` on a store whose history is not this build's | `RuntimeFailure` `migration-history-mismatch` (the ledger) | cannot arise | `StoreRefusal` `store-layout-unknown`, nothing written; tables that are not the engine's: the engine's `store-layout` |
+| `initialize`, and a unit of the commands, on a store of another layout | not judged: the units do not read the ledger | cannot arise | `StoreRefusal` `store-layout-unknown` |
+| `snapshot`, `read` on a store without a schema | `migration-required` | `migration-required` | `migration-required` (no tables, by `laidOut`; tables not laid out, by the layout's row) |
+| `exclusive` on a store without a schema | `JdbcFailure` (the lock of a relation that is not there) | `MemoryStoreFailure` | no tables: the engine's `store-unavailable` (60); tables not laid out: `StoreRefusal` `store-not-laid-out` |
+| a unit of the commands on a store without a binding | `migration-required` | `migration-required` | `migration-required` |
+| another client is connected | `migration-active-clients` | `migration-active-clients` | not refused: the store shows none (Q301) |
+| the stored binding is no binding | `root-binding-invalid` | `root-binding-invalid` | `root-binding-invalid`, also for a row whose body is not the hexadecimal digits of whole bytes |
+| a row whose body is the storage's and that holds something in a typed column its kind does not use (17.11) | cannot arise | cannot arise | the refusal the row has for another body: `store-layout-unknown`, `store-identity-invalid`, `root-binding-invalid`, `migration-required`, `migration-receipt-invalid` |
+| the state of an offline import without exactly one record | `migration-required` | cannot arise | `migration-required` for a destination's row that is no record |
+| the receipt is not the plan it names, or its status is none, or its guard is gone | `migration-receipt-invalid` | cannot arise | `migration-receipt-invalid`, also for a row that is not of the form the storage writes; there is no guard (Q303) |
+| a stored plan that does not decode | the decoding's own failure | cannot arise | the same failure, by the same calls |
+| `begin` on a store that has a receipt | `JdbcFailure`, SQLSTATE 23505 (the key) | `MemoryStoreFailure` | `StoreRefusal` `receipt-exists` |
+| `begin` of a plan larger than a receipt may be | `JdbcFailure`, SQLSTATE 23514 (the check) | `MemoryStoreFailure` | `StoreRefusal` `receipt-too-large`; judged before the receipt's presence, as the check before the key |
+| `finish`, the stored binding is not the plan's legacy one | `migration-plan-stale` | `migration-plan-stale` | `migration-plan-stale` |
+| `finish` in a store that never had a receipt | `JdbcFailure`, SQLSTATE 42P01 (the table is not there) | `MemoryStoreFailure` | `StoreRefusal` `receipt-absent` |
+| `finish`, the receipt is not the pending one of this plan | `migration-receipt-invalid` | `migration-receipt-invalid` | `migration-receipt-invalid` |
+| a store that is laid out and has no number for itself | cannot arise (the database's OID) | cannot arise | `StoreRefusal` `store-identity-invalid`, from the views and from `migrate`, which draws no other number and refuses a row that holds none (17.11) |
+| two units at one state (two adoptions, two exclusive units, two calls of `migrate`) | the second waits (the key, the table's lock, the ledger's advisory lock) and then sees what the first committed; beyond the lock timeout `JdbcFailure` | one unit at a time | the one that lost its slot fails `conflict-with-writer` (`StorageFailure`) and wrote nothing; so does an exclusive unit that wrote nothing and whose binding or receipt another unit changed before its end (17.11) |
+| a unit's `work` outlasts the store's bound | the role's idle-in-transaction timeout ends the session: `JdbcFailure` | no bound | `unit-too-long` (`StorageFailure`), nothing written |
+| `work` throws | what it threw; nothing written | the same | the same |
+
+No contract case asserts a type that only PostgreSQL's runtime has: `RootBindingContract` asserts "no
+`DomainError`" where the store itself refuses. The reasons are asserted one by one in `ClickHouseRootPortsSuite`.
+
+### 17.4 The root commands' lease on this store (the answer to 14.9)
+
+14.9 left to this slice whether a store that shares the lease wants the root-identity commands to open the root
+otherwise than with the exclusive lease (`RootIdentityMigration.resources`, `RootDirectories.resource(config,
+true)`). **It does not: the commands keep the exclusive lease on this store.** The units of the commands do not run
+inside the lease on any store: the migration port takes none, and a command validates its lease inside the unit's
+`work` (`RootIdentityMigration.validate`, `lease.validate()`), which under the exclusive kind takes the lease's and
+the directory's monitors for the check and gives them back. On this store a unit's statements are its opening read
+and its reads, made before `work` runs, and its block and read-back, made after `work` has returned: none is made
+inside a monitor of the process, under either kind. What the shared kind is for, several bodies inside the lease at
+once and a body beside a directory operation of another thread, does not arise in a command: it is one process that
+holds the physical claim on the root, makes its units one after another and has no other body. Two things follow for
+the later slices. The engine's sentence that the `work` of a unit blocks on nothing but its view has to admit the
+validation of a root lease inside the commands' units as well as the entry of the lease in `initialize` (17.7; the
+amendment is S2-M2's). And the bound of a unit covers what a command does inside `exclusive`: the validation of the
+lease and, in the second unit of `migrate-root-identity`, the read of the marker; a unit that outlasts the bound
+fails `unit-too-long`, nothing of it exists, and the command is replayed with the same plan, as the port says.
+
+### 17.5 The contract on three stores
+
+`RootBindingContract` has fifteen cases. Twelve use the two ports and a deployment's store and nothing else; three
+need what the ClickHouse leg does not have yet: the fixture of a backend (`leg.resource`), a start of the service,
+and a second client that the store shows as connected. By the integrator's ruling 1 (decided under the owner's
+Q394) those three are registered by what they need of their leg: `StoreLeg.scala` gains the enumeration `LegOffer`
+(`Backend`, `Start`, `ClientSample`) and the member `offers`; `MemoryLeg` and `PostgresLeg` offer all three. In
+`RootBindingContract.scala` three lines changed and no other, each from `test("…") {` to
+`if leg.offers(LegOffer.…) then test("…") {` (commit `4be695532`, which lists them old and new). No body, name,
+assertion or bound of a case changed; there is no filter and no list of names. The design's sentence of section 17,
+"no contract's file is edited for it", is amended by the integrator to allow exactly this.
+
+- **The cases of the two legs that existed**: the lane on `4be695532` against the base, 47 suites and 933 cases each,
+  the same names in the same suites (`cases/`: the two lists are the same file), and sbt's lines of groups the same.
+- **The ClickHouse leg** (`ClickHouseLeg.scala`): a deployment whose store is a database of its own on an owned
+  server; `binding` and `migration` over engines of their own; `observe` (the storage's observation without a
+  lease); `pristine` (no table in the database); `rebind`, `unbind` and `imported` as rows the fixture writes by
+  hand. Every other member, and the leg's `resource`, fails with `NotOnClickHouseYet`, which names the slice that
+  builds it. The leg offers nothing of `LegOffer`: `RootBindingClickHouseSuite` runs the twelve cases.
+- **No bound is declared for the leg** (ruling 8). Every one of the twelve ended far within the bound the suites
+  have, munit's 30 s of a case: in two runs of the lane the slowest took 1.4 s, the fastest 0.1 s and the twelve
+  together 7 to 9 s, at a 1-minute load of 70 (`cases/`: the times case by case).
+
+### 17.6 PostgreSQL: the statement trace
+
+The slice touched two source files that the legs of today run through, both test sources: `StoreLeg.scala` and
+`RootBindingContract.scala`. S2-PM's trace (14.7), with the tools of S2-MT copied unchanged, of the twelve
+PostgreSQL suites: the base `6081211b2` twice and the commit that changed the two files, `4be695532`, once
+(`trace/`). 12 suites, 276 cases in each run. The
+base against itself: 272 cases identical (the same units, sessions and order), 1 with the same units begun in another
+order (`ArtifactsPostgresSuite`'s pass of the sweeper, by random ids), 2 with the same statements in another order
+inside a transaction (start-up's reprojection and a query's confirmations, by random ids: 14.7), and 1 that differs
+by run, `HttpPostgresSuite`'s deletion beside readers of the same artifact, whose readers race the deletion (16.5): 846
+and 858 statements in the base's two runs. The base against the slice, each of the base's runs: the same four
+classes with the same numbers; the one case that differs is that same case (834 statements on the slice), and no
+case is only on one side. The fifteen cases of `RootBindingPostgresSuite`, whose contract's file changed, are
+identical in every comparison: 2,863 statements each. The commits after `4be695532` add files and change none that
+a leg of today runs through.
+
+### 17.7 Design amendments (for the integrator: this slice edits neither the design nor the plan)
+
+- **`work` inside the unit of `initialize`** (ruling 10; the design's N1 against the engine's "it must not block on
+  anything but this view"). Built as the design says. The unit's bound then covers the root's validation: a `work`
+  that outlasts it fails the unit `unit-too-long`, and nothing is written (a case holds it with production's bound on
+  the engine's controlled clock, and a test of its own asserts the 60 s: 17.11). Accepted here because the unit is a
+  start's, made once, with no other unit of the process beside it. The engine's sentence is to be amended with the
+  units of `Metadata` (S2-M2), and has to admit the validation inside the commands' units too (17.4).
+- **The design's 3.4, the rows of `observe`, `initialize`, `snapshot`, `read`, `exclusive` and `migrate`.** A unit's
+  reads are one statement (`view.getAll`, which the design counted as a statement a read); `initialize` and every
+  unit of the commands read the layout's row beside what the rows name, in that statement; `snapshot` and `read`
+  are `laidOut`, then a unit, as `observe` is, and since the review round every operation begins with `laidOut` and
+  an exclusive unit that wrote nothing is followed by a unit that only reads (17.11); `migrate` writes no account
+  layout yet.
+- **The design's 3 ("one object over one `ClickHouseEngine` that implements the four ports").** The two root ports
+  are two classes over an engine, as on PostgreSQL and in memory: the commands' store is made without a root lease.
+- **The design's section 17**, "no contract's file is edited for it": amended by ruling 1 (17.5).
+- **The design's 3.6**, "the unit fails as a store's own failure": that failure has a type here, `StoreRefusal`
+  (17.3), which S2-M2 extends for a second receipt of a chunk and a second grant under one hash.
+- **`shared/clickhouse-runtime/README.md`** gained `engine.laidOut`; the design's 2.7 M-5 and its "new and small,
+  inside S2-M1" are built. M-5 names the answer `laidOut: IO[Boolean]`; by the ruling on the review it is
+  `IO[EngineTables]`, which of the two tables are there (17.11).
+
+### 17.8 Cases of this store alone, mutations, and what a unit costs
+
+`ClickHouseRootPortsSuite`, 23 cases as first delivered and 30 after the review round (17.11), each on a database
+and a payload root of its own. Of the design's row: every
+unit of both ports on a database without the engine's tables; two units adopt at once; the two cases of the mark
+(17.2). Beyond it: a `migrate` that fails by the store after it made the tables; another layout; the layout and the
+store's number written once, and another number in a store laid out apart; two engines lay a store out at once; two
+exclusive units begin at once; the mark holds the stamp of its unit's opening read; the unit's bound around `work`
+(17.7); the root validated when `work` begins and once more when it has returned, with the root replaced under its
+path; the store's own refusals of a receipt by their reasons; the fixture's `unbind` and `imported`, each used; and
+rows the storage did not write, through the ports and as text. No case is decided by real time (the one of the
+unit's bound was, until the review round: 17.11): two engines' steps are ordered by latches inside a unit's `work`
+and by the proxy.
+
+**Mutations** of the storage's main code, each applied to a clean clone of the tree, run through the lane and put
+back (`mutations/`): 21 of them, after a control run without one (35 cases, none failed). Every one fails at least one case and none survives; 11 fail a case of the
+contract on the leg (`RootBindingClickHouseSuite`), the other 10 a case of `ClickHouseRootPortsSuite` alone, because
+what they break is not in the contract's twelve cases. Among them the three the brief named: `adopt` replaces a
+stored binding (the contract's "a second binding is refused …"); no mark on a bound store (both cases of the mark,
+and the case of the mark's stamp); `observe` makes the tables (the contract's two cases that ask whether the store
+is as it was created). The others: `initialize` does not ask for the layout; `finish` does not compare the binding,
+leaves the receipt pending, does not ask whose receipt is pending, answers a domain code without a receipt; `begin`
+over a receipt, and of a plan of any length; the views do not ask `laidOut`; `exclusive` answers
+`migration-required` on a store that is not laid out; no validation of the root after `work`; `work` outside the
+lease; an observation outside the lease; `migrate` takes another layout; the store's number drawn at every
+`migrate`; an observation that reads no receipt, and one that always finds no artifact; `stored` that does not
+follow the unit's own adoption; a receipt's status not judged. `mutations/ee8904f0a/summary.txt` has each with the
+cases it failed. The review round changed the main code: 17.11 has the 21 again on the repaired code, with the
+mutations of the new guards.
+
+**What a unit costs** (`ClickHouseRootMeasurements`, run by hand; not pinned by any case): fifteen rounds, a
+database each, three engines a round as three processes have them; the time is the median, with the least
+and the most, at a 1-minute load of 52 to 57. The table is of the slice as first delivered (`ea63dbb05`); the review
+round added a statement to six of its rows and three to its last, and 17.11 has the table as it is now.
+
+| Unit | Statements | ms |
+|---|---|---|
+| A start: `observe` on a database without tables | 1: `laidOut` | 7 (5 to 25) |
+| `migrate`, the first | 9: the two tables' statements, the read of their definitions, the recorded floor; the writer's registration, the head and the clock, the unit's reads, the block, its read-back | 105 (77 to 266) |
+| `observe` after it, on the same engine | 3: `laidOut`, the head and the clock, the unit's reads | 40 (30 to 135) |
+| `initialize` that adopts | 4: the head and the clock, the unit's reads, the block, its read-back | 80 (54 to 156) |
+| A second start, another engine: `observe` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 48 (38 to 122) |
+| `migrate` on a store that is laid out | 7: the two tables' statements, the recorded floor, the registration, the head and the clock, a page of the chain, the unit's reads; no block | 57 (47 to 162) |
+| `initialize` on the stored binding: the mark alone | 4 | 73 (55 to 128) |
+| The commands, another engine: `snapshot` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 45 (38 to 89) |
+| `read` | 3 | 32 (27 to 54) |
+| an exclusive unit that begins | 6: the registration, the head and the clock, a page of the chain, the unit's reads, the block, its read-back | 87 (73 to 158) |
+| an exclusive unit that finishes | 4 | 82 (54 to 125) |
+| an exclusive unit that only reads its view | 2: the head and the clock, the unit's reads | 33 (27 to 46) |
+
+Every statement is the engine's: the storage sends none of its own text. What it asks of the engine is one read of
+several keys a unit (`view.getAll`) and `laidOut` before an observation and before a view (since the review round
+before every operation, and a second reading unit after an exclusive unit that wrote nothing); the rest is the
+engine's protocol, of which the first unit of an engine pays what a process pays once (the read of the tables'
+definitions, the writer's registration, its check of the chain). Slice X7 of the engine adds a field to a commit's
+request and no statement.
+
+### 17.9 Left for S2-M2 and the later slices
+
+- `Metadata` with the accounts and the index bound into its units, and what `initialize` prepares of them; the fence
+  inside every unit that may write, and its cases in the place of the sample's; the shared lease and the shared gate
+  in the storage's wiring; a unit that holds its caller; the engine's sentence on what `work` may block on.
+  `RootMigrationStore`'s Scaladoc says of a store that fences, "No store of this kind is built yet": that stays
+  true until the fence is built, and the slice that builds it amends the sentence.
+- The step of `BackendFixture` that takes a `StoreBackend`, the leg's `resource` and `contents`, and the mutation
+  of Q266 on the new leg's suites (S2-M2); the leg's `start`, `startOver` and `migrate`, and with them the two cases
+  of `RootBindingContract` that need them (S2-M3). The case that needs a start also compares the view's address and
+  account with `config.database` (`RootBindingContract.scala:168`): what that line asserts on a store that
+  `config.database` does not name is S2-M3's question.
+- `StorageWiring`: which failures are the store's own on this store (`StoreRefusal`, the engine's), the lease's kind,
+  the commands' store over an engine (S2-M4).
+- The layout's word of a store that a migration is filling (`<n>/importing`, the design's section 8): this build
+  refuses every layout but its own number, that word included (S2-M6 decides what an observation says of it).
+- The record of an offline import is read and never written by this build (S2-M6).
+
+### 17.10 Found, and not changed
+
+- `observe` asks whether the store holds an artifact by a range of one row over `manure.artifact`, as the design's
+  3.4 says. By the design's N4 a range of a kind costs a read of every version under its prefix, and an artifact's
+  head is rewritten by every chunk: with artifacts in the store that read grows with every version that is not
+  collected. S2-M2, which writes the kind, may ask `manure.listed` instead; nothing is in the kind yet.
+- Sentences of three READMEs that are no longer true and are not this slice's (the integrator's ruling 11):
+  `shared/clickhouse-runtime/README.md`, "No adapter uses `view.attempt` or `view.getAll` yet", and
+  `shared/service-auth/README.md` and `shared/service-auth-clickhouse/README.md`, "No service is wired to it yet".
+- `nix/pkg/chronicle/source.nix`'s `manureTests` is used by no check; it took the engine's test sources with
+  `manureJvmTests`, as the brief said.
+- The brief's line numbers of `ClickHouseEngine.scala` (125, 79) are of the engine before it was combined:
+  `createTables` is at 178 and the sentence on `work` at 110 of the base.
+
+### 17.11 After the first review of `ea63dbb05` (slice S2-M1-2, 2026-12-04)
+
+One reviewer approved with four advisories and the other required six changes; the integrator ruled on each
+(`.local/storage-ports/rulings/s2-m1.md`, entries 4 to 14). Five are built in the ruled form and one is not built as
+it was asked. No sentence of a port changed, no case of a contract and no registration line; outside `manure/` the
+round changed the engine's `laidOut`, with its case and its README sentences, and this section. Evidence:
+`.local/storage-ports/evidence/manure-clickhouse-skeleton/round-2/`, with `verification.txt` as its index.
+
+**An exclusive unit that wrote nothing** (`exclusive-noop-race`, `exclusive-unit-that-writes-nothing`; entries 4 and
+13). The engine answers a unit that put nothing without a look at the head and gives it no slot. So a unit of
+`exclusive` that only read its view ended on that view although another engine's unit had changed the receipt or the
+binding under it, which the port's sentence does not allow. It is built in the adapter, and the sentence stands. What
+"its end" is on this store: for a unit that wrote (`begin`, `finish`), the commit of its block, which lands only in
+the slot after the head the unit read; for a unit that wrote nothing, a second read, by a unit of the engine that only
+reads, of the binding's row and the receipt's as they are then. Where either is not the row the first read found, the
+unit fails `conflict-with-writer`, the class the port names for the one of two such units that loses, and the result
+of its `work` is dropped. A commit that changed neither row, a start's mark, does not fail it, and a change made after
+that read is after the unit. The cost: the opening read and one statement more for every unit that writes nothing, and
+still no slot; it is what a command that is replayed over its own receipt runs. The case arranges the schedule by two
+latches inside the unit's `work`, without a sleep: another engine's `begin` is committed inside it; then the binding
+is replaced inside it; a start's mark committed inside it, and nothing committed, are the controls. On the main
+sources of `ea63dbb05` it failed at the first of these: the unit answered its stale view. The twelve cases of the
+contract pass on the leg with the check.
+
+**Typed columns** (`foreign-typed-columns`, `typed-columns-not-judged`; entries 5 and 14). A row was read strictly by
+its body and, a receipt, by `s1` and `s2`; the other typed columns were not looked at. Every reader of `ManureRows`
+now requires each typed column that the row's kind does not use to hold the engine's empty value, and refuses the row
+otherwise with the refusal the row already has: the layout's row is not this build's (`store-layout-unknown`), the
+number's is `store-identity-invalid`, the binding's `root-binding-invalid`, the destination's `migration-required`,
+the receipt's `migration-receipt-invalid`, judged with its form before its plan is decoded. A receipt uses `s1` and
+`s2`; no other row of these kinds uses a column. Two cases, each failing before the change: through the ports (the
+review's two examples, a layout row with a text in `s1`, after which `migrate` writes no number, and a receipt with a
+number in `n1`; the number's and the binding's rows; nothing written by a refused call), and as text (each of the
+seven columns for each of the five readers).
+
+**The store's number** (`identity-reissued`; entry 6). `migrate` wrote each of its two rows where it was absent, so a
+store that was laid out and had lost the row of its number was given another, and a plan made for that very store
+named a number the store no longer had. That was the first author's reading of the design's 3.4, whose row of
+`migrate` writes "layout and identity when absent"; the design's 5.3 has the number drawn "when `migrate` first lays
+the store out", and no sentence of it says that a store is given a second number. A number is now drawn only together
+with the layout's row. A store that has the layout's row and no number is refused by `migrate` as the views refuse it,
+`store-identity-invalid`, in the unit, which wrote nothing. The case of this slice that asserted the new number
+asserts the refusal, the same refusal of every view after it, the same observation, and a log without a further
+version or unit.
+
+**The four states of the engine's tables** (`refused-partial-migration-changes-observation`,
+`control-without-incarnation`; entry 11). `engine.laidOut` answered one Boolean, and the storage read every no as a
+database without tables. With `control` there and `incarnation` not, an observation answered the empty state over a
+log that could hold a binding, and a `migrate` that was then refused had made `incarnation` on its way, after which
+the same observation found the binding. `laidOut` now answers which of the two tables are there (`EngineTables`),
+still by one statement that makes nothing, and every operation of the two ports begins with it
+(`StoreLayout.readable`):
+
+| The database holds | `observe` | `snapshot`, `read` | `initialize`, `exclusive` | `migrate` |
+|---|---|---|---|---|
+| neither table | the empty state | `migration-required` | the engine's `store-unavailable` (60) | makes the tables and lays the store out |
+| `incarnation` alone, which a first start leaves that failed between the two | the empty state | `migration-required` | the engine's `store-unavailable` (60) | makes `control` and lays the store out |
+| both | a unit | a unit | a unit | a unit; no table is made |
+| `control` without `incarnation` | `store-partly-there` | `store-partly-there` | `store-partly-there` | `store-partly-there`; nothing is made |
+
+The last state is left by no statement of the engine or of the storage, and the server refuses of itself to drop
+`incarnation` while `control` exists, because a constraint of `control` names it (its code 630, on 26.10.4.207),
+unless the statement switches that check off (`check_table_dependencies = 0`): it is what such a drop, or a restore of
+`control` alone, leaves. Its log may hold a binding and a receipt, so nothing answers that the store is empty and
+nothing is made; the refusal is `StoreRefusal`'s one new reason, and it is told before any unit. **An operator repairs
+such a store; no call of the service does.** A `migrate` that the storage refuses has therefore made no table in any
+state, and every reader finds what it found before. The cost is one statement more before `initialize`, `exclusive`
+and `migrate`, which did not ask before. Two cases: `incarnation` alone (every answer of the table's second row, then
+`migrate` and an adoption); and the log without `incarnation`, once over a store of this layout with its binding and
+once over a binding under the row of another layout: the six operations and the fixture's observation each fail
+`store-partly-there` before a refused `migrate` and after it, with the tables and the rows of the log as they were.
+The engine's case of `laidOut` follows the new answer and gains the log alone.
+
+**`StoreRefusal`'s closed set as it now is**: `store-not-laid-out`, `store-layout-unknown`, `receipt-exists`,
+`receipt-too-large`, `receipt-absent`, `store-identity-invalid`, `store-partly-there`. A case holds the list.
+
+**The engine's admission** (`admission-failure-type`; entry 7): not built as it was asked. A refusal of the engine's
+admission stays the shared runtime's `RuntimeFailure` with its code (`admission-full`, `admission-timeout`,
+`runtime-closed`), the type and the codes that Manure is given on PostgreSQL and by which its callers know a refused
+admission (`Artifacts.scala:238` and `:478-482`); the root ports hand it on untranslated. One case pins the type and
+the code without a sleep or a wait: with the writers' queue full (one unit inside its `work`, a second arrived behind
+it) `initialize`, `migrate` and `exclusive` each fail `admission-full`, and with the readers full `observe`,
+`snapshot` and `read` do; no `work` ran and nothing was written. (On one other path a `work` has run when the
+refusal is answered: 17.12.)
+
+**No case by real time** (`elapsed-time-test`, `one-case-by-real-time`; entries 9 and 12). The case of the unit's
+bound gave its engine a bound of 2 s through the configuration and slept it out. The engine's controlled pace can be
+used from Manure's test sources without a change of the engine's main sources: `ManualPace` and `Engines.over(db,
+units, wire, pace)` are public members of the engine's test sources, and only the declared type of that parameter,
+`Pace`, is private to the engine's package, which the suite never names. So the case is rebuilt as entry 9 says: an
+engine with production's bound over that clock; a `work` inside which half the bound passes commits; a `work` inside
+which the whole bound passes, after it adopted, fails `unit-too-long`, with neither its binding nor a mark written. A
+test of its own asserts production's 60 s and that the suite's engines have it. The suite has no sleep and no deadline
+of its own, and its lane has 42 cases: the contract's twelve and 30 of the store alone.
+
+**Mutations** of the repaired code (`round-2/mutations/40057f940/`), each alone on a clean clone of the tree at
+`40057f940`, run through the lane and put back, after a control run without one (42 cases, none failed): the 21 of
+17.8 again, three of them with their text brought to the new code, and 15 of the new guards. Each of the 36 fails at
+least one case and none survives. The eleven of 17.8 that fail a case of the contract on the leg still do; each of the
+new ones fails a case of `ClickHouseRootPortsSuite` alone, the one that holds its guard. The new ones: the second read
+of an exclusive unit that wrote nothing removed, comparing the receipt alone, and comparing the binding alone (the
+case of that unit; the first text of the first of them did not compile and was replaced); a receipt's `n1` not judged,
+and the columns of the layout's row, of the number's and of the binding's (both cases of the typed columns); the
+columns of the destination's row, and `a2` judged in no row (the case of the rows as text); the number issued again
+for a store that is laid out (the case of the store without its number); `control` without `incarnation` answered as a
+database without tables, `migrate` completing such a store, `initialize` not asking and `exclusive` not asking (the
+case of the store that is partly there); `incarnation` alone refused as a store that is partly there (the case of
+`incarnation` alone). One mutation of the engine, by hand: `laidOut` answering each table for the other fails its case
+of `TablesSuite`. The storage's main code has not changed since `40057f940`.
+
+**What a unit costs now** (`ClickHouseRootMeasurements` on `40057f940`, fifteen rounds, the median with the least and
+the most, at a 1-minute load of 44 to 46; beside 17.8's table, `laidOut` before `migrate`, `initialize` and
+`exclusive`, and the second read of an exclusive unit that wrote nothing):
+
+| Unit | Statements | ms |
+|---|---|---|
+| A start: `observe` on a database without tables | 1: `laidOut` | 8 (6 to 28) |
+| `migrate`, the first | 10: `laidOut`, the two tables' statements, the read of their definitions, the recorded floor; the writer's registration, the head and the clock, the unit's reads, the block, its read-back | 123 (102 to 198) |
+| `observe` after it, on the same engine | 3: `laidOut`, the head and the clock, the unit's reads | 40 (33 to 61) |
+| `initialize` that adopts | 5: `laidOut`, the head and the clock, the unit's reads, the block, its read-back | 75 (56 to 142) |
+| A second start, another engine: `observe` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 53 (42 to 127) |
+| `migrate` on a store that is laid out | 8: `laidOut`, the two tables' statements, the recorded floor, the registration, the head and the clock, a page of the chain, the unit's reads; no block | 69 (54 to 105) |
+| `initialize` on the stored binding: the mark alone | 5 | 73 (55 to 249) |
+| The commands, another engine: `snapshot` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 48 (41 to 81) |
+| `read` | 3 | 37 (32 to 80) |
+| an exclusive unit that begins | 7: `laidOut`, the registration, the head and the clock, a page of the chain, the unit's reads, the block, its read-back | 93 (78 to 144) |
+| an exclusive unit that finishes | 5 | 86 (64 to 236) |
+| an exclusive unit that only reads its view | 5: `laidOut`, the head and the clock, the unit's reads; then the reading unit's head and clock and its read of the two rows | 83 (64 to 95) |
+
+**Design amendments** (for the integrator; this round edits neither the design nor the plan). The design's M-5 names
+`laidOut: IO[Boolean]`: it is `IO[EngineTables]`. Its 3.4 has `laidOut` before `observe` alone: every operation of the
+two ports begins with it. The row of `migrate` there writes "layout and identity when absent": both, in a store that
+has neither, and a store that has the layout's row and no number is refused (5.3 may say so). The row of `exclusive`
+is "1 write": a unit that writes nothing is followed by one that only reads.
+
+**Found, and not changed.**
+
+- A store that has a number and no layout's row is still given the layout's row by `migrate` and keeps its number. No
+  ruling names that state, no path of the code leaves it (the two rows are one block), and no case pins it.
+- A table named `incarnation` that is not the engine's, alone in a database: the engine makes the missing `control`
+  before it verifies what was there, so after its refusal (`store-layout`) an observation failed `store-layout` where
+  it had answered the empty state before the call. It was reported here as read and not exercised; the second review
+  required it, and 17.12 has what was built.
+- `admission-timeout` and `runtime-closed` are not pinned by a case of the root ports: the first is a matter of
+  elapsed time, the second of a closed engine.
+- The advisory `start-mark-pre-opening-window` (a receipt that lands between a start's observation and the opening
+  read of `initialize`) is carried to the slice that builds a whole start on this store, S2-M3 (entry 10).
+
+### 17.12 After the review of `307110dd4` (slice S2-M1-2, 2026-12-04)
+
+One reviewer required one change, the other advised of the same two places, and the integrator ruled
+(`.local/storage-ports/rulings/s2-m1.md`, entries 15 to 17). No sentence of a port changed and no case of a contract.
+Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/round-3/`, with `verification.txt` as its index.
+
+**An `incarnation` that is not the engine's, alone** (`refused-migrate-changes-observation-on-foreign-incarnation`,
+`foreign-incarnation-alone`; entry 15). In 17.11's second state the storage took every `incarnation` that stood alone
+for what a first start had left. One that is not the engine's (a Join table that keeps its registrations, say) was
+observed as a database without the log; `migrate` then called `createTables`, which makes `control` before it
+verifies, and was refused `store-layout`; the same observation then failed `store-layout`. A refused `migrate` had
+changed what a reader finds. It is built inside the engine's one new question and nowhere else of the engine: where
+`laidOut` finds `incarnation` there and `control` not, it reads that table's definition, one statement more and in
+that state only, compares it as the engine's verification compares it, and fails `store-layout` where the table is not
+the engine's own. Nothing is marked as verified by it: `createTables` and the order of its statements, the
+verification at a start and before a first unit, and the comparison are as they were, and a start sends what it sent.
+The storage's code is unchanged: every operation of the two ports begins with the question, so over such a table each
+fails `store-layout`, `migrate` too, before it makes anything. 17.11's row of `incarnation` alone is the row of the
+engine's own table; for another's every column is `store-layout`, before a refused `migrate` and after it. Cases: in
+`TablesSuite`, five foreign forms of the table, each `store-layout` with nothing made, the engine's own answered as
+there, one read of that one definition a question, the two definitions of a start after it, no read where both tables
+are there, and a table that goes between the two statements (`store-unavailable` with the server's code 60, as a
+verification that does not find its table); in `ClickHouseRootPortsSuite`, two foreign forms: the six operations and
+the fixture's observation fail `store-layout` before a refused `migrate` and after it, and the list of tables is the
+same. On the main sources of `307110dd4` that case failed at the first observation, which answered. The case of an
+`incarnation` alone that is the engine's own is as it was: empty until `migrate`, which completes the tables. The lane
+has 43 cases, 31 of the store alone.
+
+**An exclusive unit that wrote nothing can be refused after its `work`** (`noop-exclusive-can-be-refused-after-work`,
+`second-read-refused-after-work`; entry 16): text. Since 17.11 such a unit is two units of the engine: the writing
+one, admitted by the writers' queue, and, after its `work` has returned, a reading one, admitted by the readers'
+admission. Where the readers refuse the second, the caller of `exclusive` is answered the admission's `RuntimeFailure`
+after its `work` has run, and the result is dropped: only the closing read did not start. Nothing of the unit exists
+either way, since it wrote nothing; the caller of `exclusive`, `RootIdentityMigration.applyPlan`, only validates in
+such a unit, and a command that failed is replayed with the same plan. The type and the codes stay as ruled (entry 7).
+`StoreRefusal`'s Scaladoc said of these failures "Their unit did not start", and 17.11 "no `work` ran" of the pinned
+case: both now say this path, and so does the Scaladoc of `exclusive`. No case holds the path: the case of the
+admission refuses `exclusive` at the writers' queue.
+
+**Mutations** of the question (`round-3/mutations/0109efaaa/`), each alone on a clean clone of the tree at
+`0109efaaa`, run through the engine's `TablesSuite` and through Manure's lane and put back, after a control run
+without one (22 and 43 cases, none failed). Each of the five fails a case and none survives. `laidOut` that does not
+judge an `incarnation` that stands alone, and a judgement that takes any table for the engine's, fail the engine's
+case of the judgement and the storage's case of the foreign table. The other three change nothing that a port answers
+and fail the engine's cases alone: the judgement made in every state (the statements the question sends), the table
+marked as verified for a start (the two definitions a start reads), and a table that went between the two statements
+answered `store-layout` (its code). The 36 mutations of 17.11 are of the storage's main code, of which this round
+changed the Scaladoc alone.
+
+## 18. Chronicle's raw files behind a port (slice F6b, 2026-12-04)
+
+Branch `agent/chronicle-raw-store`, from the integration branch at `4a03f15a3` (slice C3b merged). Chronicle serves a
+revision's raw files whole, to `GetRaw` (`PostgresArchive.raw`), and in byte windows to a browser session over
+`/api/raw/…` (`RawStream`, which opened its own transactions and held the SQL of the manifest, the pin and the
+windows). Both are now one port, `RawStore`: its sentences, PostgreSQL's adapter, a strict in-memory implementation in
+the test sources' `DummyArchive`, and one contract suite on both. The specification is the inventory's row
+(`20261130-1200-chronicle-storage-inventory.md`, "`RawStore`"), the plan's F6b and the ClickHouse design's 2.4, "Raw
+stream". **No statement PostgreSQL is sent changed, nor its order, a transaction's boundary or isolation, nor a
+reply** (18.6). No migration. On ClickHouse the port is not built: its adapter says so in one line (slice A6).
+
+### 18.1 The sentences
+
+`RawStore.scala`: `raw(reader,id,revision)`, and for a browser session `manifest(reader,judged,id,revision)`,
+`pin(reader,judged,id,revision,file)` and `window(reader,judged,pin,from,until)`.
+
+| Sentence | What it says | Read in the two stores |
+|---|---|---|
+| Only reads | no call changes the store, and the store keeps nothing of a call: nothing of a pin, nothing between two windows | PG: no transaction spans two windows, no cursor, no lock. Memory: a pin is a value |
+| One state | the reader's right, the head, whether the revision is there and what its files are come from one state, the call's; an answer names the revision whose files it holds | PG: one repeatable-read transaction a call (`PostgresRawStore.state`). Memory: one hold of the archive's monitor |
+| A revision's files never change | while an id and a revision name files they name the same bytes, so a store may read the bytes in several steps after the call's state, and then answers them exactly or fails | PG reads every byte in the snapshot. The sentence is weaker than PostgreSQL gives, for a store whose one answer is bounded (ruling 7) |
+| Visibility | `SessionReads`' rule, of the call's state; then `not-found` for a revision ("content view not found") and for a file ("raw file not found") that is not there | PG: `PostgresArchive.authorized`, `RevisionContent.resolve`. Memory: `head`, the archive's revisions |
+| Raw, not indexed | no call reads indexed content or fails for an indexing choice; no `ReadBudget`; no run authority | PG: `raw` never was an indexed read (`IndexedRead.transaction(db,false)` with the unrestricted materialization: a plain repeatable-read transaction) |
+| The session | the three reads of a browser session are given the session's judgement and run it first, in the call's own unit, on that unit's view of the accounts, of the same state as the source; what it throws is the answer, whatever the id; `raw` judges no session | PG: `judged(accounts.reading(c))`, a view that cannot write (18.11), before `archive.authorized`: the judgement's statements open the snapshot. Memory: `accounts.read { unit => judged(unit); … }`, which refuses a unit begun inside it |
+| The raw read bound | `raw` refuses a revision above `Config.maxRawReadBytes`, `too-large` with both sizes, before a byte is read | PG: the revision's size from its columns or its snapshot's sizes. Memory: gained the bound in this slice |
+| The size of a window | a pin states the size of a window in which its store serves the file; a caller asks no larger one, and a store may refuse a larger one | PG: the policy's size for the revision's layout (`RawStream.Policy`), as `RawStream` computed it; a larger window is answered up to 2^31-1 bytes. Memory: the size its hook is given; a larger window is refused |
+| A window | exactly its bytes or the call fails; each is a call of its own that judges the session, the visibility and the pinned revision again; a window that is not within its file is `internal`; a pin of another store is a fault of the caller | PG: the cut is in the statement; a shorter result or a gap fails. Memory: the same refusals |
+| Failures | a `StorageFailure` of its class; a store may bound a unit's time; a window that meets an inconsistency of what the store holds of its file fails `internal`, and of `raw` the port says nothing for such a revision (18.11) | PG: the statement timeout, as every read; a window whose slices do not join or whose file ends before it fails `internal`; `raw` of an epoch revision whose segments do not join answers what its statement joins |
+
+**The pin** is the port's type, `RawStore.Pin`: the source, the revision, the file's description and the size of a
+window. Each store has its own class behind it (PostgreSQL's holds where the revision's content is stored, which
+`RawStream.Pinned` held before; the in-memory one the revision's files) and refuses another's. No name of a layout
+crosses the port.
+
+**Who holds the session's judgement** (the integrator's ruling 1). The caller hands it to the store,
+`judged: AccountReading => Unit`, and the store runs it first, in the read's own unit. No adapter depends on `Auth`,
+no stream crosses the port, and no re-check runs in a unit of its own between windows, which would have moved a
+transaction's boundary. `Auth` gained one member for it, `private[chronicle]`: `currentBrowser(unit,identity)`, the
+re-check (`Credentials.current`) on a view its caller is given.
+
+### 18.2 PostgreSQL
+
+`PostgresRawStore(db,archive,config,policy)` is the adapter, and `PostgresArchive` is the `RawStore` by delegating to
+it, as it is the context reader and the message search. `raw` is `PostgresArchive.raw` moved; `manifest`, `pin` and
+`window` are `RawStream`'s unit and statements moved, each text and its order as it was (`rawFiles`, `epochWindow`,
+`legacyWindow`). `PostgresArchive.raw` stays a member, so the 26 lines of 14 test files that call it are untouched.
+
+**How the two sizes of a window reach the adapter.** `RawStreamTest` builds the production wiring with its own
+`RawStream.Policy` (7-byte windows) and asserts the chunks of a download, and by ruling 4 the pin carries the size.
+So the store that the wiring gives `RawStream` must be built with the wiring's policy: `PostgresArchive`'s primary
+constructor takes it as a fourth parameter, which the wiring's graph supplies; the two constructors that existed
+remain, with production's sizes, and no construction site of the tests changes (128 of them). The worker's archive is
+given the graph's policy too.
+
+### 18.3 In memory
+
+`DummyArchive.raws(windowBytes)` is the port over the archive's state, each call one hold of the monitor: the
+judgement in a reading unit of the archive's account units, then the visibility, the revision and the bytes.
+Strict: it refuses a window that is not within its file, a window larger than its pin's size, a pin that this store
+did not answer, a file the revision lacks and a pinned revision that is no longer there as it was pinned. `raw`
+gained the raw read bound; no existing in-memory case answered otherwise (the fast lane at `3948620c5`).
+
+### 18.4 The callers
+
+`Application` names the port (`rawArchive: RawStore`), and the wiring makes the `RawStore` from the archive.
+`RawStream(store,auth,logger,policy)` keeps HTTP, the ranges, the permits, the back-pressure between windows and its
+log line; it has no `java.sql` and no SQL text; its windows are of the pin's size. No second constructor takes a
+`Database`: the four sites of the test sources that build a `RawStream` lose that argument and nothing else, in a
+commit of their own that lists each line (`f0e254afc`; ruling 3, the owner's decision Q394, class C):
+`MessageContextHttpTest.scala:26`, `BrowserWebSocketTest.scala:98`, `VersionedSearchTest.scala:45`,
+`StoreFailureHttpTest.scala:91`. No other line of an existing case changed.
+
+### 18.5 The contract
+
+`RawStoreContract` (`RawStoreTest.scala`), with `RawStoreDummyTest` (in the fast suites) and `RawStorePostgresTest`:
+fourteen cases on each leg (eleven at the slice's first delivery, three more with the review, 18.11), registered with
+the parts `Accounts` and `Raw` (`StorePart.Raw` is new;
+`ContractStore.raws(windowBytes)` is the hook, which takes the size of a window because the cases need small ones on
+both legs). Eight of the first eleven are the port's: windows of every size and order against `raw`'s bytes (one file of lines in each of
+its revisions, several files, characters that a window cuts), with the manifest and the pin; a pinned file after an
+append and after a replacement; the session and the visibility judged at every call (a sign-out, a disabling of the
+reader and of the owner, a revoked sharing, a purge, while another session's and another source's reads go on); the
+judgement before the visibility; `raw`'s visibility, and revisions and files that are not there; `raw` and a manifest
+of the head while revisions arrive (`PostgresBehaviorTest`'s case of the raw read, which stays, here on both stores);
+the raw read bound; a window that is not within its file, one above the pin's size, a pin of another store. Three are
+`RawStream`'s over the port, without the routes (ruling 6): the headers and the chunks of a download, a range and the
+manifest; a body that ends short of its length, with the stream's line; the permits. `RawStreamTest`'s four cases stay
+whole and PostgreSQL's, with the routes.
+
+### 18.6 PostgreSQL: the statement traces
+
+Three, by the methods of the slices before (`trace/` in the evidence; the base is `4a03f15a3`).
+
+**(a) The fixed scenarios of C2a and C2b** (`SessionTraceProbe`, `TokenTraceProbe`: a recording JDBC connection
+factory writes every statement text and every transaction boundary of the scenario, no parameter). The sessions'
+probe builds its `RawStream` on the recording database; on the slice its one construction line builds PostgreSQL's raw
+store over that database and gives it to the stream (the diff is beside the trace), so the raw path is still
+recorded. Base and slice: the sessions' scenario 1,665 lines, the tokens' 2,296 lines, each byte-identical (`cmp`).
+
+**(b) The raw reads** (`RawTraceProbe`, this slice's; the same recording, with every isolation level that is set).
+One fixed scenario of 31 steps on a source of each layout: `GetRaw` of the head and of a given revision, above
+the bound, and its four refusals; the manifests of both layouts and their refusals; a download of each layout over
+three windows; a range of each; every refusal of a pin; and a download whose second window is refused, after a
+sign-out, a disabling and a purge. The two variants of the probe differ in the construction of the objects under trace
+and in nothing else (two lines). Twice on each tree: the four files, 608 lines and 48 transactions each, are
+byte-identical. What a call sends, as the trace shows it: `GetRaw` is one repeatable-read transaction with the
+visibility, the head when no revision is given, the revision's resolution, for a legacy revision the sum of its
+files' sizes, and the files; above the bound nothing follows the size. A manifest and a pin are one repeatable-read
+transaction: the judgement's four statements (the imperative accounts, the session by its digest, the account's user
+row, the projection row's login), the visibility, the head when none is given, the resolution, the files'
+description. A window is one more: the judgement's four, the visibility, the resolution, then the cut (for an epoch
+revision after the two `SET LOCAL` of the key's order). A session that has ended ends its transaction at the
+judgement's second statement, which finds no session, with a rollback, whatever the id.
+
+**(c) The complete PostgreSQL runner under `log_statement=all`** (the method and the scripts of slice C3a's trace,
+copied: every cluster of the 16 groups logs every statement, a group's log is reduced to its units). Two runs of the
+base and two of the slice's tree at `a14aeffe2` without its new suite, so that both trees define the same suites and
+cases. No statement text is new: the runs sent 4,210, 4,208, 4,210 and 4,209
+distinct texts (base, base, slice, slice); no run of the slice sent a text that no run of the base sent, and each sent
+every text that both runs of the base sent. The slice's first run sent the texts of the base's first run exactly; its
+second lacks one of them, a search cursor of the search rules' group that the base's first run executed once and the
+base's own second run lacks too. One run of each tree had cases fail by time under a load that arrived after the
+gate (a semantic search's `unavailable` on the base; two cases of the search rules at their 30 s on the slice): they
+were reported with the monitor's lines and not run again, and their statements are compared as they are
+(`trace/comparison.txt`, which also shows that the polls of a fixture, whose numbers differ most, do not follow the
+tree).
+
+### 18.7 Mutations
+
+Eight, each applied alone to PostgreSQL's adapter and to the in-memory store at once, run against the contract's two
+legs and `RawStreamTest` on an owned cluster, and taken back (`mutations/` in the evidence: the diff, the output and
+the cases that failed; `summary.txt`). Each fails the same named cases on both legs.
+
+| Mutation | Cases of the contract that fail, on each leg |
+|---|---|
+| A window without the judgement | 3: the session and the visibility judged at every call; the judgement before the visibility; the body that ends short |
+| A window without the visibility | the same 3 (`RawStreamTest` does not notice: its window after a purge is still refused `not-found`) |
+| A window one byte short | 8: every case that reads a window |
+| A window of the head, not of the pinned revision | 1: a pinned file after an append and a replacement (`RawStreamTest` has no replacement, and does not notice) |
+| A window of another file | 3: the windows against `raw`'s bytes; a window within its file; the download's chunks |
+| A manifest of the head for a given revision | 4: the windows with their manifests; the pinned file; what is not there; the download's manifests |
+| `raw` without its bound | 1: the raw read bound |
+| The judgement after the visibility | 3: the session and the visibility judged at every call; the judgement before the visibility; the body that ends short |
+
+**The window's re-check of the pinned revision** (`RevisionContent.resolve(…).contains(pinned.content)`,
+`RawStream.scala:77` before the slice). Without it no case fails, on either leg or in `RawStreamTest` (the ninth
+run). No path through a port changes one revision of a source that stays readable: a purge is refused by the
+visibility before the re-check is reached. No case was invented for it, and the check stays.
+
+### 18.8 Where the documents and the code differ
+
+- **The inventory's row** ("`manifest`, `pin`, `window(from,until)`: each checks the reader's live session, the
+  visibility and the revision in the same snapshot as the bytes") should gain three things. `raw`, `GetRaw`'s read,
+  is a member of the port: it judges no session and is held to the raw read bound. The session's check is the
+  caller's judgement, which the store runs first in the read's unit. And "the same snapshot as the bytes" is one
+  state for the right, the head, the revision and its files' description, with the bytes read at or after that state,
+  because a revision's files never change: PostgreSQL reads them in the snapshot, and a store whose one answer is
+  bounded reads them in steps.
+- **The ClickHouse design's 2.4, "Raw stream"** should say that the size of a window is the store's: the pin states
+  it, and `RawStream` asks windows of the pin's size, so that store states a size under its engine's bound for an
+  answer and needs no "four thirds of `RawStream`'s 4 MiB". It cites `RawStream.scala:143-151` and `:87` for
+  PostgreSQL's cut and for the size: the cut is `PostgresRawStore.epochWindow` now, and the two sizes are
+  `RawStream.Policy`'s, read by PostgreSQL's adapter. `raw` belongs to the same port: above an engine's bound for an
+  answer that store reads a revision in several steps after the read's state, which the port's sentence allows, and
+  the raw read bound still refuses before a byte is read. Its A6 names "`RawStreamTest` as contracts": that is
+  `RawStoreContract`, whose cases need `StorePart.Accounts` and `StorePart.Raw`.
+- **The slice's brief** supposed `PostgresRawStore(db,archive)` and a hook `def raws: RawStore`. As built the adapter
+  also takes the configuration (the raw read bound) and the policy (the two sizes), and the hook takes the size of a
+  window. It supposed the one member of `Auth` with the callers: the contract needs it to hand a judgement over, so it
+  came with the contract.
+
+### 18.9 Found, and not changed; what slice A6 takes over
+
+- `RawStream.Policy` holds two sizes that are costs of PostgreSQL's store and one number that is the stream's
+  (`maxStreams`). The stream reads the third alone; the type stays as it is because `RawStreamTest` constructs it.
+- A window that is not within its file is `internal` (a `500` on a route). For a legacy revision whose `until` lies
+  beyond the file and within 2^31-1 that is so only after its statement ran: the check is on the statement's result.
+  One that ends beyond 2^31-1 is refused before the statement, since the review (18.11). `RawStream` asks no such
+  window.
+- At the port a manifest of a revision below 1 is `not-found` where `raw` is `invalid`; the route refuses such a path
+  before the store is asked.
+- `PostgresBehaviorTest`'s case of the raw read keeps its line "PostgreSQL-only: the raw read (slice F6)"; its content
+  is in the contract on both stores now.
+- **A6**: `RawStore` on ClickHouse (`ClickHouseAdapter.raws` is `later("RawStore","A6")`): a size of a window of its
+  own; `raw` in steps; the hook `ContractStore.raw`, which that adapter answers by a read of its own, becomes the
+  port's; `StorePart.Raw` joins its parts, and the contract's third leg also needs the accounts (A5).
+
+### 18.10 Evidence and verification
+
+Under `.local/storage-ports/evidence/chronicle-raw-store/` (untracked; `verification.txt` is its index): the runs of
+the lanes, the three traces with their probes and scripts, the mutations.
+
+**Verification**, on the slice's final commit: Chronicle's three lanes (`test-fast.sh`, `test-postgres.sh`,
+`test-clickhouse.sh`) and `scripts/verify chronicle`. Their figures are in the evidence index and in the slice's
+report. On the code-complete tree before it (`8e84be80f`): the PostgreSQL lane 237 suites and 2,549 cases where the
+base has 235 and 2,527 (the contract's two legs of eleven cases), and the ClickHouse lane 46 suites and 460 cases as
+the base, none failed; the README's tables are made from those two runs, and the fast lane has 82 suites where the
+base has 81.
+
+### 18.11 Follow-up of the review (2026-12-04)
+
+Seven findings of the second reviewer on `0179e1dee`, each ruled by the integrator (`rulings/f6b.md` in the evidence
+root) and each a commit; and one advisory of the first reviewer.
+
+| Finding | What was wrong | What was built |
+|---|---|---|
+| `foreign-pin` | each store accepted the pin of another store over the same state (PostgreSQL: any adapter's; in memory: any `raws` of the archive), and served it after the judgement had run | a pin keeps the store that answered it, and any other pin is refused before the unit. The contract takes a genuine pin from a second store with another size of a window and asserts the refusal both ways, the judgement not run (`c455a1cfc`) |
+| `writable-judgement-view` | PostgreSQL's judgement ran on the unit of the read's transaction, which may write under the narrower type: a judgement could write and the read committed it | the judgement gets the view of a unit that only reads, on the same connection (`PostgresAccountUnits.reading`); its statements, their order and the isolation are as they were. A case in which the judgement tests its view (`40619f3b5`) |
+| `legacy-offset-overflow` | a legacy window that began at 2^31-1 or beyond passed the check and failed in the cut's cast: a failure of the store where the port says `internal` | the check holds the window's end to 2^31-1, before the statement; the cut's SQL is untouched. Only the stream calls `window`, a client's range is clamped to the file before any window is asked, and a legacy file is below 1 GiB: no request can ask such a window, and before the slice the same call would have failed in the cast. Three such windows in the contract's case (`84f081c12`) |
+| `memory-raw-nested-unit` | the in-memory `raw` took the reentrant monitor alone: begun inside an open unit it answered from that unit's unfinished rows | a reading unit of the archive's account units, refused inside an open unit. A case on both legs (`2f2230b44`) |
+| `memory-bound-materialization` | the in-memory `raw` encodes a revision before the bound refuses it | no code, by ruling: one sentence in the implementation's comment (`7809efb58`) |
+| `same-unit-contract-coverage` | no case would have failed had a store judged the session in a unit of its own before the read's | a case whose judgement, once it has accepted the session, begins a unit that disables the source's owner. PostgreSQL commits it beside the read, which still answers from its state, and the reads after it are refused; the in-memory store refuses it as a unit inside a unit (`bb82042c9`). What the in-memory form leaves unheld: it shows that the judgement runs inside a unit of the store, not that the unit is the read's. An in-memory store that judged in one unit and read in the next would pass every case of that leg (the evidence's mutation 14, which PostgreSQL's leg fails); no deterministic in-memory form was found for it |
+| `pin-size-contract-coverage` | the contract's stream had the store's size of a window in its own policy | the stream's policy names other sizes; the chunks are asserted of the pin's (`0a7a2b710`) |
+
+The first reviewer's advisory on the sentences: the sentence of an inconsistent revision speaks of a window alone
+(`8a33f2c66`): `raw` of an epoch revision whose segments do not join answers what its statement joins. Two more
+advisories are not built, and are for the slice that builds this port on ClickHouse: no case reads a manifest, a pin
+or a window of a source whose owner's indexing is off or whose revision is published; and no case holds PostgreSQL's
+choice of a pin's size by the revision's layout (the contract's hook and `RawStreamTest` give both layouts one size).
+
+The contract has fourteen cases on each leg. The statement traces were made again on the round's head, and the new
+guards have their mutations (the evidence index).
+
+## 19. Chronicle's search on a third store, first part (slice A4b-1, 2026-12-04)
+
+Branch `agent/chronicle-clickhouse-search`, base `6081211b2`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-search/`. The design's slice A4b
+(`20261201-1717-chronicle-clickhouse-design.md`, section 7) is cut in two. This is the first part: the rows a
+published generation contributes to search, the lexical rule `words` and its column, the port `SearchIndex` under a
+`SessionScope`, and the published tags in the expression hints. The port `ArchiveIndex` (`browse`, `sourceSearch`,
+`producerSessions`, `ranking`) and what `ch.srcby` holds beyond today are the second part, A4b-2, and are not touched.
+**No statement of PostgreSQL is changed, and no contract case's body, name, assertion or bound.** (No line of code
+of a source that PostgreSQL shares changed: `Search.scala` gained comments, `SearchWords.scala` is new and
+PostgreSQL does not use it. Five cases of the ClickHouse storage alone that pin what the adapter writes or sends
+follow the new rows, in a commit of their own: 19.6.)
+
+### 19.1 The sentences of `SearchIndex` (the design's S2-PC2, for this port alone)
+
+The design planned a slice S2-PC2 that restates the ports of F5, F6 and F8 for a second store; it was never made.
+This slice does it for `SearchIndex` only (`Search.scala`, the trait's Scaladoc), before any code: comments, no
+statement and no case. The rule is this file's: a sentence may become weaker than PostgreSQL gives and never
+stronger. "Memory": `MemorySearch`; "PG": `PostgresSearch`; "here": the storage on ClickHouse as this slice builds
+it.
+
+| Where | Before | Now | Read in the three stores |
+|---|---|---|---|
+| ''What a backend defines'' | "which pieces a non-empty text matches (the lexical query language) and every score. So two backends may answer one text with different sessions in a different order" | ''What the port fixes, and what a backend defines'': the port's are the identities (a session's and a piece's id, a generation and its revision, a tag as stored), the limits (`SearchPolicy`, `TagSearchPolicy`, `SessionScopePolicy`), the stored data a read returns, and the rules in the port's own terms (corpus, filters and times, scope, the tag catalog's match and order, the order of facet values, the order of hits given their scores, the charges); a backend's own are the lexical language and every score. No value of the port carries a backend's ranking from one read to the next: a page of `search` is an offset into the order of the backend that answers, in that read's state; the cursor of `tags` is a tag, which every backend reads alike | All three page `search` by `offset` and `tags` by the last tag. Q254's "a cursor of another backend is refused, never read" has nothing to refuse in this port: its only cursor is a value of the port. The cursors that name a ranking are `ArchiveIndex`'s (`ArchiveRanking`): A4b-2 |
+| `search`, a semantic leg | "a backend that cannot give a leg its nearest pieces fails `unavailable` and returns no partial window" | the same, and: "A backend whose leg is exact (it compares every piece of the filtered corpus with the vector) is complete by construction and never fails so" | Memory: exact. PG: the vector index, then the second pass or `unavailable`. Here: exact, no vector index (Q261) |
+| `search`, under a scope | "its window is the nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could not reach them" | the same, and: the comparison is linear in the scope's pieces; a store may end it at the read's statement deadline, and the read then fails and returns no partial window (`unavailable` on PostgreSQL; `DeadlineExceeded` on a store that classifies the ended statement as its own failure) | PG: `SemanticLeg.scoped` answers its cancelled statement `unavailable`, which the old sentence did not say. Memory has no deadline. Here: an admitted read's statement is ended after 5 s and the read fails `DeadlineExceeded`, `ReadBudget`'s class |
+| `search`, a hit | "A hit is the session as its published view shows it" | the same, and: the view is selected as a session read selects a view it is given, so what that read refuses of it fails the search that would return the hit (`indexed-view-retired`, `unavailable`), and a page without that hit is answered | Memory: `readable` of each hit of the page. PG: `archive.selectView` of each reference of the page. The contract case "a published leftover in an old format…" already asserted it |
+| `facets` (and `tags`, which "fails `unavailable` as `facets` does") | "Fails `unavailable` while a publication of the reader's corpus is not in the current passage format" | the same, "whatever `f` and `scope` leave of the corpus; a publication that an explicit rebuild retired does not count for this" | Memory: `requireCurrent` over the whole corpus, `retired || current`. PG: `PassageStorage.requireCurrentPublications`, `NOT g.retired` |
+
+**Found while restating, and not changed** (each is a sentence that holds of all three as it stands, or a
+difference that the port allows):
+
+- The order of a read's refusals is the port's and is kept here as the two stores keep it: `facets`: the corpus's
+  `unavailable`, then a malformed scope, then a malformed filter, then the scope's bound; `tags`: the query, the
+  filter and the scope are validated first, then the corpus's `unavailable`, then the bound; `search`: the page and
+  the text's length, then for a semantic leg `unauthorized` and `unavailable`, then scope and filter, then the
+  bound, then the vector.
+- "Charged before delivery" (`ReadBudget`) is kept by each store in its own way for the rows of `facets` and of a
+  tag page, which are aggregates and no stored rows: PostgreSQL measures them by a statement and selects them by a
+  second; the in-memory index and this storage measure the at most 300, or 100, values in the process, after the
+  statement that aggregated them and before the port returns one.
+
+### 19.2 What was built
+
+- **The rows of a published generation** (`ChronicleKinds`, `ChronicleSearchRows.scala`; the layout number is 6).
+  The record of a part of pieces counts the tags of the pieces the part *adds* (the ordinals above the last one a
+  recorded part of the run added: a repeat's copies lie at or below it) as the staged generation's change of its
+  lineage's counts, `ch.gcount`; for a version less the tags of the parent's pieces at those ordinals, read by one
+  statement in the record's unit. The switch folds the changes into the lineage's counts, `ch.ltag` (a count that
+  reaches 0 is deleted), deletes them, and writes what a search reads of the source, also for a generation without
+  pieces: the scope row `ch.pub` and the tags' row `ch.pubtag` (`PublishedRows.publish`). Discarded embedding
+  parts, a deleted staged generation and a replaced lineage lose their counts in the bounded units that remove
+  their recorded parts or their vectors' names (`Publication.rewrite`, `Retiring.step`): a unit changes at most
+  `StorageLimits.maintenanceRows` rows of both together.
+- **The rule `words` and its column.** `chronicle.SearchWords` is the rule, stated once in main sources (the
+  in-memory reference's `MemorySearch.Words`, moved as it was: the integrator's ruling 3). `ch_pieces.words` holds
+  the words of a piece's document (its text, summary and tags), joined by single spaces: the engine's text index
+  splits at ASCII characters that are no letter or digit, of which a word holds none, and lowers ASCII letters, of
+  which a folded word holds no capital, so the index's tokens are the rule's words. A piece matches a text when the
+  index holds every word of the text (`hasAllTokens`, in calls of at most 64 words); its score is the number of its
+  stored words that are words of the text. Chronicle has no dependency on `shared/retrieval-clickhouse`.
+- **`SearchIndex`** (`ChronicleSearch.scala`: `SearchStatements`, `SearchPorts`, mixed into `ClickHouseStorage`).
+  `search` in three modes, `facets` and `tags`, each one unit that only reads and the port's last step. The corpus
+  comes from `ch.pub` inside the statement that ranks, counts or lists, read once into arrays of the statement;
+  the filter and the scope are predicates of that reading, before every limit and count. A semantic leg is an
+  exact ordered scan of the vectors of the corpus's runs (Q261), under a scope too; a hybrid one adds the pieces
+  that match the text best and fuses the two ranks by reciprocals of 60 plus the rank. A scope is resolved by one
+  statement (`ch.srcby` by the keys of its session ids, `ch.producer` under the prefixes of its producers' ids), at
+  most 1,001 rows, refused beyond 1,000 and never cut. A page's references, views and rows are charged in the
+  port's order from stored costs before a revision's row or a chunk is fetched.
+- **The hints' union** (`ChronicleHints.scala`). The archive's tag fields offer the published generations' tags
+  beside the heads' own while the owner's indexing is on; the read is refused `unavailable` while a publication of
+  the reader's corpus is not in a current format, and ends with the indexing epoch read again, as PostgreSQL's.
+  The published tags are filtered by the prefix's fold, bounded and ordered by one statement of the server; the
+  heads' own values stay evaluated in the process, as slice A4a left them for A4c. The heads' side is as A4a built it
+  (`ChronicleHints.heads`, unchanged since this slice's base and the same for every field of the archive): in the
+  process, until A4c (the integrator's ruling 10).
+
+### 19.3 Where the design and the code differed
+
+- **`ch.pub` holds more than the stages** (the design's 2.2: "the stages, with their ranges of ordinals"): also
+  what a read asks of its whole corpus, so that no statement reads a generation's or a revision's row for a session
+  that is no hit: the generation and its revision (a hit's view), the profile, whether the generation is in a
+  current format and whether it is retired, the cost of the revision's description, and the published revision's
+  filter values (project, branch, the microsecond of its start by `SearchPolicy.microsecond`). The switch takes
+  them from the claim's snapshot, which is the published revision's stored envelope (`RevisionBinding`): it reads
+  no revision's row. The runs are computed in the switch's unit by the join that every read of a generation uses
+  (`Generations.runs`), over the unit's own segments.
+- **`ch.pubtag` is new.** The design read tags, facets and hints "over `ch.srcby`, `ch.gtag`, `ch.ltag` … under
+  owner prefixes" (5.3), but `ch.ltag` is keyed by lineage: a statement cannot select an owner's lineages by a
+  prefix, and a row for each tag of each lineage is some fifty times the rows of an owner's sources. So the tags of
+  what a source has published are one row under its owner: the generation's tag set and the metadata's tags that
+  are not among it, each with its fold beside it (the tag catalog matches folds, and the server cannot compute the
+  port's fold). It is a kind of its own, beside `ch.pub`, because a declared table reads every column of its rows:
+  a search without a tag filter reads no tag.
+- **`ch.ltag` and `ch.gcount` are keyed by a digest of the tag**, with the tag in `s1`: a tag is any text (a case's
+  fixture stores one of 4,096 characters), a key is bounded.
+- **`ch.gtag` is not written, and its declaration is removed**: PostgreSQL reads a generation's own tags for a
+  generation without a version, and every generation of this store gets a version at its switch.
+- **`ch.producer` is new**: the access path that the session-scope design asks of this store
+  (`20261202-1955-chronicle-session-scoped-search.md`, 9), one row for each source under its owner and a digest of
+  its producer's session id, put by the ingest that makes the source (its block: 11 rows and the header, 12 now;
+  `ClickHouseIngestTest` counts the header too, 12 and 13).
+- **The design's "tags … are put if absent, which a repeat cannot double"** was `ch.gtag`'s; what keeps a repeat
+  from doubling a count here is the range a part adds, read at the unit's head.
+- **A new bound**: a published generation's runs of pieces are at most `StorageLimits.lineageSegments` (16,384),
+  refused `unit-too-large` (state `published-runs`) by the switch before it puts the scope row, as the switch's
+  open segments are bounded. No bound was added for tags: a switch's block holds two row versions for each distinct
+  tag of its generation's pieces (16 a passage at the most: `ProblemPassages.maximumTags`), and `ch.pubtag` grows
+  with the tag set. (Corrected by the second author: this sentence said that "a generation of some 500,000 distinct
+  tags would pass the engine's block", which is the block's bound of rows; its bound of bytes is met first, at
+  some 131,000 to 206,000 distinct tags: 19.8.)
+
+### 19.4 For A4b-2, A5 and the engine
+
+- **A4b-2 (`ArchiveIndex`).** `ch.pub` and `ch.pubtag` serve it as they are: the published view of each of an
+  owner's sources, the published revision's filter values, and the published generation's tags (the leading `n1`
+  tags of `ch.pubtag`) for an archive row's tags. `ch.producer` is the access path of `producerSessions`: its rows
+  hold the subagent id. `StorePart.Archive` is the part its cases wait for: every case of
+  `SearchMaintenanceContract`, and `SearchIndexContract`'s case of the scope's bound. Nothing of `ch.srcby` was
+  changed.
+- **A5.** A purge deletes the source's `ch.pub`, `ch.pubtag` and `ch.producer` rows with its other rows, and its
+  lineages' `ch.ltag` and its staged generations' `ch.gcount` in bounded units. An explicit rebuild's publication
+  retires a generation through `PublishedRows.relabel`, which writes the generation's row and the scope row's flag
+  in one unit. With groups, the statements take the prefixes of the owners a reader may read (one declared table of
+  several prefixes, at most 128) and the rule of names chooses between the reader's own sources and the shared
+  ones; today a reader reads its own, and the corpus of every owner is on while the configuration's indexing is.
+- **The engine.** A declared table reads every column of every version under its prefix: a table that leaves out
+  the body and the arrays a statement does not ask for (the follow-up that A1-2 left) would let `ch.pub` and
+  `ch.pubtag` be one row again.
+
+### 19.5 Two authors, and the evidence
+
+The first author built items 0 to 6 of the slice in ten commits (`9010b744d` to `27fe0afe2`) and handed over at the
+end of its context with the costs and the mutations in work and no lane run; 19.1 to 19.4 are its text. A second
+author (slice A4b-1-2, from `94227fb92`) finished the mutations and the costs, established three things that the
+first had marked as said nowhere (19.8), wrote 19.5 and what follows, and verified and delivered the whole. The
+integrator's rulings on what the first author decided where the brief was silent are
+`.local/storage-ports/rulings/a4b-1.md`.
+
+Evidence, under `.local/storage-ports/evidence/chronicle-clickhouse-search/` (the first author's at its top, the
+second's under `round-2/`):
+
+| What | Where |
+|---|---|
+| The rule moved to main sources as it was: the fast lane's 81 suites and 953 cases the same before and after | `words-move/` |
+| The 43 registrations by part: the lists of cases of the in-memory and the PostgreSQL legs equal before and after | `registrations/` |
+| `SearchIndexContract` on the leg: 26 of its 38 registrations run and pass | `runs/search-2.txt` |
+| The nine suites that the new rows touch; the pins | `runs/affected-1.txt`, `runs/pins-1.txt` |
+| `ClickHouseSearchTest`, 7 cases; `ClickHouseSearchCostsTest`, 2 cases, with the figures of the README (begun on a quiet host, load 42 to 44) | `round-2/runs/own-2.log`; `round-2/runs/costs-2.log`, `.txt`, `.log.gate` |
+| The mutations | `round-2/mutations/summary.txt`, each with its diff, its log and its failing cases beside it |
+| `java.lang.String.toLowerCase` against the port's fold on the JDK of the build | `round-2/fold/Lower.java` |
+| The lanes and the Nix check, run on the commit that holds this section | `round-2/lanes/`; their figures are in the delivery report and in the README's "Tests." |
+
+### 19.6 The pinned costs, old and new
+
+No contract case pins a cost. Five cases of the ClickHouse storage alone pin what the adapter writes or sends, and
+follow the search's rows (commit `56a0e7542`, whose message has each list in full):
+
+| Case | Before | Now |
+|---|---|---|
+| `ClickHouseKindsTest`, "every kind of the design is declared once…" | 50 kinds | 51: `ch.gtag` gone, `ch.pubtag` and `ch.producer` new |
+| `ClickHouseIngestTest`, "a source's first revision is one block…" and "two engines on one database…" | a block of 12 rows with its header | 13: `ch.producer` |
+| `ClickHousePublicationTest`, "the maintenance deletes in bounded units…" | the units after the sweep's change the staged generation's parts and the entry | its parts, its changes of tag counts and the entry |
+| `ClickHousePublicationCostsTest`, "what a publication costs…" | 25 statements; blocks of 1, 5, 2 and 12 row versions | 28: the record of the part of pieces reads the staged counts of its tags (one statement), the switch asks the runs of pieces (a statement of the storage's and `floor`); blocks of 1, 5, 6 and 22 (four tags: 14 and two a tag) |
+| `ClickHousePublicationCostsTest`, "what an incremental version, a retirement and a sweep cost…" | the version's switch 7 statements; the unit of a part of its pieces 5 | 10: a range of the lineage's counts, the runs of pieces and `floor`; the part's unit 8: the tags of the parent's pieces by a statement of the storage's, `floor`, the staged counts. A retirement's unit is 7 as before: the source's row now comes in one statement with a range of the replaced lineage's counts |
+| `ClickHousePublicationCostsTest`, "a large generation…" (10 000 pieces) | 322 statements, no block above 12 rows | 356, no block above 30 (eight tags) |
+
+New pins, `ClickHouseSearchCostsTest`: a search with hits 9 statements in each mode (opening read; the reader's row
+and the indexing epoch; the ranking statement; `floor`; the page's sources; the revisions; the chunks of the hits;
+`floor`; the last step's opening read), 5 without a hit, 11 under a scope; facets and a tag page 5, facets under a
+scope 7, facets with a malformed filter 4 and the refusal; the hints' published tags one statement after the
+reader's row. **The engine's own** among them, which follow a change of the engine's protocol: the opening read of
+each unit and `floor` after each statement of the storage's own (4 of a search's 9, 3 of the 5 of facets and of a tag
+page); in the publication's lists also the block, its read-back, the engine's row where a unit records a stage, and
+the clock before a staging call. The first case of the costs suite passed as the first author wrote it: no pin of
+the search was changed by the second author. The times and the rows the server read, at 2 000 and 8 000 pieces of an
+owner, are in the README ("The reads of the search index at two sizes of an owner"), with the figures for the
+design's Q-C6 to Q-C8, which are the owner's to decide.
+
+### 19.7 Mutations
+
+Sixteen, each applied alone to the main sources and reverted; each fails a named case on the leg, by an assertion
+and none by time. `SearchIndexClickHouseTest` is the contract's leg, `ClickHouseSearchTest` the store's own suite.
+
+| Mutation | Fails |
+|---|---|
+| m01 the tags are counted of every piece a part stages, a repeat's copies too | `ClickHouseSearchTest`, "the tag counts of a lineage are of the pieces its published generation holds…" (545 for 540 after a repeated part) |
+| m02 a switch writes no scope row | 23 cases of `SearchIndexClickHouseTest` |
+| m03 a scope is applied to the page, after the statement ranked, counted and cut | 3 cases of `SearchIndexClickHouseTest`, "a scope confines search of every mode…" among them |
+| m04 a version's part does not take off the tags of the parent's pieces it replaces | `ClickHouseSearchTest`, "a version of a lineage leaves the tag counts of the pieces it holds…" |
+| m05 discarded embedding parts leave the staged counts of their pieces | `ClickHouseSearchTest`, "the tag counts of a lineage…" |
+| m06 a version's switch folds its changes without reading its lineage's counts | `ClickHouseSearchTest`, "a version of a lineage…" |
+| m07 the lexical score counts the distinct words a piece shares with the text | `ClickHouseSearchTest`, "the lexical rule of the store is the port's reference of it…" |
+| m08 a piece's words are cut from `toLowerCase` of its text, not from the port's fold | the same case, at the text U+0391 U+0031 U+03A3 |
+| m09 the tags' row holds the generation's tags alone | 12 cases of `SearchIndexClickHouseTest` |
+| m10 a session without a start passes an upper time bound | `SearchIndexClickHouseTest`, "filters narrow the corpus before counting…" |
+| m11 a scope over the bound is cut to its first 1,000 sessions | `ClickHouseSearchTest`, "a scope names at most 1,000 sessions of the reader…" |
+| m12 a hit of a retired generation is returned | `SearchIndexClickHouseTest`, "a published leftover in an old format…" |
+| m13 facets and the tag catalog answer a corpus with a publication that is not in a current format | the same case |
+| m14 among a session's pieces of the best score the one of the highest ordinal represents it | `ClickHouseSearchTest`, "the lexical rule of the store…" |
+| m15 the archive's tag hints offer the heads' own tags alone | `ExpressionHintsClickHouseTest`, "…Archive uses authorized live HEAD metadata plus the published tag union…" |
+| m16 a retirement leaves the tag counts of the lineage that a root replaced | `ClickHouseSearchTest`, "a root that replaces a lineage leaves the replaced lineage's tag counts to its retirement…" |
+
+Two of the first author's fifteen had failed no case, and each showed a hole in a case, not in the product. m01:
+the fixture's steps never staged a repeat's copies in one part with pieces the part adds; the first author rewrote
+the case over steps of nine pieces (a part is cut at 500 rows, inside a step), and the second ran the mutation
+again. m08: for every text of the case's alphabet Java's lower-casing and the port's fold gave the same words. They
+differ where the rule of a final sigma does: Java (25.0.5) looks back and forward within a word, past digits, and
+takes a modifier letter for a cased one; the fold passes only case-ignorable characters. The alphabet gained three
+words that tell them apart (alpha, 1, capital sigma; alpha, capital sigma, 1, alpha; alpha, capital sigma, U+02B0),
+whose folds `TextFoldCorpus` pins; m07 and m14, which fail the same case, were run again on the new alphabet.
+
+### 19.8 Three things the first author left unsaid (the integrator's rulings 4 and 5)
+
+**What bounds a generation's tags, and which bound of the engine they meet first.** This store has no bound of its
+own on them (ruling 4), and none is built. Before they reach the store: a model's annotation gives a passage at
+most 16 tags, each once and of 1 to 64 scalar values, so of at most 256 bytes (`ProblemPassages.maximumTags` and
+`tagScalars`, `ProblemPassages.scala:25-26`, held at `:479-484`); the publication's validation holds every passage
+that closes to the same bounds (`ProblemsPublication.scala:122-123`), and a piece carries its passage's tags; an
+ingest's validation gives a revision's metadata at most 32 tags of 128 UTF-16 units (`UploadValidation.scala:44`).
+Nothing bounds how many passages a generation has but its revision's size, so nothing bounds the number of its
+distinct tags. In the store a tag of the generation is a row version in the record of the part that changes its
+count (at most 16 times 500 a part, some 7 MB by the engine's measure: no bound is near), and at the switch two row
+versions (its staged change deleted, its count of the lineage put) and a member of the tags' row with its fold. By
+the engine's measure of a block (`Rows.measure`: 512 bytes and its text for a row version, 16 bytes more for an
+item of an array) a tag of b bytes costs the switch's block 1,274 + 3b bytes, and a block holds 268,402,943
+(`UnitLimits.MaxBytes`): **the bytes of the switch's block are the first bound**, at some 206,000 distinct tags of
+8 bytes or 131,000 of 256, a generation of 8,200 to 12,900 passages whose tags all differ. The block's bound of rows
+would take 524,000, and the tags' row as it travels (a JSON object of 512 MiB) far more; no read brings a tags' row
+into the process (the statements of the search unfold it on the server and answer a page), so the bound of an answer
+is not met. **The failure** is the engine's `unit-too-large`, which `Failures.ofStore` passes on as it is raised and
+`chronicle.StorageFailure.classOf` answers `UnitTooLarge`: raised where the unit's block is measured
+(the engine's `Units.scala:1308-1309`), before anything of it is sent, so nothing of the switch exists, the parts stay recorded
+with their changes of the counts, and the switch made again fails again. The port names "the generation's tags"
+among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`); this store does not yet
+(19.9). A case holds the failure and what it leaves under a block of 300,000 bytes: `ClickHouseSearchTest`, "a
+generation's tags are bounded by a block of the engine, at its switch…". Not measured: a switch of that many tags
+at production's bound (its unit also reads the staged changes in pages of 1,000 rows, 130 to 200 statements, inside
+the 60 seconds of a unit).
+
+**Which production path removes a replaced lineage's tag counts.** The contracts' publication hook removes them
+itself: `ClickHouseAdapter.storePublication` deletes the `ch.ltag` rows of the lineage that the source had published
+(`ClickHouseAdapter.scala:542`), because it writes a publication's rows directly and leaves no entry for a
+retirement. So no contract case shows what production does. Production: a root's switch that replaces a lineage puts
+an entry `lineage` for it in its own unit (`ChroniclePublication.scala:276`); the worker calls `retire` of its claim
+after the switch (`Models.scala:576`; `PublicationPorts.retire`, `ChroniclePublication.scala:497`), and where a
+worker stopped between the two, the maintenance's pass calls `retire` (`EpochMaintenance.scala:15`,
+`ClickHouseMaintenance.retire`). Both complete the entry by `Retiring.step` (`ChronicleMaintenance.scala:51-75`),
+which in units of at most `StorageLimits.maintenanceRows` rows takes the names of the lineage's vectors' stages
+away and deletes its counts (`:63-70`), and deletes the entry in the last one; a lineage whose version is published
+again loses neither. The case is `ClickHouseSearchTest`, "a root that replaces a lineage leaves the replaced
+lineage's tag counts to its retirement…": two sources each published twice as roots through `publishProblems`,
+under a bound of 2; `retire` of the claim for one and the maintenance's `retire` for the other each take three units
+of two changes and leave none of the replaced lineage's four counts, while the published lineages' counts and every
+answer of search, facets and the tag catalog stay. Mutation m16 (the step leaves the counts) fails it. A purge is
+the other path that must remove them, with the source's other rows: slice A5 (19.9).
+
+**How the fixture counts search rows; `document`; the query vector.**
+`ContractStore.searchRows` on this store (`ClickHouseAdapter.scala:580-583`): `entries` is the sum of the lengths of
+the runs of every scope row, which is the pieces that the published generations hold, because this store keeps no
+search entry beside a piece (its publication has no last phase); `tags` is the number of `ch.ltag` rows, of every
+lineage, a replaced one's until its retirement. Only `SearchMaintenanceContract` reads the count, and none of its
+cases runs here yet (19.9). **`document` moved with `Words`**: ruling 3 of the brief let `MemorySearch.Words` move
+to main sources; the first author moved the definition of a piece's document with it (`SearchWords.document`,
+`SearchWords.scala:17`: the text, the summary and the tags, joined by spaces), because the store's column is the
+words of that document (`Generations.words`, `ChronicleGenerations.scala:162`) and one definition must serve the
+reference and the store; `MemorySearch.document` and `MemorySearch.Words` remain as names of the moved code, and
+the fast lane's cases are the same before and after (19.5). **The query vector** travels as the text of one
+parameter of the statement, of the type `Array(Float32)`: each number narrowed to a float and written by
+`java.lang.Float.toString`, the shortest decimal that reads back as that float (`ChronicleSearch.scala:167`;
+`SearchPolicy.vector` has refused a number that is not finite as a float, and a vector of zeros). A number takes at
+most 18 bytes of the request's line, so the 4,000 dimensions that a configuration may have at the most are 72 KB of
+the 131,072 bytes a field's value may be. The statement widens the parameter and the stored vectors alike to
+`Float64` (`:143`, `:168`), so the distance is computed in doubles between the floats that the store holds and the
+floats of the query.
+
+### 19.9 What is left, and for which slice
+
+- **A4b-2, the archive index** (`ArchiveIndex`: `browse`, `sourceSearch`, `producerSessions`, the rankings) **and
+  the leg of `SearchMaintenanceContract`.** Its five registrations wait for `StorePart.Archive`: every case reads
+  the archive index. Three of them stand behind `StoreAdapter.lastPhase` (ruling 1) and are cases of the in-memory
+  and the PostgreSQL legs alone: "a maintenance pass changes no answer of search, facets, the tag catalog, the
+  archive or a source search, whatever it removes…", "the worker's retirement after its switch changes no answer of
+  the indexes either, and leaves nothing of its source for the maintenance…" and "a purge takes a session's hits,
+  tags and archive row from every reader at once, and the store keeps nothing of it for search…". Each asserts
+  search entries of what is not published, or stops a publication in its search entries, which a store without that
+  phase does not have. What they hold of such a store is A4b-2's to show by cases of the store's own (the purge's:
+  A5's). This slice's own cases already hold, for `SearchIndex`'s reads alone: that a retirement by either path
+  changes no answer and leaves nothing of the replaced lineage's counts (19.8), and that a staged generation's
+  changes of the counts go with its parts (`ClickHousePublicationTest`, "the maintenance deletes in bounded
+  units…"). `SearchIndexContract`'s case of the scope's bound waits for Accounts and Archive;
+  `ClickHouseSearchTest` holds the bound until then.
+- **A5, the account plane.** The purge of the new rows: a source's `ch.pub`, `ch.pubtag` and `ch.producer`, its
+  lineages' `ch.ltag` and its staged generations' `ch.gcount`, in bounded units. Sharing (the statements take the
+  owners' prefixes, at most 128 a table), an owner's indexing choice, and an explicit rebuild's retirement through
+  `PublishedRows.relabel`. Eleven registrations of `SearchIndexContract` wait for Accounts.
+- **The tags' bound** (ruling 4): a bound of the store's own on a generation's distinct tags, refused with a state
+  of its own before the fold, or a fold in several units. Until then a generation beyond the block's bytes cannot
+  be published and its job fails at every switch (19.8).
+- **A4c, the hints over the heads.** For every field of the archive, the tag fields among them, the hints read the
+  reader's every head into the process (`ChronicleHints.heads`, slice A4a's); to bound it the heads' tags have to be
+  stored with their folds (19.12; ruling 10).
+- **The owner's Q-C6 to Q-C8**, with the README's figures; and a measurement at a size where the pieces are many
+  granules, which the two sizes measured are not.
+- **No migration** from layout 5 is built or owed (ruling 2): no configuration selects this store, and a store of
+  another layout is refused at its start.
+
+### 19.10 Found, and not changed
+
+- **A version's switch reads its lineage's whole tag set** (`TagCounts.fold`: a range of 1,000 rows a statement),
+  though its parts changed few counts, because the tags' row is written whole from the folded set. It is a
+  statement for each 1,000 distinct tags of the lineage, inside the switch's unit; with the tags' bound this is
+  what a fold in several units would change.
+- **The costs suite cannot show what a scope or a filter spares**: at 2,000 and 8,000 pieces every staged table is
+  a granule or a few, and a statement under a scope of 10 sessions read as many rows as one without (4,710 and
+  4,729). Its lexical read under a scope found a hit in one or two of five samples, so the statements it prints for
+  that read are a read's without a hit (7; 11 with one, which its first case pins).
+- **The hints' published tags are pinned by the first four statements of the read and the last**, not by the whole
+  list, which the heads' pages lengthen.
+- **The contracts' publication hook** (`storePublication`) leaves the replaced lineage's vectors named and puts no
+  entry, where a root's switch puts one: it is a fixture's shortcut, and `SearchMaintenanceContract`'s cases, which
+  count `retirements`, meet it in A4b-2.
+- **Corrected, not left**: the README's row of an ingest said a block of 11 rows (12 with `ch.producer`); its
+  paragraph on the bounds of a publication's units still said that a root's switch is 12 rows whatever it publishes;
+  19.3 said that the block's rows bound the tags (19.8: its bytes do, at a third of that number); a printed label of
+  the costs suite said "two words" of a text of one.
+
+### 19.11 The lists of cases against the base, and the merge with the integration branch (2026-12-04)
+
+Before the merge, on `3d8bda22b`: `Test/compile`; the fast lane, 81 suites and 953 cases; the PostgreSQL lane, 235
+suites and 2,524 cases, each begun on a quiet host and passed. **The lists of cases of the in-memory and the
+PostgreSQL legs are the base's**: the base's PostgreSQL lane, run once in a scratch worktree at `6081211b2`, has the
+same 235 suites and 2,524 cases, name for name (the two lists are one file); `SearchIndexContract` has 44 cases on
+each of the two legs and `SearchMaintenanceContract` 5, the three behind the last phase among them, at the base and
+now; the fast lane's list is the one the first author took before the rule moved. Nothing is to be named
+(`round-2/lists/`; neither lane clears `chronicle/target/test-reports`, so a lane's cases are cut from it by the
+window of the lane: `round-2/lists/README.txt`).
+
+Then the integration branch was merged once, at the integrator's word (`agent/storage-ports-2` at `a2be93dad`, the
+merge `5286c190c`), without a conflict; git merged `chronicle/README.md`, `StoreAdapter.scala` and
+`ClickHouseAdapter.scala`, which both sides had changed. The slice needs one thing of it: the contract case "T5
+worker run" of `ClaimOrderLargeContract` waits for a worker's publication of a job of more than 100 windows, and
+this slice's rows make a publication slower (19.6: a root of 10,000 pieces is 356 statements where it was 322); its
+waits were two minutes each, of which the second took 84 to 108 s on this leg before the search's rows, and since
+slice H14-4 each is the case's bound on this leg, 10 minutes. `Test/compile`, the fast lane, the ClickHouse lane and
+the check `chronicle-clickhouse-jvm` are run on the commit that holds this section; the PostgreSQL lane was run
+again on it too, for the README's tables (235 suites, 2,527 cases: three more than before the merge, the merge's own).
+Their figures, and that case's time, are in the delivery report (`round-2/lanes/final/` and `final-2/`).
+
+### 19.12 After the first review of `c0cd06fd0` (2026-12-04; the integrator's rulings 7 to 9)
+
+Built, each with a case that failed first on the unchanged source (`round-3/runs/fails-first.log`) and a mutation
+(`round-3/mutations/`):
+
+- **A page of the tag catalog after a tag under a lower bound of the start** (`9ec4a8f84`). The cursor and the
+  filter's bound were one parameter of the statement, `after`: the engine refused the second page ("duplicate
+  parameter"). The cursor is `after_tag`. Case: `ClickHouseSearchTest`, "the tag catalog pages under a filter's lower
+  bound of the start…"; mutation m17.
+- **A scope is bounded for an enabled reader whose indexing is off** (`25294c9c5`). `search`, `facets` and `tags`
+  answered a reader without a corpus before they resolved its scope, so 1,001 sessions under one producer's id were
+  answered nothing where the port, the in-memory reference and PostgreSQL refuse `invalid`. They resolve and bound
+  it now and then answer the empty corpus; 19.1's sentence of the scope holds of this store there too. Case:
+  `ClickHouseSearchTest`, "a scope is bounded for an enabled reader whose indexing is off…"; mutations m18, m19.
+- **"Publications in that queue"** (`b2f66e805`, text: ruling 7): every figure is of one named run with the rows of
+  the search (tree `56a0e7542`, the engine of the base, load 69 to 74). The two comparisons that it still carried,
+  with runs that the kept evidence does not name (the earlier engine's figures; the renewals alone), were removed
+  after the second review (ruling 11): the paragraph quotes that one run and the design's assumption, and nothing
+  else.
+
+**Not built, and why** (ruling 8: its correction crosses a limit): *the archive's tag hints materialize every head*.
+It is true of the code: for `Tag` and `Tags` of the archive, as for every other field of the archive since slice
+A4a, `ClickHouseExpressionHints` reads the reader's every head and its revision's row into the process
+(`ChronicleHints.scala:62-68`, called at `:99`) and folds, filters and orders their tags there (`:123-130`); this
+slice bounded the published generations' tags alone, by a statement over rows that hold each tag's fold
+(`ch.pubtag`). To bound the heads' tags on the server the server needs their folds, which it cannot compute (the
+port's fold is `TextFold.fold`, not a function of the server: 19.3), so the heads' tags and folds would have to be
+stored under the owner, by the ingest that switches a head. That is a stored row more in an ingest's block or a
+wider `ch.srcby`: the existing cases that pin an ingest's block change their assertions
+(`ClickHouseIngestTest.scala:112` and `:359`), which ruling 8 excludes, and `ch.srcby` is the archive index's row
+(A4b-2). Until it is built the read's heap grows with the reader's sources for every field of the archive, the tag
+fields among them: it goes to A4c, with the store's read budget (the integrator's ruling 10; 19.9).
+
+Advisories taken as text: the reads by key of an admitted read are the engine's and are not ended after 5 seconds
+(README, `SearchPorts`' Scaladoc); the README's paragraph of the layout says what 6 changed; 19.8's two lines moved
+by the merge; 19.11 said that the PostgreSQL lane was not run after the merge, and it was. Left, and found true:
+the scope row keeps whether its generation was in a current format when the row was written (`PubRow.Current`), so
+after a release that no longer answers a stored format the rows written before it would still say current, where
+the session reads decide by the running release's formats; no release has changed that list and nothing selects
+this store, and a start of such a release would have to rewrite the flags (`PublishedRows.relabel`).
+
+
+## 20. Manure on ClickHouse: the unit of `Metadata`, the fence and the accounts (slice S2-M2a, 2026-12-05)
+
+The port `Metadata` on ClickHouse (the Manure design's row S2-M2) is cut in three parts by the integrator's ruling 1
+of `rulings/s2-m2.md`: the unit in which every member runs (S2-M2a, this section), an artifact's rows (S2-M2b), and
+the grants, the removals in parts, the values and edits and the contracts on the leg (S2-M2c). Nothing extends
+`Metadata` before the last part, no member is stubbed in main code, and no configuration selects the store. Two
+authors built this part: the first stopped at `1f770ace3`, which was reviewed as it stood (20.6), and the second
+built that review's findings as the integrator ruled them, the accounts in the unit and the texts.
+
+### 20.1 Rows and units
+
+- **Rows.** No kind is added and the layout's number stays 1 (ruling 7). A unit that may write reads `manure.root` /
+  `binding` and `receipt`, the fence's two rows. The unit of the binding of a serving storage writes, beside the
+  binding and the mark of the start (17.1), two rows of the adapters that share the store, through the unit's view
+  and in the unit's one block: `account.layout` / `version` (the account library's layout, `2`) and
+  `retrieval.layout` / the index's namespace in base64 (the index's, `2`). The creator check reads `manure.listed`
+  and nothing writes that kind yet. `StoreRefusal` gains one reason, `root-binding-changed` (ruling 10; the one case
+  of `ClickHouseRootPortsSuite` that pins the closed set gained one element, by the owner's Q358).
+- **The engine's entry** (`engine.writeHolding`, `shared/clickhouse-runtime`; ruling 2). A new entry beside
+  `engine.write`, which is untouched with its queue, its ticket and its writer. It is `write` in what it guarantees
+  and in every failure, and its units wait in the one queue with `write`'s. Its own: a caller cancelled while its
+  unit waits, or while it arrived, withdraws it, as with `write`; a caller cancelled once its unit runs is held
+  until the unit has been answered, at the instant at which a caller that was not cancelled would have had its
+  answer (the block committed and read back, or at once where the work wrote nothing; the unit's failure;
+  `outcome-unknown` at the unit's deadline for a commit in doubt, while the writer still resolves the slot). And its
+  sentence on `work`, which may do the adapter's work that belongs inside the unit and enter an exclusion of the
+  adapter's process that nothing holds while it waits for a writing unit of the engine. `engine.holding`
+  (package-private, beside `waiting`) counts the callers that are held, for the suites.
+- **The unit of work** (`ClickHouseUnits`). `transaction` is `engine.writeHolding` and `read` is `engine.read`. The
+  work runs once, inside `root.run`; in a unit that may write the root is validated once more when the work has
+  returned, before the block (also in a unit that wrote nothing). Every unit is submitted alone, so none is given
+  back to be made again. `WritingUnit` and `ReadingUnit` are the storage's views of a unit: the store's own rows
+  (`UnitRows`) and the accounts. `UnitRows` keeps what the unit read and wrote of the kinds that begin with
+  `manure.`: a row is asked of the store once, several keys and ranges are one statement (`getAll`) in calls of 256
+  keys, a range's rows are kept as the keys' are, whether the range was read with keys or by itself, and no further
+  call is made for keys whose rows a range of the first call returned (20.6); a write and a deletion replace what
+  the unit read, and where the rows of a call measure more than one call is answered (`AnswerTooLarge`) its ranges
+  and then its keys are read one by one, no key whose row a range returned among them. A range itself is never
+  answered from what the unit holds. A kind of another
+  adapter is refused there as a broken invariant: those rows go through `view` and `writing`.
+- **The fence** (`RootFence`, `RootAccepted`; the design's 5.2, the owner's Q301). What the start accepted: the
+  receipt's row as the start's unit read it, and the binding's row as the start's work last saw it, read or adopted,
+  where the work asked for the binding at all. Every unit that may write is judged: the two rows ride with its first
+  read of the store's rows, in that statement; before another first use (a write, a deletion, a range, a statement
+  of the storage's own, a view for an adapter, the accounts) they are read by a statement of their own; where the
+  first read falls back to single reads they are read first and judged before any other row (ruling 14); and a unit
+  whose work returned without a use that judged it is judged then, before its block and its answer (ruling 13). A
+  refusal is `StoreRefusal` `root-binding-changed`; the unit wrote nothing, every later call of it fails the same
+  way, and a work that kept the refusal to itself is answered it. A unit that only reads is not fenced. The fence's
+  signal (`RootFence.refused`, `ClickHouseStorage.fenced`) ends once a unit was refused. A storage whose start has
+  not ended its unit of the binding has accepted nothing and runs no unit that may write (`IllegalStateException`:
+  the wiring's error, not the store's).
+- **The start-up port of a serving storage** (`ClickHouseStartup`; ruling 11). `RootBindingStore` over
+  `ClickHouseRootBinding`, which stays what its cases hold. `observe` is that port's and remembers the receipt it
+  found, by its plan's hash and its status. `migrate` is that port's and then `engine.createTables` with the
+  index's staged tables. `initialize` is the one implementation of the unit of the binding
+  (`ClickHouseRootBinding.unit`), through `engine.writeHolding` (ruling 16), with three things in it when the
+  start's work has returned, inside the same entry of the lease (ruling 15): the receipt's row is read and compared
+  with the observation (`root-binding-changed` where it differs; a port that never observed is held to none), the
+  layout of the account kinds is recorded or found recorded (`ClickHouseAccounts.initialize`; ruling 12), and the
+  index's rows are laid out (`ClickHouseRetrieval.migrate(view, None)`: the layout's row, and its row of the queue
+  for each job of the layout before the queue; where the index asks for a further unit, 1 000 jobs or more, the unit
+  is refused `store-layout-unknown`, rulings 20 and 21). The root is validated after them, then the mark is put.
+  When the unit has committed, the fence is given what the start accepted.
+- **The accounts** (`WritingUnit.accounts`, `ReadingUnit.accounts`; `CreatorCheck`). `manure.StoreAuthTxn` and
+  `manure.StoreAuthReads`, Manure's one implementation of its account port, over the account library's storage of
+  the unit's view (`ClickHouseAccounts.writing` and `reading` around the work), under the standard rules and with no
+  effects, as `PostgresAuth` builds them over a connection. The bring-up is `ClickHouseAccounts.initialize`, and a
+  refusal of it is kept for the unit as the fence's is (`UnitRows.kept`; 20.6), since it is no call of the library's
+  row store, which keeps its own failures for the unit. To ask
+  a unit that may write for its accounts is a use of the unit, so the fence is judged first. The creators' part of
+  the identity history is one statement with `LIMIT 1` over `manure.listed` at the unit's snapshot
+  (`length(a1) >= 5 AND a1[5] = {creator:String}`; the design's 3.3 and, for the place, 3.2), the name a parameter.
+- **The composition** (`ClickHouseStorage(engine, root, index, clock)`): `binding`, the units (package-private
+  until a class extends `Metadata`), `fenced`, and `ClickHouseStorage.index(config)`, the retrieval index of
+  Manure's artifacts on this store: the namespace `manure`, the profile `SearchProjection.profile(config)`, and the
+  account adapter's indexing preferences of Manure. `Metadata.background` needs nothing here: the engine has one
+  queue of writers.
+
+### 20.2 What keeps each sentence of the port about a unit, and where the store cannot equal PostgreSQL
+
+`ClickHouseUnits`' Scaladoc has each sentence with what keeps it. In short: "`body` is synchronous and runs once,
+under the validated root lease" is the work inside `root.run` on the engine's thread of the unit; "units that may
+write take effect one after another" is the engine's one queue in the process and the slot of the log between
+processes (`conflict-with-writer` for the unit that lost); "a unit of work that only reads ... each call answers from
+one state" is `engine.read`; "a unit of work fails with what `body` threw, and then nothing of it exists" is the
+engine's; and the fence is `RootMigrationStore`'s "no unit of work that may write ... takes effect for a process whose
+start observed the store without that receipt".
+
+Where it cannot equal PostgreSQL: a unit's bound is on its reads and on its commit, not on its work. A read is
+admitted for 60 s from the unit's opening read, and a unit that has written commits only where its work, the file
+work in it included, returned within them (`unit-too-long` otherwise, with nothing of it existing). The engine
+fails no unit that wrote nothing, whatever its age (`Units.scala`: an empty change set is answered before the time
+is looked at): where its reads were made in time, such a unit is answered however late its work returns, and it
+holds the writers' queue until then. That is the cleaner's pass, whose file work follows its reads, and the Manure
+design says so in the amendment of its 2.6 that binds S2-M2's measurement ("the cleaner's unit is not ended by the
+unit's bound"): the bounds that bite first are the 30 s of the writers' queue and of a request at the gate. This
+section's first form said "bounded as a whole", which the third review corrected (20.6). A unit changes one block
+of rows at the most (`unit-too-large`), where PostgreSQL
+bounds each statement and each pause; the work holds the writers' queue, where a unit of PostgreSQL waits at the
+advisory lock inside its transaction (`admission-timeout` for a unit that waits behind it for the queue's time); a
+unit that only reads sees one state and, with the shared lease, runs beside the units that write; the root is
+validated twice in a unit that may write; no sample of clients but the fence; and the bootstrap of the index is not
+whole in the unit of the binding (its tables are made by `migrate`, outside any unit, and only its layout's row is in
+the unit).
+
+### 20.3 The statements a unit sends
+
+`ClickHouseUnitMeasurements`, run by hand on `c20698378` (it asserts nothing, and no case pins a time): fifteen
+rounds, a database each, two engines a round as two processes have them, through the engine's fault proxy, which
+tells the statements; the time is the median with the least and the most, at a 1-minute load of 47 to 62
+(`measure/units-c20698378.log`; the runs on `302f07152` and `17c62f4c1`, before the second and the third
+review, are kept beside it and have the same statements for the units they have). Every unit sent the same
+statements in all fifteen rounds. The counts of the units of work are pinned by cases of `ClickHouseUnitsSuite` and
+`ClickHouseUnitAccountsSuite`; those of the accounts' operations are the account library's and are pinned there.
+
+| Unit | Statements | What they are | Time, ms |
+|---|---|---|---|
+| a first start, `migrate` | 16 | `laidOut`; the engine's two tables made, their definitions, the recorded floor, the writer's registration; the unit of the layout (the head and the clock, its reads, the block, the read-back); the engine's tables again with the index's two staged tables, the definitions, the recorded floor | 109 (90 to 293) |
+| a first start, the unit of the binding that adopts | 9 | `laidOut`; the head and the clock; the layout and the binding, one statement; the receipt, the accounts' layout and the index's layout, a point read each; a range of the index's jobs; the block; the read-back | 89 (74 to 183) |
+| a second start, `observe` | 4 | `laidOut`; the definitions; the head and the clock; the four reads, one statement | 36 (30 to 64) |
+| a second start, `migrate` | 14 | as the first's, without the first reading of the definitions (`observe` made it) and without the block of the layout and its read-back, and with a page of the chain | 72 (59 to 151) |
+| a second start, the unit of the binding on the stored binding | 8 | as the first's without the range: the index's layout is recorded. It writes the mark alone | 79 (72 to 115) |
+| the accounts' bring-up and the installation of the declared directory, one unit (here the process's first unit of work) | 13 | the head and the clock; the fence's two rows; the accounts' layout; eight ranges of the account kinds; the block; the read-back | 144 (128 to 299) |
+| a unit that may write and uses nothing | 2 | the head and the clock; the fence's two rows, when the work has returned | 24 (22 to 38) |
+| a unit that may write and reads a row | 2 | the head and the clock; the row with the fence's two | 22 (20 to 39) |
+| a unit that may write and writes a row | 4 | the head and the clock; the fence's two rows; the block; the read-back | 46 (40 to 54) |
+| a unit that may write, reads two rows and writes one | 4 | the head and the clock; the two rows with the fence's two; the block; the read-back | 49 (43 to 57) |
+| a unit that only reads, a row | 2 | the head and the clock; a point read | 18 (16 to 23) |
+| a unit that only reads, two rows and a range | 2 | the head and the clock; one statement | 25 (22 to 31) |
+| the accounts: a unit that only reads judges a configured token | 4 | the head and the clock; two ranges; a point read | 37 (33 to 74) |
+| the accounts: a unit that may write judges a configured token (it reconciles first) | 5 | the same after the fence's two rows | 52 (48 to 82) |
+| the accounts: a declared sign-in (the unit that names the hash, the derivation with no unit open, the unit that decides) | 12 | 3 and 9: in each the head and the clock and the fence's two rows; a range, then two ranges and three point reads; the block and the read-back of the second | 283 (254 to 428) |
+| the accounts: a token issued to a session | 11 | the head and the clock; the fence's two rows; three ranges and four point reads; the block; the read-back | 119 (109 to 185) |
+| the accounts: a unit that only reads judges an issued token | 5 | the head and the clock; two ranges; two point reads | 54 (48 to 71) |
+| the accounts: a unit that only reads judges a browser session | 5 | the same | 49 (45 to 75) |
+| the creator check in a unit that only reads | 3 | the head and the clock; the statement over `manure.listed`; the floor's statement | 22 (19 to 53) |
+| the creator check in a unit that may write | 4 | the same after the fence's two rows | 39 (35 to 57) |
+| `Auth.live` in a unit that only reads: a configured token | 3 | the head and the clock; two ranges (the directory) | 29 (26 to 36) |
+| `Auth.live` in a unit that only reads: an issued token | 6 | the head and the clock; two ranges; three point reads | 59 (54 to 75) |
+| `Auth.live` in a unit that only reads: a browser session | 5 | the head and the clock; two ranges; two point reads | 52 (43 to 60) |
+| `Auth.live` ten times in one unit that only reads: an issued token | 51 | the head and the clock; ten times the two ranges and the three point reads | 558 (510 to 647) |
+| `Auth.live` in a unit that may write: an issued token | 7 | as in a unit that only reads, after the fence's two rows | 82 (68 to 109) |
+
+The first unit of an engine that may write also registers its writer and reads the chain (in the table that is
+`migrate`'s unit of each start), and the first unit after another engine's commit reads a page of the chain. The
+sign-in's time is the PBKDF2 derivation.
+
+**What the fence costs.** Its two rows ride with a unit's first read of the store's rows by their keys, and are a
+statement of their own before any other first use. To ask a unit for its accounts is such a use, and every body of
+the service that may write judges its credential first (`Require(auth.live(tx, identity), ...)` in `Artifacts`). So
+in practically every unit of the service that may write, a chunk's included, the fence is one statement more: in the
+table a unit that may write judges a configured token in 5 statements where a unit that only reads has 4. The
+design's 5.2 and its Q-M1 count none "once the unit's reads are one statement" (20.4).
+
+**What a credential costs.** The account rows are read through the unit's view as the engine gives it and are not
+kept for the unit: `UnitRows` keeps the kinds that begin with `manure.` alone. To judge a credential (`Auth.bearer`,
+`Auth.browser`) is three or four statements beyond the opening read, by the table. What a body asks again of the
+caller it has judged, `Auth.live`, is measured by itself, since it does not make the same reads: beyond the opening
+read, two statements for a configured token (the directory's two ranges), four for a browser session (two point
+reads more) and five for an issued token (three). Asked ten times in one unit it is ten times that: 51 statements
+with the opening read, 558 ms. `Search.query` asks it once before the index and once for each hit
+(`Search.scala:175`, `180`): a page of 200 hits is some 400 statements for a configured token, 800 for a browser
+session and 1 000 for an issued token, in one unit that only reads, where the design's N6 and its section 4 read
+the credential once in the unit (20.4, 20.7).
+
+### 20.4 Design amendments (for the integrator: this slice edits neither the design nor the plan)
+
+- **3.4** writes the layout of the account kinds in `migrate`'s unit. It is written in the unit of `initialize`, as
+  the port's sentence and PostgreSQL's adapter have it (ruling 12).
+- **N1** makes `transaction` a unit of `engine.write`. It is the new entry `engine.writeHolding` (ruling 2), and the
+  serving start's unit of the binding runs through it as well (ruling 16).
+- **5.2**, "every unit that may write reads the two rows": they ride with the unit's first read, are a statement of
+  their own before another first use, are read first where that read falls back to single reads, and are read at
+  the end of a unit that used nothing (rulings 12 to 14). The comparison of the binding is made only where the
+  start's work asked for the binding (`adopt` or `stored`): a start that enforces none has none compared.
+- **The start's unit of a serving storage is held to its observation**: it fails `root-binding-changed` where the
+  receipt's row is not the one this port's `observe` found, by the plan's hash and the status. Neither the port's
+  sentence on `initialize` nor the design's row names that failure (the first review noted it for a ruling); the
+  contract's twelve cases pass on the serving port with it (`RootBindingClickHouseServingSuite`).
+- **What the start-up port adds runs inside the lease and before the last validation of the root** (ruling 15): the
+  design's 3.5 has the validation after the work alone.
+- **`store-layout-unknown`** is also the refusal of an index that a start's one unit cannot lay out (rulings 20 and
+  21): no reason was added.
+- **3.3** counts the creator check as one statement. A statement of an adapter's own in a unit is followed by the
+  engine's floor statement, so it is two; the same holds for the catalogue page and the admission of the next parts.
+- **The clock.** `ClickHouseStorage` takes a `java.time.Clock` for the account storage of its units, which the
+  account library takes as a value on this store; the design names none. S2-M4's wiring passes the service's.
+- **The signal of the fence** (`ClickHouseStorage.fenced`) is built and nothing consumes it: S2-M4 ends the process
+  on it, as on `engine.faulted`.
+- **N6 and section 4 read the account rows of a credential check once in a unit.** Here they are read at every
+  check (20.3, "What a credential costs"): the account library reads through the engine's view, and nothing keeps
+  its rows for the unit. Nothing is answered wrongly; a query's cost is not the design's.
+- **5.2 and Q-M1 count no statement for the fence** once a unit's reads are one statement. In the units of the
+  service it is one statement, because their first use is the accounts (20.3, "What the fence costs").
+- **N6 has the receipts of an artifact, asked file by file, read once.** `UnitRows` keeps the rows of a range and
+  never answers a range from them: the same range asked again is a statement again. The member that reads the
+  receipts keeps what it needs of them (S2-M2b).
+- **A start that was answered `outcome-unknown`**, cancelled or not, is not decided by the hold of its caller: its
+  block may still land. The design's 3.5 has the mark of the next start decide such a block; `ClickHouseStartup`'s
+  Scaladoc says so now (the second review's advisory), and S2-M4's wiring goes by it.
+
+### 20.5 Cases of this store alone, and mutations
+
+The ClickHouse lane (`manure/scripts/test-clickhouse.sh`) had 43 cases in 2 suites on the base (`722204bc8`) and has
+81 in 6: the 43 unchanged but for the one line of ruling 10, and 38 new ones.
+
+- `ClickHouseUnitsSuite`, 14: the fence at a unit (a write, a read, a work that keeps the refusal and returns, a
+  work that uses nothing, one that asks only the unit's head and clock; the signal); the binding compared only where
+  the start asked, and a unit that read the rows before a receipt landed loses its slot; a storage that was not
+  started; each kind of first use, with its statements where the fence holds, and refused there with two statements
+  sent and the work going no further; what a unit keeps, with the statements counted, and another adapter's kinds
+  refused; the bring-up of the accounts on a store without their layout, and its refusal kept by a work that
+  returns; a read by keys and ranges, with 300 keys, a range by itself, and keys that a range returned;
+  a first read beyond one answer (two rows of 6 MB), the fence first; the unit's bound on the engine's controlled
+  pace, production's 60 s, with no block sent beyond it; `admission-full` through `transaction`; two readers inside
+  their work, and a writing unit beside a long read, with the shared lease; the same with the exclusive lease, where
+  the second waits; the root replaced inside the work and before it; a caller cancelled after its unit began, which
+  closes the file its unit opened.
+- `ClickHouseStartupSuite`, 8: what `migrate` and the unit of the binding write, and again; another layout of the
+  store and of the account kinds; a start held to its observation, and a storage whose start accepted the store
+  with a receipt writes; the fence by what each of three starts accepted (its work adopted, only read the stored
+  binding, asked for none); the root replaced while the unit reads the layout of the accounts; the lease held by
+  the unit's thread at each statement of the preparations, on the exclusive lease; a start cancelled while its work
+  is inside; an index of 1 000 jobs without its layout's row.
+- `ClickHouseUnitAccountsSuite`, 4: the accounts through Manure's port in both kinds of unit (a credential not judged
+  before the declared directory is installed; the installation; a configured token; a declared sign-in through the
+  derivations; a token issued, stamped by the storage's clock); the fence before the accounts; the creator check
+  over planted rows; a signup of the imperative accounts refused for a creator's name.
+- `RootBindingClickHouseServingSuite`, 12: the contract of `RootBindingStore`, unchanged, on the start-up port of a
+  serving storage (`ClickHouseServingLeg`).
+- The engine's `HoldingSuite`, 7, in the engine's lane (`shared/scripts/test.sh clickhouse`).
+
+No case is decided by real time: a unit is kept inside its work by a latch, a block inside the engine's proxy or a
+wire of the case, a step is made at a statement by a wire that calls the case before it sends, and a deadline is met
+on the engine's controlled pace (`ManualPace`). Four waits have a guard of 20 s of real time, which fails a case
+whose other side never comes and decides none that passes, as `Engines.await` does for the engine's suites:
+`Holding.await` (the engine holds a cancelled caller), the suites' wait for a thread at the exclusive lease, their
+wait for the fence's signal, and `HoldingSuite`'s wait for a caller that is let go at `outcome-unknown` (the first
+review's `two-20s-guards-not-listed`, which the integrator ruled not built: ruling 20).
+
+**Mutations** of the slice's main code, by a script that applies one to the worktree, runs the suites that hold it
+on an owned server and puts the file back (`tools/mutate.py`; for each, its diff, the log of the run and its status,
+and a line in `SUMMARY.tsv`): 49 on `302f07152` before the second review (`mutations/`), and all of them again with
+six more on `17c62f4c1`, the code as it was after it (`mutations-2/`), and all 55 with three more on `c20698378`,
+the code as it is after the third (`mutations-3/`): 58, and every one fails at least one case; none survives. The
+six: a range by itself not kept; the later calls of a read not held against what the first returned; the bring-up's
+refusal not kept, and `kept` that keeps nothing; the fence's signal raised by a unit that the fence passes; and the
+preparations of the start-up port alone outside the lease, with the validation still after them. The three: the
+fallback that reads the keys before the ranges; and the later calls not held against the first at each of the two
+places that make them, the first read of a unit that may write and every other read. The 49:
+
+- The engine's entry, 2: the hold removed, so that a cancelled caller is let go at once as with `write` (4 of
+  `HoldingSuite`'s 7 cases fail, each at its guard); and a caller held until the writer has ended its work on the
+  unit instead of until the unit's answer (the case of the commit in doubt fails, and no other).
+- The unit, 23: no look at the end of the work; a kept refusal not raised again; a unit that nothing judged not
+  judged at its end (ruling 13 reverted); the fence that does not refuse, and one that does not raise its signal;
+  each first use without its judgement (a write, a deletion, a range, a statement, the two views, and the first read
+  judged only at the end); the fallback that reads the fence's rows among the others (ruling 14 reverted); the rows
+  of a range not kept; a first call without room for the fence's two keys; the keys after the first call not read;
+  a write, and a deletion, that leave the row as the unit read it; any kind asked of the store's rows; no validation
+  of the root after the work; the work of a writing unit, and of a reading unit, outside the lease; and a writing
+  unit over `engine.write` (the case of the held caller fails at `Holding.await`).
+- The fence, 4: the receipt not compared; the binding not compared; a binding compared that no start asked for; a
+  storage that was not started and writes.
+- The accounts, 7: handed out unjudged; the creator check not bound into the account port (the signup's case
+  fails); the check at every place of `a1`; without the length; without the encoding's refusal; the system's clock
+  for the account storage; a bring-up that does nothing.
+- The start-up port, 13: nothing accepted of the binding; `stored`, and `adopt`, that do not ask; the root validated
+  before the preparations (ruling 15 reverted); the serving start over `engine.write` (ruling 16 reverted); an index
+  that asks for more units passed; no layout of the accounts, and none of the index; the observation not held; the
+  fence given nothing; the index's tables not made; the receipt not accepted; and the unit of the binding outside
+  the lease, which a case of `ClickHouseRootPortsSuite` fails (the two-argument port's and the serving port's unit
+  are one implementation).
+
+### 20.6 Two authors, the first review, and the rulings
+
+The first author built the build's dependencies (`0ea30825d`), the engine's entry (`f0f7343ed`), the reason
+(`d48417e8c`), the unit and the fence (`e5aa34f82`) and the start-up port with the preparations (`1f770ace3`), and
+stopped there. That commit was reviewed as a candidate by both reviewers. What they found in the code, as the
+integrator ruled it (`rulings/s2-m2.md`, entries 13 to 21), and what the second author built:
+
+| Finding | Ruling | Built |
+|---|---|---|
+| a unit that may write and uses nothing of its rows, or only its head and clock, is not fenced | 13 | every unit that may write is judged, at its end where nothing judged it (`68a826242`) |
+| on the fallback to single reads the fence's rows are read among the others and judged last | 14 | they are read first, by themselves, and judged (`68a826242`) |
+| the start-up port's preparations run after the last validation of the root, outside the lease | 15 | inside the lease, the validation after them (`c8d42e24f`) |
+| the serving start's unit lets a cancelled caller go | 16 | it runs through `engine.writeHolding`; the port over the root's rows stays on `engine.write` (`c8d42e24f`) |
+| cases that did not hold what they said (a refusal kept and returned; the binding of a start that asked; the first uses; the reads of `UnitRows`; a commit in doubt; the unit's bound) | 17, 20 | the cases, each with a mutation that fails it (`68a826242`, `c8d42e24f`, `294ffec47`, `656f24fdc`) |
+| a wait of `HoldingSuite` that could not end; two waits for the fence's signal without a guard | 17, 20 | the arrivals are told by the callers; the waits have the suites' guard (`294ffec47`, `68a826242`, `c8d42e24f`) |
+| an index that cannot be laid out fails as `IllegalStateException` | 20, 21 | `StoreRefusal`, the existing `store-layout-unknown` (`c8d42e24f`) |
+| the engine's README on the entry of the shared lease | 20 | it waits for nothing and is refused once a close began (`294ffec47`) |
+| the accounts and the creator check, the texts, the mutations, the verification: not built | 18 | `6bddcd552`, `656f24fdc`, `302f07152`, this section |
+
+The second review was of `bbf3ecb6f`. One reviewer required no change; the other required three, on the code as
+the first review had left it or as this round built it. No ruling was made on them: the second author found each
+right on the code and built it, with the reviewer's schedule as a case that failed first and a mutation.
+
+| Finding | Built |
+|---|---|
+| `UnitRows.range` did not keep its rows, and `read` asked in a later call for keys whose rows a range of the first call had returned (N6) | a range's rows are kept; the later calls are those keys that the unit does not hold then (`92241383e`) |
+| a work that caught the refusal of the accounts' bring-up (`AccountFailure` `config`) and returned committed what else it had written | the refusal is kept for the unit and raised when the work has returned (`UnitRows.kept`; `92241383e`) |
+| no case held that the start-up port's preparations run inside the lease: the case and its mutation moved the validation with them | a case on the exclusive lease that asks, at each statement of the preparations, whether the unit's thread holds the lease; a mutation of the preparations alone (`17c62f4c1`) |
+| advisories: the signal's "not before" asked by a race; `ClickHouseStartup`'s sentence on a held start, wrong for a commit in doubt; the costs of a credential and of the fence not in this section | `RootFence.signalled`, asked without a wait; the sentence; 20.3 and 20.4 (`17c62f4c1`, this section) |
+
+The third review was of `ed5616496`. Again one reviewer required no change and the other two, and no ruling was
+made on them; both were right and are built.
+
+| Finding | Built |
+|---|---|
+| on the fallback to single reads every key was read before the ranges, so a key whose row a range returns was fetched twice (N6) | the ranges first, then the keys that the unit does not hold (`c20698378`) |
+| the Scaladoc, the README and this section said that a unit is bounded as a whole, its work included; the engine fails no unit that wrote nothing | the three texts say what the bound is on (20.2); a reading of the bound's case holds a late work that wrote nothing (`c20698378`, this section) |
+| advisories: the later calls of a writing unit's first read had no reading of their own; a query's cost was derived from `bearer`'s and `browser`'s statements, which are not `live`'s | a reading, and a mutation of each of the two places; `Auth.live` measured, five units (20.3) |
+
+### 20.7 What the next part takes over (S2-M2b, an artifact's rows)
+
+- **The views.** `WritingUnit` and `ReadingUnit` are what the members are built over: `rows` (`UnitRows`: `get`,
+  `all`, `read` by keys and ranges, `range`, `select`, `put`, `delete`, `head`, `stamp`), and `rows.view` and
+  `rows.writing` for an adapter that reads and writes its own rows in the unit (the index: `index.on(...)`). Each is
+  a use that the fence judges. `ClickHouseUnits` and `ClickHouseStorage.units` are package-private until a class
+  extends `Metadata` (S2-M2c). The retrieval adapter keeps no failure for its caller's unit, as the account
+  library's row store does: a call of the index in a unit goes through `rows.kept`, as the accounts' bring-up
+  does, so that a refusal of the index that a work kept to itself ends the unit (the third review's note).
+- **`manure.listed`.** The creator check reads the creator at `a1[5]` (`CreatorCheck.Creator`), as the design's 3.2
+  places it: the codec of that kind writes it there, and a case of the check then runs over rows the storage wrote
+  (here they are planted). The index's preference keys (`IndexingPreferenceLayout.key`) are to be held against the
+  owner ids that the projection gives the index.
+- **Large rows, and long units.** `UnitRows` keeps the rows of every range, and a call whose rows measure more than
+  a sixth of the engine's answer bound falls back to one statement a key. A manifest is up to one request long:
+  which rows a unit reads together, and in which order, is decided with the artifact's rows. A unit that pages
+  through a kind holds every page until it ends: the cleaner's pass and the removals in parts are cut into units
+  with that in mind. A range asked again is a statement again: the receipts of an artifact, file by file, are kept
+  by the member that reads them.
+- **The cost of a credential** (20.3): for S2-M3, whose query judges the credential once for each hit, a view that
+  keeps the account rows of a unit, or one judgement a unit; and for S2-M2c's measurement, the statement of the
+  fence in every unit of the service that may write.
+- **The cleaner's pass and the unit's bound** (20.2): a unit that wrote nothing is not ended at 60 s and holds the
+  writers' queue for its whole length. S2-M2c measures the pass against the queue's 30 s, as the design's amendment
+  says, and not against a failing unit.
+- **A statement of the storage's own costs two statements** (20.4): the catalogue page and the admission count so.
+- **`observe`'s question** whether the store holds an artifact (17.10) may ask `manure.listed` once the kind is
+  written.
+- **The port's sentence** "No store of this kind is built yet" (`RootMigrationStore`) stays until a class extends
+  `Metadata` on this store: the fence is built, and no store that serves is.
+- **For S2-M4:** the storage's `fenced`, the clock, the lease's kind and the shared gate in the wiring; which
+  failures are the store's own (`StoreRefusal` with `root-binding-changed`).
+
+### 20.8 Found, and not changed
+
+- `ClickHouseLeg.scala` (S2-M1's) says that the leg has "the two root ports over a deployment's store, and nothing
+  else": the serving port's leg is a file of its own (`ClickHouseServingLeg.scala`), and that sentence is the
+  slice's that builds the leg's fixture.
+- `FaultSuite`'s case of a commit in doubt at the unit's deadline is decided by a unit of 2 s of real time (the
+  engine's, older than this slice); `HoldingSuite`'s new case of the same state runs on the controlled pace.
+- Under the standard rules of the accounts no session has an end, so nothing a unit that only reads answers depends
+  on the clock that `ClickHouseAccounts.reading` is given: only the stamp of an issued token is held by a case.
+- `engine.holding` and `RootFence.refused` have no consumer in main code yet (the suites, and S2-M4).
+- A unit that no use has judged reads the fence's rows when its work has returned (ruling 13). Where the work
+  returns after the unit's bound, that read is a late read and fails `unit-too-long` by the engine's rule. No case
+  holds it: the server's clock decides a read, the engine's controlled pace does not move it, and no case is
+  decided by real time. Every body of the service uses its unit first.
+
+## 21. Chronicle on ClickHouse: what a job reads of its source's publication, and a window's decision (slice A3-3, 2026-12-06)
+
+Branch `agent/chronicle-clickhouse-decisions`, base `ee50fb073` (the tree of the landing merge with `main`);
+evidence `.local/storage-ports/evidence/chronicle-clickhouse-decisions/`. The embedding-models campaign on `main`
+gave the port `IndexCheckpoints` two members that its worker asks of every store: `publishedContent(claim)` once
+for every job and `windowDecision(claim, key, published)` for every annotation window. The merge answered both as
+not built on Chronicle's ClickHouse storage, so every case of the ClickHouse leg in which a worker runs failed
+(`failing-first-publication.log`: `PublicationClickHouseTest`, 5 of 5). This slice builds both for the state in
+which one embedding space of an annotation identity is registered. **No statement of PostgreSQL and no line of the
+in-memory archive changed, no contract case's body, name, assertion or bound, and the layout's number stays 6.**
+(`IndexCheckpoints.scala` gained comments: 21.1.)
+
+### 21.1 What the two members guarantee on each store
+
+A profile's *annotation identity* is its policy and its descriptor; registered profiles of one identity differ in
+the embedding space alone.
+
+| | PostgreSQL | in memory | ClickHouse |
+|---|---|---|---|
+| `windowDecision`, no second space of the claim's annotation identity registered | `windowWork` and nothing else (`IndexCheckpoints.decision`: `read`, `reuse`, and of `PublishedDecisions` the one question `secondSpace`) | the same (`MemoryPublications.decision`) | the same, one body for both reads (`CheckpointPorts.taken`): `Accepted`, `Reused` (the run's reference recorded by one unit, `Units.WindowDecision`) or `Undecided`, whatever `published` says, which is not read |
+| `windowDecision`, a second space registered | the rule of U7.R11 (`PublishedDecisions.read`): `Accepted`, `Reused`, `Undecided` or `Unmatched` | the same rule | **refused**: `NotBuilt`, slice A3-4; in the read and in the unit at its own head; nothing written |
+| a claim that is not current; then a key that is no decision's | `stale-claim`; `internal` | the same | the same, in either state |
+| `publishedContent` | one statement (`PublishedDecisions.published`) | `MemoryPublications.content` | one unit that only reads: the same answer in either state (21.3) |
+| `publishedContent` for a confirmed owner rebuild's run | None | None | no run of this store is a rebuild's yet (slice A5): nothing to read |
+| `checkpoint(claim, key)` of a reference, a second space registered | verifies the named decision where the content hash's check does not show it (U7.R12) | the same | the content hash's check alone, as with one space: this store records a reference by the key's content hash alone, to work of a job of the claim's own profile, and no job's run records one to a decision in that state (its first `windowDecision` is refused). Slice A3-4 builds the rule |
+
+The port's Scaladoc says the last three rows of the ClickHouse column now (`IndexCheckpoints.checkpoint`,
+`windowDecision`, `publishedContent`; commit `161195713`, comments alone): the sentence "the store on ClickHouse,
+which has no publications" was untrue since slice A3.
+
+### 21.2 The state that refuses, and what a deployment would meet
+
+The state can arise on this store: `ClickHouseStorage.firstPhase` registers the profile that a start declares
+(`ch.space`, `ch.profile`), so a start under another embedding space of the same annotation identity registers a
+second space. It retargets nobody here (the start's retargeting is slice A3-4's). The registered rows are immutable
+and nothing removes one, so **from that start on a job of that annotation identity that reaches an annotation
+window ends at the read of its first window's decision** (a job without windows, of an empty source, reads no
+decision and does not meet the refusal): each attempt is recorded as the worker's own fault (`worker-fault`, the line `job failed
+... exceptionClass=chronicle.storage.clickhouse.NotBuilt`), no model is called, nothing is authorized and no
+reference is recorded, until slice A3-4 is built. This slice builds no refusal of that registration. No
+configuration can select this store; the integrator lists the rule of the second space as binding before one can.
+
+The refusal is by the store's rows and never by the deployment's catalog: another process's start can register the
+space while a worker runs. The read asks at its head; the unit that records a reference asks again at its own. A
+start that commits between the two is found by the unit, which is refused `NotBuilt` and leaves nothing but the
+start's two rows; a start that commits while the unit is open refuses the unit for the other writer
+(`conflict-with-writer`: nothing of it exists), and the unit made again is refused `NotBuilt`.
+
+### 21.3 The rows read, and the units
+
+- `windowDecision`: what `windowWork` reads, in the unit's one statement of several reads: the claim's authority
+  (`ch.job`, `ch.src`, `ch.user`, `ch.target`), the run's checkpoint and reference at the key's coordinates
+  (`ch.ckpt`, `ch.ckref`), the candidates of the key's content hash by the claim's profile (`ch.ckhash`), and one
+  range more: the first page of the registry (`ch.profile`: space, policy, descriptor). The second space is
+  PostgreSQL's `secondSpace` over those rows (`Registry.secondSpace`): a row of the claim's profile's policy and
+  descriptor on another space; a second profile of the identity on the same space is none, a claim profile that
+  is not registered has none. The registry holds one row for each profile that a start ever declared: it grows
+  with the deployments' configurations and never with the archive (a page more for every 1,000 beyond the first).
+  A read first (the run's own work or a miss: one head, nothing written); where another run's decision is found,
+  one unit decides again at its own head and puts the `ch.ckref` row that `windowWork` puts.
+- `publishedContent`: one unit that only reads. The statement that reads the claim's authority gives the source's
+  row, which names the published generation and its revision, and the row of the claim's profile, by its key (since
+  the first review, 21.11: before, the registry's page). None where nothing is published. Else the generation's row by its key (`ch.gen`) gives its profile: None unless that profile and the
+  claim's are registered profiles of one annotation identity. A generation of the claim's revision is answered
+  with the claim's count of messages; one of another revision with its own revision's count when the two revisions
+  are of one epoch and the published one holds no more messages, by the typed columns of the two revisions' rows
+  (`Reads.extents`: `s1` the epoch, `n1` the count; no envelope is fetched). A row that is missing answers None,
+  as PostgreSQL's join does.
+
+### 21.4 The costs, pinned
+
+Statements on the engine's wire; the opening read, the read of several keys and ranges, a key, the floor after a
+statement of the storage's own, the block and its read-back are the engine's own.
+
+| Operation | Statements | Pinned in |
+|---|---|---|
+| `windowDecision`, a window no run has decided | 2 (opening read, several reads), as `windowWork` | `ClickHouseJobCostsTest` |
+| `windowDecision`, the run's own decision | 4 (+ the value's stage, floor), as `windowWork` | the same |
+| `windowDecision`, another run's decision taken by reference | 10, one block of one row version: `windowWork`'s list and block | the same |
+| `windowDecision`, a reference of the run | 5, as `windowWork` | the same |
+| the question whether a second space is registered | 0 while the registry fits one page (fewer than 1,000 profiles): a range of the unit's one statement; one statement more for each further page, a full last page the probe of the empty next one, in the read and again in the unit | by the four above (mutation m12: a statement more fails) and, since the first review, by a case over a planted registry (21.11) |
+| `publishedContent`, nothing published | 2 (opening read, several reads) | `ClickHouseJobCostsTest`; a worker's run in `ClickHousePublicationCostsTest` |
+| `publishedContent`, a generation of the claim's revision | 3 (+ key of `ch.gen`) | `ClickHousePublicationCostsTest`, the first of the two |
+| `publishedContent`, a generation of another profile than the claim's (since the first review, 21.11) | one more, the key of `ch.profile`. FOUR where the comparison of the two profiles ends the read (the generation's profile is not registered, or is of another annotation identity) or the generation is of the claim's revision. SIX where the two profiles are of one annotation identity and the revisions differ: the extents of both revisions and the engine's `floor` are read before the answer, whether that is the content or None (another epoch, or a published revision that holds more messages) | the four by `ClickHousePublicationCostsTest`, the first of the two; the six by reading (`ChronicleLedger.scala:439-445`: the extents are read once the profiles are of one identity and the revisions differ) and pinned by no case |
+| `publishedContent`, a generation of an earlier revision | 5 (+ key of `ch.gen`, the extents of the two revisions, floor) | `ClickHousePublicationCostsTest`, a worker's run |
+
+So a job's run gains 2, 3 or 5 statements by `publishedContent` and no block (one more for a generation of another
+profile than the claim's, which no job of this store meets before a retargeting exists), and nothing by
+`windowDecision` over the `windowWork` it replaces while the registry fits one page. A run that takes no other run's decision makes no unit of either name.
+
+### 21.5 The cases
+
+- **The leg.** The first whole run of the ClickHouse lane on the merged tree, at the commit that builds the two
+  members (`15f96b8f8`): 50 suites, 501 cases, 2 failed, both by the test adapter's `register`
+  (`first-lane-chronicle-clickhouse.log`). Every leg in which a worker runs passed.
+- **Two cases wait** on the ClickHouse leg under a new `StorePart.SecondSpace`, which the in-memory and the
+  PostgreSQL adapter have and the ClickHouse adapter lacks (commits `948581c01` and `d3afa64d1`; a registration line
+  is the only change; the first of the two is written
+  `on(StorePart.Content,StorePart.Jobs,StorePart.Publications,if(second) StorePart.SecondSpace else StorePart.Publications)(`,
+  where the repeated `StorePart.Publications` only keeps the list one level deep for the script that makes the
+  README's tables, `chronicle/scripts/clickhouse-legs.py`, which now tells such a registration as one whose part
+  depends on its value): `IndexCheckpointsTest.scala:112`, "a reference read with a key that carries no content hash: where a
+  second embedding space of the claim's annotation identity is registered, ..." (its counterpart for no second
+  space keeps running), and `:139`, "where a second embedding space of the claim's annotation identity is
+  registered, a reference at a decision's coordinates that names accepted work of the stage Annotation at another
+  part than 0 ...". Both call `ContractStore.register`.
+- **The adapter.** No case of the state with one space needs a member that the adapter lacks. Its six members that
+  only a second space needs (`under`, `register`, `run`, `continuations`, `spaceChanges`, `references(job, run)`)
+  raise `NotBuilt` as before and name slice A3-4 (commit `62b478ace`, labels alone).
+- **This store's own**, `ClickHouseDecisionsTest`, seven cases: `publishedContent` in each answer with one space
+  (nothing before a publication; the claim's revision; a later revision of the epoch; a revision of the epoch with
+  fewer messages than the published one, a planted state; another epoch with fewer, as many and more messages;
+  under the claim's authority; no block); across profiles (another annotation identity; a profile that no start
+  registered; a second profile of the identity on the same space; another space of the identity, for a claim of
+  either space, where the decision's read is refused); `windowDecision` as `windowWork` in each answer, with the
+  row it records; the refusal by the read (the store's rows and slots unchanged); by the unit at its own head
+  (nothing but the start's two rows); behind a unit refused for the other writer; and a worker's attempt in that
+  state. The same revision's claim is the Complete job queued again as an owner's retry leaves it (slice A5),
+  planted: no port of this store gives a published revision's job a claim yet.
+
+### 21.6 The pinned case that followed the design (the owner's Q358)
+
+One, in a commit of its own (`7560627e4`): `ClickHouseJobCostsTest`, "what a claim and the operations of a claimed
+job cost: ...". The first read of the window that the case counts "as a worker without annotation continuations
+indexes it" was `windowWork` for a decision's key and is `windowDecision`, as a worker reads a decision now; the
+list is the same (`reads`) and the window's sum stays 28 statements. The old line is kept beside it, before the
+counted window. The case passed untouched: there was no failing run to keep. The lines of 21.4 are new lines of
+that case and of two cases of `ClickHousePublicationCostsTest` (commit `52fc1ea93`).
+
+### 21.7 Mutations
+
+Sixteen, each applied alone to the main sources and reverted (`mutations/`: the diff, the log, `summary.txt`); each
+fails a named case by an assertion, none by time.
+
+| Mutation | Fails |
+|---|---|
+| m01 `publishedContent` answers a generation whatever annotation identity its profile is of | `ClickHouseDecisionsTest`, "the published generation is a job's publication only where ..." |
+| m02 it does not compare the epochs of the two revisions | "what a job reads of its source's publication: ..." (another epoch, as many messages and more) |
+| m03 it does not compare the two counts of messages | the same case (the revision of the epoch with fewer messages) |
+| m04 it answers a claim that is not current | the same case |
+| m05 it answers a generation of another revision with the claim's count | the same case and the case across profiles |
+| m06 `windowDecision` takes nothing unless the caller calls the window published | four cases of the suite |
+| m07 it does not refuse a key that is no decision's | "where one embedding space ..." and "where a second embedding space ... is refused ..." |
+| m08 it answers as with one space where a second space is registered | five cases: the refusal's four and the case across profiles |
+| m09 the unit that records the reference does not ask again | "a start that registers a second embedding space after the read ... and before the unit ..." |
+| m10 a second profile of the identity on the same space counts as a second space | "where one embedding space ..." and the case across profiles |
+| m11 an annotation identity is the policy alone | the case across profiles |
+| m12 `windowDecision` reads the registry by a statement of its own | `ClickHouseJobCostsTest` |
+| m13 `publishedContent` fetches the two revisions' rows by their keys | `ClickHousePublicationCostsTest` |
+| m14 the unit of `windowDecision` has `windowWork`'s name | `ClickHouseDecisionsTest` |
+| m15 `publishedContent` reads the registry by a statement of its own | `ClickHouseJobCostsTest`, `ClickHousePublicationCostsTest` |
+| m16 a decision taken from another run is answered as the run's own | `ClickHouseDecisionsTest` |
+
+### 21.8 The suites of `main` without a ClickHouse leg, and their slices
+
+Four contract suites came with the embedding-models campaign and have an in-memory and a PostgreSQL leg alone. Each
+needs what this slice does not build, by the members of the test adapter that its cases call:
+
+| Suite | Cases | Slice |
+|---|---|---|
+| `PublishedDecisionContract` | 10 | A3-4 (the rule with a second space; `under`, `register`, `continuations`); three of its cases also need an owner's retry or rebuild (A5) |
+| `EmbeddingSpaceJobContract` | 13 | A3-4 (a job across a change of the space: `under`, `run`, the runs that a run continues) |
+| `EmbeddingSpaceStartContract` | 9 | A3-4 (the start's retargeting and its record: `under`, `spaceChanges`) |
+| `EmbeddingSpaceSearchContract` | 7 | A4b-3 (`SearchIndex.embeddingProgress`, the widths of a session's vectors), after A3-4 (`under`) |
+
+### 21.9 Found, and not changed
+
+- `checkpoint(claim, key)` of a reference by a key without a content hash reads whatever the reference names where
+  a second space is registered, as with one space (21.1): the port says so of this store; no worker reaches it
+  there. Slice A3-4.
+- `windowWork` for a decision's key records a reference by the content hash in either state, on every store: it
+  "is the same for every key and in every store". The worker asks it for embedding parts alone.
+- A start under another embedding space registers the second space and nothing refuses it (21.2): binding before
+  this store can be selected.
+- The removal of the embedding parts of ended runs (`StorePart.PartRetirement`) and `SearchIndex.embeddingProgress`
+  (A4b-3) are as the merge left them.
+
+### 21.10 Evidence, and the verification of the first round
+
+`failing-first-publication.log` (the base); `first-lane-chronicle-clickhouse.log` (the first lane);
+`runs/` (the suites of the inner loop); `mutations/`; the final lanes of the first round at `d3afa64d1`, kept under
+names ending `-r1` since the second round, whose runs took the names without it (21.11):
+`final-chronicle-postgres-r1.log` (265 suites, 3,067 cases, 0 failed, exit 0) and
+`final-chronicle-clickhouse-r1.log` (50 suites, 499 cases, 0 failed, exit 0: the first lane's 501 less the two
+cases that wait); the fast lane (`final-chronicle-fast-r1.log`: 88 suites, 1,076 cases, 0 failed) and the
+backend's `Test/compile` (`final-backend-compile-r1.log`).
+
+### 21.11 After the first review of `9192441cb` (2026-12-06; the integrator's rulings 3 to 7)
+
+The first review did not approve: the gate's check of the kept lanes did not recognise the PostgreSQL run (the
+integrator's wrapper, ruling 3: nothing of the slice; that run is kept as `final-chronicle-postgres-r1.log`), and
+the second family asked for changes. What the rulings built, each a commit of its own:
+
+- **Ruling 4a, `publishedContent` reads no page of the registry** (`de5e8d2a8`). It compares the two profiles that
+  its rule names: the claim's, by its key, in the statement that reads the claim's authority, and the generation's
+  own, by its key, only where it is another profile than the claim's. That profile is known only once the
+  generation's row is read, so it is a statement more, which no job of this store meets before a retargeting
+  exists: four (opening read, several reads, key of `ch.gen`, key of `ch.profile`; pinned) where the comparison of
+  the two profiles ends the read or the generation is of the claim's revision, and six where the profiles are of
+  one annotation identity and the revisions differ (the extents of both revisions and the engine's floor are read
+  before the answer, the content or None; by reading, `ChronicleLedger.scala:439-445`, pinned by no case). The
+  lists for a generation of the claim's own profile stand: 2, 3 and 5 (the 5 likewise whatever the extents give).
+  All of them are bounds for a registry of any size (21.4).
+- **Ruling 4b, what `windowDecision`'s question costs beside a large registry**, said and pinned (the same commit).
+  The question is over the whole registry, which this layout keys by the profile's name; it stays a read of the
+  registry's pages with the unit's reads, at both heads. Not built: a second key of the registry (a layout change),
+  a limit of registered profiles (product behaviour) and a query of its own (a statement more for every window).
+  It costs no statement while the registry fits one page, fewer than 1,000 profiles (`Users.PageRows`), and one
+  statement more for each further page, a full last page costing the probe of the empty next one, in the read and
+  again in the unit. The registry gains a row only when a start declares a profile that was never declared before:
+  it grows with a deployment's changes of configuration, and not with the archive or the load. A new case of
+  `ClickHouseJobCostsTest` plants the registry: 999 profiles, 2 statements; 1,000, 3 (the probe); 1,500, 3;
+  another run's decision taken by reference beside 1,500, 12 (the range in the read and again in the unit);
+  `windowWork` beside 1,500, 2; and a second space registered in the registry's second page is found.
+- **Ruling 5, which jobs meet the refusal** (`9dc45c319`, and the texts of 21.2 and of the README): a job that
+  reaches an annotation window ends at its first decision; a job without windows does not meet the refusal.
+- **Ruling 6, a second space of another annotation identity** (`5fe048349`): a case in which another annotation
+  identity has two spaces and the suite's own has one; the suite's claim is answered as `windowWork` answers, the
+  other identity's claim is refused.
+- **Ruling 7, the lease at the commit of the unit that records a reference** (`c637f4ced`): a case of the slice's
+  own suite holds that unit past the lease's end: `stale-claim`, one block sent and refused, no `ch.ckref` row.
+
+`ClickHouseDecisionsTest` has nine cases now. Mutations of this round, each failing a named case
+(`mutations/summary-r2.txt`): the five of `publishedContent` and the two of its costs again on its new code (m01
+to m05, m13, and m15 as "the claim's profile by a statement of its own"); m17, the question asks whether any
+profile is registered on another space, whatever its annotation identity (fails the case of ruling 6); m18, the
+unit does not rely on the lease (fails the case of ruling 7); m19, the question is asked of the registry's first
+page alone (fails the case over the planted registry).
+
+The final verification again at `c637f4ced`, each run once: `final-chronicle-postgres.log` (265 suites, 3,067 cases, 0 failed, exit 0),
+`final-chronicle-clickhouse.log` (50 suites, 502 cases, 0 failed, exit 0), the fast lane (88 suites, 1,076 cases, 0 failed) and the backend's `Test/compile`. The runs of
+round 1 are kept under names ending `-r1`.

@@ -23,6 +23,10 @@ import scala.collection.mutable.ListBuffer
 abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** What every case here needs of its store: sessions, their jobs, publications and the search index. */
+  private val searched=List(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Search)
   private val none=SearchFilter(None,None,None,None,Nil)
   private val east=List(1.0,0.0,0.0)
   private def lexical(text: String,filter: SearchFilter=none,limit: Int=100,offset: Int=0): SearchQuery = SearchQuery(text,SearchMode.Lexical,filter,limit,offset)
@@ -87,7 +91,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   private def shown(filter: SearchFilter): String =
     List(filter.project.map("project "+_),filter.after.map("after "+_),filter.before.map("before "+_),Option.when(filter.tags.nonEmpty)(filter.tags.mkString("tags ",",",""))).flatten match { case Nil => "no filter"; case parts => parts.mkString(", ") }
 
-  test("the corpus is what is published of the sessions a reader may read: an unpublished head, a newer head's metadata, a replaced generation and another owner's session contribute no hit, count, facet or tag") { withStore { s =>
+  on(searched*)("the corpus is what is published of the sessions a reader may read: an unpublished head, a newer head's metadata, a replaced generation and another owner's session contribute no hit, count, facet or tag") { withStore { s =>
     val (first,firstPieces)=published(s,"a",List("alpha one","alpha two"),List(east,east),_.copy(project=Some("kept"),tags=List("source-kept")),List("generated-kept"))
     s.archive.ingest("a",Fixtures.snapshot().copy(metadata=Fixtures.snapshot().metadata.copy(project=Some("unpublished"),tags=List("source-unpublished"))))
     published(s,"b",List("alpha private"),List(east),_.copy(project=Some("private"),tags=List("source-private")),List("generated-private"))
@@ -116,7 +120,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.tags("a",tagQuery("kept",None,100)),Nil)
   }}
 
-  test("authorization precedes counting and every candidate limit: sharing, its end, a disabled owner and a purge decide the corpus of the next read in every mode") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("authorization precedes counting and every candidate limit: sharing, its end, a disabled owner and a purge decide the corpus of the next read in every mode") { withStore { s =>
     val (own,_)=published(s,"a",List("needle own"),List(List(0.0,1.0,0.0)))
     val (shared,_)=published(s,"b",List("needle shared"),List(east))
     published(s,"c",List("needle private"),List(east))
@@ -140,7 +144,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
   }}
 
-  test("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
+  on(searched*)("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
     // The reader's one piece is far from the vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
     val (own,_)=published(s,"a",List("needle own"),List(List(1.0,1.0,0.0)))
     val foreign=storedPieces(s,"b",SearchPolicy.candidatesPerLeg+1,index => List(1.0,(index+1)*0.0001,0.0))
@@ -157,7 +161,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((ids(theirs),theirs.total,theirs.rankingLimit),(List(foreign),1,Some(SearchPolicy.candidatesPerLeg)))
   }}
 
-  test("a lexical search has no candidate bound: two sessions, each of more matching pieces than a leg's bound, are both hits, and the count is 2") { withStore { s =>
+  on(searched*)("a lexical search has no candidate bound: two sessions, each of more matching pieces than a leg's bound, are both hits, and the count is 2") { withStore { s =>
     // The empty text matches every piece on every backend, so each session matches with 1,001 pieces: a leg cut at
     // 1,000 pieces, in an order that keeps a session's pieces together, holds pieces of one session only, whichever
     // session's id is the lesser. Exact: a lexical search consults no vector index.
@@ -167,7 +171,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(pages(s,"a",lexical("",limit=1),None),(result.hits,Set(2)))
   }}
 
-  test("a reader that is no enabled user has an empty corpus, and no semantic leg") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a reader that is no enabled user has an empty corpus, and no semantic leg") { withStore { s =>
     published(s,"a",List("needle"),List(east)); s.share("a","b"); s.disable("b")
     val empty=s.search.search("b",lexical(""),None)
     assertEquals((empty.hits,empty.total),(Nil,0))
@@ -175,7 +179,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("b",SearchQuery("",mode,none,10,0),Some(east))).code,"unauthorized"))
   }}
 
-  test("filters narrow the corpus before counting: project and branch exactly, the start time within inclusive bounds, every tag among the metadata's or the generation's") { withStore { s =>
+  on(searched*)("filters narrow the corpus before counting: project and branch exactly, the start time within inclusive bounds, every tag among the metadata's or the generation's") { withStore { s =>
     val (chosen,_)=published(s,"a",List("one"),List(east),_.copy(project=Some("Chosen"),gitBranch=Some("branch"),startedAt=Some("2026-02-03T00:00:00Z"),tags=List("shared","source")),List("shared","generated"))
     val (other,_)=published(s,"a",List("two"),List(east),_.copy(project=Some("other"),gitBranch=Some("branch"),startedAt=Some("2026-03-01T00:00:00Z"),tags=List("shared")),List("generated"))
     val (untimed,_)=published(s,"a",List("three"),List(east),_.copy(project=None,gitBranch=None,startedAt=None,tags=List("shared")),Nil)
@@ -204,7 +208,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain is `invalid`") { withStore { s =>
+  on(searched*)("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain is `invalid`") { withStore { s =>
     val labels=scala.collection.mutable.Map.empty[UUID,String]
     def started(label: String,text: String): UUID = { val id=published(s,"a",List("timed"),List(east),_.copy(startedAt=Some(text),tags=List(label)))._1; labels(id)=label; id }
     val exact126=started("exact126","2026-02-03T00:00:00.000126Z"); val exact127=started("exact127","2026-02-03T00:00:00.000127Z")
@@ -252,7 +256,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   for((kind,text) <- unplaced)
-    test(s"a stored start that the time rule does not place fails no read and is no start to a filter: its session passes no time bound and every filter without one, for a reader of another corpus, for its owner and for a reader it is shared with ($kind, $text)") { withStore { s =>
+    on(searched++List(StorePart.Accounts)*)(s"a stored start that the time rule does not place fails no read and is no start to a filter: its session passes no time bound and every filter without one, for a reader of another corpus, for its owner and for a reader it is shared with ($kind, $text)") { withStore { s =>
       /** A session as the port has a filter read it: one with such a start has none. */
       final case class Kept(id: UUID,owner: String,project: String,tag: String,start: Option[java.time.Instant])
       def at(instant: String): java.time.Instant = java.time.Instant.parse(instant)
@@ -314,7 +318,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       assertEquals(intercept[DomainError](s.archive.session("b",legacy.id)).code,"not-found")
     }}
 
-  test("a stored start that the time rule does not place and that is of no session of the reader's corpus changes no read: the reader's own unpublished head, a head newer than her publication, a revision her publication replaced, a purged session, another owner's unpublished head and a shared session whose owner's indexing is off; while that owner's indexing is on, her session is of the corpus and passes no time bound") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a stored start that the time rule does not place and that is of no session of the reader's corpus changes no read: the reader's own unpublished head, a head newer than her publication, a revision her publication replaced, a purged session, another owner's unpublished head and a shared session whose owner's indexing is off; while that owner's indexing is on, her session is of the corpus and passes no time bound") { withStore { s =>
     val placed="2026-02-03T00:00:00Z"; val texts=unplaced.map(_._2).toVector
     /** A revision with that start: of a new session, or the next one of the session `of` (the session and its head). */
     def ingest(owner: String,started: String,of: Option[(UUID,Int)]=None): IngestReceipt = {
@@ -356,7 +360,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     for(filter <- none::timed) answers("c",filter,Set.empty)
   }}
 
-  test("a time bound that the time rule does not place is `invalid` in every read, whatever the reader's corpus; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
+  on(searched*)("a time bound that the time rule does not place is `invalid` in every read, whatever the reader's corpus; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
     published(s,"a",List("timed"),List(east),_.copy(startedAt=Some("2026-02-03T00:00:00Z")))
     val bounds=unplaced.map(_._2)++List("0000-12-31T24:00:00Z","+09999-12-31T00:00:00Z","-0016-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.000000501Z")
     val differing=ListBuffer.empty[String]; val charges=ListBuffer.empty[Long]
@@ -376,7 +380,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(charges.toList,Nil)
   }}
 
-  test("a lexical search counts exactly and pages in the port's order without repeating or skipping; the hits of a text are hits of the empty text") { withStore { s =>
+  on(searched*)("a lexical search counts exactly and pages in the port's order without repeating or skipping; the hits of a text are hits of the empty text") { withStore { s =>
     val sessions=(0 until 7).map(index => published(s,"a",List(s"copper bridge $index",s"copper tunnel $index"),List(east,east))._1).toSet
     published(s,"b",List("copper private"),List(east))
     val whole=s.search.search("a",lexical(""),None)
@@ -396,7 +400,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     List(lexical("",limit=0),lexical("",limit=101),lexical("",offset= -1),lexical("",offset=100001),lexical("x"*2049)).foreach(q => assertEquals(intercept[DomainError](s.search.search("a",q,None)).code,"invalid",q.toString))
   }}
 
-  test("a publication without pieces is in the corpus and is a hit of no text: facets and the tag catalog count its metadata, and the empty text lists the sessions that have a piece, its total unchanged") { withStore { s =>
+  on(searched*)("a publication without pieces is in the corpus and is a hit of no text: facets and the tag catalog count its metadata, and the empty text lists the sessions that have a piece, its total unchanged") { withStore { s =>
     val (withPiece,_)=published(s,"a",List("needle"),List(east),_.copy(project=Some("with-piece"),tags=List("has-piece")))
     def counted(): (FacetsResult,List[Facet]) = (s.search.facets("a",none),s.search.tags("a",tagQuery("",None,100)))
     /** The sessions the empty text finds under the filter, with their count, in every mode. */
@@ -425,7 +429,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a semantic or hybrid search finds and counts every session of a corpus that fits its window, one hit a session, and bounds the offset by the window") { withStore { s =>
+  on(searched*)("a semantic or hybrid search finds and counts every session of a corpus that fits its window, one hit a session, and bounds the offset by the window") { withStore { s =>
     val vectors=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0),List(-1.0,0.0,0.0),List(1.0,1.0,0.0))
     val sessions=vectors.zipWithIndex.map((vector,index) => published(s,"a",List(s"copper $index",s"bridge $index"),List(vector,List(0.5,0.5,0.5))))
     published(s,"b",List("copper private"),List(east))
@@ -452,7 +456,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a semantic leg is refused while the reader's own target, or the target of an owner of a session of the reader's corpus, is a profile that is not registered; lexical search and the tag catalog are not refused") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a semantic leg is refused while the reader's own target, or the target of an owner of a session of the reader's corpus, is a profile that is not registered; lexical search and the tag catalog are not refused") { withStore { s =>
     val (own,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("available")))
     s.retarget("a","unresolvable")
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable"))
@@ -468,7 +472,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.search("c",lexical(""),None).total,0)
   }}
 
-  test("the owner's indexing choice gates the corpus for every reader, not the reader's own choice; switched on again, the same publication is found") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("the owner's indexing choice gates the corpus for every reader, not the reader's own choice; switched on again, the same publication is found") { withStore { s =>
     val (allowed,_)=published(s,"a",List("needle allowed"),List(east),_.copy(tags=List("source-allowed")),List("generated-allowed"))
     val (shared,_)=published(s,"b",List("needle shared"),List(east),_.copy(tags=List("source-shared")),List("generated-shared"))
     s.share("b","a"); s.share("a","b")
@@ -487,7 +491,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.search("a",lexical(""),None).hits.find(_.session.id==shared).map(_.session.view),Some(view),"the retained publication is found again")
   }}
 
-  test("a read fails unavailable when an owner's indexing is switched while it runs, and answers when a choice switches nothing") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a read fails unavailable when an owner's indexing is switched while it runs, and answers when a choice switches nothing") { withStore { s =>
     published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
     var change=Option.empty[() => Unit]
     val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
@@ -504,7 +508,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("one state: what a read's own budget changes while it is charged is not in its answer, and is in the next one") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("one state: what a read's own budget changes while it is charged is not in its answer, and is in the next one") { withStore { s =>
     val (shared,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("visible")),List("also-visible"))
     s.share("a","b")
     var change=Option.empty[() => Unit]
@@ -517,7 +521,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.facets("b",none,budget()).tags,List(Facet("also-visible",1),Facet("visible",1))); assertEquals(s.search.facets("b",none).tags,Nil)
   }}
 
-  test("a published leftover in an old format makes facets, the tag catalog and the search that returns it unavailable; a retired publication fails the search that returns it") { withStore { s =>
+  on(searched*)("a published leftover in an old format makes facets, the tag catalog and the search that returns it unavailable; a retired publication fails the search that returns it") { withStore { s =>
     val (id,_)=published(s,"a",List("needle"),List(east),identity,List("generated"))
     val view=s.archive.session("a",id).view
     val reads: List[() => Any]=List(() => s.search.search("a",lexical(""),None),() => s.search.facets("a",none),() => s.search.tags("a",tagQuery("",None,100)))
@@ -528,7 +532,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(intercept[DomainError](s.search.search("a",lexical(""),None)).code,"indexed-view-retired")
   }}
 
-  test("an admitted lexical search charges its references, then each hit's view, then the hits' rows; facets and a tag page charge their rows; one byte less returns nothing") { withStore { s =>
+  on(searched*)("an admitted lexical search charges its references, then each hit's view, then the hits' rows; facets and a tag page charge their rows; one byte less returns nothing") { withStore { s =>
     val first=published(s,"a",List("needle one"),List(east),_.copy(tags=List("t1","t2"))); val second=published(s,"a",List("needle \"two\" \\ 🙂"),List(east),_.copy(tags=List("t2")))
     val pieces=(first._2++second._2).map(chunk => chunk.id -> chunk).toMap
     val charges=ListBuffer.empty[Long]
@@ -558,7 +562,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(intercept[DomainError](s.search.tags("a",tagQuery("",None,100),limited(charges.sum-1))).code,"read-budget"); assertEquals(s.search.tags("a",tagQuery("",None,100),limited(charges.sum)),tags)
   }}
 
-  test("a semantic search charges the same search of the same state the same, and one byte less returns nothing") { withStore { s =>
+  on(searched*)("a semantic search charges the same search of the same state the same, and one byte less returns nothing") { withStore { s =>
     published(s,"a",List("needle one","needle two"),List(east,List(0.0,1.0,0.0)))
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
       val q=SearchQuery("needle",mode,none,10,0); val charges=ListBuffer.empty[Long]
@@ -569,7 +573,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("facets list a field's 100 values of the highest counts, by count descending and equal counts by code point") { withStore { s =>
+  on(searched*)("facets list a field's 100 values of the highest counts, by count descending and equal counts by code point") { withStore { s =>
     val values=(0 until 128).map(index => f"tag-$index%03d").toList
     values.grouped(32).foreach(group => stored(s,"a",tagged(group),List(Nil)))
     assertEquals(s.search.facets("a",none).tags,values.take(100).map(Facet(_,1)))
@@ -586,7 +590,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   // The tag catalog: the cases of TagSearchTest that assert what the port fixes, whole.
-  test("tag catalog: more than 100 tags traverse exact binary keyset pages through the empty end page") { withStore { s =>
+  on(searched*)("tag catalog: more than 100 tags traverse exact binary keyset pages through the empty end page") { withStore { s =>
     val values=(0 until 205).map(i => f"tag-$i%03d").toList++List("A","a","\ue000","🐎")
     stored(s,"a",tagged(Nil),values.grouped(20).toList)
     val search=s.search
@@ -605,7 +609,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",None,1)),expected.take(1))
   }}
 
-  test("tag catalog: a legal empty metadata tag traverses with an explicit empty exclusive position") { withStore { s =>
+  on(searched*)("tag catalog: a legal empty metadata tag traverses with an explicit empty exclusive position") { withStore { s =>
     stored(s,"a",tagged(List("","next")),List(Nil))
     val search=s.search
     assertEquals(search.tags("a",tagQuery("",None,1)),List(Facet("",1)))
@@ -613,7 +617,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",Some("next"),1)),Nil)
   }}
 
-  test("tag catalog: literal Unicode-lower substrings preserve exact distinct values whitespace and punctuation") { withStore { s =>
+  on(searched*)("tag catalog: literal Unicode-lower substrings preserve exact distinct values whitespace and punctuation") { withStore { s =>
     val values=List("A","a","Ä","ä","Σ","σ","ς","ẞ","ß","ss","Straße","STRASSE","é","e\u0301","🐎","𐐀","𐐨","  padded  ","100%","under_score","a/b","a\\b","a\"b","a'b")
     stored(s,"a",tagged(Nil),List(values))
     val search=s.search
@@ -626,7 +630,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",Some("Ä"),100)),binary(values).filter(value => java.util.Arrays.compareUnsigned(value.getBytes(UTF_8),"Ä".getBytes(UTF_8))>0).map(Facet(_,1)))
   }}
 
-  test("tag catalog: full public tag positions including long normalized values are traversable without a byte cap") { withStore { s =>
+  on(searched*)("tag catalog: full public tag positions including long normalized values are traversable without a byte cap") { withStore { s =>
     val long="\\u0000"*128
     val values=List(long,"😀"*128,"z"*2048,"zz")
     stored(s,"a",tagged(Nil),List(values))
@@ -636,7 +640,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",Some("zz"),1)),List(Facet("z"*2048,1)))
   }}
 
-  test("tag catalog: legacy generated tags longer than the query bound remain exact reusable public positions") { withStore { s =>
+  on(searched*)("tag catalog: legacy generated tags longer than the query bound remain exact reusable public positions") { withStore { s =>
     val firstTag="a"*2049; val secondTag="a"*4096
     stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")))
     val search=s.search
@@ -650,7 +654,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",Some("z"*10000),1)),Nil)
   }}
 
-  test("tag catalog: counts deduplicate session tags across metadata generated tags and multiple chunks") { withStore { s =>
+  on(searched*)("tag catalog: counts deduplicate session tags across metadata generated tags and multiple chunks") { withStore { s =>
     stored(s,"a",tagged(List("shared","metadata","shared")),List(List("shared","generated"),List("shared","generated")))
     stored(s,"a",tagged(List("shared")),List(List("shared","generated")))
     val search=s.search
@@ -658,7 +662,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.facets("a",none).tags,List(Facet("generated",2),Facet("shared",2),Facet("metadata",1)))
   }}
 
-  test("tag catalog: published revision metadata and only the current generation survive pending heads and republishing") { withStore { s =>
+  on(searched*)("tag catalog: published revision metadata and only the current generation survive pending heads and republishing") { withStore { s =>
     val original=tagged(List("published-metadata"))
     val receipt=stored(s,"a",original,List(List("old-generation")))
     val pending=original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(tags=List("pending-head")))
@@ -673,7 +677,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("unpublished-only",None,100)),Nil)
   }}
 
-  test("tag catalog: existing structured filters apply conjunctively to the current published metadata and generation tags") { withStore { s =>
+  on(searched*)("tag catalog: existing structured filters apply conjunctively to the current published metadata and generation tags") { withStore { s =>
     val original=tagged(List("metadata"))
     val publishedRequest=original.copy(metadata=original.metadata.copy(project=Some("chosen"),gitBranch=Some("branch"),startedAt=Some("2026-02-03T00:00:00Z")))
     stored(s,"a",publishedRequest,List(List("generated")))
@@ -687,7 +691,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("tag catalog: live pages reflect direct group visibility loss tombstones and disabled owners without transitive sharing") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("tag catalog: live pages reflect direct group visibility loss tombstones and disabled owners without transitive sharing") { withStore { s =>
     stored(s,"a",tagged(List("own")),List(List("common")))
     val shared=stored(s,"b",tagged(List("shared")),List(List("common")))
     stored(s,"c",tagged(List("private")),List(List("common")))
@@ -707,13 +711,13 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(search.tags("a",tagQuery("",None,100)),Nil)
   }}
 
-  test("tag catalog: catalog reads do not depend on embedding profile availability") { withStore { s =>
+  on(searched*)("tag catalog: catalog reads do not depend on embedding profile availability") { withStore { s =>
     stored(s,"a",tagged(List("available")),List(Nil))
     s.retarget("a","unresolvable")
     assertEquals(s.search.tags("a",tagQuery("",None,100)),List(Facet("available",1)))
   }}
 
-  test("tag catalog: invalid bounds Unicode NUL and structured filters are rejected before anything is charged") { withStore { s =>
+  on(searched*)("tag catalog: invalid bounds Unicode NUL and structured filters are rejected before anything is charged") { withStore { s =>
     val search=s.search; val valid=tagQuery("",None,100)
     val malformed=List("\u0000","\ud800","\udc00","a\ud800b")
     val invalid=List(valid.copy(limit=0),valid.copy(limit=101),valid.copy(query="x"*2049))++
@@ -750,7 +754,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     sets.head
   }
 
-  test("a scope confines search of every mode, the facets and the tag catalog to the sessions it names: one, several, and together with each filter; without a scope the corpus is whole") { withStore { s =>
+  on(searched*)("a scope confines search of every mode, the facets and the tag catalog to the sessions it names: one, several, and together with each filter; without a scope the corpus is whole") { withStore { s =>
     val (one,_)=published(s,"a",List("copper one","bridge one"),List(east,List(0.0,1.0,0.0)),_.copy(project=Some("north"),gitBranch=Some("alpha"),startedAt=Some("2026-01-01T00:00:00Z"),tags=List("red")))
     val (two,_)=published(s,"a",List("copper two"),List(List(0.0,0.0,1.0)),_.copy(project=Some("north"),gitBranch=Some("beta"),startedAt=Some("2026-02-01T00:00:00Z"),tags=List("green")))
     val (three,_)=published(s,"a",List("copper three"),List(List(1.0,1.0,0.0)),_.copy(project=Some("south"),gitBranch=Some("alpha"),startedAt=Some("2026-03-01T00:00:00Z"),tags=List("red")),generated=List("made"))
@@ -774,7 +778,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a scope holds at most 100 ids of each kind: 100 of each are a scope, one more of either is `invalid` in every read, as a producer's id that no source can carry; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
+  on(searched*)("a scope holds at most 100 ids of each kind: 100 of each are a scope, one more of either is `invalid` in every read, as a producer's id that no source can carry; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
     val (one,_)=published(s,"a",List("copper one"),List(east))
     published(s,"a",List("copper two"),List(east))
     assertEquals(SessionScopePolicy.maximumIds,100)
@@ -792,7 +796,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(charges.toList,Nil)
   }}
 
-  test("a scope names no session the reader may not read: the id of another owner's session, of a purged session and of no session, and a producer's id that only such sessions carry, each leave the same empty corpus in every read; shared, the session is in the scope") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a scope names no session the reader may not read: the id of another owner's session, of a purged session and of no session, and a producer's id that only such sessions carry, each leave the same empty corpus in every read; shared, the session is in the scope") { withStore { s =>
     val (own,_)=published(s,"a",List("needle own"),List(east))
     val foreign=published(s,"b",List("needle foreign"),List(east),source=_.copy(producerSessionId="foreign-producer"))._1
     val (gone,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(gone)
@@ -816,7 +820,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(answers("a",scope(foreign)),nothing); assertEquals(answers("a",producers("foreign-producer")),nothing)
   }}
 
-  test("a producer's session id names the reader's own sessions that carry it, a session with its subagents and a second upload of it; sessions shared with the reader only when the reader owns none, published or not") { withStore { s =>
+  on(searched++List(StorePart.Accounts)*)("a producer's session id names the reader's own sessions that carry it, a session with its subagents and a second upload of it; sessions shared with the reader only when the reader owns none, published or not") { withStore { s =>
     val main=carrying(s,"a","p-main",None,"needle main")
     val sub=carrying(s,"a","p-main",Some("agent-1"),"needle sub")
     val again=carrying(s,"a","p-main",None,"needle again")
@@ -842,7 +846,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(sessions(found(s,"b",producers("p-main"))),Set(planted))
   }}
 
-  test("a scope names at most 1,000 sessions the reader may read, both lists together: at the bound it is answered, one over it is `invalid` in every read and in the lookup of a producer's id, never cut short; a session the reader may not read does not count") { withStore { s =>
+  on(searched++List(StorePart.Accounts,StorePart.Archive)*)("a scope names at most 1,000 sessions the reader may read, both lists together: at the bound it is answered, one over it is `invalid` in every read and in the lookup of a producer's id, never cut short; a session the reader may not read does not count") { withStore { s =>
     assertEquals((SessionScopePolicy.maximumSessions,SessionScopePolicy.resolutionRows),(1000,1001))
     SessionScopePolicy.bounded(1000)
     val beyond=intercept[DomainError](SessionScopePolicy.bounded(1001))
@@ -887,7 +891,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.archiveIndex.producerSessions("a","p-other",ReadBudget.unrestricted).map(_.id),List(other))
   }}
 
-  test("under a scope a semantic leg is complete and keeps its bound: a session of three pieces beside one of more pieces than a leg's bound, all nearer to the vector, is found in every mode with its nearest piece") { withStore { s =>
+  on(searched*)("under a scope a semantic leg is complete and keeps its bound: a session of three pieces beside one of more pieces than a leg's bound, all nearer to the vector, is found in every mode with its nearest piece") { withStore { s =>
     val crowd=storedPieces(s,"a",SearchPolicy.candidatesPerLeg+1,_ => east)
     val (small,pieces)=published(s,"a",List("needle far","needle nearer","needle farthest"),List(List(0.0,1.0,0.0),List(0.6,0.8,0.0),List(-1.0,0.0,0.0)))
     SearchMode.all.foreach { mode =>
@@ -909,3 +913,4 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 }
 final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)
 final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)
+final class SearchIndexClickHouseTest extends SearchIndexContract(chronicle.storage.clickhouse.ClickHouseAdapter)

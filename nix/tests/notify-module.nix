@@ -1,10 +1,12 @@
 { lib, pkgs }:
 let
   tokenFile = "/run/agenix/matrix-notify";
-  existingPath = "/srv/models";
+  existingMount = ro "/srv/models";
+  ro = path: { inherit path; access = "ro"; };
+  mounts = config: config.smind.hm.dev.llm.yolo.mounts;
   settings = {
     enable = true;
-    yolo.extraReadOnlyPaths = [ existingPath ];
+    yolo.mounts = [ existingMount ];
     notify = {
       enable = true;
       homeserver = "https://matrix.example.org";
@@ -19,17 +21,13 @@ let
       ({ lib, ... }: {
         options = {
           smind.hm.dev.llm.enable = lib.mkEnableOption "coding-agent environment";
-          smind.hm.dev.llm.yolo.extraReadOnlyPaths = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
+          smind.hm.dev.llm.yolo.mounts = lib.mkOption {
+            type = lib.types.listOf lib.types.attrs;
             default = [ ];
           };
           smind.hm.dev.llm.yolo.allowTmuxWindowQuery = lib.mkOption {
             type = lib.types.bool;
             default = false;
-          };
-          smind.hm.dev.llm.yolo.extraReadWritePaths = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
           };
           home.homeDirectory = lib.mkOption {
             type = lib.types.str;
@@ -88,25 +86,24 @@ assert tmuxMetadata.smind.hm.dev.llm.yolo.allowTmuxWindowQuery;
 assert !tmuxDisabled.smind.hm.dev.llm.yolo.allowTmuxWindowQuery;
 assert !noToken.smind.hm.dev.llm.yolo.allowTmuxWindowQuery;
 assert !noHarness.smind.hm.dev.llm.yolo.allowTmuxWindowQuery;
-assert builtins.elem tokenFile enabled.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
-assert builtins.elem existingPath enabled.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
-assert disabled.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ existingPath ];
-assert noToken.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ existingPath ];
+assert builtins.elem (ro tokenFile) (mounts enabled);
+assert builtins.elem existingMount (mounts enabled);
+assert mounts disabled == [ existingMount ];
+assert mounts noToken == [ existingMount ];
 assert !(lib.all (assertion: assertion.assertion) noToken.assertions);
-assert noHarness.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ existingPath ];
+assert mounts noHarness == [ existingMount ];
 assert enabled.programs.codex.settings.hooks.UserPromptSubmit != [ ];
 assert enabled.programs.codex.settings.hooks.state."/home/test/.codex/config.toml:user_prompt_submit:0:0".trusted_hash or null != null;
 assert enabled.programs.claude-code.settings.hooks.UserPromptSubmit != [ ];
-assert builtins.elem "/home/test/.local/share/agent-notify-matrix" e2ee.smind.hm.dev.llm.yolo.extraReadWritePaths;
-assert builtins.elem existingPath e2ee.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
+assert builtins.elem { path = "/home/test/.local/share/agent-notify-matrix"; access = "rw"; } (mounts e2ee);
+assert builtins.elem existingMount (mounts e2ee);
 assert !(lib.all (assertion: assertion.assertion) bodyOnPlaintext.assertions);
 assert lib.all (assertion: assertion.assertion) bodyOnE2EE.assertions;
-assert builtins.elem "/run/agenix/matrix-notify-password" e2eeRecovery.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
-assert builtins.elem "/run/agenix/matrix-notify-recovery-key" e2eeRecovery.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
-assert !(builtins.elem "/run/agenix/matrix-notify-password" e2ee.smind.hm.dev.llm.yolo.extraReadOnlyPaths);
-assert !(builtins.elem "/run/agenix/matrix-notify-recovery-key" e2ee.smind.hm.dev.llm.yolo.extraReadOnlyPaths);
-assert !(builtins.elem "/run/agenix/matrix-notify-password" plaintextSecrets.smind.hm.dev.llm.yolo.extraReadOnlyPaths);
-assert !(builtins.elem "/run/agenix/matrix-notify-recovery-key" plaintextSecrets.smind.hm.dev.llm.yolo.extraReadOnlyPaths);
+assert lib.all (path:
+  builtins.elem (ro path) (mounts e2eeRecovery)
+  && !(builtins.elem (ro path) (mounts e2ee))
+  && !(builtins.elem (ro path) (mounts plaintextSecrets))
+) [ "/run/agenix/matrix-notify-password" "/run/agenix/matrix-notify-recovery-key" ];
 pkgs.runCommandLocal "notify-module-test" {
   nativeBuildInputs = [ testPython pkgs.nodejs pkgs.bash pkgs.tmux ];
   NOTIFY_TEST_TMUX = "${pkgs.tmux}/bin/tmux";

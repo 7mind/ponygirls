@@ -312,9 +312,9 @@ otherwise); the fresh worktree is canonicalized once, so the recorded
 workdir and pool namespace name the allocation-time physical target even
 if a configured alias is later removed or retargeted. Logical repo IDs
 stay unrestricted plain strings. The
-directory must already exist; under the yolo sandbox it must also be listed
-in `smind.hm.dev.llm.yolo.extraReadWritePaths` (missing paths are skipped
-there, so an unlisted root is not persistently visible). The pooled root
+directory must already exist; under the yolo sandbox it must also have an
+`access = "rw"` grant in `smind.hm.dev.llm.yolo.mounts` (missing paths are
+skipped, so an unlisted root is not persistently visible). The pooled root
 stays hidden from sandbox tool views except the child's own workspace:
 sibling and other-session pooled content is masked even under an approved
 read root covering the pool. The mask covers retained pools too: reallocating
@@ -911,6 +911,8 @@ nix build .#checks.x86_64-linux.ponygirls-subagents   # tsc + the suite, in the 
 
 Locally, link `node_modules` as the check does and run
 `node --test tests/*.test.ts`. Most tests need no credentials;
-`tests/sdk-worker.test.ts` needs `PI_SUBAGENTS_SDK_ROOT` pointing at the
-pi 1.0.0 monorepo (deterministic provider; still no network). Live-provider
-runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.
+the tests on real workers need `PI_SUBAGENTS_SDK_ROOT` pointing at the
+Pi monorepo the flake builds (deterministic provider; still no network).
+`tests/verified-sdk.ts` states the SDK version the suite was verified against;
+three files fail on any other, and its message says what to do after an upgrade.
+Live-provider runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.

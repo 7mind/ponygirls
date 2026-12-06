@@ -23,6 +23,13 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
   import PublicationFixtures.{Scripted,Vectors,dense,request}
   override val munitTimeout=adapter.caseBound(3.minutes)
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** What every case here needs of its store: sessions, their jobs, publications, the search index and the archive
+    * index, whose answers each case compares ([[answers]]) or reads. A case that asserts search entries of what is
+    * not published, or stops a publication in its search entries, is a case of the stores whose publication has
+    * that last phase (StoreAdapter.lastPhase), as the cases of the phase in PublicationContract are. */
+  private val maintained=List(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Search,StorePart.Archive)
   private val none=SearchFilter(None,None,None,None,Nil)
   private val east=List(1.0,0.0,0.0)
 
@@ -104,7 +111,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     searches++List(answer(s"$reader facets")(s.search.facets(reader,none)),catalog)++archive
   }
 
-  test("a maintenance pass changes no answer of search, facets, the tag catalog, the archive or a source search, whatever it removes: a replaced generation's search entries, an incremental version's superseded ones, a staged generation's, a purged source's content; afterwards the store keeps for search what is published and nothing else") { store { s =>
+  if(adapter.lastPhase) on(maintained++List(StorePart.Accounts)*)("a maintenance pass changes no answer of search, facets, the tag catalog, the archive or a source search, whatever it removes: a replaced generation's search entries, an incremental version's superseded ones, a staged generation's, a purged source's content; afterwards the store keeps for search what is published and nothing else") { store { s =>
     val (version,_)=versioned(s)
     val first=publish(s,"a",List("question one","alpha"),List("first"))
     s.archive.retire(first)
@@ -130,7 +137,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals((answers(s),s.searchRows),(before,kept),"a second pass changes nothing")
   }}
 
-  test("the worker's retirement after its switch changes no answer of the indexes either, and leaves nothing of its source for the maintenance: after an incremental version, whose parent's superseded pieces no queue names, and after a root that replaced a generation") { store { s =>
+  if(adapter.lastPhase) on(maintained*)("the worker's retirement after its switch changes no answer of the indexes either, and leaves nothing of its source for the maintenance: after an incremental version, whose parent's superseded pieces no queue names, and after a root that replaced a generation") { store { s =>
     val (version,claimed)=versioned(s)
     def retired(taken: Claim,published: List[(String,UUID)]): Unit = {
       val before=answers(s); val kept=held(s,published)
@@ -151,7 +158,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     retired(second,List(("a",version),("a",first.sessionId)))
   }}
 
-  test("an explicit rebuild's publication retires the source's earlier generations, and once its retirement has run the store keeps nothing of them for search: not of a version of a lineage, not of a generation stored without one; the retirement changes no answer of the indexes") { store { s =>
+  on(maintained++List(StorePart.Accounts)*)("an explicit rebuild's publication retires the source's earlier generations, and once its retirement has run the store keeps nothing of them for search: not of a version of a lineage, not of a generation stored without one; the retirement changes no answer of the indexes") { store { s =>
     val lineage=publish(s,"a",List("question one","alpha"),List("first"))
     s.archive.retire(lineage)
     val planted=s.archive.ingest("a",Fixtures.snapshot()).sessionId
@@ -179,7 +186,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(s.searchRows,held(s,sessions))
   }}
 
-  test("a purge takes a session's hits, tags and archive row from every reader at once, and the store keeps nothing of it for search: not of its published generation, of one it replaced, of one stored without a lineage, or of one still staged") { store { s =>
+  if(adapter.lastPhase) on(maintained++List(StorePart.Accounts)*)("a purge takes a session's hits, tags and archive row from every reader at once, and the store keeps nothing of it for search: not of its published generation, of one it replaced, of one stored without a lineage, or of one still staged") { store { s =>
     val kept=publish(s,"a",List("question kept"),List("kept-tag")).sessionId
     val replaced=publish(s,"a",List("question replaced"),List("replaced-tag"))
     publish(s,"a",List("question replacing","gamma"),List("replacing-tag"),Some((replaced.sessionId,1)))
@@ -206,7 +213,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals((hits("c"),rows("c"),tags("c"),s.searchRows),(Set.empty[UUID],Set.empty[UUID],Set.empty[String],SearchRows(0,0)))
   }}
 
-  test("a read of the indexes fails unavailable exactly when the indexing epoch moved while it ran: by an owner's indexing switched off or on, any owner's, or written again in another epoch; a choice that switches nothing and a change that advances the security epoch alone fail no read") { store { s =>
+  on(maintained++List(StorePart.Accounts)*)("a read of the indexes fails unavailable exactly when the indexing epoch moved while it ran: by an owner's indexing switched off or on, any owner's, or written again in another epoch; a choice that switches nothing and a change that advances the security epoch alone fail no read") { store { s =>
     publish(s,"a",List("question"),List("tag"))
     val expression="mode:lexical question"
     val reads: List[(String,ReadBudget => Any)]=List(

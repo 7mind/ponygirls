@@ -19,17 +19,18 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
-  /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]]). */
+  /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]],
+    * [[restartFlagOnBound]], [[workerRunBound]]). */
   private val startingBound=new ThreadLocal[Duration]
   /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
-    * the worker, and queues of 702 sources), or, for the one case that a leg gives a bound of its own, that bound;
+    * the worker, and queues of 702 sources), or, for a case that a leg gives a bound of its own, that bound;
     * either of them through the adapter, from which every contract class takes its bound (`StoreAdapter.caseBound`,
     * the leg's rule, which gives no shorter one than it is asked about).
     *
     * munit (1.3.6) has a bound for a suite, not for a case, but asks for it each time a case starts: `BaseFunSuite.test`
     * puts a call of `munitTimeout` before a case's body, on the thread that starts the body. The transform below sets
-    * [[startingBound]] around that start for the tagged case alone, and only on a leg that declares a bound for it: every
-    * other case, and that case on every other leg, is asked about with nothing set and has the suite's 5 minutes as
+    * [[startingBound]] around that start for a tagged case alone, and only on a leg that declares a bound for it: every
+    * other case, and a tagged case on every other leg, is asked about with nothing set and has the suite's 5 minutes as
     * its leg gives them. Were the bound asked for on another thread, or the transform not applied, the case would
     * have the suite's bound too: the mechanism can fail only towards the shorter bound, and it cannot give a leg's
     * bound to another case, since the thread's value is removed when the case's start returns. Of these members only
@@ -42,16 +43,30 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   /** The bound that a leg declares for that case in the place of the suite's (None: the suite's). A leg states it as a
     * named value, with what was measured and who decided it. */
   protected def restartFlagOffBound: Option[FiniteDuration] = None
-  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of the case of the restart's queue under today's order",test =>
-    if(test.tags(RestartFlagOff)) test.withBody(() => restartFlagOffBound match {
-      case None => test.body()
-      case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
-    }) else test)
+  /** Marks the case of the restart's queue under the waiting order ("T11 (25 Nov restart), flag on"), as [[RestartFlagOff]]
+    * marks the other. */
+  private object RestartFlagOn extends munit.Tag("RestartFlagOn")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def restartFlagOnBound: Option[FiniteDuration] = None
+  /** Marks the case of a worker's two runs over a job of more than 100 windows ("T5 worker run"), as [[RestartFlagOff]]
+    * marks its own. */
+  private object WorkerRun extends munit.Tag("WorkerRun")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def workerRunBound: Option[FiniteDuration] = None
+  /** `test` under the bound a leg declares for it, read when the case starts. */
+  private def bounded(test: Test,declared: => Option[FiniteDuration]): Test = test.withBody(() => declared match {
+    case None => test.body()
+    case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
+  })
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of a case",test =>
+    if(test.tags(RestartFlagOff)) bounded(test,restartFlagOffBound) else if(test.tags(RestartFlagOn)) bounded(test,restartFlagOnBound) else if(test.tags(WorkerRun)) bounded(test,workerRunBound) else test)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
-  /** Polls `value` until `done` (state the worker's fibers reach; the bound only ends a hung run). */
-  private def poll[A](value: IO[A])(done: A => Boolean): IO[A] = (IO.sleep(20.millis) *> value).iterateUntil(done).timeout(2.minutes)
+  /** Polls `value` until `done` (state the worker's fibers reach; the bound only ends a hung run). The bound is that of
+    * a wait of "T5 worker run", the one case that polls: two minutes, or what the case's leg gives in their place
+    * (`StoreAdapter.caseWait` with [[workerRunBound]]). A later case that polls gets that case's waits. */
+  private def poll[A](value: IO[A])(done: A => Boolean): IO[A] = (IO.sleep(20.millis) *> value).iterateUntil(done).timeout(adapter.caseWait(2.minutes,workerRunBound))
   protected def admission(c: Config): ModelAdmission = ModelAdmission.make(c.indexing).unsafeRunSync()
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 (D-d): lane 0 takes a younger sized job before an older unsized large one (the documented limit); once a class lane has sized the older one, it precedes every younger sized job, its age kept") { store(adapter) { s =>
@@ -107,7 +122,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(s.queueRow(second.jobId).state,JobState.Complete)
     assertEquals(a.session("a",second.sessionId).indexedRevision,Some(2))
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 worker run: only lane 0 ever runs a job of more than 100 windows; lane 0 acquires the large-job permit once and holds it across its claims until the run is cancelled; cancelled mid-job the job keeps its lease, is reclaimed after it ends, and lane 0 of the restarted worker, again holding the permit throughout, runs it to completion") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 worker run: only lane 0 ever runs a job of more than 100 windows; lane 0 acquires the large-job permit once and holds it across its claims until the run is cancelled; cancelled mid-job the job keeps its lease, is reclaimed after it ends, and lane 0 of the restarted worker, again holding the permit throughout, runs it to completion".tag(WorkerRun)) {
     val config=waiting(Fixtures.config(),lanes=3)
     store(adapter,config) { s =>
       val c=s.config; val a=s.archive
@@ -142,7 +157,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
       val one=run(new ScriptedAnnotator {
         def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
           if(window.sourceJson.noSpaces.contains(s"big message ${50*ProblemPassages.maximumWindowFragments}\"")) blocked.complete(()) *> IO.never else annotator.annotate(owner,window,previous)
-      })(published => blocked.get.timeout(2.minutes) *> poll(published.get)(_==(first::small).toSet).void)
+      })(published => blocked.get.timeout(adapter.caseWait(2.minutes,workerRunBound)) *> poll(published.get)(_==(first::small).toSet).void)
       heldThroughout(one,2)
       val held=s.queueRow(big)
       assertEquals((held.state,held.total),(JobState.Running,Some(large)),"cancelled mid-job, the job keeps its claim and lease")
@@ -181,7 +196,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     (small.jobId,big,lower.map(_.jobId).toList,younger)
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes".tag(RestartFlagOn)) { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val (small,big,lower,younger)=restartQueue(s)
     val age=s.queueRow(big).waitingSince
@@ -203,11 +218,11 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   on(StorePart.Content,StorePart.Jobs)("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit".tag(RestartFlagOff)) { store(adapter,Fixtures.config()) { s =>
     val a=s.archive
     val (small,big,lower,_)=restartQueue(s)
-    val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,300,if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
+    val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
     assertEquals(claims.toSet,lower.toSet)
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped).map(_.jobId),Some(small))
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped).map(_.jobId),None,"without the permit the 150-window one is passed")
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Admitted).map(_.jobId),Some(big))
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Skipped).map(_.jobId),Some(small))
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Skipped).map(_.jobId),None,"without the permit the 150-window one is passed")
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Admitted).map(_.jobId),Some(big))
   }}
 }
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
@@ -225,22 +240,64 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * start and 48 to 58 during the run, where the suite's 5 minutes failed the case. Those 411.5 s were inflated by a
     * defect of this storage, which the suite's bound had hidden: a claim read every Running job of the asked owners,
     * so each of the case's 700 claims read more than the one before, and under the 20 minutes the case ran to its
-    * end in 465 s and failed, its claims having outlasted the leases it gives (corrected in commit a6210ceca; what a
+    * end in 465 s and failed, its claims having outlasted its leases of 300 s (corrected in commit a6210ceca; what a
     * claim reads is ClickHouseJobsTest's since). After the correction the case passes: 224.4 s at a load of 50 at its
     * start and 31 to 54 during the run (mean 43). It ingests 702 sources from 8 threads, plants 702 jobs and makes
     * 700 claims: about 19,000 statements on this store, where an ingest is 11 to 12 statements, a plant of the
-    * fixture 4 and a claim that takes a job 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg
-    * keep the suite's bound.
+    * fixture 4 and a claim that takes a job 11. Nothing of the case was changed for the bound; the in-memory and the
+    * PostgreSQL leg keep the suite's bound.
     *
-    * This bound is not what limits the case on this leg: the case fails by its own leases, not by the bound. Each of
-    * its 700 claims gives a lease of 300 s; once the 700 claims together take longer than those 300 s the first
-    * job's lease has ended, the rule rightly takes that job again, and the case's first assertion (the 700 claimed
-    * jobs are the 700 lower-id heads) fails, whatever bound is declared. Measured, the case alone at b91aad6c8 with a
-    * print that is not committed: the 700 claims took 151.7 s (217 ms a claim, each a poll of all owners over a queue
-    * of 702 jobs) of the case's 237 s, the queue before them 80.8 s, at a 1-minute load of 35 to 61 during the claims
-    * (24 at the case's start; mean 44 over the run). That is half of what the leases last: where that assertion
-    * fails on a host under more load, the 700 claims have taken more than 300 s, and it is the load, which no bound
-    * covers. */
+    * Until the owner's decision Q387 this bound was not what limited the case on this leg: the case failed by its
+    * own leases, not by the bound. Each of its 700 claims gave a lease of 300 s, on every leg; once the 700 claims
+    * together took longer than those 300 s the first job's lease had ended, the rule rightly took that job again, and
+    * the case's first assertion (the 700 claimed jobs are the 700 lower-id heads) failed, whatever bound was declared.
+    * Measured, the case alone at b91aad6c8 with a print that is not committed: the 700 claims took 151.7 s (217 ms a
+    * claim, each a poll of all owners over a queue of 702 jobs) of the case's 237 s, the queue before them 80.8 s, at
+    * a 1-minute load of 35 to 61 during the claims (24 at the case's start; mean 44 over the run): half of what those
+    * leases lasted.
+    *
+    * Since Q387 ("The lease is a value of the leg: 300 s in memory and on PostgreSQL as today; on the ClickHouse leg
+    * the case's own bound there (20 minutes).") the case asks its adapter for the lease of its claims
+    * (`StoreAdapter.caseLease`), with the bound its leg declares for it: on this leg each claim gives this bound, in
+    * seconds, on the two other legs 300 s as before. A lease begins with its claim, after the case has begun, so
+    * none ends before the bound has passed: claims that outlast a lease have outlasted the bound, and it is the
+    * bound that fails the case. */
   private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
   override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
+  /** The bound of "T11 (25 Nov restart), flag on…" on this leg: 15 minutes, by the owner's standing rule for a contract
+    * case that does not fit this leg's bound (Q328: "that one case gets a declared bound there of three times its time
+    * measured at a load of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement").
+    *
+    * Measured, the case run alone on this leg and to its end under a scratch bound of 30 minutes, where it passed:
+    * 282.6 s at a 1-minute load of 29 to 58 during the run (mean 42), and 268.0 s at a load of 27 to 39 (mean 31).
+    * Three times 282.6 s is 848 s: 15 minutes. In the lane's run that first had the case on this leg (slice A3: it
+    * drives a worker, whose job is published), at a load of 60 to 128, it ran for 406.8 s and the suite's 5 minutes
+    * failed it. The case builds the queue of the restart, 702 sources and their jobs, as the case under today's order
+    * does, and then has the worker's lanes index a head of 150 windows: on this store a window is 24 statements and
+    * a claim 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg keep the suite's bound. */
+  private val restartFlagOnOnClickHouse: FiniteDuration=15.minutes
+  override protected def restartFlagOnBound: Option[FiniteDuration] = Some(restartFlagOnOnClickHouse)
+  /** The bound of "T5 worker run: …" on this leg: 10 minutes, by the owner's standing rule for a contract case that
+    * does not fit this leg's bound (Q328: "that one case gets a declared bound there of three times its time measured
+    * at a load of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement"), which the
+    * integrator applied to this case (slice H14-4).
+    *
+    * Measured, the case in three whole runs of this leg's lane (chronicle/scripts/test-clickhouse.sh in six groups,
+    * this suite's group beside the five others), where it passed each time under the suite's 5 minutes: 147.7 s at a
+    * 1-minute load of 38 to 53 during the case (median 50), 178.1 s at 45 to 79 (median 52) and 163.5 s at 48 to 70
+    * (median 58). Three times 178.1 s is 534 s: 10 minutes. While no other group of the lane ran, the case took 97 to
+    * 142 s in eleven runs. All but 3 to 4 s of the case are its two waits for the worker: 56 to 67 s until the first
+    * run is in window 50 of the job of 101 windows, and 84 to 108 s until the second run has published the job. The
+    * figures are of the engine of this tree (a14946bf4). Nothing of the case's body is changed for the bound; the
+    * in-memory and the PostgreSQL leg keep the suite's bound.
+    *
+    * Each of the case's waits for the worker has a bound of its own in the case, two minutes, which only ends a hung
+    * run (`poll`'s comment). On this leg the second took up to 108 s of them in those three runs, and 81 s while no
+    * other group ran; in a serial run of the lane, during a burst of writes to the host's disk, the first outlasted
+    * them and the case failed after 125.7 s (slice H14). So the wait is a value of the leg (decided by the integrator
+    * under the owner's decision Q394; `StoreAdapter.caseWait`): on this leg each wait of the case is this bound, on
+    * the two other legs two minutes as before. A wait begins after the case has begun, so none ends by its time
+    * before the bound has passed: it is the bound that fails a slow run of the case. */
+  private val workerRunOnClickHouse: FiniteDuration=10.minutes
+  override protected def workerRunBound: Option[FiniteDuration] = Some(workerRunOnClickHouse)
 }

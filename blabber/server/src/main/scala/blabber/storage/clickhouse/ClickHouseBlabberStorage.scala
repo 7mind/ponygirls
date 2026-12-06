@@ -2,7 +2,8 @@ package blabber.storage.clickhouse
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
-import blabber.storage.{BlabberStorage, ChatStore, ModelMeasurements, StoreOpening}
+import blabber.domain.CallerStanding
+import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, ModelMeasurements, Pending, SessionPull, StoreOpening}
 import cats.effect.IO
 import java.time.Clock
 import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
@@ -34,19 +35,41 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetri
   * `migrate` beside `serve`) waits for nothing: of two units that read the same head one commits and the other fails
   * `conflict-with-writer`. One serving process for a database (owner decision Q293).
   *
-  * '''Capacity.''' The engine has one queue of units that write and one admission of units that read, so
-  * `background` is `chat`: a request waits behind at most the unit that retention, the projection at start or the
-  * worker has in the queue, never behind a whole pass.
+  * '''Capacity''' ([[StoreAdmissions]]). The engine has one queue of units that write and one admission of units
+  * that read, so `background` is the same store as `chat`, with a bound of its own on the units that only read which
+  * it has in the engine at once: the live hints' reads cannot take every reader's place from the pulls and the
+  * requests. Its units that write are in the one queue: a request waits behind at most the unit that retention, the
+  * projection at start or the worker has there, never behind a whole pass. A pull is no unit of that queue
+  * ([[PullSteps]]): the pulls that wait are written together, a step at a time.
   *
   * `retrieval`: the index of the database, whose rows the chat units write. `standing`: the rule by which a chat unit
   * judges its caller. `clock` stamps the creation time of an issued token. `shape`: the store's own values, the
-  * engine's answer bound and the service's limit of a body ([[StoreShape]]). */
-final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape)
-    extends BlabberStorage {
+  * engine's answer bound and the service's limit of a body ([[StoreShape]]). `admissions`: how many units of each
+  * kind run and wait at once; `engine` is one built with them ([[StoreAdmissions.over]]). `hook`: what a suite puts
+  * into the steps of the pulls; a serving process has none ([[StepHook.None]]). */
+final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape,
+    admissions: StoreAdmissions, hook: StepHook) extends BlabberStorage {
   private val layout = new StoreLayout(shape)
-  val chat: ChatStore = new ClickHouseChatStore(engine, shape, layout, retrieval, standing, clock)
-  /** The one store: the engine separates no capacity for work that no request waits for. */
-  val background: ChatStore = chat
+  private val store = new ClickHouseChatStore(engine, shape, layout, retrieval, standing, clock, admissions, hook)
+  val chat: ChatStore = store
+  /** The same store, its units that only read through the admission the background has
+    * ([[StoreAdmissions.background]]): one beyond the places of that admission waits for one, or is refused as the
+    * engine's own admissions refuse, before it asks the engine for a reader's place. Its units that may write and
+    * its pulls are the store's, as they come: the engine's queue of units that write is their bound. */
+  private val readers = new Places(admissions.background)
+  val background: ChatStore = new ChatStore {
+    def transaction[A](work: ChatTransaction => A): IO[A] = store.transaction(work)
+    def read[A](work: ChatReads => A): IO[A] = readers.run(store.read(work))
+    def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = store.pull(pull, judge)
+  }
+  /** How many pulls have read their answer and wait in the queue for a step to record them ([[PullSteps]]). */
+  def pullsWaiting: IO[Int] = store.waiting
+  /** How many pulls stand in the line of their participant and not yet in that queue ([[PullSteps]], "One
+    * participant's pulls"): those whose answer is not read yet, and those that have read it and wait for an
+    * earlier pull of their participant. */
+  def pullsLined: IO[(Int, Int)] = store.lined
+  /** How many units of the background that only read hold a place of its admission or wait for one. */
+  def backgroundReads: IO[Int] = readers.held
   val accounts: ClickHouseAccountStorage =
     new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => ClickHouseBlabberStorage.identities(view, fingerprints))
   def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] =
@@ -81,7 +104,8 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
 object ClickHouseBlabberStorage {
   /** The storage as a server opens it: with the index of [[index]] and the shape of a serving process. */
   def apply(engine: ClickHouseEngine, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy, standing: Standing,
-    shape: StoreShape): ClickHouseBlabberStorage = new ClickHouseBlabberStorage(engine, index(policy, space, indexing), standing, Clock.systemUTC(), shape)
+    shape: StoreShape, admissions: StoreAdmissions, hook: StepHook): ClickHouseBlabberStorage =
+    new ClickHouseBlabberStorage(engine, index(policy, space, indexing), standing, Clock.systemUTC(), shape, admissions, hook)
   /** The shared retrieval library in Blabber on this store: one index of room and direct messages in the namespace
     * `blabber`, account-controlled by the preference rows the account adapter writes for Blabber: a source's owner is
     * its sender's account, whose indexing preference every query, claim, acceptance and publication reads. With an
@@ -101,11 +125,12 @@ object ClickHouseBlabberStorage {
     * layouts of the storage with the profile ([[ClickHouseBlabberStorage.migrate]]): a unit of the engine that may
     * write, which commits only in the slot after the head it read, so of two starts that adopt at once one fails
     * `conflict-with-writer` and nothing of it exists. */
-  def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape): StoreOpening = new StoreOpening {
-    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape); built.migrate.as(built) }
+  def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape,
+    admissions: StoreAdmissions, hook: StepHook): StoreOpening = new StoreOpening {
+    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape, admissions, hook); built.migrate.as(built) }
     def saved: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
     def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = {
-      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape)
+      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape, admissions, hook)
       built.migrate(record).as(built)
     }
   }

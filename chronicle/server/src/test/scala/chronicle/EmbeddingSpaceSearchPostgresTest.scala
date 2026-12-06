@@ -38,7 +38,7 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
       def query(owner: String,text: String): IO[List[Double]] = embedding
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("a search embeds no document"))
     }
-    new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.db,store.epochs,new CollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
+    new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.epochs,new CollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
       new PostgresActivity(store.db,Clock.systemUTC()),new PostgresExpressionHintIndex(store.db,store.postgres,Clock.systemUTC()),ModelFixtures.usage(store.config))
   }
   /** The MCP tool `search_sessions` as a client of `reader` calls it. */
@@ -126,7 +126,7 @@ final class EmbeddingSpaceSearchPostgresTest extends EmbeddingSpaceSearchContrac
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
       http=new Http(config,auth,app,store.postgres,new Mcp(app,record),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
-        new PostgresUploads(db,config,UploadPolicy.production),new RawStream(db,store.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),record)
+        new PostgresUploads(db,config,UploadPolicy.production),new RawStream(store.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),record)
       plane <- http.accountPlane
       server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
     } yield server.address.getPort).use { port => IO.blocking {

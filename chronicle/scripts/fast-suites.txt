@@ -25,6 +25,7 @@ chronicle.CodecFixtureTest
 chronicle.CollectorProgressDummyTest
 chronicle.ContextCoverageTest
 chronicle.CoreTest
+chronicle.CredentialsDummyTest
 chronicle.DummyAnnotationAttemptsTest
 chronicle.DummyContextWorkerRecoveryTest
 chronicle.DummyIndexCheckpointsTest
@@ -49,6 +50,7 @@ chronicle.ModelRejectionTest
 chronicle.ModelTelemetryTest
 chronicle.ModelUsageViewTest
 chronicle.NativeResourcesTest
+chronicle.OwnerMutationsDummyTest
 chronicle.OwnerProfilesDummyTest
 chronicle.PassagePersistenceDummyTest
 chronicle.PostgresAdapterInterlockTest
@@ -64,6 +66,7 @@ chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.PublicationDummyTest
 chronicle.PublishedDecisionDummyTest
+chronicle.RawStoreDummyTest
 chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
