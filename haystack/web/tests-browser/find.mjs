@@ -4,6 +4,8 @@
 // endpoint started here (embedding-stub.mjs: deterministic vectors, requests recorded, no external network) and one
 // lexical-only. The stub's outage is a real stop of its listener. Records are seeded through the authenticated public
 // API. What a view asks and draws for every answer is find-controlled.mjs; here the answers are the server's.
+// The leg ends with the Models view on the same two servers (models-scenarios.mjs): by then the configured one has
+// embedded, answered and met an outage, which is what that view shows.
 // Runs alone (after `npm run build`):
 //   HAYSTACK_SERVER_COMMAND=… HAYSTACK_CHROMIUM=… HAYSTACK_TEST_PG=… HAYSTACK_FIXTURE_ADMIN_AUTHORIZED=1 \
 //     node --import ../scripts/register-generated.mjs tests-browser/find.mjs
@@ -18,7 +20,8 @@ import { chromium } from "playwright-core";
 import { prerequisites } from "./prerequisites.mjs";
 import { writePasswordHash } from "./credentials.mjs";
 import { ownedDatabase, configFor, atomicConfig, startServer, stopServer, publicClient, freePort } from "./native.mjs";
-import { startEmbeddingStub, stubEmbeddingConfig, QUERY_PREFIX } from "./embedding-stub.mjs";
+import { startEmbeddingStub, stubEmbeddingConfig, QUERY_PREFIX, STUB_MODEL } from "./embedding-stub.mjs";
+import { modelsScenarios } from "./models-scenarios.mjs";
 import { BaboonCodecContext } from "../../generated/typescript/BaboonSharedRuntime.ts";
 import { RetrievalMode, RetrieveRequest, RetrieveResult } from "../../generated/typescript/haystack/api/index.ts";
 
@@ -106,7 +109,9 @@ try {
   let requests = 0;
   const rid = () => `0193e8d5-6f5c-7a1b-8c2d-${String(++requests).padStart(12, "0")}`;
   const docOf = (over) => JSON.stringify({ title: "t", description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [], ...over });
-  const put = (target, key, over) => target.client.put({ key, documentJson: docOf(over), expectedRevision: 0, requestId: rid() });
+  /** The records each server was given: what its index is to hold, since the one account that writes allows indexing. */
+  const written = new Map();
+  const put = (target, key, over) => { written.set(target, (written.get(target) ?? 0) + 1); return target.client.put({ key, documentJson: docOf(over), expectedRevision: 0, requestId: rid() }); };
   const note = (index) => `harbour:note-${String(index).padStart(2, "0")}`;
   // Written in this order: of the records that are not archived the newest is fleet:car, then notes:markup, then the notes from the last to the first.
   for (let index = 0; index < HARBOUR; index++) {
@@ -667,6 +672,9 @@ try {
     await indexed("lamp");
     await indexed("fresh");
   });
+
+  // After everything the leg makes its servers embed: the Models view of both (the last scenario may wait for a minute boundary).
+  await modelsScenarios({ check, browser, password, configured: configured.base, lexicalOnly: lexicalOnly.base, model: STUB_MODEL, records: written.get(configured) });
 } finally { await cleanup(); }
 console.log(`# ${results.length} checks; ${failures} failures; 0 skipped`);
 process.exit(failures === 0 ? 0 : 1);

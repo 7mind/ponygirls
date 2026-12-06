@@ -154,6 +154,38 @@ id 0.09 ms indexed; text-GIN 5.4 ms; broad negation + pure-JSON scans
 disclosed. No latency promises: agree performance targets separately
 before treating any number as a delivery gate.
 
+## The Models view
+
+The dashboard's user menu offers "Models" to every signed-in user: the embedding model the server is bound to, what
+the index holds of it, the models before it, and how the calls went, for the last hour, 24 hours, 7 and 30 days,
+in UTC. The figures are of the whole server. An API token cannot read them. Details: the server's README, "The
+Models view".
+
+- The readings are kept in the server's PostgreSQL database, in three tables of the shared retrieval adapter that
+  a serving start creates: minutes for two days, hours for thirty days, and one row for each adopted manifest. The
+  server expires them itself; nothing is configured and no Nix option exists for it.
+- "of N records" on the page counts the records the index is to hold: not those whose creator or last author
+  refuses indexing, and whatever model they were last prepared for. After a change of model a record is "waiting"
+  unless its current revision is already embedded with the new model; the line itself is absent until the
+  restarted server has taken its first reading, within a minute of its start, and the count under the earlier
+  model stands beside that model.
+- A server without `retrieval.embedding` shows "Not configured" and records nothing. Readings left from a time with
+  the block then stay until a server with the block expires them: at most two days of minutes and thirty days of
+  hours.
+- **A server whose `storage` is `clickhouse` has no Models view**: the store for the readings is not built for that
+  engine, the menu has no entry, and the server says `haystack: models view: not on this store` at its start.
+  After `migrate-store` the readings stay in the retired PostgreSQL store and are not carried.
+- What is not written is a gap on the page ("not recorded"), never a zero. While the database does not take a
+  minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
+  and the server says so (`haystack: model readings: minute dropped …`). They are written when the database takes
+  them again. A server that is killed loses what its memory held: the minute in progress, and the minutes that
+  waited if the database was away, up to those ten.
+- A server that is told to stop finishes the unit of work it has in hand, then attempts once to write the minutes
+  that wait and the minute in progress, and waits 5 s for that. A write that is inside its transaction when the
+  5 s end is not waited for and can still commit, since the server lets a transaction that has begun finish before
+  it closes its database pool; what has not begun by then is lost. The 5 s are the wait for that last write, not a
+  bound of the stop.
+
 ## Known bounds (disclosed, never silent)
 
 1 MiB documents, depth 64, 256 links, 64 tags (each ≤ 128 chars), 256 KiB

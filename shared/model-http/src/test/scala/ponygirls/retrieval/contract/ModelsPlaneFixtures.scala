@@ -65,8 +65,9 @@ private[retrieval] final class PlaneFixture(val backend: ReadingsBackend) {
     line => IO { lines.updateAndGet(_:+line); () })
   /** The plane of a service of this binding and annotation model. */
   def plane(binding: Option[ModelsBinding],annotation: Option[AnnotationModel]): ModelsPlane = new ModelsPlane(store,binding,history,annotation,IO(now.get),settings)
-  /** A binding to `manifest` whose state is `state`, of a service that is not embedding again. */
-  def bound(manifest: EmbeddingManifest,source: ManifestSource,state: IdentityState): Option[ModelsBinding] = Some(ModelsBinding(manifest,source,IO.pure(state),IO.pure(false)))
+  /** A binding to `manifest` under `adoption` whose state is `state`, of a service that is not embedding again. */
+  def bound(manifest: EmbeddingManifest,source: ManifestSource,adoption: AdoptionKey,state: IdentityState): Option[ModelsBinding] =
+    Some(ModelsBinding(manifest,source,adoption,IO.pure(state),IO.pure(false)))
   def ask(plane: ModelsPlane,method: Method,path: String): PlaneAnswer = {
     val request=Request[IO](method,Uri.unsafeFromString(path))
     plane.routes.lift(request).getOrElse(throw new AssertionError(s"the plane has no answer for $path"))
@@ -98,6 +99,9 @@ private[retrieval] final class Recording(fixture: PlaneFixture,writer: String) {
     readings.record(writer,minute,Reading.of(Series.RecorderMinute,ModelReadings.SecondsAMinute.toLong)::recorder.drain().readings:::index.toList.flatMap(_.readings))
   /** Writes the minute in a unit of work of its own. */
   def minute(at: Long,index: Option[IndexState]): Unit = fixture.unit(write(_,at,index))
+  /** Writes the minute as the writer loop of a process bound under `adoption` does: its readings and, in the same
+    * unit of work, the index's state under the adoption. */
+  def minuteUnder(adoption: AdoptionKey,at: Long,index: IndexState): Unit = fixture.unit { readings => write(readings,at,Some(index)); readings.recordIndex(adoption,at,index) }
 }
 private[retrieval] object PlaneFixtures {
   /** The time of every answer of the examples: no point of a range begins at it. */
@@ -122,6 +126,9 @@ private[retrieval] object PlaneFixtures {
   val wide32: EmbeddingManifest = gemma(768,"0.32.0")
   val wide33: EmbeddingManifest = gemma(768,"0.33.0")
   val narrow33: EmbeddingManifest = gemma(256,"0.33.0")
+  /** The adoption of [[narrow33]] that the cases and the examples bind under where they have no other: the evening
+    * before [[Now]]. */
+  val narrowAdoption: AdoptionKey = AdoptionKey(narrow33.id,at("2026-12-04T22:00:00Z"))
   /** An identity that a configuration declares: no details. */
   val declared: EmbeddingManifest = EmbeddingManifest(EmbeddingSpace("example/declared-embedder","2026-09-01",1024,sendDimensions=false,"query: ","passage: ","cosine"),None)
   val annotator=AnnotationModel("deepseek-ai/DeepSeek-V4.1-Flash-1017","2026-10-17","strict-json-schema:responseTokens32768")
