@@ -1,5 +1,6 @@
 // One call of `recall`: which sources are asked, each under its bound of time, and what each came to.
-import { RECALL_MODES, type RecallHit, type RecallMode, type RecallScope, type RecallSource, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
+import { mcpAbsence } from './mcp.ts';
+import { RECALL_MODES, type RecallHit, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
 
 /** How long one source has, by where it is, and how long the whole call has. */
 export interface RecallBounds { readonly localSourceMs: number; readonly remoteSourceMs: number; readonly callMs: number }
@@ -12,6 +13,8 @@ export const REASON_MAX_CHARS = 300;
 /** The most of an answer that could not be read that its status repeats. */
 export const UNREADABLE_BEGINNING_CHARS = 200;
 const CANCELLED = 'recall was cancelled';
+/** The reason of a failure that came with no text. */
+const NO_REASON = 'its tool gave an error without a text';
 
 /** The clocks and the timers of a call. */
 export interface RecallTimers {
@@ -45,6 +48,7 @@ export interface RecallQuery {
   /** The ids of the sources to ask, or null for every source. */
   readonly sources: readonly string[] | null;
   readonly scope: RecallScope;
+  readonly project: SessionProject;
   readonly after: string | null;
   readonly before: string | null;
   readonly mode: RecallMode | null;
@@ -81,7 +85,7 @@ export interface ToolsNow { readonly registered: ReturnType<ToolHost['registered
 export function presence(source: RecallSource, { registered, active }: ToolsNow): Unasked | null {
   for (const tool of source.tools) {
     const found = registered.find(({ name }) => name === tool);
-    if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session` };
+    if (found === undefined) return { kind: 'unasked', status: 'not-installed', reason: `its tool ${tool} is not registered in this session${mcpAbsence(tool)}` };
     if (found.exposure === 'hidden') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is withdrawn: ${source.offered}` };
     // Pi lets a tool call a direct tool only while it is active, and a model-only tool never.
     if (found.exposure === 'model-only') return { kind: 'unasked', status: 'unavailable', reason: `its tool ${tool} is declared to the model only, so no tool can call it` };
@@ -106,7 +110,7 @@ function planFor(source: RecallSource, query: RecallQuery, tools: ToolsNow): Una
   if (abilities.longestQuery !== null && query.query.length > abilities.longestQuery) {
     return unasked(`its tool takes a query of at most ${abilities.longestQuery} UTF-16 units; this one has ${query.query.length}`);
   }
-  const asked: SourceQuery = { query: query.query, mode, scope: query.scope, after: query.after, before: query.before, limit: query.limit };
+  const asked: SourceQuery = { query: query.query, mode, scope: query.scope, project: query.project, after: query.after, before: query.before, limit: query.limit };
   const plan = source.plan(asked);
   if (plan.kind === 'not-applicable') return unasked(plan.reason);
   if (!source.tools.includes(plan.call.tool)) throw new Error(`Recall invariant violated: the source ${source.id} plans a call of ${plan.call.tool}, which it does not name`);
@@ -129,16 +133,18 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
   const ownReason = `no answer within its ${own} ms`;
   return new Promise(resolve => {
     let settled = false;
-    const settle = (outcome: AskedOutcome) => {
+    /** `mode` is the mode the source says it answered in, where it says so; else the one it was asked for. */
+    const settle = (outcome: AskedOutcome, mode: string) => {
       if (settled) return;
       settled = true;
       cancelOwn();
       ended.removeEventListener('abort', atEnd);
-      resolve({ id: source.id, title: source.title, mode: planned.query.mode, modeChosen: planned.modeChosen, searched: planned.searched,
+      resolve({ id: source.id, title: source.title, mode, modeChosen: planned.modeChosen, searched: planned.searched,
         durationMs: Math.round(timers.elapsed() - started), ...outcome });
     };
-    const failed = (reason: string) => settle({ status: 'failed', reason: beginning(reason, REASON_MAX_CHARS) });
-    const givenUp = (reason: string) => { settle({ status: 'timed-out', reason }); nested.abort(); };
+    const asked = planned.query.mode;
+    const failed = (reason: string) => settle({ status: 'failed', reason: reason.trim() === '' ? NO_REASON : beginning(reason, REASON_MAX_CHARS) }, asked);
+    const givenUp = (reason: string) => { settle({ status: 'timed-out', reason }, asked); nested.abort(); };
     /** Whether a bound has passed; then the source is given up for the bound that came first. */
     const overdue = (): boolean => {
       if (timers.elapsed() - started < Math.min(own, bounds.callMs)) return false;
@@ -154,9 +160,9 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
-      else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial });
+      else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
       // A source that returns more than was asked for is cut to what was asked.
-      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial });
+      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
     }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
   });
 }
