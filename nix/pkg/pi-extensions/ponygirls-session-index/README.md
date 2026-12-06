@@ -139,11 +139,13 @@ renews it every 5 s (`LEASE_RENEWAL_MILLISECONDS`: between two batches and while
 it is told to stop. A worker that is killed leaves a lease that expires 30 s after its last renewal. Only time
 decides: process ids are not probed. The clock is the host's wall clock; a clock set back delays a takeover by as
 much. Everything a worker writes into the catalogue is one transaction that first checks that it still holds the
-lease, and a worker that finds the lease gone stops in the middle of its file. The two indices are other
-databases, so one thing remains possible: a worker that stood still for more than 25 s inside one batch (a
-stopped process) and lost its lease meanwhile may still commit that one batch of documents. They are documents
-that the new holder puts as well, or documents of a file that it has retired; those take space, are in no live
-file's group, and read back as null.
+lease, and a worker that finds the lease gone stops in the middle of its file. The two indices are other databases than
+the catalogue, so each of them names its writer too: a document without text under the key `holder`, whose digest
+is the holder's name. A worker that has taken the lease names itself in both before it does anything else, and
+every write of a worker to an index is one transaction that first reads that name. So a worker that stood still
+(a stopped process) and lost the lease meanwhile writes to neither index again, and whatever it committed, it
+committed before the new holder began. That document is in no group, has no chunk and matches no search;
+`counts().documents` of an index includes it, `partDocuments(index)` (`src/engine.ts`) does not.
 
 **A pass**, every 5 s (`PASS_INTERVAL_MILLISECONDS`): list the two trees and read each file's status; retire the
 rows of files that are gone; give each new file a row (its header is read, and its project decided); remove the
@@ -182,7 +184,8 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - `Catalogue` (`src/catalogue.ts`): `file(id)`, `fileAt(path)`, `files()`, `filesOfProject(project)`,
   `textSeen(origin)`, `textSeenOf(id)`, `progress(setting)`, `lease()`, `setting()`, `failure()`.
 - `addressOf(key)`, `keyOf(address)`, `groupOf(fileId)` (`src/keys.ts`): a hit's key names its file, and a set of
-  file ids is a scope of groups for the engine's searches.
+  file ids is a scope of groups for the engine's searches. `partDocuments(index)` (`src/engine.ts`): how many
+  documents of an index are parts.
 - `projectOf(cwd, resolveProject)` (`src/projects.ts`): the project of a directory by the rule the catalogue uses.
 - `SETTINGS`, `DEFAULT_SETTING`, `isSetting` (`src/setting.ts`).
 
