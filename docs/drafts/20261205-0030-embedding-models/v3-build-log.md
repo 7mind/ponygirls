@@ -1157,3 +1157,26 @@ evaluates with the line (`nix eval` of the check's build phase).
 **Not verified here:** the line as the check's build phase runs it; that is the check's own build, on the
 coordinator's word.
 
+### R2 (finding 2): nothing changes in the script
+
+The real-minute check's one bound of 90 s is also around its baseline reading and its own search
+(`chronicle/scripts/models-e2e.mjs`, `BUDGET` and the one `bounded`), so a harness slow enough before a boundary can
+fail the check with a server that did nothing wrong. The coordinator does not take that as a defect of this unit (the
+mountings' rule as it landed three times; "Never lengthen a test timeout, lease or deadline to obtain a pass"):
+`RECORDED_POINT_MS`, `BUDGET` and what the bound is around are as they were. The limit is said in the operations
+text (R3).
+
+### R3 (finding 3): what the check shows, in the operations text
+
+No case: a text. **The change**, `chronicle/docs/operations.md`, "Verification": the sentence said that the page
+lists the search's call after the next minute boundary. It says now what the script asserts and no more (after a
+baseline reading of the view and one search of the check's own, a later reading lists a recorded point with a call
+that the baseline reading did not list), that the check shows neither which call the point counts nor at which
+boundary it was written (the script's own comment disclaims both, `models-e2e.mjs:90-93`), and the limit of R2 in
+one sentence, with the form of the message from the script (`:415`: "Over its allowance: … A part of the check's
+own that is over its allowance says nothing of the view."). That part of the message was printed by no run of this
+unit: the one run that ended at the bound (`E2/s6-jvm-mutant-recorded-before.log`) had no part over its allowance
+and printed "No step of the check's own is over an allowance." in its place. The shorter descriptions of the check
+in `chronicle/README.md` and in the check's Nix file ("one check that waits for a minute boundary of the real
+clock") say only that it waits, and are as they were.
+
