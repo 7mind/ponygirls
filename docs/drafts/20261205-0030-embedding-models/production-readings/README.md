@@ -178,6 +178,7 @@ sessions, which cannot come from one request; so the state the finding needs exi
 give the size of a group in the table**: a group of n rows shows about n/500 of them in a sample of 0.2 %, so
 the sample's largest group of 7 is what a group of a few thousand rows would show, and it would equally be the
 chance of a smaller one; the campaign's benchmark sample (1,858,117 rows of the same service, read through the
-API) has groups of up to 3,137 rows (`../ef-search-1000.md` and the campaign's evidence). A count of the groups
+API) has groups of up to 3,137 rows (the campaign's own count over that sample, by scripts that print counts; it
+is not in a document of this repository yet: the specification of a `text` space's vectors will carry it). A count of the groups
 over the whole table was not made: it reads every stored vector (about 48 GiB), which is not a reading of
 seconds.
