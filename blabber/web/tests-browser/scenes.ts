@@ -5,13 +5,14 @@
  */
 import assert from "node:assert/strict";
 import type { BrowserContext, Locator, Page, Route } from "playwright-core";
-import type { World } from "./harness.ts";
+import type { ModelsAnswers, World } from "./harness.ts";
 
 export interface Scene { context: BrowserContext; page: Page; errors: string[]; session: string | null }
 
-/** One case: a fresh profile (signed in as `account`, or signed out), its page at `hash`, no page error at the end. */
+/** One case: a fresh profile (signed in as `account`, or signed out), its page at `hash`, no page error at the end.
+ * `models`: what the page's origin answers of the Models view (`World.models`); without it the server has no view. */
 export async function scene(world: World, account: string | null, hash: string, body: (scene: Scene) => Promise<void>,
-  options: { width?: number; height?: number; colorScheme?: "light" | "dark"; holdLive?: boolean; prepare?: (page: Page) => Promise<void> } = {}): Promise<void> {
+  options: { width?: number; height?: number; colorScheme?: "light" | "dark"; holdLive?: boolean; prepare?: (page: Page) => Promise<void>; models?: ModelsAnswers } = {}): Promise<void> {
   // Every case starts with the page's origin passing the socket through, whatever an earlier case left.
   world.liveDown = false;
   world.dropPongs = false;
@@ -19,6 +20,7 @@ export async function scene(world: World, account: string | null, hash: string, 
   world.releaseLive();
   world.releaseAccounts();
   world.fullAccounts = false;
+  world.models = options.models ?? null;
   world.liveHeld = options.holdLive === true;
   const { context, page, errors } = await world.context(options);
   try {

@@ -271,7 +271,7 @@ object Routes {
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
-    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage), built)
+    new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage), built)
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, Backend.memory, told = true)
   def create(limits: Limits, store: ChatStore => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = create(limits, identity)

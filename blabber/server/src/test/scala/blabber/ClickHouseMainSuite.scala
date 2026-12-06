@@ -88,6 +88,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   }
   /** What a server that served and was stopped has said besides its access log, one JSON object for each request. */
   private def said(server: MainChild.Child): List[String] = server.output.linesIterator.filterNot(_.startsWith("{")).toList
+  /** What a server on this store says at its start of its Models view: the store keeps no readings of the models. */
+  private val NoModelsView = "blabber: " + Main.ModelsViewAbsent
 
   private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** A client whose request travels on a connection of its own. */
@@ -99,6 +101,20 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     val answer = via.send(request, HttpResponse.BodyHandlers.ofString())
     answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
   }
+  /** What the paths of the dashboard's Models view are answered on this store, to nobody and to the configured
+    * token: the status and the failure's code of each. */
+  private def modelsView(port: Int): List[(Int, String)] = for {
+    path <- List("/api/models/v1", "/api/models/v1/history/1h")
+    credential <- List(None, Some(token))
+  } yield {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(60)).header("Accept", "application/json")
+    val answer = client.send(credential.fold(request)(secret => request.header("Authorization", "Bearer " + secret)).GET().build(), HttpResponse.BodyHandlers.ofString())
+    // An answer of the view is no failure to decode: it is named as what it is.
+    answer.statusCode -> (if (answer.statusCode == 200) "answered"
+      else Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code)
+  }
+  /** The store keeps no readings of the models: the paths are no operation of a server on it, whoever asks. */
+  private val NoSuchOperation = List((404, "not-found"))
   private val Room = "selection"
   private val Session = "pi:m1"
   private def attach(port: Int, session: String = Session, nick: String = "main"): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
@@ -114,7 +130,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     (answer._1, if (answer._1 != 200) Nil else Wire.decode(api.HistoryResult.codecJson, answer._2).messages.filter(_.kind == api.MessageKind.Chat).map(message => message.seq -> message.body))
   }
 
-  store.test("serve on a database that holds nothing lays it out with production's bucket and answers an attach, a post and a history through HTTP from that database; SIGTERM ends it with exit 0; a second start on the store it left writes no layout again and serves what the first stored") { case (dir, db) =>
+  store.test("serve on a database that holds nothing lays it out with production's bucket and answers an attach, a post and a history through HTTP from that database; it says at its start that it has no Models view on this store, and the view's paths are no operation of it, whoever asks; SIGTERM ends it with exit 0; a second start on the store it left writes no layout again and serves what the first stored") { case (dir, db) =>
     val port = freePort()
     val path = configuration(dir, section(db), port)
     assertEquals(tables(db), 0L)
@@ -129,8 +145,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals(history(port), (200, List(seq -> "stored on ClickHouse")))
       // The message is a row of the database the configuration names.
       assert(held(db, "blabber.message").exists(_._2.contains("stored on ClickHouse")), "the message's row")
+      assertEquals(modelsView(port).distinct, NoSuchOperation)
       first.terminate()
-      assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: ready")))
+      assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List(NoModelsView, "blabber: ready")))
       seq
     } finally first.close()
     val second = MainChild.start(dir, "serve", path)
@@ -144,7 +161,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals(say(port, "after the restart", "request-2")._1, 200)
       assertEquals(history(port)._2.map(_._2), List("stored on ClickHouse", "after the restart"))
       second.terminate()
-      assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: ready")))
+      assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List(NoModelsView, "blabber: ready")))
     } finally second.close()
   }
 
@@ -163,7 +180,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       ready(server)
       assertEquals((attach(port), held(db, Layout)), (200, Vector(LayoutRow)))
       server.terminate()
-      assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: ready")))
+      assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List(NoModelsView, "blabber: ready")))
     } finally server.close()
   }
 
@@ -305,7 +322,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
       // One line when the outcome of the reloads changes, however many reloads met the store away; and the request
       // log's line for each request that the store failed.
-      assertEquals(said(server).filter(_.startsWith("blabber: ")), List("blabber: ready", ReloadRefused, ReloadApplied))
+      assertEquals(said(server).filter(_.startsWith("blabber: ")), List(NoModelsView, "blabber: ready", ReloadRefused, ReloadApplied))
       assertEquals(said(server).filterNot(_.startsWith("blabber: ")).toSet, Set(failed("history"), failed("post")))
     } finally server.close()
   }
@@ -415,7 +432,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     assertEquals(held(db, Adoptions), Vector.empty)
   }
 
-  store.test("serve with an embedding endpoint that reports its identity says that it adopted the service's manifest, whose document is a row of the store, embeds a posted message under the manifest's prefix and answers a semantic search with it through HTTP; a second start says that it kept the manifest, records no adoption and finds the message without asking for its vector again") { case (dir, db) =>
+  store.test("serve with an embedding endpoint that reports its identity says that it adopted the service's manifest, whose document is a row of the store, embeds a posted message under the manifest's prefix and answers a semantic search with it through HTTP, and has no Models view either; a second start says that it kept the manifest, records no adoption and finds the message without asking for its vector again") { case (dir, db) =>
     val port = freePort()
     val body = "kestrel over the harbour"
     val manifest = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)
@@ -430,8 +447,10 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         assertEquals((attach(port), say(port, body, "request-1")._1), (200, 200))
         // The worker of the process embeds it by itself.
         eventually("the message is embedded and found by meaning")(Option.when(found(port, "harbour") == (200, List(body), 0L))(()))
+        // With an embedding endpoint too: the server measures none of the calls it just made.
+        assertEquals(modelsView(port).distinct, NoSuchOperation)
         first.terminate()
-        assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready")))
+        assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, NoModelsView, "blabber: ready")))
       } finally first.close()
       val sent = service.received(ManifestServer.DocumentPrefix).unsafeRunSync()
       assertEquals(sent, Vector(body))
@@ -440,7 +459,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         ready(second)
         assertEquals(found(port, "harbour"), (200, List(body), 0L))
         second.terminate()
-        assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, "blabber: ready")))
+        assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: " + ManifestEvent.Kept(manifest.id).line, NoModelsView, "blabber: ready")))
         assertEquals((held(db, Adoptions), service.received(ManifestServer.DocumentPrefix).unsafeRunSync()), (Vector(FirstAdoption -> manifest.json.noSpaces), sent))
       } finally second.close()
     } finally release.unsafeRunSync()
@@ -473,7 +492,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         val lexical = search(port, "harbour", api.SearchMode.Lexical)
         assertEquals((lexical._1, Wire.decode(api.SearchResult.codecJson, lexical._2).hits.map(_.message.body)), (200, List(body)))
         server.terminate()
-        assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, "blabber: ready", changed)))
+        assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: " + ManifestEvent.Adopted(None, manifest).line, NoModelsView, "blabber: ready", changed)))
       } finally server.close()
     } finally release.unsafeRunSync()
   }

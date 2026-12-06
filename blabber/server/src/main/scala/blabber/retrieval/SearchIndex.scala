@@ -28,7 +28,9 @@ object SearchIndex {
     clock: IO[Instant], events: IndexingEvent => IO[Unit]): IndexingWorker =
     new IndexingWorker(index, documents, batchSize, leaseSeconds, pollInterval, clock, events)
 
-  /** The binding's two clients. */
-  def clients(binding: BoundEmbedding, maxConcurrent: Int, maxQueued: Int): IO[EmbeddingClients] =
-    (binding.client(maxConcurrent, maxQueued, EmbeddingTelemetry.noop), binding.client(maxConcurrent, maxQueued, EmbeddingTelemetry.noop)).mapN(EmbeddingClients.apply)
+  /** The binding's two clients. `telemetry` is told the marks of every call of either, a call the binding holds
+    * among them (`EmbeddingTelemetry`): a server makes no other embedding client, so what it is told is every call. A
+    * server that measures nothing gives `EmbeddingTelemetry.noop`. */
+  def clients(binding: BoundEmbedding, maxConcurrent: Int, maxQueued: Int, telemetry: EmbeddingTelemetry): IO[EmbeddingClients] =
+    (binding.client(maxConcurrent, maxQueued, telemetry), binding.client(maxConcurrent, maxQueued, telemetry)).mapN(EmbeddingClients.apply)
 }
