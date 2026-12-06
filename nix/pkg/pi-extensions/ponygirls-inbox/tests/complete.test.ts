@@ -9,7 +9,7 @@ const question = (number: number, status: Question["status"], text: string): Que
   answer: status === "answered" ? "yes" : null,
 });
 const action = (number: number, status: OperatorAction["status"], text: string): OperatorAction => ({
-  ...base, kind: "action", id: `OA${number}`, number, request: text, instructions: "", status, note: null,
+  ...base, kind: "action", id: `OA${number}`, number, request: text, instructions: "", marker: null, status, note: null, closedOnMarker: false,
 });
 const ITEMS: InboxItem[] = [question(1, "pending", "Use a\nshared kit?"), action(1, "pending", "Merge the\nrequest"), question(2, "answered", "Collapse prompts?"),
   action(2, "done", "Log in"), question(3, "dismissed", "Old\x1b[31m one"), action(3, "dismissed", "Ask for quota")];

@@ -9,7 +9,8 @@ of items that an agent posts and the user resolves:
 - an **operator action** (`OA1`, `OA2`, …): something only the user can do, such
   as a merge, a login, a command outside the agent's reach or a message to another
   team. It has instructions and context; the user reports it done or dismisses it,
-  each with an optional note.
+  each with an optional note. An action that leaves a file when it ends can name
+  that file as its marker: the inbox then closes the item when the file appears.
 
 Posting records the item and returns immediately; it does **not** open a modal or
 suspend the agent. An unanswered question is not permission to choose an answer,
@@ -188,8 +189,64 @@ An operator action:
 `request` says in one sentence what the user is asked to do, `instructions` gives
 the exact steps or commands, and `context` says why and what waits on it.
 
+An action whose end leaves a file names that file as its `marker`: an absolute
+path without control characters or line separators, of a regular file (a directory
+of that name is not the marker).
+The case it is made for is the exchange script of a sandboxed session, which
+creates its `.done` file when it ends:
+
+```json
+{
+  "action": "request",
+  "request": "Run the exchange script importer-log on the host",
+  "instructions": "bash \"/tmp/exchange/user/importer-log.sh\"",
+  "context": "The log is outside the sandbox; the diagnosis waits on it.",
+  "marker": "/tmp/exchange/user/importer-log.done"
+}
+```
+
+The requesting session looks for the markers of its own pending actions once a
+second. When a marker is there, the inbox closes the item as done, without a note,
+and the session receives the notice as for any resolution; an idle session wakes.
+The notice says that the inbox closed the item on its marker, that the user
+reported nothing, and that the marker means the action ended, not that it
+succeeded. So the one call asks the user and arms the resumption of the session:
+no watcher is needed beside it, and neither the user nor the agent closes the item.
+
+- Only the requesting session closes an item on its marker, and only an item that
+  nobody has resolved or reopened. The user's word comes first: an action the user
+  dismissed stays dismissed when its marker appears, and one the user reopened is
+  the user's to close, also while the marker is still there.
+- While automation is off nothing is closed; enabling it again closes what waited.
+- A request whose marker exists already is refused: a marker is a file that the
+  action creates. A replayed call still returns the item it made; its receipt
+  promises a closing only while the item still awaits its marker.
+- In a session with an exchange directory (`SMIND_EXCHANGE_DIR`), a request that
+  names a script of that directory and gives no marker is refused, with the marker
+  to pass. Such a request without a marker would leave the session without a
+  resumption and the item open after the script ran. What is recognised is the
+  spelling of the `environment` skill, by one expression and nothing more:
+  `<directory>/<name>.sh` anywhere in the request, the instructions or the context,
+  with a name of letters, digits and `._@+-`, where the directory is not preceded
+  by a letter, a digit or one of `_./~-` (the tail of a longer path such as
+  `/var/tmp/exchange/...`) and `.sh` is not followed by a letter, a digit or one
+  of `_@+-`, nor by a dot and one of those (`job.sh.bak`). A name with a space, a
+  script in a subdirectory or a path through `..` is not recognised, and its
+  request is taken as before. The expression reads text, not paths: the same
+  characters at the end of a URL, or before `..bak`, are refused too, and the
+  refusal says what to pass.
+- A closing that fails (a storage fault) is reported as any storage fault is, once,
+  and tried again at every poll. The poll that failed still closes the other items
+  and delivers what the store gives. Of several closings that fail in one poll the
+  first is the one reported; another is reported when it is the first.
+- `get` shows `marker` and `closedOnMarker`. The latter is true from the closing
+  until the item changes again (a report with a note, a dismissal, a reopening).
+- The pane shows such an item as `✓ done` without a note; it does not show the
+  marker.
+
 Every action takes its own arguments only: `ask` the question, context, options,
-recommended and recommendation; `request` the request, instructions and context;
+recommended and recommendation; `request` the request, instructions, context and
+marker;
 `list` status, offset and limit; `get` the id; `answer` the id, revision and
 answer; `done` and `dismiss` the id, revision and note. A call with any other
 declared argument (`options` on a request, `answer` on a request, `options` on a
@@ -342,12 +399,15 @@ timestamp; reads, duplicate posts and rejected stale writes do not.
 
 Questions live in the tables of the first schema (`projects`, `decisions`). What
 came later is added to that schema in place, without a new schema version: a
-column of recommended options, a second sequence per project and the table
-`operator_actions`. The earlier code names its columns and tables, so sessions
-that still run it keep reading and writing questions in the same file; they do
-not see operator actions or recommendation marks until they are restarted, and a
-question they ask recommends nothing. A test runs the earlier store beside the
-current one on one file.
+column of recommended options, a second sequence per project, the table
+`operator_actions` and its two marker columns. The earlier code names its columns
+and tables, so sessions that still run it keep reading and writing what they know
+in the same file; they do not see operator actions or recommendation marks until
+they are restarted, and a question they ask recommends nothing. A session that
+runs the code from before the markers requests and resolves actions as before; an
+action it requests has no marker, and it closes none on a marker. Tests run the
+earlier store beside the current one on one file, and the current one on a file
+from before the markers.
 
 Concurrent writes allocate IDs atomically. Changes compare the item's
 revision, so a stale editor cannot silently overwrite someone else's response.
@@ -360,7 +420,9 @@ A poll, a frame or a key press that finds nothing changed reads neither the
 items nor the session journal. The store reports a generation (SQLite's
 `data_version` for other connections' commits, a counter for its own), and the
 project's items are read again only after it moved. The journal is read
-whole once per session, then only its new entries. The badge is repainted when
+whole once per session, then only its new entries. A poll also asks the file
+system for each marker that a pending action of this session waits for: one status
+call each, and usually there is none. The badge is repainted when
 its counts change. The list draws at most the eight rows it can show, whatever the
 tab holds. With the inbox open, a poll asks for a frame only when a stored item,
 a failure to load, or the text of an age changed that the last frame wrote: the
