@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Freezes the agent directory of an arm: what a subject session of that arm loads as its Pi configuration.
 
-    arm.py OUT [--inbox EXTENSION_DIR] [--environment-skill SKILL_SOURCE_DIR]
+    arm.py OUT [--from ARM_DIR] [--inbox EXTENSION_DIR] [--environment-skill SKILL_SOURCE_DIR]
 
 The base is what is installed on this host (~/.pi/agent): settings, AGENTS.md, APPEND_SYSTEM.md, the skills and the
 small preference files. From the installed settings the arm keeps every extension but those in DROPPED_EXTENSIONS
-and every package but those in DROPPED_PACKAGES (README.md says why). `--inbox` replaces the installed inbox
-extension with another directory; `--environment-skill` replaces the text of the `environment` skill with the one
-built from a source directory (meta.yaml and content.md, joined as nix/pkg/llm-skills joins them).
-OUT/arm.json records every source and the hash of every file.
+and every package but those in DROPPED_PACKAGES (README.md says why). `--from` takes all of that from an arm frozen
+earlier instead: what is installed can change between two arms of one comparison (it did, see README.md).
+`--inbox` replaces the inbox extension with another directory; `--environment-skill` replaces the text of the
+`environment` skill with the one built from a source directory (meta.yaml and content.md, joined as
+nix/pkg/llm-skills joins them). OUT/arm.json records every source and the hash of every file.
 """
 import argparse
 import hashlib
@@ -39,6 +40,7 @@ def skill_text(source):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('out')
+    parser.add_argument('--from', dest='source')
     parser.add_argument('--inbox')
     parser.add_argument('--environment-skill')
     args = parser.parse_args()
@@ -46,8 +48,10 @@ def main():
     if out.exists(): sys.exit(f'{out} exists; an arm is frozen once')
     agent = out / 'agent'
     agent.mkdir(parents=True)
+    source = INSTALLED if args.source is None else Path(args.source) / 'agent'
 
-    installed = json.loads((INSTALLED / 'settings.json').read_text())
+    # An arm's own settings hold what was kept; filtering them again drops nothing.
+    installed = json.loads((source / 'settings.json').read_text())
     settings = json.loads(json.dumps(installed))
     dropped_extension = lambda entry: Path(entry).name.removesuffix('.ts') in DROPPED_EXTENSIONS
     dropped_package = lambda entry: any(name in Path(entry).name for name in DROPPED_PACKAGES)
@@ -64,12 +68,11 @@ def main():
     (agent / 'settings.json').write_text(json.dumps(settings, indent=1) + '\n')
 
     for name in COPIED:
-        source = INSTALLED / name
-        if not source.exists(): sys.exit(f'{source} is missing')
+        if not (source / name).exists(): sys.exit(f'{source / name} is missing')
         target = agent / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-    shutil.copytree(INSTALLED / 'skills', agent / 'skills', symlinks=False)
+        shutil.copyfile(source / name, target)
+    shutil.copytree(source / 'skills', agent / 'skills', symlinks=False)
     if args.environment_skill is not None:
         # The installed file is read-only, and so is its copy.
         installed_skill = agent / 'skills/environment/SKILL.md'
@@ -78,7 +81,7 @@ def main():
 
     files = {str(path.relative_to(agent)): sha256(path) for path in sorted(agent.rglob('*')) if path.is_file()}
     record = {
-        'installedAgentDir': str(INSTALLED), 'installedInbox': installed_inbox,
+        'installedAgentDir': str(source), 'installedInbox': installed_inbox,
         'inbox': installed_inbox if args.inbox is None else str(Path(args.inbox).resolve()),
         'environmentSkill': 'installed' if args.environment_skill is None else str(Path(args.environment_skill).resolve()),
         'droppedExtensions': [entry for entry in installed['extensions'] if dropped_extension(entry)],
