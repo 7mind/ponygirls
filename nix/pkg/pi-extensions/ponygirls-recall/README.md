@@ -299,35 +299,42 @@ Nothing in the pane is selected and no key changes anything: it has no test and 
 cannot run a tool (the design note `docs/drafts/20261206-1300-recall-and-session-index-panes.md` says what Pi
 gives a pane).
 
-- **Sources**: what `recall` would search now. A row a source of the extension's list, in its order: the tool it
-  calls, that tool's exposure as Pi reports it (a dot where no tool of the name is registered), and NOW:
-  `available`, `inactive` (registered, direct and not active), `hidden` (withdrawn by its extension),
-  `not installed` (not registered), or `unavailable` for a tool that no tool can call for another reason. Whether
-  a source is available is decided by the code that a call uses, when the pane is drawn, so a row is what the
-  next call would find. Under the table every source that would not be called says why, in the words of the
-  tool's answer. The right of the title counts them: `4 of 6 installed sources available`.
+- **Sources**: what `recall` would search now. A row a source of the extension's list, in its order: the tools its
+  calls name, a line a tool, each with its exposure as Pi reports it (a dot where no tool of the name is
+  registered), and NOW: `available`, `inactive` (registered, direct and not active), `hidden` (withdrawn by its
+  extension), `not installed` (not registered), or `unavailable` for a tool that no tool can call for another
+  reason (one declared to the model only). Whether a source is available is decided by the code that a call uses
+  (`presence()` of `src/call.ts`), when the pane is drawn, so a row is what the next call would find. Under the
+  table every source that would not be called says why, in the words of the tool's answer: for a tool of an MCP
+  server that is not registered, that no server of that name is configured or that it has not connected in this
+  session. The right of the title counts them: `2 of 3 installed sources available`.
 - **Stats**: what the calls of this session came to for each source, from the statistics above: CALLS (the calls
   that asked it: OK + EMPTY + FAILED + TIMEOUT), N/A (it could not apply the mode, the dates or the query), LAST
   with WHEN and LATENCY. A call at which the source was unavailable or not installed is in no counter; LAST
   names it. A zero is a dim dot, and LAST is `never` before the first call. A call refused for its arguments has
   not run and is nowhere.
-- **Width**: a table drops whole columns that do not fit (EXPOSURE; then LATENCY, WHEN, N/A, EMPTY, TIMEOUT) and
-  names them on a line `hidden at this width: …`. Below the narrowest table each source is a wrapped record.
-- **The legend** says what the words mean, when each source's extension offers its tool, and the bounds of a
-  call.
+- **Width**: from 80 columns a table drops whole columns that do not fit (EXPOSURE; then LATENCY, WHEN, N/A,
+  EMPTY, TIMEOUT) and names them on a line `hidden at this width: …`. Below 80 columns a tab has its narrow layout
+  whatever its rows hold: Sources is a wrapped record a source (title, tools, state), and Stats keeps SOURCE,
+  CALLS, OK, FAILED and LAST and names the five it hides. Below the narrowest table each source is a record.
+- **The legend** says what each word of NOW means, when each source's extension offers its tool, and the bounds
+  of a call.
 
 The pane is drawn from what is read at that moment; it does not redraw by itself when a call ends, only at the
 next key. While a pane is open, and only then, the extension listens for the end of its session and the start
 of another, to close it. A reading that fails when the command is given is one error notification; one that
 fails while the pane is open is said in the pane.
 
-Outside the terminal interface (print and RPC mode) the command gives the same facts as one notification of
-plain text, as `/context-archive` and `/historian` give their status. The `/pony` overview lists the pane as
-`Recall`, with how many sources are available and how many times a source was asked in this session.
+Outside the terminal interface the command gives the same facts as plain text, as `/pony` gives its overview:
+one notification where pi delivers one (an RPC client), and the process output where pi drops notifications (a
+print or JSON run). Pi keeps the standard output of such a run for the model's answer, so `pi -p '/recall'` shows
+the text on the standard error. A failure of the command goes the same way. The `/pony` overview lists the pane
+as `Recall`, with how many sources are available and how many times a source was asked in this session.
 
 Its tests are `tests/pane.test.mjs`, the pane on a scripted pi: each state of a row; generated sets of tools
-judged by the pane and by a call; every column after calls with each outcome; every key; faults; what is
-released; and real Pi for the two local sources.
+judged by the pane and by a call; every column after calls with each outcome; the layouts with the extension's
+own sources; every key; faults; what is released; real Pi for the two local sources, and a print run of pi's own
+program.
 
 ## Tests
 
