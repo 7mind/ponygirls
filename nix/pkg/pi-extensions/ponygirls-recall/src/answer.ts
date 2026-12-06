@@ -40,7 +40,7 @@ function hitText(hit: ShownHit, position: number): string {
   return `${position}. ${hit.what}\n${hit.excerpt === null ? '' : `   ${hit.excerpt}\n`}   read: ${hit.read.tool} ${JSON.stringify(hit.read.args)}\n`;
 }
 function headingText(group: AnsweredGroup): string {
-  const count = group.total === null ? `the first ${group.hits.length} hits of more, which it does not count` : `${group.hits.length} of ${group.total} hits`;
+  const count = group.total === null ? `${group.hits.length} of an uncounted number of hits` : `${group.hits.length} of ${group.total} hits`;
   return `## ${group.title} (${group.id}): ${count}, ${modeText(group.mode, group.modeChosen)}, searched ${group.searched}\n` +
     (group.partial === null ? '' : `   ${group.partial}\n`);
 }
