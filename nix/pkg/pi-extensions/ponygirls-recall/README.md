@@ -14,9 +14,9 @@ with a status for every source that gave none.
 - **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool
   and handles no event, has no command, no pane, no setting and keeps nothing on disk.
 
-This is the first unit of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`, section 5): the
-core and the two local sources. The remote services, reading a hit through `recall` itself and a pane are later
-units.
+These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
+section 5): the core with the two local sources, and the four remote ones. Reading a hit through `recall` itself
+and a pane are later units.
 
 ## The tool
 
@@ -106,7 +106,8 @@ Sources without hits:
   says that it did not search everything (archives not indexed for words yet, a ranking that is still partial).
 - **A hit in at most three lines**: what it is (at most 200 characters); the source's excerpt as one line of at
   most 300 characters, left out where the source gave none; the call that reads the record from the hit on, as
-  the source's tool and its arguments in JSON.
+  the source's tool and its arguments in JSON, left out where no call of this session can read the record (a
+  Blabber message of another room), which the first line then says.
 - **Then every source that gave no hits**, each with its status and the reason: `empty` (with the mode and what
   was searched), `failed`, `timed out`, `unavailable`, `not installed`, `not applicable to this query`. Every
   source that was named is in an answer once, with a group or with such a line.
@@ -128,14 +129,14 @@ extension of a source is changed. The contract:
 | `id`, `title`, `holds`, `place` | who it is; what it holds, for the tool's description; `local` or `remote`, which decides its bound |
 | `tools`, `offered` | the tools its calls name, from which the core reads whether it is installed and available; when its extension offers them, as that extension documents it |
 | `abilities`, `ownMode` | what it can apply: for each mode of `recall` its own name of that mode or null, whether it knows a project, whether it applies dates, the longest query; and its own mode for a query without one |
-| `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it |
-| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match and whether the source searched everything; or a failure; or `unreadable` |
+| `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it. The query carries the session's project: its working directory, and its repository's name and main checkout as the inbox and the Historian resolve them |
+| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call, or no read call where no call of this session can read it), how many match, whether the source searched everything, and the mode it says it answered in where it was asked for its own default; or a failure; or `unreadable`. An outcome is the text of the tool's result, whether it is an error, and its structured content: of an MCP tool the server's whole answer, which pi never cuts, while it cuts the text above 20 KB |
 
 The core keeps the rules that `abilities` state: it never asks a source for a mode, a date or a query length
 that the source did not declare. A bound that holds in some of a source's modes only is refused by its `plan`,
 as the Historian's on a query by words; either way the source is not called.
 
-### The two sources of this unit
+### The two local sources
 
 | | `historian` | `archive` |
 |---|---|---|
@@ -157,6 +158,83 @@ Each adapter reads the text of its tool's answer and checks its form, down to wh
 an offset below 0, a revision below 1 or a digest that is not 64 lowercase hexadecimal digits is no coordinate
 that the tool's `read` takes. An answer in another form, or in another mode than the one asked, is `unreadable`.
 
+### The four remote sources
+
+Each calls the tool that exists: an MCP tool of the server of that name in pi's configuration, or for Blabber the
+tool of the extension `ponygirls-blabber`. No service, tool, client or wire contract is changed.
+
+| | `haystack` | `chronicle` | `manure` | `blabber` |
+|---|---|---|---|---|
+| Tool | `mcp__haystack__retrieve` | `mcp__chronicle__search_sessions` | `mcp__manure__search` | `blabber`, action `search` |
+| Holds | records of decisions and facts: their titles, descriptions and tags | transcripts of archived sessions; one hit a session | artifacts: names, tags, host, project path, paths inside; never contents | the messages of the rooms of the session's account |
+| Without a mode | no `mode`: the tool's own (hybrid where the server has an embedding service, else lexical); the heading names the mode the answer states | `lexical` (not the service's hybrid: under a project filter its searches by meaning have run to their deadline) | no `mode:` term: the tool's own, as Haystack's | no `mode`: the tool's own, as Haystack's |
+| `lexical`, `semantic`, `hybrid` | the tool's `mode` | the tool's `mode` | a term `mode:<mode>` | the tool's `mode`; the tool takes a mode only once it has read which the server serves, which its first search does: before that, pi refuses the argument, and that is the source's failure |
+| `literal` | not offered | not offered | not offered | not offered |
+| Scope `project` | `project` = the repository's name | `project` = the session's working directory | a term `project:<the root of the main checkout>`, as uploads are told to give `--project-path` | none: every room of the account, whatever the scope |
+| Scope `all` | no `project` | no `project` | no `project:` term | the same |
+| Dates | cannot apply | `after`, `before` on a session's start. A date is the beginning of that day in UTC. The tool's bounds include their instant and `recall`'s `before` does not, so the instant sent is one millisecond earlier | cannot apply (the expression has no date term) | cannot apply |
+| Query | at most 2,048 characters | at most 2,048 | at most 4,096 UTF-16 units of text | at most 2,048 UTF-16 units |
+| A hit shows | the key, the revision, the field that matched; the matching chunk | the session's id, title, start and project; its best passage | the id, name, kind, tags and time; the metadata that matched | the room, the number, sender and addressee, the time; the best part of the text |
+| A hit is read with | `mcp__haystack__get` with the key | `mcp__chronicle__read_message_context` with the hit's session, view and the passage's first span, 2,048 bytes either side | `mcp__manure__get_artifact` with the id | `blabber` `read` with `before` = the number + 1 and `limit` 1, for a message of the session's own room; a message of another room has no read call, and its line says so |
+| Counts | the matches of a lexical answer; a ranking counts its candidates, shown as uncounted | the same | the same | the same |
+| Not everything searched | records not embedded yet, in a ranking | (the tool does not say) | the tool's own note of items not embedded yet | the tool's own line of messages not embedded yet |
+
+- **Not installed, unavailable, failed.** A source is *not installed* while its tool is not registered: no such MCP
+  server in pi's configuration, no Blabber extension, and also a configured server that has not connected in this
+  session, because pi registers a server's tools only once it has connected and shows an extension nothing of a
+  server before that. A server that connected and was disabled has hidden tools: *unavailable*. A server that
+  connected and cannot be reached now answers the call with pi's own error, which is the source's failure with that
+  reason. Blabber's tool is hidden until the session is attached to a room: *unavailable*.
+- **The read tools of Chronicle and Manure are deferred** in the shipped configuration: a model loads them with
+  pi's `tool_search` before it can call the read line of a hit. A later unit lets `recall` read.
+- **An adapter of an MCP tool reads the structured content**, not the text a model would get: Haystack's and
+  Manure's own structured answers, and for Chronicle, which sends JSON as text only, the whole text block. Blabber's
+  tool answers in text framed for a model; its adapter reads the lines the tool defines (the first line, each hit's
+  header and text lines, the count, the note of what is not embedded) and passes over the rest. Any other form is
+  `unreadable`.
+
+### What a caller's text can do in each dialect
+
+The text of `query` is passed as the query and nothing else. **No text of a caller can become a mode, a project, a
+date or any other filter**: Haystack, Chronicle and Blabber take those as arguments of their own, which the adapter
+fills from `recall`'s parameters only, and no parser of theirs reads fields out of the query text on this path. For
+Manure, whose query is an expression, the adapter writes the caller's text as one term `text:<JSON string>`, which
+that dialect defines as exact text with literal colons, beside its own `mode:` and `project:` terms.
+
+| In the caller's text | `haystack` | `chronicle` | `manure` | `blabber` |
+|---|---|---|---|---|
+| a quoted phrase `"a b"` | lexical: the words side by side (PostgreSQL's web search syntax; on a ClickHouse store there are no operators, every word must be there) | lexical: a phrase | lexical: a phrase, by the search engine behind the expression | lexical: a phrase |
+| a leading minus `-a` | lexical: leaves out what holds the word | the same | the same | the same |
+| `or` | lexical: either side | the same (`OR`) | the same | the same |
+| a colon `a:b` | no operator: two words to find | no syntax: the phrase `a b` | no field: part of the text | no operator: the dashboard's `room:`, `sender:`, `mode:` terms are not the tool's |
+| in `semantic` mode | the whole text is embedded as it is | the same | the same | the same |
+| in `hybrid` mode | the operators act on the lexical half only | the same | the same | the same |
+
+The rows for a phrase, a minus and a colon are recorded from the real servers (the cases "a quoted phrase and a
+minus" and "a colon" of each fixture); `or` and the ClickHouse store are from the services' own documents and were
+not recorded.
+
+### Fixtures from the real tools
+
+`tests/fixtures/<service>.json` holds what each service's real tool answered, on content written for the test. They
+are made by the on-demand leg:
+
+```bash
+nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber]
+```
+
+For each service it builds that service's server from this repository (`.#<service>.nativeArtifact`), starts it on
+the service's database of a disposable PostgreSQL cluster (`with-service-postgres` of `.#service-test-fixture-tools`,
+the fixture of the services' own suites), with a stand-in for the embedding service and, for Chronicle, for the
+annotating model, as those suites do; puts the content (Haystack: `POST /api/v1/put`; Chronicle: `POST /api/ingest`,
+then waits for the indexing jobs; Manure: the repository's `manure upload`; Blabber: the extension's own HTTP client,
+on a server made by `blabber/scripts/pilot-server.sh`); and then, in a real Pi session with pi's own MCP support
+(for Blabber: the extension, attached to a room), runs each case's call from inside a tool through
+`ctx.executeTool`, as `recall`'s nested calls run, and every hit's read call after it. The cases and what each must
+come to are `tests/remote-cases.mjs`, which the recording and the check share: the script fails when an answer no
+longer reads as expected, and the check reads the recorded answers. A fixture names the commit it was made at and
+the server's executable. No deployed service is called and no credential is read: every token is made by the run.
+
 ## Statistics
 
 For a later pane the extension counts, in memory, for each source: how many calls of `recall` came to which
@@ -175,3 +253,8 @@ and no result is kept. They live as long as the extension instance and are shown
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
 - `session.test.mjs`: real Pi with the three real extensions and a scripted model.
+- `remote.test.mjs`: the four remote sources: the call each makes of every mode, scope and date; generated
+  queries of the dialects' own characters, with Manure's expressions read by that repository's own parser
+  (`manure/manure/query.py`); the recorded answers of the real tools and their read calls; answers of other
+  forms; a real Pi session without the servers.
+- `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.
