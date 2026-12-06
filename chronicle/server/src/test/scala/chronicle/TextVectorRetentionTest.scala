@@ -138,4 +138,20 @@ final class TextVectorRetentionTest extends munit.FunSuite {
     assertEquals(queue(f).drop(before.size).sorted,written.map(row => (space.space,"b",row._3.get)).sorted)
     assertEquals(broken(f),Nil)
   }}
+
+  test("SV.R18: two transactions that remove references of one text of one owner at once both commit, neither waiting for the other under a lock timeout of 250 ms; the queue has the key twice") { text { (f,space) =>
+    // Two sessions of the owner with the one text: a vector row, two references.
+    val sessions=List.fill(2) { val session=f.first("a",steady(1)); drain(f.worker); session }
+    val chunks=sessions.map(session => f.chunks(f.published("a",session)).head.id)
+    def removing(chunk: UUID)(meanwhile: => Unit): Unit = OwnedDatabase.connected(f.config) { c =>
+      c.setAutoCommit(false)
+      Sql.exec(c,"SET LOCAL lock_timeout='250ms'")
+      assertEquals(Sql.exec(c,s"DELETE FROM ${space.pieces} WHERE chunk=?",chunk),1)
+      meanwhile
+      c.commit()
+    }
+    removing(chunks(0))(removing(chunks(1))(()))
+    assertEquals(queue(f),List.fill(2)((space.space,"a",finding(0))))
+    f.store.breaking()
+  }}
 }

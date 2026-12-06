@@ -215,6 +215,7 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     assertEquals(f.published("a",session),root)
     assertEquals((vectors(f,space),references(f,space)),(rows,held))
     assertEquals(broken(f).map(_.takeWhile(_!=':')),List("a served, staged or held piece without a reference"))
+    f.store.breaking()
   }}
 
   test("SV.R6, SV.R29: two publications of one owner that write the same new texts in opposite orders of their pieces both commit, each holding the owner's lock in share mode: the keys are inserted in their order") { text { (f,space) =>

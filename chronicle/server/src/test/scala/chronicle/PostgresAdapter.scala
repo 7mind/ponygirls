@@ -233,7 +233,11 @@ object PostgresAdapter extends StoreAdapter {
       planting.foreach { stated => db.transaction(planted(_,config,stated)); db.initialize(); empty(db,config) }
       db.transaction(TextVectorInvariant.watch)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally {
+      try {
+        run(store)
+        // Invariant I1T when a case ends (SV.R5), of every space of the form `text` that the case left registered.
+        if(!store.broke) { val broken=db.transaction(TextVectorInvariant.broken); if(broken.nonEmpty) throw new AssertionError(s"the case ended with invariant I1T of a text space broken: ${broken.mkString("; ")}") }
+      } finally {
         store.close(); forget(db,config,store.declaredBeyond); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
         planting.foreach { _ => empty(db,config); db.transaction(unplanted(_,config)) }
       }
@@ -265,6 +269,11 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   /** The store of a case: the process of `config` on the case's database. */
   def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config))
   val postgres: PostgresArchive = new PostgresArchive(db,config)
+  /** Whether the case said that it leaves invariant I1T of a space of the form `text` broken on purpose
+    * ([[breaking]]): the adapter then does not assert it when the case ends. */
+  @volatile private[chronicle] var broke=false
+  /** A case that plants a break of I1T, or leaves one that it has asserted, says so. */
+  def breaking(): Unit = broke=true
   def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
   private var lossy=Option.empty[(LossyConnections,Database)]
