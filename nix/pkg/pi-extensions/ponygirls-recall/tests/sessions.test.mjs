@@ -156,6 +156,18 @@ test('what the tool says of its own answer is the group\'s note, in its figures:
     const result = await noteOf(WHOLE, change);
     assert.deepEqual([result.status, result.partial, result.hits.length], ['answered', note, 4], note);
   }
+  // The tool says where the session that asks is one of the sessions counted: the count stands, and the note says it.
+  // An answer that says it is not, and one of the tool before it said either, have no such note.
+  const among = await answerFor(changed(WHOLE, details => { details.ownAmong = true; }));
+  assert.deepEqual(among.text.split('\n').slice(2, 4), [
+    "## Session index (sessions): 4 of 4 hits, mode words (its own: none was chosen), searched the indexed Pi sessions of this session's project, subagents' sessions included",
+    '   this session is one of the sessions counted']);
+  assert.deepEqual([recorded(WHOLE).details.ownAmong, (await noteOf(WHOLE, details => { details.ownAmong = false; })).partial, (await noteOf(WHOLE, details => { delete details.ownAmong; })).partial], [false, null, null]);
+  assert.equal((await noteOf(WHOLE, details => { details.ownAmong = true; details.exact = false; details.unchecked = 1; details.undecided = 1; details.state.built = false; })).partial,
+    "at least 4 sessions match: 1 candidate was not compared with the text within the tool's time; 1 of these in sessions that are no hit, so sessions may be missing; this session is one of the sessions counted; " +
+    'the index is not built yet, or is being built again: this answer is not whole');
+  // The recorded answer of a session that found its own earlier call says so itself.
+  assert.deepEqual([FIXTURE.own.outcome.details.ownAmong, SESSIONS.read(structuredClone(FIXTURE.own.outcome), FIXTURE.own.query).partial], [true, 'this session is one of the sessions counted']);
   // A count that is not exact is never given as the count.
   assert.equal((await noteOf(WHOLE, details => { details.exact = false; details.unchecked = 1; details.undecided = 1; })).total, null);
   // Candidates that were not compared or not read are said also beside an exact count: all of them are in sessions
@@ -210,6 +222,8 @@ test('a question that the tool ended at its own bound is the source\'s timeout, 
   const open = await answerFor(changed(WHOLE, details => { details.cut = true; details.hits = []; details.sessions = 1; details.exact = false; details.unchecked = 9; details.undecided = 9; }));
   assert.deepEqual([open.result.status, open.result.reason], ['timed-out', 'the tool ended the search within its time before it gave a hit: at least 1 session matches, and none is shown. ' +
     'A narrower question ends sooner: rarer words, scope project, or after and before']);
+  assert.equal((await asked({}, changed(WHOLE, details => { details.cut = true; details.hits = []; details.ownAmong = true; }))).result.reason,
+    'the tool ended the search within its time before it gave a hit: 4 sessions match (this session is one of the sessions counted), and none is shown. A narrower question ends sooner: rarer words, scope project, or after and before');
   assert.deepEqual([(await asked({}, changed(WHOLE, details => { details.cut = true; details.hits.length = 1; }))).result.status, (await asked({}, changed(WHOLE, details => { details.hits = []; details.sessions = 0; }))).result.status], ['answered', 'empty']);
   // An error that carries an answer in its details shows no hit of it.
   const withHits = await asked({}, { ...recorded(ENDED), details: recorded(WHOLE).details });
@@ -242,6 +256,7 @@ test('an answer of another form than the adapter reads is unreadable, and no hit
     ['a kind of part that the adapter does not know', outcome => { outcome.details.hits[2].kind = 'image'; }],
     ['an excerpt that is no text', outcome => { outcome.details.hits[3].excerpt = { text: 'x' }; }],
     ['a mark of this session that is no yes or no', outcome => { outcome.details.hits[3].session.own = 'yes'; }],
+    ['a word of this session among the counted that is no yes or no', outcome => { outcome.details.ownAmong = 'yes'; }],
     ['an origin that the adapter does not know', outcome => { outcome.details.hits[3].session.origin = 'remote'; }],
   ];
   for (const [name, change] of forms) {
@@ -255,7 +270,7 @@ test('an answer of another form than the adapter reads is unreadable, and no hit
   // Members that another version of the tool adds are passed over.
   const plain = (await asked({})).result;
   const more = (await asked({}, changed(WHOLE, details => {
-    details.ownAmong = true; details.state.passes = 3; details.state.unread.sessions = 0;
+    details.memberOfLater = true; details.state.passes = 3; details.state.unread.sessions = 0;
     for (const hit of details.hits) { hit.rank = 1; hit.session.sizeOnDisk = 5; hit.more = null; }
   }))).result;
   assert.deepEqual(more, plain);
