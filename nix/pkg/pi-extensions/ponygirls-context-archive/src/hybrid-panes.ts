@@ -35,7 +35,7 @@ export function hybridSwitchPlace(path: string): HybridSwitchPlace {
  */
 export function writeHybridSwitch(path: string, enabled: boolean | null): void {
   const status = lstatSync(path, { throwIfNoEntry: false });
-  if (status !== undefined && status.isSymbolicLink()) throw new Error(`${HYBRID_SWITCH_FILENAME} was not written; the row ${HYBRID_LABEL} says why when selected`);
+  if (status !== undefined && status.isSymbolicLink()) throw new Error(`${HYBRID_SWITCH_FILENAME} was not written; the row ${HYBRID_LABEL} says why on the global tab`);
   if (enabled === null) rmSync(path, { force: true });
   else writeJsonPreferences(path, { version: HYBRID_SWITCH_VERSION, enabled });
 }
