@@ -36,8 +36,10 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 const children = () => process.getActiveResourcesInfo().filter(resource => resource === 'ProcessWrap').length;
 
 /** A real session of Pi with the extension loaded as pi loads it, an agent directory of its own, and a model that
- *  answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session exists. */
-async function realSession(t, prepare) {
+ *  answers with the replies a test queued. `prepare(agentDir, cwd)` runs before the session exists. `ownInIndex`:
+ *  the session keeps its own file among the session files of the agent directory, as a session of Pi does; without
+ *  it the file is kept apart, so that the index holds the fixture's files and no other. */
+async function realSession(t, prepare, { ownInIndex = false } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'session-index-session-')));
   const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -65,7 +67,7 @@ async function realSession(t, prepare) {
       });
       return stream;
     } });
-  const manager = sdk.SessionManager.create(cwd, join(directory, 'own-sessions'));
+  const manager = sdk.SessionManager.create(cwd, ownInIndex ? join(agentDir, 'sessions', '--own--') : join(directory, 'own-sessions'));
   const { session } = await sdk.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('main', 'scripted'), thinkingLevel: 'off',
     settingsManager: settings, resourceLoader: loader, sessionManager: manager });
   const errors = []; await session.bindExtensions({ mode: 'rpc', onError: error => errors.push(error) });
@@ -238,6 +240,46 @@ test('with the switch on: the worker indexes, the tool finds, lists and reads, a
   assert.ok(!late.content[0].text.includes('newest first'));
   await f.end();
   assert.equal(index.catalogue.lease(), null);
+  assert.deepEqual(f.errors, []);
+});
+
+test('asked from a session whose own file is indexed: the count says that this session is among the matches, and a guarded result of another session is neither found nor shown', async t => {
+  const f = await realSession(t, (agentDir, cwd) => {
+    mkdirSync(join(agentDir, 'sessions', '--p--'), { recursive: true });
+    write(join(agentDir, 'sessions', '--p--', '2026-12-01T10-00-00-000Z_chart-room.jsonl'), [{ type: 'session', version: 3, id: 'chart-room', timestamp: '2026-12-01T10:00:00.000Z', cwd }, user(1, 'the brass sextant is in the chart room')]);
+    const guarded = toolResult(3, 'room general, message 41: the quiet harbour ledger is kept by Mara');
+    write(join(agentDir, 'sessions', '--p--', '2026-12-02T10-00-00-000Z_chat.jsonl'), [{ type: 'session', version: 3, id: 'chat', timestamp: '2026-12-02T10:00:00.000Z', cwd }, user(1, 'what did the room say'),
+      { ...guarded, message: { ...guarded.message, toolName: 'blabber', details: { action: 'search', v: 1, endpoint: 'https://chat.example', owner: 'o', room: 'general', guarded: true } } }]);
+    writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+    writeFileSync(join(agentDir, INDEXED_FILE), JSON.stringify({ version: 1, indexed: 'everything' }));
+  }, { ownInIndex: true });
+  f.replies.push('I shall look.');
+  await f.session.prompt('Where is the brass sextant?');
+  const own = f.manager.getSessionFile();
+  assert.ok(own.startsWith(join(f.agentDir, 'sessions')));
+  const index = openSessionIndex(f.root, repositoryRedaction());
+  t.after(() => index.close());
+  await until('the worker to have indexed this session\'s own prompt and the two others', () => {
+    const row = index.catalogue.fileAt(own);
+    return index.built() && index.catalogue.files().length === 3 && row !== null && index.catalogue.textSeenOf(row.id).user.parts >= 1 && index.catalogue.fileAt(join(f.agentDir, 'sessions', '--p--', '2026-12-02T10-00-00-000Z_chat.jsonl')).offset > 200;
+  });
+  const [sextant, alone, listed, byWords, byText, chat] = await f.turn([
+    { action: 'find', query: 'brass sextant', scope: 'all' }, { action: 'find', query: 'brass sextant', scope: 'all', session: f.manager.getSessionId() }, { action: 'list', scope: 'all' },
+    { action: 'find', query: 'harbour ledger', scope: 'all' }, { action: 'find', query: 'quiet harbour ledger', mode: 'literal', scope: 'all' }, { action: 'read', session: 'chat' }]);
+  for (const result of [sextant, alone, listed, byWords, byText, chat]) assert.equal(result.isError, false, result.content[0].text);
+  assert.deepEqual({ sessions: sextant.details.sessions, ownAmong: sextant.details.ownAmong, own: sextant.details.hits.map(hit => [hit.session.session, hit.session.own]).sort() },
+    { sessions: 2, ownAmong: true, own: [['chart-room', false], [f.manager.getSessionId(), true]].sort() });
+  assert.equal(sextant.content[0].text.split('\n')[1], '2 sessions match, this session among them.');
+  assert.equal(alone.content[0].text.split('\n')[1], '1 session matches (this session).');
+  assert.equal(listed.content[0].text.split('\n')[1], '3 sessions, this session among them, newest first by the last entry.');
+  assert.equal(listed.details.ownAmong, true);
+  // The guarded result: not found by its words nor by its text, and read says that it is withheld.
+  for (const result of [byWords, byText]) assert.deepEqual({ sessions: result.details.sessions, exact: result.details.exact, hits: result.details.hits.length }, { sessions: 0, exact: true, hits: 0 });
+  assert.equal(byWords.content[0].text, `${RECALL_FIRST_LINE}\n0 sessions match.`);
+  assert.ok(chat.content[0].text.split('\n').includes('   tool result of "blabber": withheld, because this tool guards the text of its results'));
+  for (const result of [sextant, alone, listed, byWords, byText, chat]) assert.ok(!JSON.stringify([result.content, result.details]).includes('Mara'));
+  if (process.env.SESSION_INDEX_SHOW_ANSWERS === '1') for (const result of [sextant, listed, chat]) console.error(`${result.content[0].text}\n`);
+  await f.end();
   assert.deepEqual(f.errors, []);
 });
 

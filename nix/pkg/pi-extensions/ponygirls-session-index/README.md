@@ -88,7 +88,10 @@ match in the activity index only; the two are never ranked together.
   text is. The beginning of the first prompt is given only as it reads back from the index, like an excerpt: a
   file that was replaced, or whose first prompt changed, has none. "This session" is the file of the session
   that asks, by the file's device and number, not by the session's id, which a second file may carry.
-- Beside the hits: how many sessions match. For `words` the count is exact. For `literal` a candidate is one of
+- Beside the hits: how many sessions match. Where the session that asks is one of them, on this page or
+  another, the line of the count says so ("13 sessions match, this session among them."; "1 session matches
+  (this session)."), so that the other sessions are one fewer; for a literal that ended "at least" it says so
+  only where that session was found. In the data it is `ownAmong`. For `words` the count is exact. For `literal` a candidate is one of
   three things: its text holds the literal, or lacks it, or could not be read back (its line changed since it
   was indexed), which says neither. The answer counts the candidates that were not compared because the time
   for comparing was over (all of them, also those in sessions that are hits), those that could not be read
@@ -129,7 +132,7 @@ not reached within the time gives no hit and says so; it is neither given nor re
 
 **`list`**: the sessions that the filters leave, newest first by the time of the last entry read (by the start
 where no entry had a time; then by the file's id): id, name or first prompt, start, last entry, size, project,
-origin.
+origin. The line of the count says where the session that asks is one of them, as in `find` (`ownAmong`).
 
 **`read`**: the entries of one session file before a place and from it on, each way within 6,000 bytes of shown
 text (`READ_BYTES_EACH_WAY`): entries are taken until the next would pass the bound, and the first entry of a way
@@ -202,7 +205,7 @@ at again at each pass.
 | `summary` | the `summary` of a `compaction` or `branch_summary` entry | conversation |
 | `thinking` | a `thinking` block of an assistant message | activity |
 | `call` | the arguments of a `toolCall` block, as JSON (not the tool's name); none for a call without arguments | activity |
-| `result` | a `text` block of a tool result | activity |
+| `result` | a `text` block of a tool result, unless its tool guards its text ([Guarded tool results](#guarded-tool-results)) | activity |
 
 Nothing else is a part: no system message with its prompt sections and tool declarations, no `custom` entry and
 no `custom_message`, no message of the roles `custom` and `bashExecution`, no image, signature, `details`,
@@ -213,6 +216,43 @@ no part.
 catalogue; the place is the block's position in the message's content, or 0 for a content that is one string and
 for a summary. **Its group** is the file id (one session file), and **its digest** the SHA-256 of the text as
 indexed, which is the redacted text.
+
+## Guarded tool results
+
+Some tools mark a result whose text their extension may withhold from a provider later, when what the result
+was read under no longer holds. The contract, in the words of the READMEs that state it
+(`../ponygirls-context-archive/README.md`, which keeps it; `../ponygirls-blabber/README.md`, whose search results
+are marked so; `../ponygirls-recall/README.md`, which marks the text of other tools that its answers hold):
+
+> A tool result whose `details.guarded` is `true` holds text that its tool's extension may withhold from a
+> provider; a result whose `details.forwarded` is a non-empty array holds such text of other tools. Whoever
+> copies a tool result out of the context to a place where that extension cannot withhold it leaves both kinds
+> where they are.
+
+The index is such a place: `session_recall` would hand the text out whatever that extension would decide now.
+So the text of such a result is no part. It is in neither index, in no excerpt and in no count of the
+catalogue; the worker does not redact it or look at it further than to know that there is some. `read` shows
+one line in its place, `tool result of "blabber": withheld, because this tool guards the text of its results`,
+and in the data the entry has `withheld` (the tool's name) and no parts. The tool call beside it, with its
+arguments, is a part as any other. One rule of compatibility, added on 2026-12-06 as in the context archive: a
+result of the tool `blabber` whose details say `action: "search"` counts as guarded, for the search results that
+tool wrote before it set `guarded`; it is the only place where the index names another extension's tool, and it
+may go when no session file written before that date is indexed any more. Details of any other shape (none,
+null, a list, a string, `guarded` or `forwarded` of another type) say nothing, and the result is a part as
+before.
+
+The rule is one function (`guardedResult` in `src/guarded.ts`), used where a line becomes parts (`src/parts.ts`),
+which is both where the worker indexes and where a text is read back; nothing is imported from the other
+extensions. It reads what Pi writes into the session file with a tool result: the tool's name and the `details`
+that the tool gave. The file `src/guarded.ts` is one of the sources of the identity of an index's texts (below):
+an index built before the rule, or under another form of it, is retired and built again, and until that is done
+no answer says that the index is whole and no text of such a result is read back, since a text is read back
+through the same rule.
+
+What this does not cover is what the contract does not cover elsewhere either: a compaction's summary, the
+assistant's own text and the arguments of a later call may repeat what a guarded result held, and they are
+indexed. An index that an older version of the extension still writes holds such results until a worker of
+this version has built it again.
 
 ## Redaction
 
@@ -241,8 +281,8 @@ collector's literals of secret files are not applied: nothing configures them he
 removes long identifiers and hashes of 256 characters or more.
 
 **The index knows which rules made its texts.** The catalogue records an identity: the SHA-256 of the collector's
-two sources (fixed when `@ponygirls/chronicle-privacy` is built) and of `evidence.ts`, `src/redaction.ts` and
-`src/parts.ts` as they are loaded. A worker of another identity retires every file and indexes all again under new
+two sources (fixed when `@ponygirls/chronicle-privacy` is built) and of `evidence.ts`, `src/redaction.ts`,
+`src/parts.ts` and `src/guarded.ts` as they are loaded. A worker of another identity retires every file and indexes all again under new
 file ids, so any change of one of those files, also one that leaves the rules alone, costs a build. Two versions
 running on one host by turns each do so.
 
@@ -418,5 +458,7 @@ process; `find` against a plain scan of fixture files for every combination of m
 `read`, also after a pass that was stopped halfway; pages while the index changes, a worker's batch committed
 between a question's reads, candidates that cannot be read back, names and first prompts, a hit whose line
 changed, the bounds of `read` (`tests/exactness.test.ts`); the question's process, its bound, and that Git and a reader of the index
-end with it; the tool's texts; real sessions of Pi with the switch off and on, and with a worker that cannot work. The trial on a host's real session files is
+end with it; the tool's texts; guarded tool results in every form of the rule and of what is none, an index
+built without the rule, and the count's clause (`tests/guarded.test.ts`); real sessions of Pi with the switch off
+and on, with a worker that cannot work, and with the session's own file in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
