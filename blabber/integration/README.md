@@ -493,7 +493,9 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`, `models.ts`):
   host's, which is the server's); where a boundary passed meanwhile the scenario does them once more in the minute
   that began (not a repeat of a check that failed: no check is made until they fit). Then it reopens the view every
   2 s, as a reader would, until the minute is listed with more calls of both clients, and requires the queries' calls
-  grown by exactly the one search and the documents' by at least alice's three messages. The view opened once more,
+  grown by its search (by one; where a boundary ended a first round, by at most the two searches it made, since the
+  loop may have taken the first one's call in this minute) and the documents' by at least alice's three messages of
+  the minute. The view opened once more,
   so that its summary was asked after the write: the minute is listed for all calls with a median latency, the
   Latency chart draws the hour's points, the tile of the calls counts at least the minute's, the index line has its
   four figures in messages, they add up (embedded, waiting and failed are what the index is to hold) and at least
