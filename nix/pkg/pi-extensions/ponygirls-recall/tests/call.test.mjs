@@ -5,7 +5,7 @@ import test from 'node:test';
 import { CALL_BOUND_MS, DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, REASON_MAX_CHARS, REMOTE_SOURCE_BOUND_MS, UNREADABLE_BEGINNING_CHARS, recall } from '../src/call.ts';
 import { RECALL_MODES } from '../src/source.ts';
 import { SOURCES } from '../src/sources.ts';
-import { NEVER, Random, hitsOf, manualTimers, plainQuery, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
+import { NEVER, Random, finished, hitsOf, manualTimers, plainQuery, scriptedHost, scriptedSource, settled } from './fixtures.mjs';
 
 const answering = id => ({ answer: () => hitsOf(id, 2) });
 /** The statuses of results by source id. */
@@ -25,7 +25,7 @@ test('only the sources that are installed and available are called; a hidden too
     deferred_tool: { exposure: 'deferred', active: false, ...answering('deferred') },
     model_tool: { exposure: 'model-only', ...answering('model') },
   });
-  const results = await recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER);
+  const results = await finished(recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
   assert.deepEqual(results.map(result => result.id), sources.map(source => source.id), 'one result a source, in the order of the list');
   assert.deepEqual(statuses(results), { there: 'answered', hidden: 'unavailable', missing: 'not-installed', inactive: 'unavailable', deferred: 'answered', model: 'unavailable' });
   assert.deepEqual(host.calls.map(call => call.tool), ['there_tool', 'deferred_tool'], 'nothing else was called');
@@ -40,18 +40,18 @@ test('what is there is read at each call: a tool withdrawn between two calls is 
   const tools = { one_tool: { exposure: 'direct', ...answering('one') } };
   const host = scriptedHost(tools);
   const sources = [scriptedSource('one')];
-  assert.deepEqual(statuses(await recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER)), { one: 'answered' });
+  assert.deepEqual(statuses(await finished(recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER))), { one: 'answered' });
   tools.one_tool.exposure = 'hidden';
-  assert.deepEqual(statuses(await recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER)), { one: 'unavailable' });
+  assert.deepEqual(statuses(await finished(recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER))), { one: 'unavailable' });
   delete tools.one_tool;
-  assert.deepEqual(statuses(await recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER)), { one: 'not-installed' });
+  assert.deepEqual(statuses(await finished(recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER))), { one: 'not-installed' });
   assert.equal(host.calls.length, 1);
 });
 
 test('sources narrows the call to the sources it names, in the order of the list', async () => {
   const sources = ['a', 'b', 'c'].map(id => scriptedSource(id));
   const host = scriptedHost({ a_tool: answering('a'), b_tool: answering('b'), c_tool: answering('c') });
-  const results = await recall(sources, plainQuery({ sources: ['c', 'a'] }), host, manualTimers(), DEFAULT_BOUNDS, NEVER);
+  const results = await finished(recall(sources, plainQuery({ sources: ['c', 'a'] }), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
   assert.deepEqual(results.map(result => result.id), ['a', 'c']);
   assert.deepEqual(host.calls.map(call => call.tool).sort(), ['a_tool', 'c_tool']);
 });
@@ -69,7 +69,7 @@ test('a chosen mode or date is never dropped: over generated calls a source that
     const host = scriptedHost(Object.fromEntries(sources.flatMap(source => source.tools.map(tool => [tool, { answer: () => '{"total":0,"hits":[]}' }]))));
     const query = plainQuery({ query: 'q'.repeat(1 + random.below(40)), mode: random.pick([null, ...RECALL_MODES]), after: random.pick(dates), before: random.pick(dates),
       scope: random.pick(['project', 'all']), limit: 1 + random.below(10) });
-    const results = await recall(sources, query, host, manualTimers(), DEFAULT_BOUNDS, NEVER);
+    const results = await finished(recall(sources, query, host, manualTimers(), DEFAULT_BOUNDS, NEVER));
     for (const source of sources) {
       const result = results.find(each => each.id === source.id);
       const calls = host.calls.filter(call => source.tools.includes(call.tool));
@@ -99,7 +99,7 @@ test('a chosen mode or date is never dropped: over generated calls a source that
 test('a source that says a query cannot be put to it is not called, with its reason', async () => {
   const sources = [scriptedSource('picky', { plan: () => ({ kind: 'not-applicable', reason: 'it takes no query on a Sunday' }) }), scriptedSource('other')];
   const host = scriptedHost({ picky_tool: answering('picky'), other_tool: answering('other') });
-  const results = await recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER);
+  const results = await finished(recall(sources, plainQuery(), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
   assert.deepEqual(results[0], { id: 'picky', title: 'Title of picky', status: 'not-applicable', reason: 'it takes no query on a Sunday' });
   assert.deepEqual(host.calls.map(call => call.tool), ['other_tool']);
 });
@@ -126,7 +126,7 @@ test('a slow source ends at its bound and not before, a local one before a remot
   assert.equal(slowRemote.signal.aborted, false, 'the remote source is still out one millisecond before its bound');
   assert.equal(results, null);
   await timers.advance(1);
-  await call;
+  await finished(call);
   assert.equal(slowRemote.signal.aborted, true);
   assert.deepEqual(statuses(results), { quick: 'answered', local: 'timed-out', remote: 'timed-out' });
   assert.equal(results[0].hits.length, 2, 'the hits of the source that answered are kept');
@@ -147,7 +147,7 @@ test('a source that answers one millisecond before its bound is kept', async () 
   const call = recall([scriptedSource('slow')], plainQuery(), host, timers, DEFAULT_BOUNDS, NEVER);
   await timers.advance(LOCAL_SOURCE_BOUND_MS - 1);
   slow.release();
-  const results = await call;
+  const results = await finished(call);
   assert.deepEqual([results[0].status, results[0].durationMs, slow.signal.aborted], ['answered', LOCAL_SOURCE_BOUND_MS - 1, false]);
   assert.equal(timers.waiting(), 0);
 });
@@ -163,7 +163,7 @@ test("the call's own bound ends every source that is still out, at that bound an
   await timers.advance(399);
   assert.deepEqual([results, slow.signal.aborted], [null, false]);
   await timers.advance(1);
-  await call;
+  await finished(call);
   assert.deepEqual(statuses(results), { quick: 'answered', slow: 'timed-out' });
   assert.deepEqual([results[1].reason, results[1].durationMs, slow.signal.aborted], ['no answer within the 400 ms of the whole call', 400, true]);
   assert.equal(timers.waiting(), 0);
@@ -175,16 +175,15 @@ test("the caller's signal ends every nested call and the call itself; nothing is
   const host = scriptedHost({ a_tool: first, b_tool: second });
   const caller = new AbortController();
   const call = recall([scriptedSource('a'), scriptedSource('b', { place: 'remote' })], plainQuery(), host, timers, DEFAULT_BOUNDS, caller.signal);
-  const outcome = assert.rejects(call, /^Error: recall was cancelled$/);
   await timers.advance(100);
   assert.deepEqual([first.signal.aborted, second.signal.aborted], [false, false]);
   caller.abort();
-  await outcome;
+  await assert.rejects(finished(call), /^Error: recall was cancelled$/);
   assert.deepEqual([first.signal.aborted, second.signal.aborted], [true, true]);
   assert.equal(timers.waiting(), 0, 'no timer is left behind');
   assert.equal(host.calls.length, 2);
   // A signal that is already aborted calls nothing.
-  await assert.rejects(recall([scriptedSource('a')], plainQuery(), host, timers, DEFAULT_BOUNDS, caller.signal), /^Error: recall was cancelled$/);
+  await assert.rejects(finished(recall([scriptedSource('a')], plainQuery(), host, timers, DEFAULT_BOUNDS, caller.signal)), /^Error: recall was cancelled$/);
   assert.equal(host.calls.length, 2);
 });
 
@@ -196,7 +195,7 @@ test('every source is called at once, and each once', async () => {
   await settled();
   assert.deepEqual(host.calls.map(each => each.tool), ['a_tool', 'b_tool', 'c_tool'], 'all three are out before any has answered');
   for (const tool of Object.values(tools)) tool.release();
-  assert.deepEqual(statuses(await call), { a: 'answered', b: 'answered', c: 'answered' });
+  assert.deepEqual(statuses(await finished(call)), { a: 'answered', b: 'answered', c: 'answered' });
   assert.equal(host.calls.length, 3);
 });
 
@@ -216,7 +215,7 @@ test("a source's failure is its own status, for each kind of failure, and the ot
   });
   const call = recall(sources, plainQuery(), host, timers, DEFAULT_BOUNDS, NEVER);
   await timers.advance(LOCAL_SOURCE_BOUND_MS);
-  const results = await call;
+  const results = await finished(call);
   assert.deepEqual(statuses(results), { error: 'failed', thrown: 'failed', unreadable: 'failed', adapter: 'failed', slow: 'timed-out', empty: 'empty', good: 'answered' });
   const [error, thrown, unreadable, adapter, , empty, good] = results;
   assert.ok(error.reason.startsWith('refused: the index is xxx') && error.reason.endsWith('x…'), 'an error result is the reason, in one line');
@@ -233,6 +232,6 @@ test("a source's failure is its own status, for each kind of failure, and the ot
 
 test('a source that returns more hits than were asked for is cut to what was asked', async () => {
   const host = scriptedHost({ many_tool: { answer: () => hitsOf('many', 9, 40) } });
-  const results = await recall([scriptedSource('many')], plainQuery({ limit: 4 }), host, manualTimers(), DEFAULT_BOUNDS, NEVER);
+  const results = await finished(recall([scriptedSource('many')], plainQuery({ limit: 4 }), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
   assert.deepEqual([results[0].hits.length, results[0].total], [4, 40]);
 });
