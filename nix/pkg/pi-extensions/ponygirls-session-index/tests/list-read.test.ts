@@ -7,7 +7,7 @@ import test from 'node:test';
 import { find, list, read, type Budget } from '../src/asked.ts';
 import { PARTS_AN_ENTRY, PART_BYTES, READ_BYTES_EACH_WAY, RESULT_BYTES, type EntryShown, type Filter, type ReadOut } from '../src/question.ts';
 import { repositoryRedaction } from '../src/redaction.ts';
-import { FIRST_START, fixtures } from './recall-support.ts';
+import { FIRST_PAGE, FIRST_START, at as instant, fixtures } from './recall-support.ts';
 import { Corpus, NO_REDACTION, WHOLE_FILE, assistant, compaction, countedParts, holdingBench, text, thinking, toolCall, toolResult, user, withScratch, write } from './support.ts';
 
 const UNBOUNDED: Budget = { over: () => false };
@@ -22,13 +22,16 @@ test('list: newest first by the last entry, under every filter, on pages that ne
     try {
       await bench.pass('conversation-and-main-activity');
       const filters: Filter[] = [ALL, { ...ALL, project: files[0]!.project }, { ...ALL, session: 'session-12' }, { ...ALL, session: 'none' },
-        { ...ALL, after: FIRST_START + 6 * DAY }, { ...ALL, before: FIRST_START + 6 * DAY, project: files[1]!.project }, { ...ALL, after: FIRST_START + 3 * DAY, before: FIRST_START + 11 * DAY }];
+        { ...ALL, after: instant(FIRST_START + 6 * DAY) }, { ...ALL, before: instant(FIRST_START + 6 * DAY), project: files[1]!.project }, { ...ALL, after: instant(FIRST_START + 3 * DAY), before: instant(FIRST_START + 11 * DAY) }];
       for (const filter of filters) {
         const expected = files.filter((file) => (filter.project === null || file.project === filter.project) && (filter.session === null || file.session === filter.session)
-          && (filter.after === null || file.started >= filter.after) && (filter.before === null || file.started < filter.before)).sort((a, b) => b.lastEntry - a.lastEntry);
+          && (filter.after === null || file.started >= filter.after.milliseconds) && (filter.before === null || file.started < filter.before.milliseconds)).sort((a, b) => b.lastEntry - a.lastEntry);
         const listed = [];
+        let view: string | null = null;
         for (let offset = 0; ; offset += 4) {
-          const page = list(bench.index, NO_REDACTION, { kind: 'list', filter, limit: 4, offset, setting: 'conversation-and-main-activity' });
+          const page = list({ index: bench.index, redaction: NO_REDACTION, ownFile: null }, { kind: 'list', filter, limit: 4, offset, setting: 'conversation-and-main-activity', ownFile: null, view });
+          assert.ok(page.kind === 'listed');
+          view = page.view;
           assert.equal(page.total, expected.length);
           listed.push(...page.sessions);
           if (page.sessions.length < 4) break;
@@ -39,7 +42,7 @@ test('list: newest first by the last entry, under every filter, on pages that ne
           const prompt = countedParts(file.path, NO_REDACTION, WHOLE_FILE).find((part) => part.kind === 'user');
           assert.deepEqual(session, {
             session: file.session, name: file.name, prompt: file.name !== null || prompt === undefined ? null : prompt.text, started: new Date(file.started).toISOString(),
-            lastEntry: new Date(file.lastEntry).toISOString(), bytes: readFileSync(file.path).length, project: file.project, origin: file.origin, governing: file.governing,
+            lastEntry: new Date(file.lastEntry).toISOString(), bytes: readFileSync(file.path).length, project: file.project, origin: file.origin, governing: file.governing, own: false,
           });
         }
       }
@@ -78,7 +81,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
       const places = offsets.map((offset) => `${file.id}:${offset}`);
       assert.equal(places.length, 108);
       const ask = (place: string | null, direction: 'around' | 'before' | 'after'): ReadOut => {
-        const out = read(index, redaction, { kind: 'read', session: 'long', place, direction, setting: 'everything' });
+        const out = read({ index, redaction, ownFile: null }, { kind: 'read', session: 'long', place, direction, setting: 'everything', ownFile: null });
         assert.equal(out.kind, 'read');
         if (out.kind !== 'read') throw new Error('not read');
         return out;
@@ -86,7 +89,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
       const shownBytes = (shown: readonly EntryShown[]): number => shown.reduce((sum, entry) => sum + entry.parts.reduce((bytes, part) => bytes + Buffer.byteLength(part.text), 0), 0);
 
       // Around the hit of a find.
-      const found = find(index, redaction, { kind: 'find', query: 'needle', mode: 'words', filter: ALL, limit: 5, offset: 0, setting: 'everything' }, UNBOUNDED);
+      const found = find({ index, redaction, ownFile: null }, { kind: 'find', query: 'needle', mode: 'words', filter: ALL, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, UNBOUNDED);
       assert.ok(found.kind === 'found' && found.hits.length === 1);
       const around = ask(found.hits[0]!.place, 'around');
       const asked = around.entries.findIndex((entry) => entry.asked);
@@ -141,7 +144,7 @@ test('read: around a hit within the bounds, cut where the bounds say, redacted, 
 
       // Places that are none.
       const refused = (place: string | null, session: string): string => {
-        const out = read(index, redaction, { kind: 'read', session, place, direction: 'around', setting: 'everything' });
+        const out = read({ index, redaction, ownFile: null }, { kind: 'read', session, place, direction: 'around', setting: 'everything', ownFile: null });
         assert.equal(out.kind, 'refused');
         return out.kind === 'refused' ? out.reason : '';
       };
