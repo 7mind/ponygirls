@@ -5973,8 +5973,9 @@ which has no publications" was untrue since slice A3.
 The state can arise on this store: `ClickHouseStorage.firstPhase` registers the profile that a start declares
 (`ch.space`, `ch.profile`), so a start under another embedding space of the same annotation identity registers a
 second space. It retargets nobody here (the start's retargeting is slice A3-4's). The registered rows are immutable
-and nothing removes one, so **from that start on every job of that annotation identity ends at the read of its
-first window's decision**: each attempt is recorded as the worker's own fault (`worker-fault`, the line `job failed
+and nothing removes one, so **from that start on a job of that annotation identity that reaches an annotation
+window ends at the read of its first window's decision** (a job without windows, of an empty source, reads no
+decision and does not meet the refusal): each attempt is recorded as the worker's own fault (`worker-fault`, the line `job failed
 ... exceptionClass=chronicle.storage.clickhouse.NotBuilt`), no model is called, nothing is authorized and no
 reference is recorded, until slice A3-4 is built. This slice builds no refusal of that registration. No
 configuration can select this store; the integrator lists the rule of the second space as binding before one can.
@@ -5998,8 +5999,8 @@ start's two rows; a start that commits while the unit is open refuses the unit f
   A read first (the run's own work or a miss: one head, nothing written); where another run's decision is found,
   one unit decides again at its own head and puts the `ch.ckref` row that `windowWork` puts.
 - `publishedContent`: one unit that only reads. The statement that reads the claim's authority gives the source's
-  row, which names the published generation and its revision, and the registry's page. None where nothing is
-  published. Else the generation's row by its key (`ch.gen`) gives its profile: None unless that profile and the
+  row, which names the published generation and its revision, and the row of the claim's profile, by its key (since
+  the first review, 21.11: before, the registry's page). None where nothing is published. Else the generation's row by its key (`ch.gen`) gives its profile: None unless that profile and the
   claim's are registered profiles of one annotation identity. A generation of the claim's revision is answered
   with the claim's count of messages; one of another revision with its own revision's count when the two revisions
   are of one epoch and the published one holds no more messages, by the typed columns of the two revisions' rows
@@ -6017,13 +6018,15 @@ statement of the storage's own, the block and its read-back are the engine's own
 | `windowDecision`, the run's own decision | 4 (+ the value's stage, floor), as `windowWork` | the same |
 | `windowDecision`, another run's decision taken by reference | 10, one block of one row version: `windowWork`'s list and block | the same |
 | `windowDecision`, a reference of the run | 5, as `windowWork` | the same |
-| the question whether a second space is registered | 0: a range of the unit's one statement | by the four above (mutation m12: a statement more fails) |
+| the question whether a second space is registered | 0 while the registry fits one page (fewer than 1,000 profiles): a range of the unit's one statement; one statement more for each further page, a full last page the probe of the empty next one, in the read and again in the unit | by the four above (mutation m12: a statement more fails) and, since the first review, by a case over a planted registry (21.11) |
 | `publishedContent`, nothing published | 2 (opening read, several reads) | `ClickHouseJobCostsTest`; a worker's run in `ClickHousePublicationCostsTest` |
-| `publishedContent`, a generation of the claim's revision, or of another annotation identity | 3 (+ key of `ch.gen`) | `ClickHousePublicationCostsTest`, the first of the two |
+| `publishedContent`, a generation of the claim's revision | 3 (+ key of `ch.gen`) | `ClickHousePublicationCostsTest`, the first of the two |
+| `publishedContent`, a generation of another profile than the claim's (since the first review, 21.11) | one more, the key of `ch.profile`: 4 where the answer is None or the revision is the claim's, 6 for an earlier revision of the identity | `ClickHousePublicationCostsTest`, the first of the two (the 4) |
 | `publishedContent`, a generation of an earlier revision | 5 (+ key of `ch.gen`, the extents of the two revisions, floor) | `ClickHousePublicationCostsTest`, a worker's run |
 
-So a job's run gains 2, 3 or 5 statements by `publishedContent` and no block, and nothing by `windowDecision` over
-the `windowWork` it replaces. A run that takes no other run's decision makes no unit of either name.
+So a job's run gains 2, 3 or 5 statements by `publishedContent` and no block (one more for a generation of another
+profile than the claim's, which no job of this store meets before a retargeting exists), and nothing by
+`windowDecision` over the `windowWork` it replaces while the registry fits one page. A run that takes no other run's decision makes no unit of either name.
 
 ### 21.5 The cases
 
@@ -6118,3 +6121,45 @@ needs what this slice does not build, by the members of the test adapter that it
 `runs/` (the suites of the inner loop); `mutations/`; the final lanes at ``d3afa64d1``:
 `final-chronicle-postgres.log` (265 suites, 3,067 cases, 0 failed, exit 0) and `final-chronicle-clickhouse.log` (50 suites, 499 cases, 0 failed, exit 0: the first lane's 501 less the two cases that wait); the fast lane
 (88 suites, 1,076 cases, 0 failed) and the backend's `Test/compile`.
+
+### 21.11 After the first review of `9192441cb` (2026-12-06; the integrator's rulings 3 to 7)
+
+The first review did not approve: the gate's check of the kept lanes did not recognise the PostgreSQL run (the
+integrator's wrapper, ruling 3: nothing of the slice; that run is kept as `final-chronicle-postgres-r1.log`), and
+the second family asked for changes. What the rulings built, each a commit of its own:
+
+- **Ruling 4a, `publishedContent` reads no page of the registry** (`de5e8d2a8`). It compares the two profiles that
+  its rule names: the claim's, by its key, in the statement that reads the claim's authority, and the generation's
+  own, by its key, only where it is another profile than the claim's. That profile is known only once the
+  generation's row is read, so it is a statement more (4: opening read, several reads, key of `ch.gen`, key of
+  `ch.profile`; pinned), which no job of this store meets before a retargeting exists. So 2, 3 and 5 statements
+  (21.4) are bounds for a registry of any size.
+- **Ruling 4b, what `windowDecision`'s question costs beside a large registry**, said and pinned (the same commit).
+  The question is over the whole registry, which this layout keys by the profile's name; it stays a read of the
+  registry's pages with the unit's reads, at both heads. Not built: a second key of the registry (a layout change),
+  a limit of registered profiles (product behaviour) and a query of its own (a statement more for every window).
+  It costs no statement while the registry fits one page, fewer than 1,000 profiles (`Users.PageRows`), and one
+  statement more for each further page, a full last page costing the probe of the empty next one, in the read and
+  again in the unit. The registry gains a row only when a start declares a profile that was never declared before:
+  it grows with a deployment's changes of configuration, and not with the archive or the load. A new case of
+  `ClickHouseJobCostsTest` plants the registry: 999 profiles, 2 statements; 1,000, 3 (the probe); 1,500, 3;
+  another run's decision taken by reference beside 1,500, 12 (the range in the read and again in the unit);
+  `windowWork` beside 1,500, 2; and a second space registered in the registry's second page is found.
+- **Ruling 5, which jobs meet the refusal** (`9dc45c319`, and the texts of 21.2 and of the README): a job that
+  reaches an annotation window ends at its first decision; a job without windows does not meet the refusal.
+- **Ruling 6, a second space of another annotation identity** (`5fe048349`): a case in which another annotation
+  identity has two spaces and the suite's own has one; the suite's claim is answered as `windowWork` answers, the
+  other identity's claim is refused.
+- **Ruling 7, the lease at the commit of the unit that records a reference** (`c637f4ced`): a case of the slice's
+  own suite holds that unit past the lease's end: `stale-claim`, one block sent and refused, no `ch.ckref` row.
+
+`ClickHouseDecisionsTest` has nine cases now. Mutations of this round, each failing a named case
+(`mutations/summary-r2.txt`): the five of `publishedContent` and the two of its costs again on its new code (m01
+to m05, m13, and m15 as "the claim's profile by a statement of its own"); m17, the question asks whether any
+profile is registered on another space, whatever its annotation identity (fails the case of ruling 6); m18, the
+unit does not rely on the lease (fails the case of ruling 7); m19, the question is asked of the registry's first
+page alone (fails the case over the planted registry).
+
+The final verification again at `c637f4ced`, each run once: `final-chronicle-postgres.log` (265 suites, 3,067 cases, 0 failed, exit 0),
+`final-chronicle-clickhouse.log` (50 suites, 502 cases, 0 failed, exit 0), the fast lane (88 suites, 1,076 cases, 0 failed) and the backend's `Test/compile`. The runs of
+round 1 are kept under names ending `-r1`.
