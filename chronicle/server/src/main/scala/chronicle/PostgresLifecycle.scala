@@ -107,11 +107,14 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * looks: a table of the name in a later schema is another archive's. That reads the catalogue alone and takes no
     * lock of the table. Without the column, as on every database on which no such release has started, nothing more
     * is asked. With it, the forms are read from the table, as text whatever the column's type is and compared byte
-    * for byte whatever its collation is (`COLLATE "C"`: two names are one form only where they are the same bytes);
-    * the statement that names the column is sent only then, because one that names a missing column fails. That
-    * read takes the table's `ACCESS SHARE` lock, which the transaction keeps to its end: it waits only for a
-    * transaction that holds the table exclusively, and every start reads and writes the table in any case, where it
-    * registers its profiles (IndexProfiles.register). */
+    * for byte whatever its collation is (`COLLATE "C"`: two names are one form only where they are the same bytes;
+    * `"C"` is PostgreSQL's own collation, named without its schema as every statement of this server names
+    * PostgreSQL's own objects, and a search path on which another schema's object of such a name comes before
+    * `pg_catalog` is not supported: docs/operations.md, "One archive per database"); the statement that names the
+    * column is sent only then, because one that names a missing column fails. That read takes the table's
+    * `ACCESS SHARE` lock, which the transaction keeps to its end: it waits only for a transaction that holds the
+    * table exclusively, and every start reads and writes the table in any case, where it registers its profiles
+    * (IndexProfiles.register). */
   private def requireKnownVectorForms(c: Connection): Unit = {
     val (table,column)=("ch_embedding_spaces","vector_form")
     val recorded=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema() AND a.attname=?)",table,column)(_.getBoolean(1)).contains(true)
