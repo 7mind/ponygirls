@@ -264,10 +264,10 @@ statement of the service sets `ch_sources.owner` after the row is inserted (2.3)
 the schema, by a trigger `BEFORE UPDATE OF owner ON ch_sources` that raises when the value changes, created under the
 catalogue's guard as migration 036 creates its own. *Why:* Q475: "Nothing of one owner's search, purge or publication
 depends on another owner's content." If an owner could change, a session's references would name vectors of its
-earlier owner. A later unit that transfers a session meets this trigger first, and needs, in one transaction under
-both owners' locks: the refusal lifted for its statement; each reference of the session moved to the new owner's key,
-with a vector stored for the new owner where it has none (the session's own, or the session embedded again); the
-earlier owner's keys left to the queue. This unit builds none of it. *Fails without it:* N17, N18;
+earlier owner. A unit that transfers a session meets this trigger and needs, in one transaction under both owners'
+locks: the refusal lifted for its statement; each reference of the session moved to the new owner's key; where the new
+owner has no vector of a text, the earlier owner's copied (of whichever session's request: that unit says whether Q475
+admits it) or the session embedded again; the earlier owner's keys queued. *Fails without it:* N17, N18;
 `TextVectorTablesTest`, "an update of `ch_sources.owner` is refused, and one that names the column with its own value
 is not"; `TextVectorInvariant.broken` counts a reference whose owner is not its session's (SV.R5).
 
@@ -290,7 +290,7 @@ granted. By construction:
 | 3 | The unit adds two waits and no other, and neither closes a cycle. | (a) *For the lock*: a unit waits for the batches of its owner in flight, a batch for a unit that holds or awaits the lock. A unit that has the lock waits for nothing a batch can hold (2), and a batch asks for the lock once. (b) *At a key*: a batch's insertion of a key that another batch of the same owner has inserted and not committed waits for that batch's end [X M5 C1]. A batch inserts its keys in one statement in ascending order and waits in no later statement for another batch's row (SV.R6); so a batch that waits at a key holds only smaller keys of its own, and a chain of such waits cannot return to its start [X M5 C2: opposite orders deadlock, one order does not]. Batches of two owners share no row of these tables [X M5 C1]. |
 | 4 | **A unit that is not granted the lock within `vectorLockWait` (5 s) ends with nothing changed** (a lock timeout, SQLSTATE `55P03`). The pass counts its owner as passed over and goes on with its next owner and step. The owner is asked for again at the pass's other place (`retire`, where it was passed over in `deletePurged` and the pass gets that far), and at both places of every later pass; a pass begins 60 s after the one before it has ended. | [X M5 C4]; `EpochMaintenance.scala:15`, `:23`, `:28`; SV.R19, SV.R20. |
 | 5 | **A batch that arrives while a unit waits queues behind it, for at most `vectorLockWait` and the unit's one statement**, and goes on at once when the unit gives up. That statement took 21 to 75 ms for up to 1,000 queue rows [X M5]; the code ends it at the deployment's statement timeout, 30 s in the service's module, and only behind a unit that ran to that would a batch reach its own lock timeout of 35 s and fail its attempt, as on any lock (`PostgresFailures.scala:48`). A batch waits behind one unit, not a row of them: a unit's commit grants the batches that queued behind it before the pass's next unit can ask [I, from C3's order of grants]. No batch of another owner or space waits. | PostgreSQL grants no shared request past a waiting exclusive one [X M5 C3: the unit, asked at 1 s behind a batch that holds 3 s, was granted at 3.030 s, and the batch that asked at 2 s at 3.033 s; C4: at 1.518 s, when the unit gave up]; 2.3's last row. |
-| 6 | **An owner that publishes without a pause. The lock is held for one batch's transaction: not for a publication, which is many batches of at most 500 pieces or 8 MiB, each a transaction of its own, and not for one statement.** A batch of 478 new texts held it 3.0 s on the sample, nearly all of it the storing of its vectors with their entries of the index, which a `text` space does in P2's batch and today's form at P3; a batch of 465 texts that its owner had, 0.03 s [X M5]. The code bounds a batch's statements one by one (the publication timeout: 5 minutes unless configured, at most an hour) and not the batch. A unit is granted the lock at a request when every batch of its owner in its space that is then in flight ends within 5 s, since none begins behind a waiting unit (5); batches as measured do, by a margin of 1.7. **Where batches in flight outlast 5 s at each request, the unit is passed over pass after pass, for as long as that lasts. SV.R20's promise then says no more than its words: erased by the next pass that is granted the lock; until then unreturned (SV.R17); no time and no number of passes.** | `Database.scala:46`, `:712-719`, `:826-832`; `PublicationRules.scala:21-26`; `PassageStorage.scala:22-23`; `Core.scala:201-202`, `:216-217`; `shared/service-runtime/…/JdbcTransactionEngine.scala:259-265`. The wait is one constant: a longer one is granted behind longer batches and holds the owner's new batches as long (5). What a batch takes on the archive, with several writers and a disk that is synced, is not established (section 12); the building unit's rehearsal times it before the value stands. |
+| 6 | **An owner that publishes without a pause. The lock is held for one batch's transaction: not for a publication, which is many batches of at most 500 pieces or 8 MiB, each a transaction of its own, and not for one statement.** A batch of 478 new texts held it 3.0 s on the sample, nearly all of it the storing of its vectors with their entries of the index, which a `text` space does in P2's batch and today's form at P3; a batch of 465 texts that its owner had, 0.03 s [X M5]. The code bounds a batch's statements one by one (the publication timeout: 5 minutes unless configured, at most an hour) and not the batch. Publications that never pause do not by that alone starve a unit: none begins behind a waiting unit (5), so the unit is granted the lock at a request when every batch of its owner in its space that is then in flight ends within 5 s. Batches as measured do, by a margin of 1.7. **Where batches in flight outlast 5 s at each request, the unit is passed over pass after pass, for as long as that lasts. SV.R20's promise then says no more than its words: erased by the next pass that is granted the lock; until then unreturned (SV.R17); no time and no number of passes.** | `Database.scala:46`, `:712-719`, `:826-832`; `PublicationRules.scala:21-26`; `PassageStorage.scala:22-23`; `Core.scala:201-202`, `:216-217`; `shared/service-runtime/…/JdbcTransactionEngine.scala:259-265`. The wait is one constant: a longer one is granted behind longer batches and holds the owner's new batches as long (5). What a batch takes on the archive, with several writers and a disk that is synced, is not established (section 12); the building unit's rehearsal times it before the value stands. |
 
 *Why:* correction R2 and the review's first finding: on the first version's protocol two batches that insert in
 key order deadlock around a key that an erasure takes between them [X M5 C3]; choice C2. The pass's own way with
@@ -518,19 +518,19 @@ remove references of one text at once both commit, neither waiting (lock timeout
 `PostgresMaintenance` reads, for each `text` space, the owners that have queue rows, and runs units for each until one
 takes fewer rows than `vectorsPerStatement` or its owner is passed over: as the first work of `deletePurged`, and in
 `retire` after the three retirements and before the embedding parts (`PostgresMaintenance.scala:88-92`). A call that
-erased or kept a vector, or passed an owner over, logs one line of counts: `text vectors erased space=<s> owners=<n>
-erased=<n> referred=<n> passedOver=<n>`. No port changes: what the two steps promise covers it
-(`StorageMaintenance.scala:71-79`, `:100-108`; SV.R27). *Why.* 3: its snapshot is later than the lock, and under the
-lock no reference of the owner is being written (SV.R29, 2), so each key is decided on what is true: erased, or kept
-because a reference exists; a key whose row is gone is only taken off the queue. No row is skipped, so nothing is
-taken for absent because a lock hid it. A reference that goes after the snapshot queues its key again in its own
-transaction (SV.R18). The foreign key is the last guard: a reference written without the lock while a unit erases is
-refused [X M5 C5], and a unit whose snapshot is older than its lock fails on it and erases nothing [X M5 C6]. 2: a
-pass waits a bounded time for one owner, and a batch behind the unit that time and the unit's statement (SV.R29, 4 and
-5). `vectorsPerStatement` is a named constant: a unit deletes heap rows of 1.6 to 2 kB (M6) and no entry of the vector
-index, which a vacuum removes [I]. A unit of 1,000 queue rows wrote 0.12 MB of WAL where the 997 rows it erased lay
-together, and 11.0 MB where its 831 lay on as many pages, each logged whole after a checkpoint [X M5]: against the 96
-MB that [V E2.R8] allows a statement. *Fails without it:* `TextVectorErasureTest`: N4, N5, N13; "a queued key whose
+erased or kept a vector, or passed an owner over, logs one line of counts:
+`text vectors erased space=<s> owners=<n> erased=<n> referred=<n> passedOver=<n>`. No port changes: what the two steps
+promise covers it (`StorageMaintenance.scala:71-79`, `:100-108`; SV.R27). *Why.* 3: its snapshot is later than the
+lock, and under the lock no reference of the owner is being written (SV.R29, 2), so each key is decided on what is
+true: erased, or kept because a reference exists; a key whose row is gone is only taken off the queue. No row is
+skipped, so nothing is taken for absent because a lock hid it. A reference that goes after the snapshot queues its key
+again in its own transaction (SV.R18). The foreign key is the last guard: a reference written without the lock while a
+unit erases is refused [X M5 C5], and a unit whose snapshot is older than its lock fails on it and erases nothing [X
+M5 C6]. 2: a pass waits a bounded time for one owner, and a batch behind the unit that time and the unit's statement
+(SV.R29, 4 and 5). `vectorsPerStatement` is a named constant: a unit deletes heap rows of 1.6 to 2 kB (M6) and no
+entry of the vector index, which a vacuum removes [I]. A unit of 1,000 queue rows wrote 0.12 MB of WAL where the 997
+rows it erased lay together, and 11.0 MB where its 831 lay on as many pages, each logged whole after a checkpoint [X
+M5]; [V E2.R8] allows a statement 96 MB. *Fails without it:* `TextVectorErasureTest`: N4, N5, N13; "a queued key whose
 vector is gone is taken off the queue"; "a pass of 2,500 queued keys of one owner erases them in three units" (a small
 bound given to the constructor, and a case that asserts the production value); "a unit made to fail after its
 deletions leaves the queue and the vectors as they were"; "of two owners' queue rows a unit takes its owner's alone,
