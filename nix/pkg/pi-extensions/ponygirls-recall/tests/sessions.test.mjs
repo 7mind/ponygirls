@@ -289,6 +289,9 @@ test('a hit names its session with what marks it first: this session, a subagent
   const gone = first(hit => { hit.kind = null; hit.excerpt = null; });
   assert.deepEqual(gone, { what: `session ${ROLLOUT} (no read line: its text can no longer be read from the session file): matches in the conversation; ${tail}`, excerpt: null, read: null });
   assert.equal(first(hit => { hit.session.own = true; hit.kind = null; hit.excerpt = null; }).what, `session ${ROLLOUT} (this session; no read line: its text can no longer be read from the session file): matches in the conversation; ${tail}`);
+  // The tool says it by leaving out the kind and the excerpt together; either alone is taken for the same, and nothing of a text is shown.
+  for (const change of [hit => { hit.kind = null; }, hit => { hit.excerpt = null; }]) assert.deepEqual([first(change).read, first(change).excerpt], [null, null]);
+  assert.ok(first(hit => { hit.excerpt = null; }).what.startsWith(`session ${ROLLOUT} (no read line: its text can no longer be read from the session file): user text in the conversation; `));
   // The recorded answer for words that the index holds of a line that has changed since: the hit of the real tool, shown so.
   const stale = await answerFor(recorded('words, a passage that can no longer be read'), { query: 'harbour light told' });
   assert.deepEqual(stale.text.split('\n').filter(line => /^\s+read:/.test(line)), []);
