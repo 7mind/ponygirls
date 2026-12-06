@@ -1,7 +1,10 @@
-// A question in a thread of its own: the answer is that of the same question asked in place; a question that takes
-// longer than the bound is ended and answered as such, and the thread that asked is not held meanwhile.
+// A question in a process of its own: the answer is that of the same question asked in place; a question that
+// takes longer than the bound is ended and answered as such, with all that it started, and the thread that asked
+// is not held meanwhile.
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { fork } from 'node:child_process';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import test from 'node:test';
 import { QUESTION_THREAD, ask } from '../src/asking.ts';
@@ -10,7 +13,7 @@ import { CHECKING_SHARE, DEFAULT_LIMIT, MAX_LIMIT, QUESTION_BOUND_MILLISECONDS, 
 import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex } from '../src/session-index.ts';
 import { FIRST_PAGE, fixtures } from './recall-support.ts';
-import { Corpus, bench, holdingBench, withScratch } from './support.ts';
+import { Corpus, bench, holdingBench, withScratch, write } from './support.ts';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 
 const SLOW_THREAD = new URL('./slow-thread.ts', import.meta.url);
@@ -26,7 +29,7 @@ test('the defaults: a question is ended after 4 s, and stops what it can leave a
   assert.equal(MAX_LIMIT, 20);
 });
 
-test('a question asked in its thread is answered as the same question asked in place', async () => {
+test('a question asked in its process is answered as the same question asked in place, with the project told by Git', async () => {
   await withScratch(async (scratch) => {
     const corpus = new Corpus(scratch);
     const files = fixtures(corpus, scratch, 71);
@@ -42,15 +45,16 @@ test('a question asked in its thread is answered as the same question asked in p
         { kind: 'list', filter, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE },
       ];
       for (const question of questions) {
+        // Narrowed to the project of a working directory, which the question's process asks Git for.
         const narrowed = { ...question, filter: { ...filter, project: files[0]!.project } } as Question;
-        const outcome = await ask({ root, question: narrowed, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+        const outcome = await ask({ root, question, projectOf: files[0]!.project, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
         const asking = { index: built.index, redaction, ownFile: null };
         const inPlace = narrowed.kind === 'find' ? find(asking, narrowed, { over: () => false }) : narrowed.kind === 'list' ? list(asking, narrowed) : null;
         assert.ok(inPlace !== null);
         assert.deepEqual(outcome, { kind: 'answered', answer: inPlace });
         assert.ok(inPlace.kind === 'found' ? inPlace.hits.length > 0 : inPlace.kind === 'listed' && inPlace.sessions.length > 0);
       }
-      const whole = await ask({ root, question: questions[2]!, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const whole = await ask({ root, question: questions[2]!, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
       assert.ok(whole.kind === 'answered' && whole.answer.kind === 'listed' && whole.answer.total === 16);
     } finally {
       built.close();
@@ -72,7 +76,7 @@ test('a question that takes longer than the bound is ended at the bound and answ
     const ticks: number[] = [];
     const timer = setInterval(() => ticks.push(performance.now()), TICK_MILLISECONDS);
     const started = performance.now();
-    const outcome = await ask({ root, question, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const outcome = await ask({ root, question, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
     const took = performance.now() - started;
     clearInterval(timer);
     assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
@@ -82,7 +86,7 @@ test('a question that takes longer than the bound is ended at the bound and answ
     assert.ok(ticks.length >= SHORT_BOUND_MILLISECONDS / TICK_MILLISECONDS / 2 && Math.max(...gaps) < SHORT_BOUND_MILLISECONDS / 2, 'the timer of the asking thread fired all the while');
 
     // The same slow thread under a bound that it meets is answered: the bound is what ended the other.
-    const patient = await ask({ root, question, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
+    const patient = await ask({ root, question, projectOf: null, bound: 2 * QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: NEVER });
     assert.ok(patient.kind === 'answered' && patient.answer.kind === 'listed');
   });
 });
@@ -93,7 +97,7 @@ test('a question whose call is cancelled is ended at once', async () => {
     const root = join(scratch, 'index');
     const cancel = new AbortController();
     const started = performance.now();
-    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal });
+    const pending = ask({ root, question: { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE }, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: SLOW_THREAD, signal: cancel.signal });
     setTimeout(() => cancel.abort(), 50);
     assert.deepEqual(await pending, { kind: 'failed', reason: 'the call was cancelled' });
     assert.ok(performance.now() - started < 2_000);
@@ -108,7 +112,7 @@ test('what the index lacks is said: a root that no worker has built, files that 
     const root = join(scratch, 'index');
     const question: Question = { kind: 'find', query: 'alpha', mode: 'words', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE };
     const state = async () => {
-      const outcome = await ask({ root, question, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
       assert.ok(outcome.kind === 'answered' && outcome.answer.kind === 'found');
       return { ...outcome.answer.state, sessions: outcome.answer.sessions };
     };
@@ -146,5 +150,92 @@ test('what the index lacks is said: a root that no worker has built, files that 
     const reader = openSessionIndex(join(scratch, 'other'), redaction);
     assert.equal(reader.built(), false);
     reader.close();
+  });
+});
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function until(what: string, holds: () => boolean, milliseconds = 5_000): Promise<void> {
+  const end = performance.now() + milliseconds;
+  while (!holds()) { if (performance.now() > end) throw new Error(`waited in vain for ${what}`); await new Promise((resolve) => setTimeout(resolve, 20)); }
+}
+const LIST: Question = { kind: 'list', filter: { project: null, session: null, after: null, before: null }, limit: 5, offset: 0, setting: 'everything', ...FIRST_PAGE };
+
+test('a question whose Git does not return is ended at the bound, and neither its process nor Git is left running', async () => {
+  await withScratch(async (scratch) => {
+    const corpus = new Corpus(scratch);
+    fixtures(corpus, scratch, 71);
+    const root = join(scratch, 'index');
+    const built = holdingBench({ root, agentDirectory: corpus.agentDirectory });
+    await built.pass('everything');
+    built.close();
+    // A Git that says who it is and who started it, and then does not return.
+    const [bin, told] = [join(scratch, 'bin'), join(scratch, 'git-started')];
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$$ $PPID" > '${told}'\nexec sleep 600\n`, { mode: 0o755 });
+    const path = process.env['PATH'];
+    process.env['PATH'] = `${bin}:${path}`;
+    try {
+      const started = performance.now();
+      const outcome = await ask({ root, question: LIST, projectOf: scratch, bound: SHORT_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      const took = performance.now() - started;
+      assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
+      assert.ok(took >= SHORT_BOUND_MILLISECONDS && took < SHORT_BOUND_MILLISECONDS + 1_500, `at the bound, not when Git would have returned: ${took}`);
+      const [git, asker] = readFileSync(told, 'utf8').trim().split(' ').map(Number) as [number, number];
+      assert.ok(git > 1 && asker > 1 && asker !== process.pid, 'Git was started, by a process that is not this one');
+      await until('Git and the question\'s process to be gone', () => !alive(git) && !alive(asker), 2_000);
+    } finally {
+      process.env['PATH'] = path;
+    }
+    // With the Git of this host the same question is answered.
+    const answered = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+    assert.ok(answered.kind === 'answered' && answered.answer.kind === 'listed');
+  });
+});
+
+test('a question that stands still while it reads the index is ended at the bound with its process, and the index is written and read after it as before', async () => {
+  await withScratch(async (scratch) => {
+    const corpus = new Corpus(scratch);
+    const files = fixtures(corpus, scratch, 71);
+    const root = join(scratch, 'index');
+    const bench = holdingBench({ root, agentDirectory: corpus.agentDirectory, redaction: repositoryRedaction() });
+    try {
+      await bench.pass('everything');
+      const told = join(scratch, 'reading');
+      const outcome = await ask({ root, question: { kind: 'read', session: told, place: null, direction: 'around', setting: 'everything', ownFile: null }, projectOf: null, bound: SHORT_BOUND_MILLISECONDS, thread: new URL('./holding-thread.ts', import.meta.url), signal: NEVER });
+      assert.deepEqual(outcome, { kind: 'timed-out', bound: SHORT_BOUND_MILLISECONDS });
+      const reader = Number(readFileSync(told, 'utf8'));
+      assert.ok(reader > 1 && reader !== process.pid, 'the read had begun, in another process');
+      await until('the question\'s process to be gone', () => !alive(reader), 2_000);
+      // The worker writes on, and the next question reads what it wrote.
+      write(corpus.mainPath('--p--', 'later'), [{ type: 'session', version: 3, id: 'later', timestamp: '2026-12-20T08:00:00.000Z', cwd: scratch }, { type: 'message', id: 'u', parentId: null, timestamp: '2026-12-20T08:00:01.000Z', message: { role: 'user', content: 'written after the question was ended', timestamp: 1 } }]);
+      await bench.pass('everything');
+      const after = await ask({ root, question: LIST, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: NEVER });
+      assert.ok(after.kind === 'answered' && after.answer.kind === 'listed');
+      assert.deepEqual({ total: after.answer.total, first: after.answer.sessions[0]!.session, built: after.answer.state.built }, { total: files.length + 1, first: 'later', built: true });
+    } finally {
+      bench.close();
+    }
+  });
+});
+
+test('the question\'s process ends itself, at its own bound and when the process that asked is gone', async () => {
+  await withScratch(async (scratch) => {
+    const asked = { root: join(scratch, 'index'), question: LIST, projectOf: null, checkUntil: Date.now() + 60_000 };
+    const start = () => fork(fileURLToPath(new URL('../src/question-process.ts', import.meta.url)), [], { detached: true, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const ended = (child: ReturnType<typeof start>) => new Promise<string | null>((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
+    // Nobody ends it: the slow thread would answer after three seconds.
+    const bounded = start();
+    const began = performance.now();
+    bounded.send({ asked, thread: SLOW_THREAD.href, bound: SHORT_BOUND_MILLISECONDS, heapMegabytes: 64 });
+    assert.equal(await ended(bounded), 'SIGKILL');
+    assert.ok(performance.now() - began < 2_500);
+    // The channel to the process that asked closes, as it does when that process ends.
+    const orphan = start();
+    orphan.send({ asked, thread: SLOW_THREAD.href, bound: 60_000, heapMegabytes: 64 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const left = performance.now();
+    orphan.disconnect();
+    assert.equal(await ended(orphan), 'SIGKILL');
+    assert.ok(performance.now() - left < 2_000);
   });
 });

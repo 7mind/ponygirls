@@ -1,7 +1,6 @@
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { QUESTION_THREAD, ask } from './src/asking.ts';
-import { askProject, type ProjectOutcome } from './src/project-asking.ts';
 import { indexedSetting, sessionIndexSwitch } from './src/settings.ts';
 import { DEFAULT_SETTING, type Setting } from './src/setting.ts';
 import { recallTool } from './src/tool.ts';
@@ -24,17 +23,7 @@ export default function (pi: ExtensionAPI): void {
   /** A worker of this session ended with a failure: none is started again in this session. */
   let workerFailed = false;
   let live = false;
-  /** The project of each working directory that was told: a session's does not change. */
-  const projects = new Map<string, string | null>();
-  const project = async (cwd: string, bound: number, signal: AbortSignal): Promise<ProjectOutcome> => {
-    const known = projects.get(cwd);
-    if (known !== undefined) return { kind: 'project', project: known };
-    const told = await askProject(cwd, bound, signal);
-    if (told.kind === 'project') projects.set(cwd, told.project);
-    return told;
-  };
-
-  const tool = recallTool({ root: () => on ? root : null, setting: () => setting, project, ask, thread: QUESTION_THREAD });
+  const tool = recallTool({ root: () => on ? root : null, setting: () => setting, ask, thread: QUESTION_THREAD });
   // Hidden until a session has the switch on, as `historian_recall` is while a session has no journal to offer.
   pi.registerTool({ ...tool, exposure: 'hidden' });
   let offered = false;
