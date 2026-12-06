@@ -1,0 +1,3 @@
+read_at_utc	published_sessions	with_a_recorded_count	recorded_pieces	p50	p90	p99	largest	pieces_of_the_largest_1_percent	pieces_of_the_largest_10_percent
+2026-12-06 10:35:18.148817	13299	9950	5220730	291	935	4230	80096	1266580	2797528
+(1 row)

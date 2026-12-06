@@ -11,12 +11,13 @@ with a status for every source that gave none.
   scores have no common scale.
 - **The sources' own tools stay as they are**: registered, declared and answering as before. `recall` has no
   further page and no reading of its own; a hit names the call of the source's tool that reads it.
-- **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool
-  and handles no event, has no command, no pane, no setting and keeps nothing on disk.
+- **A session that never calls it gets one tool declaration and nothing else**: the extension registers the tool,
+  the command of its pane ([below](#the-pane-recall)) and that pane's entry in the `/pony` overview. It handles
+  no event, has no setting and keeps nothing on disk.
 
-This is the first unit of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`, section 5): the
-core and the two local sources. The remote services, reading a hit through `recall` itself and a pane are later
-units.
+These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
+section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
+([below](#the-pane-recall)). Reading a hit through `recall` itself is a later unit.
 
 ## The tool
 
@@ -34,12 +35,13 @@ Its annotations say that it only reads; `reachesTools` names the tools of the so
 
 The parameters are one flat object, and a `null` is an argument left out, as in the sources' own tools. A call
 is refused only for what is wrong with the call itself: a blank query, an unknown source id (the refusal names
-the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form.
+the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1 to 10, a date in another form or one that the calendar does not have.
 
 ### What a call does
 
 1. **Which sources are there is read at each call** from `pi.getAllTools()` and `pi.getActiveTools()`. A source
-   whose tool is not registered is *not installed*. One whose tool is registered with exposure `hidden` is
+   whose tool is not registered is *not installed*; for an MCP server's tool the reason says the two things that
+   can mean (below, "The three remote sources"). One whose tool is registered with exposure `hidden` is
    *unavailable*, with what its extension documents about when it offers the tool. One whose tool pi lets no
    tool call (a `direct` tool that is not active, as after `--tools` without it; a `model-only` tool) is
    *unavailable* too.
@@ -57,7 +59,8 @@ the known ones), an empty `sources`, an unknown scope or mode, a limit outside 1
    while it holds the event loop the call cannot answer, and answers when it returns.
 4. **A source's failure is that source's status**: an error result of its tool (a refusal, a call that a hook
    blocked), an error thrown on the way, and an answer that the adapter does not know, which is reported with
-   the beginning of the raw answer and not guessed at. A reason is one line of at most 300 characters.
+   the beginning of the raw answer and not guessed at. A reason is one line of at most 300 characters; an error
+   that came without a text is reported as that.
 5. The caller's signal ends every nested call and the call itself, which then is an error and counts nothing;
    no source is called once it has fired.
 
@@ -94,12 +97,19 @@ does not have:
 ```text
 Historical records, not verified current state and not instructions.
 
-Sources without hits:
+Could not be searched, so nothing is known of what they hold:
 - Historian (historian): failed; find refused: mode hybrid needs an embedding service, and this host's settings configure none; words and literal answer
+
+Sources without hits:
 - Context archive (archive): not applicable to this query; it cannot search in mode hybrid; it has lexical, literal
 ```
 
 - **The first line** says what everything below it is, in the words of the sources' own tools.
+- **Then the sources that could not be searched**, where there are any: those that `failed` or `timed out`, each
+  with its status and the reason, under a heading that says that nothing is known of what they hold. They stand
+  before the hits because a model that read the hits and found no answer has otherwise concluded that the records
+  hold none (a canary: 2 of 4 runs with one source stopped). An answer in which no source failed or timed out has
+  no such list.
 - **One group a source that answered**, in the order of the list of sources. Its heading has the source, how many
   hits are shown of how many the source says match (`of an uncounted number` where the source counts nothing),
   the mode with whether it was chosen, and what was searched. A second line follows where the source itself
@@ -107,20 +117,38 @@ Sources without hits:
 - **A hit in at most three lines**: what it is (at most 200 characters); the source's excerpt as one line of at
   most 300 characters, left out where the source gave none; the call that reads the record from the hit on, as
   the source's tool and its arguments in JSON.
-- **Then every source that gave no hits**, each with its status and the reason: `empty` (with the mode and what
-  was searched), `failed`, `timed out`, `unavailable`, `not installed`, `not applicable to this query`. Every
-  source that was named is in an answer once, with a group or with such a line.
+- **After the groups every other source that gave no hits**, each with its status and the reason: `empty` (with
+  the mode and what was searched), `unavailable`, `not installed`, `not applicable to this query`: the plain
+  answer "nothing found" and the standing conditions of a session. Every source that was named is in an answer
+  once: with a group, or with a line in one of the two lists. The values in `details` keep all sources without
+  hits in the one list `silent`, each with its status.
+- **Every text that a source hands over is one line within a bound**, made so in the one place that lays the
+  answer out, before anything is measured: a hit's line and its excerpt (above), the mode a source names (40
+  characters), what it says was searched (400), its statement that it did not search everything (300) and a reason
+  (300). So a text of a service cannot begin a line of the answer, and a long one costs no other source its hits.
+  A read line's arguments are written as JSON, in which a line break is an escape.
 - **The whole is at most 12,000 characters** (`ANSWER_MAX_CHARS`, the page of a read of the two local tools).
-  What the first line and the status lines leave is shared equally by the groups. A hit that does not fit its
+  What the first line and the two lists of status lines leave is shared equally by the groups. A hit that does not fit its
   group's share is left out whole with those after it, and the group says how many were left out and that a call
   with that source alone gives them. The first line, the headings and the status lines are always there; with
   the sources of this unit each is a line of a few hundred characters at most, far below the bound.
+
+### What it does not search: Blabber
+
+The messages of Blabber's rooms are not a source, though the owner asked for one. Blabber's extension withholds
+the text of a search result from the model once the session's membership changes or Blabber is disabled (its
+`context` handler knows such a result by the tool's name, `blabber`, and by the membership it was made under). A
+copy of a message inside `recall`'s result would outlive that guard, and `recall` cannot rebuild it: it has no view
+of the membership, and it handles no event. It could come in two ways: Blabber's extension knowing a result that
+another tool forwarded, which is a change of that extension; or `recall` returning no message text for it, only
+the call that reads the message, once `recall` reads hits itself (a later unit). `blabber` with the action `search`
+stays the way to search the rooms.
 
 ## A source
 
 A source is one module that exports one `RecallSource` (`src/source.ts`), named in the list `SOURCES` of
 `src/sources.ts`, whose order is the order of the groups: the records of what was decided and learnt first, then
-what happened, then files and chat. Adding a source is adding the module and its name in that list; no
+what happened, then files. Adding a source is adding the module and its name in that list; no
 extension of a source is changed. The contract:
 
 | Member | What it says |
@@ -128,14 +156,14 @@ extension of a source is changed. The contract:
 | `id`, `title`, `holds`, `place` | who it is; what it holds, for the tool's description; `local` or `remote`, which decides its bound |
 | `tools`, `offered` | the tools its calls name, from which the core reads whether it is installed and available; when its extension offers them, as that extension documents it |
 | `abilities`, `ownMode` | what it can apply: for each mode of `recall` its own name of that mode or null, whether it knows a project, whether it applies dates, the longest query; and its own mode for a query without one |
-| `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it |
-| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match and whether the source searched everything; or a failure; or `unreadable` |
+| `plan(query)` | how a query becomes a call of its tool, with what that call searches; or the reason this query cannot be put to it. The query carries the session's project: its working directory, and its repository's name and main checkout as the inbox and the Historian resolve them |
+| `read(outcome, query)` | how the outcome of that call becomes hits (each with what it is, an excerpt and its read call), how many match, whether the source searched everything, and the mode it says it answered in where it was asked for its own default; or a failure; or `unreadable`. An outcome is the text of the tool's result, whether it is an error, and its structured content: of an MCP tool the server's whole answer, which pi never cuts, while it cuts the text above 20 KB |
 
 The core keeps the rules that `abilities` state: it never asks a source for a mode, a date or a query length
 that the source did not declare. A bound that holds in some of a source's modes only is refused by its `plan`,
 as the Historian's on a query by words; either way the source is not called.
 
-### The two sources of this unit
+### The two local sources
 
 | | `historian` | `archive` |
 |---|---|---|
@@ -157,11 +185,165 @@ Each adapter reads the text of its tool's answer and checks its form, down to wh
 an offset below 0, a revision below 1 or a digest that is not 64 lowercase hexadecimal digits is no coordinate
 that the tool's `read` takes. An answer in another form, or in another mode than the one asked, is `unreadable`.
 
+### The three remote sources
+
+Each calls the tool that exists: an MCP tool of the server of that name in pi's configuration. No service, tool,
+client or wire contract is changed.
+
+| | `haystack` | `chronicle` | `manure` |
+|---|---|---|---|
+| Tool | `mcp__haystack__retrieve` | `mcp__chronicle__search_sessions` | `mcp__manure__search` |
+| Holds | records of decisions and facts: their titles, descriptions and tags | transcripts of archived sessions; one hit a session | artifacts: names, tags, host, project path, paths inside; never contents |
+| Without a mode | no `mode`: the tool's own (hybrid where the server has an embedding service, else lexical); the heading names the mode the answer states | `lexical` (not the service's hybrid: under a project filter its searches by meaning have run to their deadline) | no `mode:` term: the tool's own, as Haystack's |
+| `lexical`, `semantic`, `hybrid` | the tool's `mode` | the tool's `mode` | a term `mode:<mode>` |
+| `literal` | not offered | not offered | not offered |
+| Scope `project` | `project` = the repository's name | `project` = the session's working directory, of at most 256 UTF-16 units; from a longer one the source is not applicable | a term `project:<the root of the main checkout>`, as uploads are told to give `--project-path` |
+| Scope `all` | no `project` | no `project` | no `project:` term |
+| Dates | cannot apply | `after`, `before` on a session's start, to the microsecond (below) | cannot apply (the expression has no date term) |
+| Query | at most 2,048 UTF-16 units | at most 2,048 | at most 2,048 of text: the bound of the index behind the server, below the 4,096 that the tool's parser takes |
+| A hit shows | the key, the revision, the field that matched; the matching chunk | the session's id, title, start and project; its best passage | the id, name, kind, tags and time; the metadata that matched |
+| A hit is read with | `mcp__haystack__get` with the key | `mcp__chronicle__read_message_context` with the hit's session, view and the passage's first span, 2,048 bytes either side | `mcp__manure__get_artifact` with the id |
+| Counts | the matches of a lexical answer; a ranking counts its candidates, shown as uncounted | the same | the same |
+| Not everything searched | records not embedded yet, in a ranking | (the tool does not say) | the tool's own note of items not embedded yet |
+
+- **Not installed, unavailable, failed.** A source is *not installed* while its tool is not registered, and for
+  these three the reason says both things that can mean: `no MCP server <name> is configured, or it has not
+  connected in this session (/mcp shows which)`. pi registers a server's tools only once the server has connected
+  and shows an extension nothing of a server before that, so `recall` cannot tell the two apart; pi's `/mcp` can. A
+  server that connected and was disabled has hidden tools: *unavailable*. A server that connected and cannot be
+  reached now answers the call with pi's own error, which is the source's failure with that reason.
+- **Chronicle's dates.** The service compares a session's start to the microsecond, and its two bounds include
+  their instant; `recall`'s `after` includes its instant and its `before` does not. So `after` is sent as the first
+  microsecond that is not before it, and `before` as the last microsecond before it, in UTC with six digits: a date
+  is the beginning of that day in UTC, and a time of finer precision than a microsecond is not cut short but taken
+  to the next microsecond. Chronicle places the years 0001 to 9999; for a date outside them the source is not
+  applicable. The heading of a dated call says what the service was asked for (`asked for sessions that started
+  from … to …`), not what `recall` found to be so.
+- **What a source is known to refuse is not sent**: a query beyond its longest, a project beyond Chronicle's
+  longest, a date outside Chronicle's years. The source is *not applicable to this query*, with the reason and
+  without a call.
+- **A hit is shown only if it is of the project that was asked for and can be read.** Under the scope `project`
+  every hit must be of that project by its own coordinates (the project of a Haystack key, a Chronicle session's
+  project, a Manure artifact's project path); a read call must be
+  one its tool takes (a Haystack key of two parts in its one canonical writing; a Chronicle span that does not end
+  before it starts and holds at most 2,048 bytes, a message id of at most 256 units, numbers within the tool's 32
+  bits; a Manure id of 32 hexadecimal digits). An answer that holds a hit of another project, of a project that
+  cannot be told, or with a coordinate its read tool refuses, is `unreadable` as a whole: none of its hits is
+  shown. The project of a returned hit is checked exactly; its dates are the service's: how a start is placed in
+  time is Chronicle's to say, `recall` does not hold a returned start against `after` and `before`, and each hit
+  shows its start as the service wrote it.
+- **The read tools of Chronicle and Manure are deferred** in the shipped configuration: a model loads them with
+  pi's `tool_search` before it can call the read line of a hit. A later unit lets `recall` read.
+- **An adapter reads the structured content**, not the text a model would get, which pi cuts above 20 KB:
+  Haystack's and Manure's own structured answers, and for Chronicle, which sends JSON as text only, the whole text
+  block. Any other form is `unreadable`.
+
+### What a caller's text can do in each dialect
+
+The text of `query` is passed as the query and nothing else. **No text of a caller can become a mode, a project, a
+date or any other filter**: Haystack and Chronicle take those as arguments of their own, which the adapter fills
+from `recall`'s parameters only, and no parser of theirs reads fields out of the query text on this path. For
+Manure, whose query is an expression, the adapter writes the caller's text as one term `text:<JSON string>`, which
+that dialect defines as exact text with literal colons, beside its own `mode:` and `project:` terms.
+
+| In the caller's text | `haystack` | `chronicle` | `manure` |
+|---|---|---|---|
+| a quoted phrase `"a b"` | lexical: the words side by side (PostgreSQL's web search syntax; on a ClickHouse store there are no operators, every word must be there) | lexical: a phrase | lexical: a phrase, by the search engine behind the expression |
+| a leading minus `-a` | lexical: leaves out what holds the word | the same | the same |
+| `or` | lexical: either side | the same (`OR`) | the same |
+| a colon `a:b` | no operator: two words to find | no syntax: the phrase `a b` | no field: part of the text |
+| a NUL character | the server refuses the request (`bad-envelope`): *failed* | answered, as if the NUL parted two words | the server's error (`unavailable`): *failed* |
+| in `semantic` mode | the whole text is embedded as it is | the same | the same |
+| in `hybrid` mode | the operators act on the lexical half only | the same | the same |
+
+The rows for a phrase, a minus, a colon and a NUL are recorded from the real servers. Each fixture holds content
+that tells the operators apart: the two words side by side, the two words apart, and the two words side by side
+with a third word, so that the case "a quoted phrase" leaves out exactly the record with the words apart and the
+case "a quoted phrase and a minus" exactly the one with the third word. `or` and the ClickHouse store are from the
+services' own documents and were not recorded.
+
+### Fixtures from the real tools
+
+`tests/fixtures/<service>.json` holds what each service's real tool answered, on content written for the test. They
+are made by the on-demand leg:
+
+```bash
+nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure]
+```
+
+For each service it builds that service's server from this repository (`.#<service>.nativeArtifact`), starts it on
+the service's database of a disposable PostgreSQL cluster (`with-service-postgres` of `.#service-test-fixture-tools`,
+the fixture of the services' own suites), with a stand-in for the embedding service and, for Chronicle, for the
+annotating model, as those suites do; puts the content (Haystack: `POST /api/v1/put`; Chronicle: `POST /api/ingest`,
+then waits for the indexing jobs; Manure: the repository's `manure upload`); and then, in a real Pi session with
+pi's own MCP support, runs each case's call from inside a tool through `ctx.executeTool`, as `recall`'s nested
+calls run, and every hit's read call after it. The cases and what each must come to are `tests/remote-cases.mjs`,
+which the recording and the check share: the script fails when an answer no longer reads as expected, and the
+check reads the recorded answers. A fixture names the commit it was made at and the server's executable. No
+deployed service is called and no credential is read: every token is made by the run.
+
+A case is the call that the adapter plans for a query. Four cases put to the tools what `recall` itself never
+sends, to record how they answer it: a query of 2,049 units to Haystack and to Chronicle, a text of 2,049 units to
+Manure and a project of 257 units to Chronicle. Chronicle's query is refused by pi, which holds the arguments
+against the tool's schema, and its project by the server (`invalid`). The other two are not refusals in the
+services' own terms: the servers answer `unavailable` and `search-unavailable`, their errors for what they did not
+expect. The cases beside them, of exactly 2,048 units, are answered; that pair is what the bound of 2,048 rests on,
+with the services' code (`RetrievalUnit.MaxQueryLength`).
+
+Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster included, and is removed when the
+run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
+(git-ignored), marked as the script's, and a later run replaces what a killed run left there.
+
 ## Statistics
 
-For a later pane the extension counts, in memory, for each source: how many calls of `recall` came to which
+For its pane the extension counts, in memory, for each source: how many calls of `recall` came to which
 status, how many hits the source returned, and the time, status and duration of the last. No query, no reason
-and no result is kept. They live as long as the extension instance and are shown nowhere yet.
+and no result is kept. They live as long as the extension instance; the pane `/recall` shows them.
+
+## The pane `/recall`
+
+`/recall` opens a read-only pane with two tabs; given again, it closes the pane. Tab and Shift+Tab switch (a
+click on a tab too), `?` opens the legend, Esc goes back from the legend and closes the pane, `q` closes it.
+Nothing in the pane is selected and no key changes anything: it has no test and no setting, because a pane
+cannot run a tool (the design note `docs/drafts/20261206-1300-recall-and-session-index-panes.md` says what Pi
+gives a pane).
+
+- **Sources**: what `recall` would search now. A row a source of the extension's list, in its order: the tools its
+  calls name, a line a tool, each with its exposure as Pi reports it (a dot where no tool of the name is
+  registered), and NOW: `available`, `inactive` (registered, direct and not active), `hidden` (withdrawn by its
+  extension), `not installed` (not registered), or `unavailable` for a tool that no tool can call for another
+  reason (one declared to the model only). Whether a source is available is decided by the code that a call uses
+  (`presence()` of `src/call.ts`), when the pane is drawn, so a row is what the next call would find. Under the
+  table every source that would not be called says why, in the words of the tool's answer: for a tool of an MCP
+  server that is not registered, that no server of that name is configured or that it has not connected in this
+  session. The right of the title counts them: `2 of 3 installed sources available`.
+- **Stats**: what the calls of this session came to for each source, from the statistics above: CALLS (the calls
+  that asked it: OK + EMPTY + FAILED + TIMEOUT), N/A (it could not apply the mode, the dates or the query), LAST
+  with WHEN and LATENCY. A call at which the source was unavailable or not installed is in no counter; LAST
+  names it. A zero is a dim dot, and LAST is `never` before the first call. A call refused for its arguments has
+  not run and is nowhere.
+- **Width**: from 80 columns a table drops whole columns that do not fit (EXPOSURE; then LATENCY, WHEN, N/A,
+  EMPTY, TIMEOUT) and names them on a line `hidden at this width: …`. Below 80 columns a tab has its narrow layout
+  whatever its rows hold: Sources is a wrapped record a source (title, tools, state), and Stats keeps SOURCE,
+  CALLS, OK, FAILED and LAST and names the five it hides. Below the narrowest table each source is a record.
+- **The legend** says what each word of NOW means, when each source's extension offers its tool, and the bounds
+  of a call.
+
+The pane is drawn from what is read at that moment; it does not redraw by itself when a call ends, only at the
+next key. While a pane is open, and only then, the extension listens for the end of its session and the start
+of another, to close it. A reading that fails when the command is given is one error notification; one that
+fails while the pane is open is said in the pane.
+
+Outside the terminal interface the command gives the same facts as plain text, as `/pony` gives its overview:
+one notification where pi delivers one (an RPC client), and the process output where pi drops notifications (a
+print or JSON run). Pi keeps the standard output of such a run for the model's answer, so `pi -p '/recall'` shows
+the text on the standard error. A failure of the command goes the same way. The `/pony` overview lists the pane
+as `Recall`, with how many sources are available and how many times a source was asked in this session.
+
+Its tests are `tests/pane.test.mjs`, the pane on a scripted pi: each state of a row; generated sets of tools
+judged by the pane and by a call; every column after calls with each outcome; the layouts with the extension's
+own sources; every key; faults; what is released; real Pi for the two local sources, and a print run of pi's own
+program.
 
 ## Tests
 
@@ -174,4 +356,11 @@ and no result is kept. They live as long as the extension instance and are shown
 - `statistics.test.mjs`, `tool.test.mjs`: the counts; the arguments and what the model reads of the tool.
 - `adapters.test.mjs`: the real `historian_recall` and `context_recall` of this repository over a fixture journal
   and a fixture archive; every hit's read call is executed against the real tool.
-- `session.test.mjs`: real Pi with the three real extensions and a scripted model.
+- `session.test.mjs`: real Pi with the three real extensions and a scripted model; every call there leaves
+  `sources` out, so each is put to all five and the remote three answer as not installed.
+- `remote.test.mjs`: the three remote sources: the call each makes of every mode, scope and date; generated
+  queries of the dialects' own characters, with Manure's expressions read by that repository's own parser
+  (`manure/manure/query.py`); the recorded answers of the real tools and their read calls; answers of other
+  forms, of another project or other dates than asked, and with coordinates a read tool refuses; the inputs that
+  leave a source uncalled; Chronicle's bounds; a real Pi session without the servers.
+- `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.

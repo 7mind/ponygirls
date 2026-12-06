@@ -8,7 +8,8 @@ export const RECALL_SCOPES = ['project', 'all'] as const;
 export type RecallScope = typeof RECALL_SCOPES[number];
 
 /** The arguments of a tool call, as JSON. */
-export type ToolArguments = Readonly<Record<string, string | number | boolean | null>>;
+export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [member: string]: JsonValue };
+export type ToolArguments = { readonly [argument: string]: JsonValue };
 export interface ToolCall { readonly tool: string; readonly args: ToolArguments }
 
 /** What a source can apply of a query. The core asks nothing of a source that cannot apply what was chosen. */
@@ -23,12 +24,25 @@ export interface SourceAbilities {
   readonly longestQuery: number | null;
 }
 
+/**
+ * The repository of the session, as the extensions name a project: its name, and the root of its main checkout (the
+ * directory itself outside a repository). Unknown where it could not be resolved.
+ */
+export type SessionRepository = { readonly kind: 'named'; readonly name: string; readonly root: string } | { readonly kind: 'unknown'; readonly reason: string };
+/** The project of the session that calls: what a source that knows a project narrows a search to under the scope `project`. */
+export interface SessionProject {
+  /** The session's working directory. */
+  readonly directory: string;
+  readonly repository: SessionRepository;
+}
+
 /** One query as the core puts it to one source: every member is one that the source said it can apply. */
 export interface SourceQuery {
   readonly query: string;
   /** The source's own name of the mode: the chosen one, or `ownMode` where none was chosen. */
   readonly mode: string;
   readonly scope: RecallScope;
+  readonly project: SessionProject;
   readonly after: string | null;
   readonly before: string | null;
   readonly limit: number;
@@ -39,15 +53,21 @@ export type SourcePlan =
   | { readonly kind: 'call'; readonly call: ToolCall; readonly searched: string }
   | { readonly kind: 'not-applicable'; readonly reason: string };
 
-/** What a tool call came to, as the calling tool gets it: the text of its content and whether it is an error. */
-export interface ToolOutcome { readonly text: string; readonly isError: boolean }
+/** What a tool call came to, as the calling tool gets it. */
+export interface ToolOutcome {
+  /** The text of its content, as a model would read it: pi cuts the text of an MCP tool above 20 KB. */
+  readonly text: string;
+  readonly isError: boolean;
+  /** Its structured content, or null where it gave none. Of an MCP tool this is the server's whole answer, never cut. */
+  readonly structured: unknown;
+}
 
 export interface RecallHit {
   /** What the hit is, in one line: a title, a key, a session and a time. */
   readonly what: string;
   /** The passage the source showed, as it gave it; null where it gave none. */
   readonly excerpt: string | null;
-  /** The call that reads the hit in full. */
+  /** The call that reads the record from the hit on. */
   readonly read: ToolCall;
 }
 
@@ -55,8 +75,9 @@ export type SourceReading =
   /**
    * `total`: how many the source says match; null where it says only that there are more than it returned.
    * `partial`: the source's own statement that it did not search everything, or null.
+   * `mode`: the mode the source says it answered in, where that is more than the mode it was asked for (its own default).
    */
-  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null }
+  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string }
   | { readonly kind: 'failed'; readonly reason: string }
   /** The outcome is no answer the adapter knows: the core reports it with the beginning of the text, and guesses nothing. */
   | { readonly kind: 'unreadable' };

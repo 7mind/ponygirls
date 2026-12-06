@@ -178,7 +178,7 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
         assertEquals((publication(),vectors(store.db)),published,"what is published stays")
         assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
         List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
-          assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
+          assertEquals(total(server.search(token,"archive",mode)),Left(("embedding-change","semantic and hybrid search are refused while the archive is embedded again after a change of the embedding model: 0 of 1 sessions that you can read are embedded; word search is not affected")),mode.toString)
         }
         assertEquals((server.claims.get,job(store.db,queued)),(0,("Queued",0,None,None)),"the job under the adopted manifest's profile has not run")
       }

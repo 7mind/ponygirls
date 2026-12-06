@@ -274,3 +274,34 @@ runs' own, so a walk before the first change reads no reference of them and the 
 there. After a first change every session that was embedded again has a publication whose decisions are
 references (the job records one for each window it takes), so before a second change that read is made at every
 window of such a head. Heads with an epoch were not counted here: their digest is in the envelope.
+
+### `57` to `61`: after another session's rollout of the release with the model-change unit (2026-12-06 10:34 to 10:41 UTC; owner's answer Q443)
+
+At 10:23 UTC on 2026-12-06 another session's rollout installed, on the team's cluster, the first release that holds
+the change of the embedding model (migration 040), and PostgreSQL was started again with it (postmaster 10:24:47).
+Three readings say what that release's first start left (`59` to `61`); two give figures that the plan of
+Chronicle's Models view needs (`57`, `58`). One statement of counts, sizes, plans or times each through the same
+wrapper; for `57` and `58` the plain plan first (`57a`, `58a`); the server's statistics views saved before the set
+on the reading host; restart counts zero before (10:34:12) and after (10:41:03), the pod created 10:24:07
+(`out/56-restarts-before.txt`, `out/61-restarts-after.txt`); one session of ours at the end.
+
+| File | What | Answer |
+|---|---|---|
+| `59-after-rollout-migrations-and-relations` | the applied migrations, five relations, the indexes of `ch_search_chunks` | migration 40 applied beside those of reading `51`; `ch_embedding_space_changes` and `ch_run_continuations` exist; `ch_model_minutes` does not (Chronicle's readings tables are not built); the vector index `ch_search_hnsw_d768` valid, 11,194,449,920 bytes |
+| `60-after-rollout-change-tables-and-registry` | the two tables of migration 040, the registry, the adoptions, the jobs by state | no row in `ch_embedding_space_changes`, none in `ch_run_continuations`; one embedding space, four profiles, no annotation identity with more than one space; two owner targets on one profile; one adoption, `declared:dd7f554c00b0`; jobs Complete 44,403, Failed 22,262, Queued 7, Running 4; none ended as superseded by a change |
+| `61-owner-targets-by-profile` | the owners' targets by profile (reading `06` again) | both owners on one profile of the space in use, policy `ContextAwareProblemsV1` |
+| `57-v3-published-pieces` | the published generations of the live sessions: how many have a recorded count of pieces, and how the pieces are spread | 13,299 published sessions; 9,950 with a recorded count (a row of `ch_generation_lineage`), 3,349 without; 5,220,730 recorded pieces; median 291, 90th percentile 935, 99th 4,230, the largest 80,096; the largest 1 % of the sessions hold 1,266,580 pieces, the largest 10 % hold 2,797,528 |
+| `58-v3-probe-times` (10:35, eleven minutes after PostgreSQL's start) | the statement that the plan of Chronicle's Models view proposes as its probe, `EXPLAIN (ANALYZE, BUFFERS)`, under the space in use | 19.3 s, of which 18.8 s reading 12,796 pages: the sub-plan that counts the pieces of the 3,349 sessions without a recorded count by `ch_chunks_order` (311 rows a session on average, 2.8 to 5.7 ms a session) |
+| `58b-v3-probe-times-other-space` (a minute later) | the same statement under a space that no profile has (every session then asks for its job) | 0.32 s, every page from the buffer (65,858 hits, none read) |
+
+What follows. The first start of the release with the model-change unit retargeted nobody and registered no
+second space, as its operations text says of a start under an unchanged model; the deployment's identity is a
+declared one. For the Models view: the probe as planned takes about a third of a second a minute once the pages it
+reads are in PostgreSQL's buffer, and runs out at the loop's deadline of five seconds for some minutes after
+PostgreSQL has started; the unit's ruling is that it stands with no cache and no backfill, and that a minute
+without a reading is a gap in the chart, never a zero.
+
+The wrapper's guard was narrowed before this set. It had refused a statement while any `helm` process ran on the
+reading host; a helm of another cluster's work runs there periodically. It now refuses while the team's redeploy
+script, any `helmfile`, or a `helm` that names the team's context or names none is running; a `helm` that names
+another context does not refuse.

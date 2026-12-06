@@ -251,6 +251,49 @@ class Bootstrap(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rules.paired_bootstrap(arm, baseline, 10, 7)
 
+    def test_with_every_query_a_cluster_of_its_own_the_clustered_interval_is_the_paired_one(self):
+        arm = [((index * 37) % 101) / 100 for index in range(60)]
+        baseline = [((index * 53) % 97) / 100 for index in range(60)]
+        paired = rules.paired_bootstrap(arm, baseline, 2000, 7)
+        clustered = rules.clustered_bootstrap(arm, baseline, ["q%d" % index for index in range(60)], 2000, 7)
+        self.assertEqual(clustered.pop("clusters"), 60)
+        for name in ("queries", "mean", "baseline", "difference"):
+            self.assertEqual(clustered[name], paired[name])
+        self.assertAlmostEqual(clustered["low"], paired["low"], places=12)
+        self.assertAlmostEqual(clustered["high"], paired["high"], places=12)
+
+    def test_queries_that_move_together_widen_the_clustered_interval(self):
+        arm = [1.0] * 30 + [0.0] * 30 + [0.5] * 30
+        baseline = [0.5] * 90
+        paired = rules.paired_bootstrap(arm, baseline, 2000, 7)
+        clustered = rules.clustered_bootstrap(arm, baseline, ["a"] * 30 + ["b"] * 30 + ["c"] * 30, 2000, 7)
+        self.assertEqual((clustered["queries"], clustered["clusters"], clustered["difference"]), (90, 3, paired["difference"]))
+        self.assertGreater(clustered["high"] - clustered["low"], 2 * (paired["high"] - paired["low"]))
+        self.assertEqual(clustered, rules.clustered_bootstrap(arm, baseline, ["a"] * 30 + ["b"] * 30 + ["c"] * 30, 2000, 7))
+
+    def test_every_query_weighs_one_whatever_the_size_of_its_cluster(self):
+        # One cluster of three queries that gain 0.3 and three clusters of one query that lose 0.1. Four clusters are
+        # drawn: none of them the big one in 32 % of the resamples (the low end, -0.1); the big one three times or
+        # more in 5 %, so the high end is the value of three big ones and a single one, a mean over its ten queries:
+        # (9 * 0.3 - 0.1) / 10 = 0.26. A mean over its four clusters would be 0.2.
+        arm, baseline = [0.8, 0.8, 0.8, 0.4, 0.4, 0.4], [0.5] * 6
+        out = rules.clustered_bootstrap(arm, baseline, ["big", "big", "big", "x", "y", "z"], 4000, 7)
+        self.assertAlmostEqual(out["difference"], 0.1, places=12)
+        self.assertAlmostEqual(out["low"], -0.1, places=12)
+        self.assertAlmostEqual(out["high"], 0.26, places=12)
+
+    def test_a_constant_difference_has_a_clustered_interval_of_that_one_value(self):
+        baseline = [0.5, 0.25, 0.75, 0.0]
+        out = rules.clustered_bootstrap([value + 0.125 for value in baseline], baseline, ["a", "a", "b", "c"], 200, 7)
+        self.assertEqual((out["queries"], out["clusters"]), (4, 3))
+        for name in ("difference", "low", "high"):
+            self.assertAlmostEqual(out[name], 0.125, places=12)
+
+    def test_the_clustered_bootstrap_refuses_lists_of_other_lengths(self):
+        for arm, baseline, clusters in (([], [], []), ([1.0], [1.0, 0.0], ["a"]), ([1.0, 0.0], [1.0, 0.0], ["a"])):
+            with self.assertRaises(ValueError):
+                rules.clustered_bootstrap(arm, baseline, clusters, 10, 7)
+
     def test_the_method_s_constants(self):
         self.assertEqual((rules.BOOTSTRAP_RESAMPLES, rules.BOOTSTRAP_SEED, rules.GAINS, rules.TOP, rules.MIN_CANDIDATES, rules.TWO_STAGE_PIECES),
                          (10000, 20261205, (0, 1, 3, 7), 10, 20, 1000))

@@ -1660,16 +1660,48 @@ first start that did not logs no such line.
 
   While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
   `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
-  or the Hybrid mode are refused, under a scope of sessions as without one: `unavailable`, "semantic and hybrid
-  search are refused while the archive is embedded again after a change of the embedding model: E of T sessions that
-  you can read are embedded; word search is not affected". E is the number of the reader's embedded sessions and T
-  that of its embedded and pending ones. Every wire carries the code and the text. A search that is refused so has
-  asked the embedding server first (the search's text, or each text operand of an archive search, is embedded before
-  the index is asked): during a change the embedding server gets those requests from every refused search, beside
-  the requests of the jobs. No client falls back to word search
-  on this refusal: the command-line client's `search` without `--mode` falls back only on a failed query embedding
-  (`model-transport`, `model-timeout`, `model-http`) and on a hold (`embedding-held`), so its user asks with `--mode
-  lexical`. The refusal ends for a reader when the last pending session that it can read is published or has failed.
+  or the Hybrid mode are refused once their query is embedded, under a scope of sessions as without one, unless one
+  of the two refusals for a profile that is not registered comes first (below): `embedding-change`, "semantic and
+  hybrid search are refused while the archive is embedded again after a change of the embedding model: E of T
+  sessions that you can read are embedded; word search is not affected". E is the number of the reader's embedded
+  sessions and T that of its embedded and pending ones. Every wire carries the code and the text, and the operation
+  record has `outcome=embedding-change`. A search that is refused so has asked the embedding server first (the
+  search's text, or each text operand of an archive search, is embedded before the index is asked): during a change
+  the embedding server gets those requests from every refused search, beside the requests of the jobs. So this
+  refusal follows the query's embedding: a search whose query embedding is held or fails is answered as such a
+  search is at any time, whatever is pending ("The embedding identity" above says what a hold answers), and the
+  operation record has that outcome and not `embedding-change`. The server answers no other mode than the one asked.
+  The command-line client's `search` without `--mode` then asks again, once, in the lexical mode: it writes
+  `chronicle: hybrid search unavailable (<the refusal's text> [embedding-change]); showing lexical results` to
+  standard error and shows the result of the word search, with that search's status (it asks again likewise on a
+  hold, `embedding-held`, and on a failed query embedding, `model-transport`, `model-timeout`, `model-http`;
+  `cli/README.md`). Such a search is two search operations, the first with its embedding request, for as long as
+  the refusal lasts; with `--mode lexical` it is one, and nothing is embedded. With `--mode semantic` or `--mode
+  hybrid` the client does not ask again: it ends with status 6 and `chronicle: unavailable: Service temporarily
+  unavailable; no automatic mutation retry was attempted. Server embedding-change: <the refusal's text>`. The
+  dashboard's search asks nothing again and shows the refusal's text. The refusal lasts for a reader while a session
+  that it may read is pending. A session stops being so when it no longer meets that definition: for instance when
+  it is published under the new model, when its job fails, or when it is no longer one of the sessions above (it is
+  purged, or its owner is disabled or has its indexing off).
+
+  The command-line client and the server need not be of one build: a failure has the two fields that it had, so
+  neither fails to read the other. The client falls back only on a code that it knows and that the server sends. So
+  what a `search` without `--mode` does during a hold depends on `embedding-held` alone, and during a change, for a
+  reader with a pending session whose query was embedded, on `embedding-change` alone; every pairing of builds is
+  one row of each table. `<text>` is the server's sentence.
+
+  | During a hold, the server | The client | A `search` without `--mode` |
+  |---|---|---|
+  | does not send `embedding-held`: a server of before the code answers a hold `unavailable`, with the hold's sentence | any | no fallback: status 6, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: <text>` |
+  | sends `embedding-held` | knows it | lexical results with the notice |
+  | sends `embedding-held` | does not know it | no fallback: status 6, `chronicle: unavailable: The service returned an unrecognized error. Server embedding-held: <text>` |
+
+  | During a change, the server | The client | A `search` without `--mode` |
+  |---|---|---|
+  | does not send `embedding-change`: a server with the change of the embedding model and without the code answers this refusal `unavailable`. A server of before the change has no such refusal: a start of it that adopted another manifest, or had a changed `embedding` block, left the owners on their earlier profile until they rebuilt their archive index (the preconditions, above) | any | where the server has the refusal, no fallback: status 6, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: <text>` |
+  | sends `embedding-change` | knows it | lexical results with the notice |
+  | sends `embedding-change` | does not know it | no fallback: status 6, `chronicle: unavailable: The service returned an unrecognized error. Server embedding-change: <text>` |
+
   **No reader is refused for a waiting session**, or for an owner whose target is a registered profile of another
   embedding space. Where a session that the reader may read is published under a profile that is not registered, or
   has an owner without a target of a registered profile, the refusal is the one of before this release, `unavailable`,

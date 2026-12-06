@@ -1,0 +1,11 @@
+{
+ "gpus": 1,
+ "gpu_memory_share": 0.92,
+ "tokenizer_mode": null,
+ "config_format": null,
+ "load_format": null,
+ "limit_mm_per_prompt": null,
+ "max_concurrent_sequences": null,
+ "moe_backend": null,
+ "chat_template_arguments": null
+}

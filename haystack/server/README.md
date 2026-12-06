@@ -321,12 +321,14 @@ contract. Haystack gives the plane its own admission, its own refusals and what 
   index held under it. In that reading a record is among the embedded only when its current revision is published
   under the new profile, whether or not the start has given it a job yet.
 - **Without the block** a server records nothing and has no loop; the view says that no embedding is configured,
-  and its answer reads nothing. Readings of an earlier time with the block then stay until a server with the block
-  expires them: at most two days of minutes and thirty days of hours of the one namespace.
+  and its answer reads nothing. Readings of an earlier time with the block then stay as they are: only a server
+  with the block runs the expiry, which keeps, of the one namespace, minutes from the start of the UTC day two days
+  back and hours from the start of the UTC day thirty days back.
 - **Where it is kept.** In PostgreSQL, in the shared retrieval adapter's three tables `pony_retrieval_model_*`
-  (its fifth migration, applied where a serving start opens its index), under the namespace `haystack`: minutes for
-  two days, settled hours for thirty, and for each adoption the last reading of the index under it, which is kept.
-  The loop keeps both retentions; nothing is configured. **On ClickHouse a server has no Models view**: the
+  (its fifth migration, applied where a serving start opens its index), under the namespace `haystack`: minutes
+  from the start of the UTC day two days back, settled hours from the start of the UTC day thirty days back, and
+  for each adoption the last reading of the index under it, which is kept. The loop keeps both retentions; nothing
+  is configured. **On ClickHouse a server has no Models view**: the
   readings' store for that engine is not built, so there is no recorder, no loop and no route (the path is
   `not-found`, whoever asks), the dashboard offers no entry "Models", and the server says at its start
   `haystack: models view: not on this store`.
