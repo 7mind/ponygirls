@@ -71,7 +71,7 @@ is quoted in your task message and described in the engine's README once E2 has 
    above zero, and on quotes it is lower by at most 2 points. Report the figures whatever they are: the
    mode ships with what was measured said in its README, not with a claim.
 
-## Amendment of 6 December 2026, 23:38 UTC: what a ranking was made without
+## Amendment of 6 December 2026, 23:35 UTC: what a ranking was made without
 
 The engine's agent measured, at this host's size (339,000 vectors of 768 dimensions), that counting the
 chunks of a scope that have no vector costs 0.7 s under scope all: a join over every vector. A question
