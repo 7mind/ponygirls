@@ -63,22 +63,44 @@ object EmbeddingChangeCountCases extends munit.Assertions {
       assertEquals(fields(first)("sessions").toInt,owners.map(fields(_)("sessions").toInt).sum)
     }
   }
-  /** The count on `db`, the pool of a process of `config`, under the identity that the configuration declares,
-    * decided on the adoption that the ledger holds: what `migrate` and a start of that configuration resolve. */
-  def on(db: Database,config: Config,observe: Moment => Unit = _ => (),reading: PublishedDecisions.Reader => PublishedDecisions.Reader = EmbeddingChangeCount.once): Counted = {
-    val resolution=EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
-    val (lines,classes)=(new ConcurrentLinkedQueue[String](),new ConcurrentHashMap[UUID,Outcome]())
-    val complete=new EmbeddingChangeCount(db,config,resolution,reading).run({ moment =>
-      moment match { case Moment.Classed(session,outcome) => assert(classes.put(session,outcome)==null,s"$session was classed twice"); case _ => () }
+  /** A count on `db`, the pool of a process of `config`, under the identity that the configuration declares, decided
+    * on the adoption that the ledger holds: what `migrate` and a start of that configuration resolve. `io` is the
+    * count in the command's stage, as `Main` runs it; `lines` and `classes` are what it has printed and what its walk
+    * has told the observer of each session so far, also where it then fails or is stopped. */
+  final class Run(db: Database,config: Config,observe: Moment => Unit,reading: PublishedDecisions.Reader => PublishedDecisions.Reader) {
+    private val (printed,told)=(new ConcurrentLinkedQueue[String](),new ConcurrentHashMap[UUID,Outcome]())
+    private val resolution=EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
+    val io: cats.effect.IO[Boolean] = ponygirls.runtime.StartFailure.stage("count-embedding-change",new EmbeddingChangeCount(db,config,resolution,reading).run({ moment =>
+      moment match { case Moment.Classed(session,outcome) => assert(told.put(session,outcome)==null,s"$session was classed twice"); case _ => () }
       observe(moment)
-    },line => { lines.add(line); () }).unsafeRunSync()
-    Counted(lines.asScala.toList,classes.asScala.toMap,complete)
+    },line => { printed.add(line); () }))
+    def lines: List[String] = printed.asScala.toList
+    def classes: Map[UUID,Outcome] = told.asScala.toMap
+    /** The count, run to its end. */
+    def counted(): Counted = { val complete=io.unsafeRunSync(); Counted(lines,classes,complete) }
   }
-  /** The same on a pool of its own on the database of `s`, closed when the count has ended: the count of a process
-    * of `config`, which need not be the configuration of any process that started there. */
+  def on(db: Database,config: Config,observe: Moment => Unit = _ => (),reading: PublishedDecisions.Reader => PublishedDecisions.Reader = EmbeddingChangeCount.once): Counted =
+    new Run(db,config,observe,reading).counted()
+  /** A count of a process of `config`, which need not be the configuration of any process that started there, on a
+    * pool of its own on the database of `s`, closed when `body` has ended. */
+  def running[A](s: PostgresStore,config: Config,observe: Moment => Unit)(body: Run => A): A = {
+    Check(config.jdbcUrl==s.config.jdbcUrl,"test","the count is of the store's database")
+    scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(db => body(new Run(db,config,observe,EmbeddingChangeCount.once)))
+  }
+  /** The same, run to its end. */
   def counted(s: PostgresStore,config: Config,observe: Moment => Unit = _ => (),reading: PublishedDecisions.Reader => PublishedDecisions.Reader = EmbeddingChangeCount.once): Counted = {
     Check(config.jdbcUrl==s.config.jdbcUrl,"test","the count is of the store's database")
     scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(on(_,config,observe,reading))
+  }
+  /** An exclusive lock on `table` that another connection of the store's pool holds from now until `release`: a
+    * statement of a unit that reads the table waits for it. */
+  final class Held(s: PostgresStore,table: String) {
+    private val (taken,let)=(new java.util.concurrent.CountDownLatch(1),new java.util.concurrent.CountDownLatch(1))
+    private val holder=java.util.concurrent.CompletableFuture.runAsync { () =>
+      s.db.transaction { c => Sql.exec(c,s"LOCK TABLE $table IN ACCESS EXCLUSIVE MODE"); taken.countDown(); let.await(30,java.util.concurrent.TimeUnit.SECONDS); () }
+    }
+    assert(taken.await(20,java.util.concurrent.TimeUnit.SECONDS),s"$table was not locked")
+    def release(): Unit = { let.countDown(); holder.get(20,java.util.concurrent.TimeUnit.SECONDS); () }
   }
   /** `config` with five users beyond the fixture's three. */
   def wide(config: Config): Config = ClaimOrderFixtures.withUsers(config,"d","e","f","g","h")
@@ -587,5 +609,119 @@ final class EmbeddingChangeCountTest extends munit.FunSuite {
     assertEquals(unit(embeddedAgain.sessionId),List("chain"->List(generation(embeddedAgain.sessionId)),
       decision(again,root,0),reference(0),values(embeddedAgain.jobId,embeddedAgain.sessionId),decision(again,root,1),reference(1)),"(c) a session that a change embedded again")
     assertEquals(counted(changed,changed.config,reading=identity).classes,made.classes,"the reader that asks at each window gives the same classes")
+  }}
+
+  test("CC.N4, a session's unit: a unit whose statement runs into the statement timeout is notWalkedTimeout, one whose statement waits out the lock timeout is notWalkedLock, and nothing is tried again; the other session is classed, the last line says incomplete, and the count answers that it is not complete") { database { s =>
+    val of=List("timeout","lock","walked").map(name => name->publishedBy(s,"a",one(name))).toMap
+    val held=new ConcurrentHashMap[UUID,Held]()
+    val begun=new ConcurrentLinkedQueue[UUID]()
+    val made=counted(s,s.config,{
+      // The unit's limit is set on its own connection; its next statement reads ch_jobs, which another connection holds.
+      case Moment.Begun(session,c) =>
+        begun.add(session)
+        if(session==of("timeout")) Sql.exec(c,"SET LOCAL statement_timeout='300ms'") else if(session==of("lock")) Sql.exec(c,"SET LOCAL lock_timeout='300ms'")
+        if(session!=of("walked")) held.put(session,new Held(s,"ch_jobs"))
+        ()
+      case Moment.Classed(session,_) => Option(held.remove(session)).foreach(_.release())
+      case _ => ()
+    })
+    assertEquals(made.classes,Map(of("timeout")->Outcome.NotWalked(EmbeddingChangeCount.Missed.Timeout),of("lock")->Outcome.NotWalked(EmbeddingChangeCount.Missed.Lock),of("walked")->Outcome.Verified))
+    assertEquals(begun.asScala.toList.sorted,of.values.toList.sorted,"each unit ran once")
+    assertEquals(made.owner("a"),s"embedding change count owner=a indexing=on ${stated("sessions"->3,"verified"->1,"notWalked"->2,"notWalkedTimeout"->1,"notWalkedLock"->1)}")
+    made.summed()
+    assert(made.last.matches("embedding change count incomplete: 1 of 3 sessions walked in \\d+ s"),made.last)
+    assert(!made.complete,"a count with a session that was not walked is not complete")
+  }}
+
+  test("CC.N4, a lost connection: a unit whose connection ends does not end as a session that was not walked: the count ends there with the one line of a failed command, no last line is written, and no later session is read") { database { s =>
+    List.tabulate(3)(index => publishedBy(s,"a",one(s"lost-$index")))
+    val before=new ConcurrentLinkedQueue[UUID]()
+    running(s,s.config,{
+      case Moment.Before(session) => before.add(session); ()
+      case Moment.Begun(_,c) =>
+        val backend=Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+        assert(s.db.transaction(other => Sql.one(other,"SELECT pg_terminate_backend(?)",backend)(_.getBoolean(1))).contains(true))
+      case _ => ()
+    }) { run =>
+      val failed=intercept[Throwable](run.io.unsafeRunSync())
+      assert(Main.failureLine(failed).startsWith("chronicle failure stage=count-embedding-change code=jdbc-"),Main.failureLine(failed))
+      assertEquals(ponygirls.runtime.StartFailure.unstage(failed)._3 match { case storage: StorageFailure => Some(storage.failureClass); case _ => None },Some(StorageFailureClass.Unavailable))
+      assertEquals(run.lines.map(_.split(' ').take(4).mkString(" ")),List("embedding change count: counted=new-space","embedding change count unselected"),"the lines of the list, and no line after them")
+      assertEquals((before.size,run.classes.size),(1,0),"the first session's unit ended the count, and no later session was read")
+    }
+  }}
+
+  test("CC.N4, the list's unit: a statement timeout in the list's unit ends the count with the one line of a failed command, and no line of the count is written") { database { s =>
+    publishedBy(s,"a",one("listed"))
+    val held=new java.util.concurrent.atomic.AtomicReference[Held]()
+    try running(s,s.config,{
+      case Moment.Listing(c) => Sql.exec(c,"SET LOCAL statement_timeout='300ms'"); held.set(new Held(s,"ch_owner_targets"))
+      case _ => ()
+    }) { run =>
+      val failed=intercept[Throwable](run.io.unsafeRunSync())
+      assertEquals(Main.failureLine(failed).split(' ').take(4).mkString(" "),"chronicle failure stage=count-embedding-change code=jdbc-57014")
+      assertEquals((run.lines,run.classes),(Nil,Map.empty[UUID,Outcome]))
+    } finally Option(held.get).foreach(_.release())
+  }}
+
+  test("CC.N4, a stop: a count that is stopped during a unit ends when that unit has ended, and has written no line after the stop: no owner's line, no total and no last line") { database { s =>
+    List.tabulate(3)(index => publishedBy(s,"a",one(s"stopped-$index")))
+    val (inUnit,proceed)=(new java.util.concurrent.CountDownLatch(1),new java.util.concurrent.CountDownLatch(1))
+    val before=new ConcurrentLinkedQueue[UUID]()
+    val held=new java.util.concurrent.atomic.AtomicBoolean(true)
+    running(s,s.config,{
+      case Moment.Before(session) => before.add(session); ()
+      // The unit in hand: it goes on when the case lets it, which is after the stop was asked for.
+      case Moment.Begun(_,_) => inUnit.countDown(); held.set(proceed.await(50,java.util.concurrent.TimeUnit.SECONDS))
+      case _ => ()
+    }) { run =>
+      // The count as a process runs it, and what stops it: no answer of the runtime is waited for before the unit.
+      val (ended,stop)=run.io.unsafeToFutureCancelable()
+      assert(inUnit.await(60,java.util.concurrent.TimeUnit.SECONDS),"no unit began")
+      val stopping=stop()
+      Thread.sleep(500)
+      assert(!stopping.isCompleted,"the stop took effect while a unit was in hand")
+      proceed.countDown()
+      scala.concurrent.Await.result(stopping,60.seconds)
+      intercept[java.util.concurrent.CancellationException](scala.concurrent.Await.result(ended,60.seconds))
+      assert(held.get,"the unit was let go on by the case, after the stop was asked for")
+      assertEquals(run.lines.map(_.split(' ').take(4).mkString(" ")),List("embedding change count: counted=new-space","embedding change count unselected"),"the lines of the list, and no line after the stop")
+      assertEquals((before.size,run.classes.size),(1,1),"the unit in hand ended, and no unit began after the stop")
+    }
+  }}
+
+  test("CC.N10: a session whose taken decision does not hash to its output hash and one whose decision does not decode are faulty under internal, and a session with a message beyond the indexing budget is faulty under index-budget-exceeded; a line for each code, and the count completes; after a start the worker ends internal on each of the first two sessions' jobs, and the third's job fails index-budget-exceeded for good") { database { first =>
+    // The process's budget of a message: 7 times a message's stored text is within it for every message but one.
+    val s=first.under(first.config.copy(maxIndexingBudgetBytes=50000))
+    val corrupt=publishedBy(s,"a",one("corrupt"))
+    assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints k SET output_hash=repeat('0',64) FROM ch_jobs j WHERE j.id=k.job_id AND j.session_id=? AND k.stage='Annotation'",corrupt)),1)
+    val undecodable={
+      val values=one("undecodable")
+      val receipt=s.archive.ingest("a",request(values)); val taken=claim(s,"a",lease)
+      s.archive.checkpoint(taken,annotation(taken,0,inputs(values,"goal").head._2),PublishedDecisionCases.value("no decision")); s.storePublication(taken,Nil)
+      receipt.sessionId
+    }
+    val beyond=publishedBy(s,"a",List(message("beyond",0,"x"*20000)))
+    val fine=publishedBy(s,"a",one("fine"))
+    val made=counted(s,s.config)
+    assertEquals(made.classes,Map(corrupt->Outcome.Faulty("internal"),undecodable->Outcome.Faulty("internal"),beyond->Outcome.Faulty(IndexingBudget.exceededCode),fine->Outcome.Verified))
+    assertEquals(made.lines.drop(2).init,List(
+      s"embedding change count owner=a indexing=on ${stated("sessions"->4,"verified"->1,"faulty"->3)}",s"embedding change count owner=b indexing=on ${stated()}",s"embedding change count owner=c indexing=on ${stated()}",
+      s"embedding change count total indexing=on owners=3 ${stated("sessions"->4,"verified"->1,"faulty"->3)}",s"embedding change count total indexing=off owners=0 ${stated()}",
+      "embedding change count faulty code=index-budget-exceeded sessions=1","embedding change count faulty code=internal sessions=2"))
+    made.summed()
+    assert(made.last.matches("embedding change count complete: 4 of 4 sessions walked in \\d+ s") && made.complete,made.last)
+    // After a start: the worker over the four jobs, one at a time. It ends `internal` twice, and goes on otherwise.
+    val changed=s.under(space(s.config,"space-2"))
+    val lane=new EmbeddingSpaceJobCases.Lane(changed,"asked")
+    val ends=List.fill(4)(try { lane.once(); "ended" } catch { case failed: DomainError => failed.code })
+    assertEquals(ends.sorted,List("ended","ended","internal","internal"))
+    def job(session: UUID): UUID = EmbeddingSpaceJobCases.job(changed,session)
+    assertEquals((changed.job(job(beyond)).state,changed.job(job(beyond)).error),(JobState.Failed,Some(IndexingBudget.exceededCode)),"the job of the session beyond the budget fails for good")
+    assertEquals(changed.job(job(fine)).state,JobState.Complete)
+    List(corrupt,undecodable).foreach { session =>
+      assertEquals(lane.published(job(session)),List(0->true),"the worker ended while it read the expected window of this session's job")
+      assertEquals(changed.job(job(session)).state,JobState.Running,"the worker ended on this session's job")
+    }
   }}
 }
