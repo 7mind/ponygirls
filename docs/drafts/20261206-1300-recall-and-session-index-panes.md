@@ -124,6 +124,47 @@ States in the mockup: no source installed; a usual session with two sources hidd
 called yet; after calls, with a source that failed last; every source available with every counter in use.
 `inactive` is in the legend and has no picture.
 
+### As implemented (2026-12-06)
+
+The owner confirmed the pane as proposed (inbox Q490). The pane of `ponygirls-recall` (unit R5; its README has
+the section "The pane `/recall`") differs from the above in these points:
+
+1. **No column ACTIVE.** The extension records a call when it ends and nothing of a source being asked, and the
+   pane is drawn when it is opened and does not follow a call. A count of calls in flight would read `·` nearly
+   always, and recording it needs a change of the call itself. The coordinator amended the brief on this day and
+   reports it to the owner as a deviation; the owner can ask for the column. The layouts at 60 columns are the
+   confirmed ones without it: Sources a record a source, Stats with SOURCE, CALLS, OK, FAILED and LAST and the
+   line that names LATENCY, WHEN, N/A, EMPTY and TIMEOUT. They hold below 80 columns whatever the rows contain;
+   from 80 columns a table gives up only the columns that do not fit, in that order.
+2. **A source that would not be called says why under the Sources table**, in the words of the tool's answer,
+   since the pane asks the code that a call uses and that code gives the reason. For a tool of an MCP server
+   that is not registered the words are the call's: no server of that name is configured, or it has not
+   connected in this session. The legend takes when each source is offered from the extension's list of sources,
+   not from fixed text.
+3. **LAST can read `unavailable` or `not installed`.** The extension records such a call as the last one of the
+   source; it is in no counter. The sentence above, "is not counted", holds for the counters only.
+4. **A fifth word of NOW, `unavailable`**: a tool that no tool can call for another reason than the three named
+   (one declared to the model only). No source has such a tool. The legend defines it.
+5. **Seven sources became the list's sources**: five when the pane landed (the two local ones, Haystack,
+   Chronicle and Manure). The pane draws whatever the list holds. Blabber is in no list, so the legend does not
+   name it.
+   **A source can name two tools** (the remote ones: the tool that searches and the tool that reads a hit), and
+   a call needs both. The Sources table has a line a tool, each with its own exposure; the mockup had one tool
+   a source. With the two on one line the table would not fit 100 columns.
+6. **Keys**: `q` closes as Esc does and a click on a tab shows it, as in the other read-only panes. The command
+   given again closes the pane.
+7. **Outside the terminal interface** the command gives the facts as plain text, as `/pony` does: one
+   notification to an RPC client, and the process output in a print or JSON run, where pi drops notifications
+   (pi sends it to the standard error there and keeps the standard output for the model's answer). The `/pony`
+   overview has the entry `Recall`.
+8. **Where the title cannot hold the tabs and the count**, the count has a line of its own under it.
+9. **The line under an empty Stats table** reads `No call of recall has run in this session yet.` A call that
+   the tool refuses for its arguments has not run and is recorded nowhere, so "the model has not called" could
+   be untrue.
+
+Evidence, the real pane driven in a fixture account: Manure artifact `caf963471e9c7b72257b58060c0d0028` (it
+supersedes `2b0df4d1d7f293be4f363fce82e6adf2`, made before the pane stood on the three remote sources).
+
 ## 4. Proposed: `/session-index`
 
 `/session-index` is the status pane; `/session-index settings` the settings pane, as the Historian's commands are.

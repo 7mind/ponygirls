@@ -294,6 +294,35 @@ def paired_bootstrap(arm, baseline, resamples, seed):
             "low": means[int(0.025 * resamples)], "high": means[min(resamples - 1, int(0.975 * resamples))]}
 
 
+def clustered_bootstrap(arm, baseline, clusters, resamples, seed):
+    """As paired_bootstrap, with the interval under resamplings of clusters of queries instead of single queries:
+    queries of one cluster are not independent (asked in one family of sessions, or written from one session).
+    `clusters`: the cluster of each query, in the order of `arm` and `baseline`. A resample draws as many clusters
+    as there are, with replacement, and holds every query of a cluster each time the cluster is drawn; its value
+    is the mean difference over the queries it holds, so every query weighs one. The means and the difference are
+    paired_bootstrap's; with every query a cluster of its own, so is the interval. Deterministic in its arguments."""
+    if len(arm) != len(baseline) or len(arm) != len(clusters) or not arm:
+        raise ValueError("clustered bootstrap needs the same non-empty list of queries for both arms and their clusters")
+    count = len(arm)
+    differences = [value - base for value, base in zip(arm, baseline)]
+    position, sums, sizes = {}, [], []
+    for difference, cluster in zip(differences, clusters):
+        if cluster not in position:
+            position[cluster] = len(sums)
+            sums.append(0.0)
+            sizes.append(0)
+        sums[position[cluster]] += difference
+        sizes[position[cluster]] += 1
+    generator = random.Random(seed)
+    means = []
+    for _ in range(resamples):
+        drawn = generator.choices(range(len(sums)), k=len(sums))
+        means.append(sum(sums[index] for index in drawn) / sum(sizes[index] for index in drawn))
+    means.sort()
+    return {"queries": count, "clusters": len(sums), "mean": sum(arm) / count, "baseline": sum(baseline) / count, "difference": sum(differences) / count,
+            "low": means[int(0.025 * resamples)], "high": means[min(resamples - 1, int(0.975 * resamples))]}
+
+
 # --- the rule ---------------------------------------------------------------------------------------------------
 
 MAX_LOSS_POINTS = 1.0

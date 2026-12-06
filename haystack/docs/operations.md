@@ -162,16 +162,17 @@ in UTC. The figures are of the whole server. An API token cannot read them. Deta
 Models view".
 
 - The readings are kept in the server's PostgreSQL database, in three tables of the shared retrieval adapter that
-  a serving start creates: minutes for two days, hours for thirty days, and one row for each adopted manifest. The
-  server expires them itself; nothing is configured and no Nix option exists for it.
+  a serving start creates: minutes from the start of the UTC day two days back, hours from the start of the UTC day
+  thirty days back, and one row for each adopted manifest. The server expires them itself; nothing is configured
+  and no Nix option exists for it.
 - "of N records" on the page counts the records the index is to hold: not those whose creator or last author
   refuses indexing, and whatever model they were last prepared for. After a change of model a record is "waiting"
   unless its current revision is already embedded with the new model; the line itself is absent until the
   restarted server has taken its first reading, within a minute of its start, and the count under the earlier
   model stands beside that model.
 - A server without `retrieval.embedding` shows "Not configured" and records nothing. Readings left from a time with
-  the block then stay until a server with the block expires them: at most two days of minutes and thirty days of
-  hours.
+  the block then stay as they are: only a server with the block runs the expiry, which keeps minutes from the start
+  of the UTC day two days back and hours from the start of the UTC day thirty days back.
 - **A server whose `storage` is `clickhouse` has no Models view**: the store for the readings is not built for that
   engine, the menu has no entry, and the server says `haystack: models view: not on this store` at its start.
   After `migrate-store` the readings stay in the retired PostgreSQL store and are not carried.

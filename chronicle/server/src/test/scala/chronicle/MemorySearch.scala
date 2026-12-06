@@ -97,7 +97,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     if(state.indexing) Check(registeredSpace(state.target).nonEmpty,"unavailable","index profile has no verified descriptor")
     val (unknown,progress)=visible(state)
     Check(!unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
-    Check(progress.pending==0,"unavailable",Application.embeddingChange(progress.embedded,progress.pending))
+    Check(progress.pending==0,"embedding-change",Application.embeddingChange(progress.embedded,progress.pending))
   }
   def embeddingProgress(reader: String): EmbeddingProgress = read(reader) { state =>
     Check(state.enabled,"unauthorized","owner disabled")
