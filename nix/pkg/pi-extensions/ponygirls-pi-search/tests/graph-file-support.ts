@@ -18,10 +18,12 @@ export class Died extends Error {
 }
 
 /** The file system of a writer that dies when it comes to the step `dieAt`. `cut`: the file it was writing is
- *  half there, as when it died while writing. */
+ *  half there, as when it died while writing. `meanwhile`: what another process does, once, when this one comes to
+ *  the step `at`. */
 export class DyingFiles implements GraphFiles {
   dieAt: SaveStep | null = null;
   cut = false;
+  meanwhile: { readonly at: SaveStep | 'size'; readonly act: () => void } | null = null;
   private readonly files = nodeGraphFiles();
 
   token(): string { this.reached('token'); return this.files.token(); }
@@ -31,12 +33,17 @@ export class DyingFiles implements GraphFiles {
     this.files.sync(path);
   }
   syncDirectory(directory: string): void { this.reached('syncDirectory'); this.files.syncDirectory(directory); }
-  size(path: string): number | null { return this.files.size(path); }
+  size(path: string): number | null { this.reached('size'); return this.files.size(path); }
   list(directory: string): readonly string[] { this.reached('list'); return this.files.list(directory); }
   remove(path: string): void { this.reached('remove'); this.files.remove(path); }
 
-  private reached(step: SaveStep): void {
-    if (this.dieAt === step) throw new Died(step);
+  private reached(step: SaveStep | 'size'): void {
+    const meanwhile = this.meanwhile;
+    if (meanwhile !== null && meanwhile.at === step) {
+      this.meanwhile = null;
+      meanwhile.act();
+    }
+    if (this.dieAt === step) throw new Died(this.dieAt);
   }
 }
 
@@ -62,6 +69,10 @@ export function writerOf(place: Place, connection: Connection, files: GraphFiles
 
 export function readerOf(place: Place, connection: Connection): VectorGraphReader {
   return openVectorGraphReader(connection.index, connection.vectors, place.graph, { files: nodeGraphFiles() });
+}
+
+export function readerWith(place: Place, connection: Connection, files: GraphFiles): VectorGraphReader {
+  return openVectorGraphReader(connection.index, connection.vectors, place.graph, { files });
 }
 
 /** The files of saved graphs in the graph's directory. */
