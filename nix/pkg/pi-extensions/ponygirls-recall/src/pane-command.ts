@@ -17,7 +17,10 @@ export function toolsNow(pi: Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'
   return { registered: pi.getAllTools().map(({ name, exposure }) => ({ name, exposure })), active: new Set(pi.getActiveTools()) };
 }
 
-/** `write` puts text on the process output, for a run in which nobody is notified. */
+/**
+ * `write` puts text on the process output, for a run in which nobody is notified. In a print or JSON run pi keeps the
+ * standard output for the model's answer and sends what is written here to the standard error.
+ */
 export function registerRecallPane(pi: ExtensionAPI, parts: RecallParts, write: (text: string) => void = text => { process.stdout.write(text); }): void {
   let pane = new CustomViewToggle();
   const read = (): RecallPaneModel => recallPaneModel(parts.sources, toolsNow(pi), parts.statistics.snapshot(), parts.timers.now());
