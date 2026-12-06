@@ -81,3 +81,94 @@ not: a question a model would ask in other words, a judgement of whether the pag
 of what is missed; a title and its claims were written by one model in one answer and share a subject by
 construction. On the three small journals a page of ten holds most of the journal, so the proxy says nothing
 there. One run, one seed, times of a busy host.
+
+## 6 December, 17:05 to 17:35 UTC: the replay no longer ended; why, and what the tool costs now
+
+Diagnosed in a worktree of `82c22c325` with the engine of the main line. Numbers only left the processes.
+
+**What changed is the journals.** The largest has 1,720 episodes, 6,142 revisions and 6,771 texts in 259 MB (18
+episodes at 02:15 UTC); the second 742 episodes and 2,611 texts in 213 MB. Since 11:00 UTC the largest gains 140 to
+285 episodes an hour, which is before the merge of "Historian objective v3" (`1fe03de2a`, 13:36 UTC); that merge
+touched neither `journal-search.ts` nor `recall.ts`. Sessions commit a revision every few seconds.
+
+**The script was the cause, not a call that never returns.** It asked the tool for every page of every answer
+(pages of 20, each a whole `find`, once through the index and once without), and asked again, up to three more
+times, when the journal had gained a revision meanwhile, which is now always. Measured on the second journal: one
+case of one word with 1,814 hits was 91 pages and 27.2 s through the index plus 5.0 s without; a draw on the largest
+had 6,446 hits in 23 cases. `perf` on a run that did not end: 95% of the samples inside the microtask queue, 66% in
+`sqlite3_step` under `StatementSync.get` and `.all`, the longest of them short. A loop of awaits that never waits
+does not return to the event loop, so neither the handler of TERM nor `--report-on-signal` (a handler too) ran.
+
+**The script now ends** (`journal-replay.mjs`): the whole answer is compared, every hit by its place, through the
+search that the tool's `find` calls (`JournalSearch.find`, with and without the index, over one reading of the
+journal); the tool is asked for the first three pages and the last. Not asked for are the pages between of an
+answer of more than 80 hits. The read-back of a hit reads the hit's own revision. The loops let the event loop run,
+and the seconds of each part go to standard error. Third run, 17:31 UTC, 120 s (71 s and 69 s before it):
+
+| Journal (by size) | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| File, MB | 259.0 | 213.4 | 51.7 | 1.3 | 0.5 | 0.2 |
+| Episodes / revisions | 1,720 / 6,142 | 742 / 3,529 | 125 / 861 | 3 / 17 | 1 / 14 | 2 / 5 |
+| `read` of every revision: answered / threw | 6,142 / 0 | 3,529 / 0 | 861 / 0 | 17 / 0 | 14 / 0 | 5 / 0 |
+| Filling: calls; seconds | 29; 12.1 | 12; 1.5 | 2; 0.1 | 1; 0.0 | 1; 0.0 | 1; 0.0 |
+| Word queries: whole indexed answer equal to scanned | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
+| Literal queries: the same | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
+| Hits compared; of them not asked of the tool | 10,405; 9,978 | 740; 200 | 522; 300 | 78; 0 | 46; 0 | 46; 0 |
+| Cases whose tool pages were not compared (journal changed) | 2 | 0 | 0 | 0 | 0 | 0 |
+| Words, first page, ms, median / longest: index | 103 / 1,696 | 43 / 58 | 8.5 / 33 | 0.8 / 1.6 | 0.4 / 0.5 | 0.6 / 1.1 |
+| The same: scan | 128 / 158 | 53 / 69 | 11 / 20 | 0.5 / 1.2 | 0.2 / 0.3 | 0.3 / 0.5 |
+| Literal, the same: index | 97 / 121 | 38 / 58 | 7.9 / 12 | 0.7 / 0.9 | 0.2 / 0.3 | 0.5 / 0.6 |
+| Claim hits whose `read` at `readOffset` begins with the claim | 181 of 181 | 235 of 235 | 137 of 137 | 71 of 71 | 26 of 26 | 41 of 41 |
+
+276 of 276 whole answers equal in all three runs; no call threw; `list` joined on every journal.
+
+**The tool's own calls**, each journal in a process of its own under a bound of 150 s, with a probe that drove
+`recallTool` as the replay does (17:06 UTC; the probe was a scratch file and is not kept). Milliseconds:
+
+| Journal | File, MB | Episodes / revisions | `list` | `read` newest | first words | second | literal |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 249.8 | 1,685 / 5,824 | 23 | 1 | 215 | 170 | 81 |
+| 2 | 208.8 | 705 / 3,318 | 15 | 1 | 156 | 131 | 79 |
+| 3 | 50.1 | 112 / 765 | 3 | 2 | 93 | 79 | 10 |
+| 4 | 1.3 | 3 / 17 | 1 | 1 | 13 | 2 | 2 |
+| 5 | 0.5 | 1 / 14 | 0 | 1 | 7 | 1 | 1 |
+| 6 | 0.2 | 2 / 5 | 0 | 1 | 8 | 1 | 1 |
+
+The finds by words are of two drawn words; the first finds fill the index (64 episodes a call: the first three finds of journals 1
+and 2 each put 64). Journal 1 needed 28 more finds and 5.4 s to hold every episode, the longest 263 ms; with a full
+index a find by two words took 134 ms and by a literal 114 ms. Nothing failed to end. The slow call is a find for
+one common word on journal 1: 0.84 to 1.0 s for 2,797 hits, and 1.7 s for the widest word that a replay drew.
+
+**Where a find's time goes** (journal 1, a full index, a word with 2,797 hits, 837 ms): 665 ms in 28 calls of
+`SearchIndex.words`, 66 ms in 13,329 calls of `digestOf`, 19 ms in `JournalStore.latest`.
+
+**Three things in the tool that grow with the journal; none is patched here.** All came with the tool
+(`cc3beb7cb`, `ad90836f9`, 5 and 6 December), none with `1fe03de2a`. `journal-find-scaling.mjs` beside the replay
+shows them on synthetic episodes of the same shape (4 texts an episode, a common word in 42% of the texts):
+
+| Episodes | Filling: calls; s; episodes left out | Two rare words, ms | Common word, ms (hits) | One statement |
+|---:|---:|---:|---:|---:|
+| 1,700 | 27; 2.9; 0 | 89 | 719 (2,923) | 4 |
+| 3,400 | 75; 12.4; 0 | 150 | 2,493 (5,663) | 8 |
+| 5,100 | 131; 28.5; 1,407 | 223 | 3,186 (8,585) | 10 |
+| 6,800 | 112; 32.6; 3,167 | 315 | 3,691 (11,374) | 10 |
+
+1. `namedByWords` (`journal-search.ts:271`) reads every hit of the index in pages of 100, and each page is two
+   statements over all hits with the scope of every key as a JSON array (`wordPage`, `search-index.ts:400`): the
+   cost grows with the square of the hits. Twice the journal is 3.5 times the time. By that factor the widest
+   word drawn today (1.7 s) takes about 6 s at twice journal 1, above the 5 s that the tool `recall` gives a local
+   source (`ponygirls-recall/src/call.ts:7`); at today's rate journal 1 doubles in about seven hours. Proposed: one
+   statement of the engine that names the documents holding the words, without a ranking and pages, as
+   `literalCandidates` does for a literal (last column: 4 to 10 ms).
+2. `bringUpToDate` (`journal-search.ts:231`) checks its 100 ms before every episode, the held ones too, the newest
+   first. Above about 3,650 held episodes on this host the budget is spent before an episode is reached that is
+   not held: the index of a larger journal never becomes whole, and the rest is scanned in every find (the answers
+   stay right). Proposed: count the budget from the first episode that is put, or ask the index once for what it
+   holds.
+3. Every find asks the index for the digest of every text twice (`holdsRevision` in `bringUpToDate` and in
+   `heldRevisions`): 66 ms of a find on journal 1. Proposed: one statement that reads the digests.
+
+**Not verified.** The proposals were not built or tested beyond the one statement's time. The synthetic text is
+uniform, and its times are of this host under a load of 35 to 60. The part of the replay for the mode `hybrid` was
+not run: it still asks two finds for every episode's title, about ten minutes on journal 1 by these times. Why the
+journals grow at this rate was not looked into.
