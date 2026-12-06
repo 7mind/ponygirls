@@ -6,7 +6,11 @@
  *
  *   search=$(nix build --no-link --print-out-paths .#ponygirls-pi-search)
  *   nice -n 10 node --max-old-space-size=32768 index-trial.mjs --search "$search" --kind prose|all \
- *     [--targets-mb 256,1024,2048] [--deadline-minutes 55]
+ *     [--targets-mb 256,1024,2048] [--deadline-minutes 55] [--groups]
+ *
+ * With --groups (an engine in which a document can name a group) every document names its session file as its
+ * group, by the file's ordinal, and the trial ends with section 5: the searches narrowed to the groups of one
+ * project and to one group, each beside the same calls without a scope, and the removal of the largest group.
  *
  * The key of a document is `<ordinal of the file>:<byte at which the entry's line begins>:<ordinal of the part>`,
  * its digest the SHA-256 of its text. Documents are put in transactions of 256. The index lives in a directory
@@ -21,7 +25,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PROSE_KINDS, lineAt, linesOf, partsOf, sessionFiles } from './session-parts.mjs';
 
-const USAGE = 'usage: node index-trial.mjs --search PI_SEARCH_PACKAGE --kind prose|all [--targets-mb 256,1024,2048] [--deadline-minutes 55]';
+const USAGE = 'usage: node index-trial.mjs --search PI_SEARCH_PACKAGE --kind prose|all [--targets-mb 256,1024,2048] [--deadline-minutes 55] [--groups]';
 const SEED = 20261206;
 const BATCH_DOCUMENTS = 256;
 const RESERVOIR_CHUNKS = 400;
@@ -42,6 +46,11 @@ const PAGE = { limit: 10, offset: 0 };
 /** The confirmation of a literal search reads candidates until the page is full, or for this long. */
 const CONFIRM_BUDGET_MILLISECONDS = 5_000;
 const EVERYWHERE = { kind: 'all' };
+/** How often each query of section 5 is asked without a scope and narrowed, in turn. */
+const COMPARISON_ROUNDS = 3;
+const OWN_QUERY_CHUNKS = 60;
+/** The removal of a group is ended after this many calls, whatever is left. */
+const REMOVAL_CALLS_AT_MOST = 10_000;
 const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
 const ms = (value) => value.toFixed(1);
 const sum = (values) => values.reduce((total, value) => total + value, 0);
@@ -51,13 +60,14 @@ const directoryBytes = (directory) => sum(readdirSync(directory).map((name) => s
 const peakResident = () => megabytes(process.resourceUsage().maxRSS * 1024);
 
 function argumentsOf(argv) {
-  const options = { search: null, kind: null, targets: [256, 1024, 2048], deadlineMinutes: 55, cold: false };
+  const options = { search: null, kind: null, targets: [256, 1024, 2048], deadlineMinutes: 55, cold: false, groups: false };
   for (let at = 0; at < argv.length; at++) {
     if (argv[at] === '--search') options.search = argv[++at];
     else if (argv[at] === '--kind') options.kind = argv[++at];
     else if (argv[at] === '--targets-mb') options.targets = argv[++at].split(',').map(Number);
     else if (argv[at] === '--deadline-minutes') options.deadlineMinutes = Number(argv[++at]);
     else if (argv[at] === '--cold') options.cold = true;
+    else if (argv[at] === '--groups') options.groups = true;
     else throw new Error(USAGE);
   }
   if (options.search === null || (!options.cold && options.kind !== 'prose' && options.kind !== 'all')) throw new Error(USAGE);
@@ -127,6 +137,10 @@ let reservoirSeen = 0;
 const frequency = new Map();
 /** The documents of each project directory of the main sessions: the file ordinal, the line's byte and the part, to rebuild their keys. */
 const perProject = new Map();
+/** With --groups, the documents of each session file: the line's byte and the part, to rebuild their keys. */
+const perFile = new Map();
+/** With --groups, the session files of each project directory that have documents in the index. */
+const filesOfProject = new Map();
 const state = { documents: 0, textBytes: 0, putMilliseconds: 0, measureMilliseconds: 0, filesRead: 0, fileBytes: 0, unparsable: 0 };
 
 function sampled(text, bytes) {
@@ -261,11 +275,16 @@ outer: for (const [ordinal, file] of files.entries()) {
         part += 1;
         if (!wanted(kind) || typeof text !== 'string' || text.length === 0) continue;
         const size = Buffer.byteLength(text, 'utf8');
-        batch.push({ key: keyOf(ordinal, offset, part), digest: createHash('sha256').update(text, 'utf8').digest('hex'), text });
+        const document = { key: keyOf(ordinal, offset, part), digest: createHash('sha256').update(text, 'utf8').digest('hex'), text };
+        batch.push(options.groups ? { ...document, group: String(ordinal) } : document);
         state.documents += 1;
         state.textBytes += size;
         sampled(text, size);
         if (file.group !== null) { const of = perProject.get(file.group) ?? []; of.push(ordinal, offset, part); perProject.set(file.group, of); }
+        if (options.groups) {
+          const of = perFile.get(ordinal) ?? []; of.push(offset, part); perFile.set(ordinal, of);
+          if (file.group !== null) { const sessions = filesOfProject.get(file.group) ?? new Set(); sessions.add(ordinal); filesOfProject.set(file.group, sessions); }
+        }
         if (batch.length === BATCH_DOCUMENTS) flush();
         if (state.textBytes >= targets[nextTarget]) {
           flush();
@@ -307,7 +326,8 @@ for (let time = 0; time < 3; time++) console.log(`   the pair of the two most fr
 for (let time = 0; time < 3; time++) console.log(`   the candidates of a literal: ${cold(null, lastQueries.literals[time])}`);
 
 // 4. The same searches under the engine's scope: the keys of one project directory of the main sessions.
-if (performance.now() < deadline && perProject.size > 0) {
+// With --groups section 5 holds this scope beside the scope of groups, and this section is left out.
+if (!options.groups && performance.now() < deadline && perProject.size > 0) {
   index = openSearchIndex({ directory });
   const bySize = [...perProject.values()].sort((a, b) => b.length - a.length);
   const chosen = [['the project with the most documents', bySize[0]], ['the project of median size', bySize[Math.floor(bySize.length / 2)]]];
@@ -320,18 +340,100 @@ if (performance.now() < deadline && perProject.size > 0) {
     console.log(`   ${title}: ${keys.size} documents (${(100 * keys.size / state.documents).toFixed(1)} % of the index)`);
     // Queries of the whole index, most of which match nothing in one project; and queries drawn from this project's own documents.
     reportQueries(lastQueries, scope, '  queries of the whole index: ');
-    const draw = new Random(SEED + keys.size);
-    const own = [...keys];
-    const saved = reservoir.splice(0, reservoir.length);
-    for (let attempt = 0; attempt < 4000 && reservoir.length < 60; attempt++) {
-      const text = textOf(own[draw.below(own.length)]);
-      if (text === null || Buffer.byteLength(text, 'utf8') < MIN_SOURCE_BYTES) continue;
-      const chunks = chunksOf(text);
-      const chunk = chunks[draw.below(chunks.length)];
-      reservoir.push(text.slice(chunk.start, chunk.start + chunk.length));
-    }
-    if (reservoir.length > 0) reportQueries(drawnQueries(SEED + keys.size), scope, '  queries of its own documents: ');
-    reservoir.splice(0, reservoir.length, ...saved);
+    const own = ownQueries([...keys], SEED + keys.size);
+    if (own !== null) reportQueries(own, scope, '  queries of its own documents: ');
   }
+}
+
+/** Queries drawn from chunks of the documents of `keys`, as the queries of the whole index are drawn from the reservoir; null where no chunk could be read. */
+function ownQueries(keys, seed) {
+  const draw = new Random(seed);
+  const saved = reservoir.splice(0, reservoir.length);
+  for (let attempt = 0; attempt < 4000 && reservoir.length < OWN_QUERY_CHUNKS; attempt++) {
+    const text = textOf(keys[draw.below(keys.length)]);
+    if (text === null || Buffer.byteLength(text, 'utf8') < MIN_SOURCE_BYTES) continue;
+    const chunks = chunksOf(text);
+    const chunk = chunks[draw.below(chunks.length)];
+    reservoir.push(text.slice(chunk.start, chunk.start + chunk.length));
+  }
+  const queries = reservoir.length > 0 ? drawnQueries(seed) : null;
+  reservoir.splice(0, reservoir.length, ...saved);
+  return queries;
+}
+
+// 5. The index by group: each search narrowed to a set of groups beside the same call without a scope, asked in turn.
+if (options.groups && performance.now() < deadline && perFile.size > 0) {
+  if (index === null) index = openSearchIndex({ directory });
+  const keysOfFile = (ordinal) => { const places = perFile.get(ordinal); const keys = []; for (let at = 0; at < places.length; at += 2) keys.push(keyOf(ordinal, places[at], places[at + 1])); return keys; };
+  /** The times of `call` for each query, without a scope and under `scope`, in turn; and what the narrowed call counted. */
+  function compared(queries, scope, call) {
+    const everywhere = [], narrowed = [], counted = [];
+    for (let round = 0; round < COMPARISON_ROUNDS; round++) {
+      for (const query of queries) {
+        let started = performance.now();
+        try { call(query, EVERYWHERE); } catch { /* a refused query is refused under every scope */ }
+        everywhere.push(performance.now() - started);
+        started = performance.now();
+        try { counted.push(call(query, scope)); } catch { /* as above */ }
+        narrowed.push(performance.now() - started);
+      }
+    }
+    return { everywhere, narrowed, counted };
+  }
+  const wordsCall = (query, scope) => index.words(query, scope, PAGE).total;
+  const literalCall = (literal, scope) => { const answer = index.literalCandidates(literal, scope); return answer.kind === 'narrowed' ? answer.keys.size : 0; };
+  function reportCompared(label, queries, scope, call, allowed) {
+    const told = compared(queries, scope, call);
+    const without = quantile(told.everywhere, 0.5), under = quantile(told.narrowed, 0.5);
+    console.log(`     ${label}, ${queries.length} queries, ${COMPARISON_ROUNDS} times each: without a scope ms ${spread(told.everywhere)}; narrowed ms ${spread(told.narrowed)}; counted in the scope ${counts(told.counted)}; allowed at the median ${ms(allowed(without))}: ${under <= allowed(without) ? 'within' : 'ABOVE'}`);
+  }
+  function reportScope(title, groups, keys, allowed, allowedText) {
+    const scope = { kind: 'groups', groups };
+    console.log(`   ${title}: ${groups.size} groups, ${keys.length} documents (${(100 * keys.length / state.documents).toFixed(1)} % of the index); allowed: ${allowedText}`);
+    const own = ownQueries(keys, SEED + keys.length + 1);
+    for (const [name, queries] of [['queries of the whole index', lastQueries], ['queries of its own documents', own]]) {
+      if (queries === null) continue;
+      reportCompared(`words, ${name}`, queries.wordQueries, scope, wordsCall, allowed);
+      reportCompared(`literalCandidates, ${name}`, queries.literals, scope, literalCall, allowed);
+      reportCompared(`words, pairs of frequent words, ${name}`, queries.frequent, scope, wordsCall, allowed);
+    }
+    return own;
+  }
+  console.log(`\n5. the index by group: a document's group is its session file (${perFile.size} groups; ${filesOfProject.size} projects have groups in this index)`);
+  const projects = [...filesOfProject.values()].map((sessions) => ({ sessions, documents: sum([...sessions].map((ordinal) => perFile.get(ordinal).length / 2)) })).sort((a, b) => b.documents - a.documents);
+  if (projects.length > 0) {
+    const largest = projects[0];
+    const keys = [...largest.sessions].flatMap(keysOfFile);
+    const own = reportScope('the project with the most documents', new Set([...largest.sessions].map(String)), keys, (without) => 3 * without + 10, 'three times the call without a scope plus 10 ms');
+    // The same scope as the engine had it before: the keys of the project's documents.
+    const byKeys = { kind: 'keys', keys: new Set(keys) };
+    if (own !== null) {
+      const worded = timedWords(own.wordQueries, byKeys);
+      const started = performance.now();
+      for (const literal of own.literals) index.literalCandidates(literal, byKeys);
+      console.log(`     the same project as a scope of its ${keys.length} keys, queries of its own documents, once each: words ms ${spread(worded.times)}; literalCandidates ms ${ms((performance.now() - started) / Math.max(1, own.literals.length))} a call on average`);
+    }
+  }
+  const bySize = [...perFile.entries()].sort((a, b) => a[1].length - b[1].length);
+  const [medianFile] = bySize[Math.floor(bySize.length / 2)];
+  reportScope('one session of median size', new Set([String(medianFile)]), keysOfFile(medianFile), (without) => without, 'the call without a scope');
+
+  // The removal of the group with the most documents, call by call.
+  const [largestFile, largestPlaces] = bySize[bySize.length - 1];
+  const before = index.counts();
+  const callTimes = [], removedByCall = [];
+  let left = -1;
+  for (let calls = 0; calls < REMOVAL_CALLS_AT_MOST && left !== 0; calls++) {
+    const started = performance.now();
+    const told = index.removeGroup(String(largestFile));
+    callTimes.push(performance.now() - started);
+    removedByCall.push(told.removed);
+    left = told.left;
+  }
+  const after = index.counts();
+  console.log(`   removeGroup of the group with the most documents (${largestPlaces.length / 2} documents): ${callTimes.length} calls, ms a call ${spread(callTimes)}, ${(sum(callTimes) / 1000).toFixed(1)} s together; documents removed a call ${counts(removedByCall)}; left ${left}`);
+  console.log(`     documents ${before.documents} before and ${after.documents} after (${before.documents - after.documents} removed), chunks ${before.chunks} and ${after.chunks} (${before.chunks - after.chunks} removed, ${((before.chunks - after.chunks) / Math.max(1, callTimes.length)).toFixed(0)} a call)`);
+  const gone = index.words(lastQueries.wordQueries[0], { kind: 'groups', groups: new Set([String(largestFile)]) }, PAGE).total;
+  console.log(`     a words query narrowed to the removed group counts ${gone}`);
 }
 console.log(`\nthe whole trial took ${((performance.now() - began) / 1000).toFixed(1)} s; peak resident memory ${peakResident()} MB${deadlineReached ? '; the deadline ended the putting' : ''}`);
