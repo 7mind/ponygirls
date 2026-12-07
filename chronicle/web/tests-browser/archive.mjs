@@ -22,8 +22,9 @@ const DESKTOP = { width: 1440, height: 900 }, WIDE = { width: 1280, height: 900 
 const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, REFRESH_READ_MULTIPLE = 9, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56, GUTTER_PHONE = 12;
 const SCROLL_TOLERANCE = 2, MAX_APPENDS = 20, QUIESCE_TASKS = 20;
 
-async function sceneAt(viewport, scheme, configure) {
-  const context = await browser.newContext({ viewport, colorScheme: scheme }), page = await context.newPage(), fixture = new Goal50Fixture();
+// `options`: further options of the browser context (a case whose assertion holds a formatted date names its time zone).
+async function sceneAt(viewport, scheme, configure, options = {}) {
+  const context = await browser.newContext({ viewport, colorScheme: scheme, ...options }), page = await context.newPage(), fixture = new Goal50Fixture();
   page.on('pageerror', error => errors.push(error.message));
   // Spec §8 item 7: the view never opens a native dialog.
   await page.addInitScript(() => { for (const name of ['alert', 'confirm', 'prompt']) window[name] = () => { throw new Error(`native ${name}() called`); }; });
@@ -386,7 +387,9 @@ try {
     await context.close();
   });
   await run('a row of the list is rendered as it was before the texts of terms: its markup, byte for byte', async () => {
-    const { context, page } = await scene(undefined);
+    // The row shows its last activity as a date of the browser's time zone: the scene names its own, so that the markup
+    // does not depend on the host's.
+    const { context, page } = await sceneAt(DESKTOP, 'light', undefined, { timezoneId: 'UTC' }); await rows(page).first().waitFor(); await idle(page);
     assert.equal(`${await rows(page).first().evaluate(element => element.outerHTML)}\n`, readFileSync(new URL('./golden/archive-row.html', import.meta.url), 'utf8'));
     await context.close();
   });
