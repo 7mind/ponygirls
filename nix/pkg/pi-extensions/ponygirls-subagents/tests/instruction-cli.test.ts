@@ -51,13 +51,15 @@ for (const scenario of instructionScenarios) test(`Pi CLI AGENTS.md ${scenario.n
   t.after(async () => { childMessages.resolve(""); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); });
   const address = server.address(); assert.ok(address && typeof address !== "string");
   mkdirSync(join(cwd, ".pi"), { recursive: true }); mkdirSync(agent, { recursive: true });
-  write(join(cwd, ".pi", "archeologist.json"), { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false });
+  write(join(cwd, ".pi", "context-junkie.json"), { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false });
   write(join(agent, "settings.json"), { defaultProjectTrust: "never", retry: { enabled: false }, quietStartup: true });
   if (scenario.name === "saved") write(join(agent, "trust.json"), { [cwd]: true });
-  if ("denied" in scenario) write(join(agent, "archeologist.json"), { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false });
+  write(join(agent, "context-junkie.json"), "denied" in scenario
+    ? { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false }
+    : { version: 1, enabled: false });
   writeFileSync(join(agent, "AGENTS.md"), "SYNTHETIC_USER_RULE"); writeFileSync(join(cwd, "AGENTS.md"), "SYNTHETIC_CWD_RULE");
   write(join(agent, "models.json"), { providers: { fixture: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "local-fixture", api: "openai-completions", models: [{ id: "model", contextWindow: 8192, maxTokens: 128 }] } } });
-  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-archeologist/index.ts", import.meta.url).pathname];
+  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-context-junkie/index.ts", import.meta.url).pathname];
   if (scenario.name === "saved" || scenario.name === "tilde") extensions.reverse();
   const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions", "--no-context-files", ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/model", "-p", "Delegate once."], {
     cwd, timeout: 45_000, env: { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: scenario.name === "empty" ? "" : scenario.name === "tilde" ? "~/custom" : agent, PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0" },
@@ -98,7 +100,6 @@ test("normal root spawn explicitly selects a held main snapshot while discovery 
   writeFileSync(join(agent, "AGENTS.md"), "GLOBAL_AUTO_RULE");
   writeFileSync(join(cwd, "AGENTS.md"), "PROJECT_AUTO_RULE");
   const write = (path: string, data: unknown) => writeFileSync(join(agent, path), JSON.stringify(data));
-  write("archeologist.json", { version: 1, enabled: true });
   write("settings.json", { defaultProjectTrust: "never", retry: { enabled: false }, quietStartup: true });
   const tool = (id: string, name: string, args: unknown) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
   const spawn = (name: string, path: string) => tool(name, "spawn_agent", { task_name: name, message: "Report.", profile: "reader", isolation: "none", context_files: [path] });
@@ -132,8 +133,8 @@ test("normal root spawn explicitly selects a held main snapshot while discovery 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   write("models.json", { providers: { fixture: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "local-fixture", api: "openai-completions", models: [{ id: "model", contextWindow: 8192, maxTokens: 128 }] } } });
-  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-archeologist/index.ts", import.meta.url).pathname];
-  const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions", ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/model", "-p", "Read A and B.", "/archeologist off", "Delegate."], {
+  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-context-junkie/index.ts", import.meta.url).pathname];
+  const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions", ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/model", "-p", "Read A and B.", "/context-junkie off", "Delegate."], {
     cwd, timeout: 45_000, env: { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent, PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0" },
   });
   cli.child.stdin!.end();

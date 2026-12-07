@@ -147,8 +147,8 @@ spawn_agent(task_name="review", profile="reader", message="...", all_skills=true
 that category. They never enumerate a child workspace. Explicit selections
 work even when all discovery is off.
 
-With [Archeologist](../ponygirls-archeologist) loaded, `/archeologist` controls four independent AGENTS.md sources for **new**
-ordinary children. The Archeologist master switch is off by default, and these four choices default to on when it is enabled:
+With [Context junkie](../ponygirls-context-junkie) loaded, `/context-junkie` controls four independent AGENTS.md sources for **new**
+ordinary children. The master switch and all four sources are on by default:
 
 | Setting | What the child receives |
 | --- | --- |
@@ -186,7 +186,7 @@ an on-access addition must also fit half a 24,000-character tool result. A
 lookup or size failure after a successful tool does not undo the operation;
 the tool response reports the discovery error. Snapshots and discovery grants
 stay with the admitted child across follow-ups and reloads. Turning off nested
-discovery or the Archeologist master switch, or unloading Archeologist, pauses new on-access discovery for
+discovery or the Context junkie master switch, or unloading Context junkie, pauses new on-access discovery for
 existing children without removing snapshots they already received. Turning it
 back on resumes discovery only for children admitted with nested discovery.
 A descendant's automatic discovery cannot exceed either the current settings
@@ -199,7 +199,7 @@ Workers admitted with discovery record startup delivery evidence. Ordinary
 spawns without discovery do not add that record, so those rows may be
 incomplete even when an explicit selection was delivered. No path inventory
 is sent to model tools.
-Without Archeologist, new admissions remain explicit-only; switching it off
+Without Context junkie, new admissions remain explicit-only; switching it off
 does not revoke snapshots already admitted.
 
 A child therefore holds none of its owner's instructions: no instruction
@@ -327,12 +327,11 @@ was not given, and so on); cache warming stays off in a worker either way.
 for `sandbox` children and sets nesting, model, gate, and capacity limits
 (an invalid file is an error, not a fallback to defaults).
 An absolute `PI_CODING_AGENT_DIR` makes the Subagents policy, journal, and
-worker credential source unambiguous. For compatibility, Subagents interprets
-relative, empty, and literal `~` values as it did before Archeologist: relative
-paths (including `~`) are literal, and an empty value uses the process working
+worker credential source unambiguous. Subagents treats relative paths
+(including `~`) as literal, and an empty value uses the process working
 directory for policy and journals. An empty value gives workers no approved
 credential store; a literal `~` does not use Pi's resolved store and may leave
-worker models unavailable. Archeologist's global instruction lookup uses Pi's
+worker models unavailable. Context junkie's global instruction lookup uses Pi's
 resolved agent directory instead.
 
 ```json
@@ -533,7 +532,7 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
-Reloading from a runtime that predates Archeologist keeps ordinary Subagents
+Reloading from a runtime that predates Context junkie keeps ordinary Subagents
 operations available. A new spawn that needs discovery can replace an empty,
 idle legacy runtime; if the legacy runtime holds children or unsettled work,
 that spawn asks you to restart Pi instead. Reload does not stop those workers.

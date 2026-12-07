@@ -18,7 +18,7 @@ import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override"] as const;
 for (const mode of cases) test(`standalone model requests: ${mode}`, async t => {
-  const root = mkdtempSync(join(tmpdir(), "archeologist-")), cwd = join(root, 'project &<"\t'), agent = join(root, "agent");
+  const root = mkdtempSync(join(tmpdir(), "context-junkie-")), cwd = join(root, 'project &<"\t'), agent = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const dir of [agent, join(cwd, "section"), join(cwd, "other"), join(cwd, "unused"), join(root, "outside")]) mkdirSync(dir, { recursive: true });
   const write = (path: string, data: unknown) => writeFileSync(path, JSON.stringify(data));
@@ -32,25 +32,25 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   const code = mode.startsWith("codemode");
   write(join(agent, "settings.json"), { codemode: { mode: mode.endsWith("error") ? "on" : "only" }, retry: { enabled: false } });
   const enabledMidTurn = mode === "enabled-mid-response" || mode === "codemode-enabled-mid-script";
-  write(join(agent, "archeologist.json"), { version: 1, ...(mode === "disabled" || enabledMidTurn ? {} : { enabled: true }), mainNested: true });
+  if (mode === "disabled" || enabledMidTurn) write(join(agent, "context-junkie.json"), { version: 1, enabled: false });
   if (mode === "codemode-enabled-mid-script") write(join(cwd, "unused/probe"), { number: 73 });
   if (mode.endsWith("-replaced")) write(join(cwd, "other/probe"), { number: 73 });
   const hook = join(root, "late.ts");
   const hooks: Record<string, string> = {
     "disabled-mid-batch": `pi.on("tool_result", () => {
-      pi.sendUserMessage("/archeologist off", { expandPromptTemplates: true });
-      pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
+      pi.sendUserMessage("/context-junkie off", { expandPromptTemplates: true });
+      pi.sendUserMessage("/context-junkie on", { expandPromptTemplates: true });
     });`,
     "enabled-mid-response": `pi.on("after_provider_response", (e, ctx) => {
       if (e.headers["x-fixture-activate"] !== "1") return;
-      pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
-      if (!ctx.sessionManager.getEntries().some(e => e.customType === "archeologist.preferences" && e.data.values.enabled)) {
+      pi.sendUserMessage("/context-junkie on", { expandPromptTemplates: true });
+      if (!ctx.sessionManager.getEntries().some(e => e.customType === "context-junkie.preferences" && e.data.values.enabled)) {
         throw new Error("The enable command did not complete before consuming the response");
       }
     });`,
     "codemode-enabled-mid-script": `pi.on("tool_execution_end", e => {
       if (e.toolName === "read" && e.parentToolCallId && e.toolCallId.endsWith("/1")) {
-        pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
+        pi.sendUserMessage("/context-junkie on", { expandPromptTemplates: true });
       }
     });`,
     blocked: 'pi.on("tool_call", () => ({ block:true, reason:"fixture" }));',
@@ -105,7 +105,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   assert.doesNotMatch(requests[0], /SECTION_RULE|OTHER_RULE|UNVISITED_RULE|OUTSIDE_RULE/);
   if (enabledMidTurn) {
     const entries = readFileSync(session, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(entries.filter(e => e.customType === "archeologist.preferences").map(e => e.data.values.enabled), [true]);
+    assert.deepEqual(entries.filter(e => e.customType === "context-junkie.preferences").map(e => e.data.values.enabled), [true]);
     assert.equal(requests.length, 2, "enabling adds no model turn");
     assert.match(toolResults.join(""), code ? /73[\s\S]*42/ : /number.*42/);
   }
@@ -141,8 +141,8 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   assert.equal((requests[1]?.match(/OTHER_RULE/g) ?? []).length, Number(mode === "direct"));
   assert.doesNotMatch(requests.join(""), /UNVISITED_RULE|OUTSIDE_RULE/);
   const entries = readFileSync(session, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  if (mode === "disabled-mid-batch") assert.deepEqual(entries.filter(e => e.customType === "archeologist.preferences").map(e => e.data.values.enabled), [false, true]);
-  const deltas = entries.filter(e => e.customType === "archeologist.nested");
+  if (mode === "disabled-mid-batch") assert.deepEqual(entries.filter(e => e.customType === "context-junkie.preferences").map(e => e.data.values.enabled), [false, true]);
+  const deltas = entries.filter(e => e.customType === "context-junkie.nested");
   assert.equal(deltas.length, Number(accepted));
   assert.deepEqual(deltas.flatMap(e => e.data.files.map((f: { content: string }) => f.content)), mode === "direct" ? [sectionBody, "OTHER_RULE"] : accepted ? [sectionBody] : []);
   if (code) { assert.match(toolResults.join(""), mode === "codemode-caught-error" ? /Script completed[\s\S]*caught inner error/ : /Script completed[\s\S]*42/); }
@@ -181,11 +181,11 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     assert.deepEqual(JSON.parse(requests.at(-1)!).slice(0, compacted.length), compacted);
     await run(["--fork", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
     for (const [enabled, mainNested] of [[false, true], [true, false]]) {
-      write(join(agent, "archeologist.json"), { version: 1, enabled, mainNested });
+      write(join(agent, "context-junkie.json"), { version: 1, enabled, mainNested });
       await run(["--session", session]);
       assert.deepEqual(JSON.parse(requests.at(-1)!).filter((m: unknown) => /SECTION_RULE|OTHER_RULE/.test(JSON.stringify(m))), [instructions]);
     }
-    write(join(agent, "archeologist.json"), { version: 1, enabled: true, mainNested: true });
+    write(join(agent, "context-junkie.json"), { version: 1, enabled: true, mainNested: true });
     await run(["--session", session]);
     assert.deepEqual(JSON.parse(requests.at(-1)!).filter((m: unknown) => /SECTION_RULE/.test(JSON.stringify(m))), [instructions]);
     const branch = SessionManager.open(session);
@@ -197,14 +197,13 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
 });
 
 test("Codex continues with held instructions across off, compaction and re-enable", { timeout: 15000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), "archeologist-codex-"));
+  const root = mkdtempSync(join(tmpdir(), "context-junkie-codex-"));
   const cwd = join(root, "cwd"), agentDir = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(() => { if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir; });
   mkdirSync(agentDir);
-  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true, mainNested: true }));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 10 }, retry: { enabled: false } }));
   const names = ["section", "other", "unvisited"];
   const instructions = names.map(name => ({ path: join(cwd, name, "AGENTS.md"), content: `${name.toUpperCase()}_RULE` }));
@@ -313,10 +312,10 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   assertOriginals(wire(6));
   assert.deepEqual(contexts.map(c => c.admission.mainFiles), [[], held.slice(0, 1), held, held, held, [], held]);
 
-  await session.prompt("/archeologist off");
+  await session.prompt("/context-junkie off");
   assert.equal(requests.length, 7, "off is a command, not a model turn");
   const oldProvider = bridge.registrations.at(-1)!;
-  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true, global: "unused while off" }));
+  writeFileSync(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: true, global: "unused while off" }));
   await session.reload();
   assert.equal(oldProvider.provide(), undefined);
   assert.deepEqual(bridge.read(binding), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
@@ -338,7 +337,7 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   await session.prompt(keptPrompt);
   assert.equal(requests[9].body.previous_response_id, "resp_9");
   assert.deepEqual(requests[9].body.input, userDelta(keptPrompt));
-  const anchors = sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === "archeologist.nested");
+  const anchors = sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === "context-junkie.nested");
   assert.equal(anchors.length, 2);
   const beforeCompaction = sessionManager.buildContextEntries();
   assert.ok(anchors.every(anchor => beforeCompaction.some(entry => entry.id === anchor.id)));
@@ -365,8 +364,8 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   assertOriginals(contexts[12].transcript);
   assert.deepEqual(contexts[12].admission, { grants: DISCOVERY_OFF, mainFiles: held });
 
-  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true }));
-  await session.prompt("/archeologist on");
+  writeFileSync(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: true }));
+  await session.prompt("/context-junkie on");
   assert.equal(requests.length, 13, "on is a command, not a model turn");
   readPath = "unvisited/probe";
   await session.prompt("Read C after re-enable.");
@@ -398,15 +397,16 @@ for (const restriction of ["held lock", "read-only directory", "closed unsaved p
     "models.json": { providers: { fixture: { apiKey: "fixture", api: model.api, baseUrl: model.baseUrl, models: [model] } } },
     "settings.json": { compaction: { enabled: false }, retry: { enabled: false } },
   })) writeFileSync(join(agentDir, file), JSON.stringify(data));
-  const lock = join(agentDir, "trust.json.lock"), preferences = join(agentDir, "archeologist.json");
+  const lock = join(agentDir, "trust.json.lock"), preferences = join(agentDir, "context-junkie.json");
   const project = join(cwd, ".pi"), closedProject = restriction.startsWith("closed"), saved = restriction === "closed saved project directory";
   if (closedProject) mkdirSync(project);
   if (saved) {
     new ProjectTrustStore(agentDir).set(cwd, true);
-    writeFileSync(join(project, "archeologist.json"), JSON.stringify({ version: 1, enabled: false }));
+    writeFileSync(join(project, "context-junkie.json"), JSON.stringify({ version: 1, enabled: false }));
   }
   let baseline: unknown;
-  for (const profile of ["unloaded", "default off", "explicit off"] as const) {
+  for (const profile of ["unloaded", "managed off", "explicit off"] as const) {
+    if (profile !== "unloaded") writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: profile !== "managed off" }));
     if (profile === "explicit off") writeFileSync(preferences, JSON.stringify({ version: 1, enabled: false }));
     const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
     let projectTrusted: boolean | undefined;
@@ -449,11 +449,11 @@ for (const restriction of ["held lock", "read-only directory", "closed unsaved p
       assert.deepEqual(errors, [], profile);
       if (saved && profile !== "unloaded") {
         assert.equal(notices.length, 1);
-        assert.match(notices[0], /^Archeologist discovery paused: Error: EACCES.*archeologist\.json/);
+        assert.match(notices[0], /^Context junkie discovery paused: Error: EACCES.*context-junkie\.json/);
       } else assert.deepEqual(notices, [], profile);
       assert.deepEqual(readdirSync(agentDir).sort(), filesBefore);
       assert.deepEqual(bridge.registrations, []);
-      assert.ok(sessionManager.getEntries().every(entry => entry.type !== "custom" || !entry.customType.startsWith("archeologist.")));
+      assert.ok(sessionManager.getEntries().every(entry => entry.type !== "custom" || !entry.customType.startsWith("context-junkie.")));
     } finally {
       session.dispose();
       chmodSync(agentDir, 0o700);

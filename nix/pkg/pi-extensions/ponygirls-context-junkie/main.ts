@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { directoryIdentity, renderProjectContextFile, type AccessDirectory, type ContextFile } from "../context-rules/rules.ts";
 
-export const SNAPSHOTS = "archeologist.nested";
+export const SNAPSHOTS = "context-junkie.nested";
 const LIMIT = 128 * 1024;
 const READER = fileURLToPath(new URL("../context-rules/instruction-reader.cjs", import.meta.url));
 const PATH_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);

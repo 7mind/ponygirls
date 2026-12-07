@@ -16,8 +16,8 @@ export interface AdmissionRegistration extends RootBinding {
   provide: AdmissionProvider;
   respond(unregister: () => void): void;
 }
-export const ADMISSION_PROVIDER_CHANNEL = "ponygirls:archeologist:admission-provider:v1";
-export const INVENTORY_CHANNEL = "ponygirls:archeologist:inventory:v1";
+export const ADMISSION_PROVIDER_CHANNEL = "ponygirls:context-junkie:admission-provider:v1";
+export const INVENTORY_CHANNEL = "ponygirls:context-junkie:inventory:v1";
 
 interface Events { emit(channel: string, data: unknown): void }
 function request<T>(bus: Events, channel: string, binding: RootBinding): T | undefined {

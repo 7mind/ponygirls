@@ -5,7 +5,7 @@ import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { applyScopedSettingsChanges, ScopedSettingsController, type ScopedSettingsAction, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
 import { discoveryFields } from "../preferences.ts";
-import { ArcheologistPane } from "../src/pane.ts";
+import { ContextJunkiePane } from "../src/pane.ts";
 import type { PaneInventory } from "../view-contract.ts";
 import type { InventoryRow } from "../../context-rules/bridge.ts";
 
@@ -13,7 +13,7 @@ const explorer: InventoryRow = { agentId: "01234567-explorer", parentId: null, l
 const docs: InventoryRow = { agentId: "01234567-docs", parentId: explorer.agentId, label: "docs", state: "closed", paths: ["/shared", "/nested", "/deeper"], complete: true };
 const fieldOrder = ["enabled", "mainNested", "nested", "worktree", "parent", "global"] as const;
 
-const defaults = { enabled: false, mainNested: true, nested: true, worktree: true, parent: true, global: true };
+const defaults = { enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true };
 
 function fixture(rows: InventoryRow[] | undefined, bindings: KeybindingsConfig = {}) {
   let data: PaneInventory = { mainPaths: ["/main", "/main"], subagents: rows };
@@ -23,7 +23,7 @@ function fixture(rows: InventoryRow[] | undefined, bindings: KeybindingsConfig =
     apply(scope, changes) { store = { ...store, [scope]: applyScopedSettingsChanges(discoveryFields, fieldOrder, store[scope], changes) }; }, applied() {},
   } });
   const applied: ScopedSettingsAction[] = [];
-  const pane = new ArcheologistPane({ inventory: () => data, settings, keys: new KeybindingsManager(TUI_KEYBINDINGS, bindings), theme: PLAIN_THEME,
+  const pane = new ContextJunkiePane({ inventory: () => data, settings, keys: new KeybindingsManager(TUI_KEYBINDINGS, bindings), theme: PLAIN_THEME,
     home: "/home/operator", render() {}, close(action) { if (action) applied.push(action); },
   });
   const input = (...bytes: string[]) => { for (const data of bytes) pane.handleInput(data); };
@@ -36,8 +36,8 @@ const DOWN = "\x1b[B", UP = "\x1b[A", END = "\x1b[F", ESC = "\x1b", ENTER = "\r"
 test("the pane combines the master switch, five scoped controls, current main and distinct session paths", () => {
   const f = fixture([docs, explorer]);
   const text = f.frame().join("\n");
-  for (const label of ["Archeologist enabled", "Main: auto-discover nested AGENTS.md", "Subagents: auto-discover nested AGENTS.md", "Subagents: worktree AGENTS.md", "Subagents: project AGENTS.md", "Subagents: global AGENTS.md"]) assert.ok(text.includes(label), label);
-  assert.match(text, /▌ Archeologist enabled\s+inherit\s+off · default\n  Main: auto-discover nested AGENTS.md\s+inherit\s+on · default/);
+  for (const label of ["Context junkie enabled", "Main: auto-discover nested AGENTS.md", "Subagents: auto-discover nested AGENTS.md", "Subagents: worktree AGENTS.md", "Subagents: project AGENTS.md", "Subagents: global AGENTS.md"]) assert.ok(text.includes(label), label);
+  assert.match(text, /▌ Context junkie enabled\s+inherit\s+on · default\n  Main: auto-discover nested AGENTS.md\s+inherit\s+on · default/);
   assert.match(text, /Main — current context files \(1\)\n\s+\/main/);
   assert.match(text, /Subagents: files received in this session \(4 unique\)/);
   assert.equal(text.match(/\/shared/g)?.length, 1);
@@ -75,10 +75,10 @@ test("unavailable preferences cannot be staged, inherited or saved; the master a
   for (let i = 0; i < 4; ++i) f.input(DOWN, " ", "r", ENTER, SAVE);
   assert.equal(f.applied.length, 0);
   f.input(END, ENTER);
-  assert.doesNotMatch(f.frame().join("\n"), /Archeologist ›/);
+  assert.doesNotMatch(f.frame().join("\n"), /Context junkie ›/);
   f.input("\x1b[H", " ", DOWN, " ", SAVE);
   await f.applied[0].run(new AbortController().signal);
-  assert.deepEqual(f.saved().session, { enabled: true, mainNested: false });
+  assert.deepEqual(f.saved().session, { enabled: false, mainNested: false });
 });
 
 test("losing the peer with a pending subagent edit does not save that scope", () => {
@@ -134,7 +134,7 @@ test("mouse hit testing opens an aggregate path on click, not press, after local
   assert.equal(f.pane.handleMouse(mouse)?.render, false);
   assert.match(f.frame(width, height).join("\n"), /Subagents:|open tree/);
   assert.equal(f.pane.handleMouse({ ...mouse, type: "click" })?.render, true);
-  assert.match(f.frame(width, height).join("\n"), /Archeologist › Subagents/);
+  assert.match(f.frame(width, height).join("\n"), /Context junkie › Subagents/);
 });
 
 test("terminal controls in labels and paths are inert; deduplication precedes home abbreviation", () => {

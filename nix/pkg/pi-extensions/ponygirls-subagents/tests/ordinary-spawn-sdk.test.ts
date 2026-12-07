@@ -75,14 +75,14 @@ async function runSpawn(t: TestContext, mode: Mode, selection: "omit" | "named" 
   }
   put(observer, `import { appendFileSync, writeFileSync } from "node:fs";
     export default pi => {
-      for (const channel of ["ponygirls:archeologist:admission:v1", "ponygirls:archeologist:admission-provider:v1"]) {
+      for (const channel of ["ponygirls:context-junkie:admission:v1", "ponygirls:context-junkie:admission-provider:v1"]) {
         pi.events.on(channel, () => appendFileSync(${JSON.stringify(eventsFile)}, channel + "\\n"));
       }
       ${mode.startsWith("provided-") || mode === "revoked" ? `pi.on("session_start", (_event, ctx) => {
         const trace = value => appendFileSync(${JSON.stringify(providerEvidence)}, value + "\\n");
         const register = (binding, provide) => {
           let revoke;
-          pi.events.emit("ponygirls:archeologist:admission-provider:v1", { ...binding, provide, respond: value => { revoke = value; } });
+          pi.events.emit("ponygirls:context-junkie:admission-provider:v1", { ...binding, provide, respond: value => { revoke = value; } });
           return revoke;
         };
         const scope = { rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd };
@@ -101,7 +101,7 @@ async function runSpawn(t: TestContext, mode: Mode, selection: "omit" | "named" 
       pi.on("tool_result", (event, ctx) => {
         if (event.toolName !== "spawn_agent" || event.toolCallId !== "root-1") return;
         let rows;
-        pi.events.emit("ponygirls:archeologist:inventory:v1", {
+        pi.events.emit("ponygirls:context-junkie:inventory:v1", {
           rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, respond: result => { rows = result; },
         });
         writeFileSync(${JSON.stringify(inventoryFile)}, JSON.stringify(rows ?? null));
@@ -178,7 +178,10 @@ async function runSpawn(t: TestContext, mode: Mode, selection: "omit" | "named" 
   } } }));
   const subagents = fileURLToPath(new URL("../index.ts", import.meta.url));
   const extensions = mode === "provided-first" ? [observer, subagents] : [subagents, observer];
-  if (mode === "off") extensions.push(fileURLToPath(new URL("../../ponygirls-archeologist/index.ts", import.meta.url)));
+  if (mode === "off") {
+    put(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: false }));
+    extensions.push(fileURLToPath(new URL("../../ponygirls-context-junkie/index.ts", import.meta.url)));
+  }
   const invoke = async (prompt: string, extra: string[] = []) => {
     const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions",
       ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/scripted", "--session-dir", sessions, ...extra, "-p", prompt], {
@@ -225,7 +228,7 @@ async function runSpawn(t: TestContext, mode: Mode, selection: "omit" | "named" 
 
 for (const mode of ["absent", "off"] as const) {
   for (const selection of ["omit", "named", "all"] as const) {
-    test(`ordinary spawn with Archeologist ${mode} and ${selection} resources`, async (t) => {
+    test(`ordinary spawn with Context junkie ${mode} and ${selection} resources`, async (t) => {
       const { root, child, journal, inventory, events } = await runSpawn(t, mode, selection);
       await t.test("keeps stock spawn descriptions and resource schemas on both provider requests", () => {
         for (const [requests, description] of [[root, ROOT_SPAWN], [child, CHILD_SPAWN]] as const) {

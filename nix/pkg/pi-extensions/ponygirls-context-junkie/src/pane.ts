@@ -54,7 +54,7 @@ interface Frame {
   actions: Hint[];
 }
 
-export class ArcheologistPane extends PanelLayout {
+export class ContextJunkiePane extends PanelLayout {
   readonly capturesViewportInput = true;
   private readonly options: PaneOptions;
   private inventory: ReturnType<typeof presentInventory>;
@@ -226,8 +226,8 @@ export class ArcheologistPane extends PanelLayout {
     const { settings, theme } = this.options;
     const state = settings.state();
     const tabs = { labels: state.scopes.map(({ scope, dirty }) => scope[0].toUpperCase() + scope.slice(1) + (dirty ? "*" : "")), active: state.scopes.findIndex(s => s.scope === state.scope) };
-    const title = frameTitle(theme, width, this.inTree ? { title: "Archeologist › Subagents", right: width >= 48 ? "This session" : undefined }
-      : { title: "Archeologist", meta: "Scope:", tabs }, "none");
+    const title = frameTitle(theme, width, this.inTree ? { title: "Context junkie › Subagents", right: width >= 48 ? "This session" : undefined }
+      : { title: "Context junkie", meta: "Scope:", tabs }, "none");
     const body = new Rows(width, theme, this.selected);
     if (this.inTree) this.tree(body); else this.overview(body, state);
     const actions = this.hints(state), hints = keyHints(theme, width, actions);

@@ -9,12 +9,13 @@ import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "../context-rules/
 const KEYS = ["enabled", "mainNested", ...DISCOVERY_KEYS] as const;
 type Preferences = Discovery & { enabled: boolean; mainNested: boolean };
 const ALL_OFF: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: false, ...DISCOVERY_OFF });
-const DEFAULTS: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: true, nested: true, worktree: true, parent: true, global: true });
-const FILE = "archeologist.json";
+const DEFAULTS: Readonly<Preferences> = Object.freeze({ enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true });
+const FILE = "context-junkie.json";
+const MANAGED_FILE = "context-junkie-defaults.json";
 const EMPTY = Object.freeze({ version: 1 });
-const ENTRY = "archeologist.preferences";
+const ENTRY = "context-junkie.preferences";
 export const discoveryFields = {
-  enabled: scopedBooleanField("Archeologist enabled", "Run automatic instruction discovery and show the editor badge."),
+  enabled: scopedBooleanField("Context junkie enabled", "Run automatic instruction discovery and show the editor badge."),
   mainNested: scopedBooleanField("Main: auto-discover nested AGENTS.md", "Discover instructions after successful file access below the main working directory."),
   nested: scopedBooleanField("Subagents: auto-discover nested AGENTS.md", "Discover rules when a subagent accesses a path below its working directory."),
   worktree: scopedBooleanField("Subagents: worktree AGENTS.md", "Load rules from the subagent checkout and allow explicitly named local instruction files."),
@@ -28,34 +29,34 @@ export function isMainSetting(key: string): boolean {
 
 type Context = Pick<ExtensionContext, "cwd" | "sessionManager" | "isProjectTrusted">;
 function document(raw: unknown): Record<string, unknown> {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !("version" in raw) || raw.version !== 1) throw new Error("Invalid Archeologist preferences version");
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !("version" in raw) || raw.version !== 1) throw new Error("Invalid Context junkie preferences version");
   return raw as Record<string, unknown>;
 }
 function enabled(raw: unknown): boolean | undefined {
   const own = document(raw);
   if (!Object.hasOwn(own, "enabled")) return undefined;
   const value = own.enabled;
-  if (typeof value !== "boolean") throw new Error("Invalid Archeologist preference: enabled");
+  if (typeof value !== "boolean") throw new Error("Invalid Context junkie preference: enabled");
   return value;
 }
 function decode(raw: unknown): Partial<Preferences> {
   const values: Partial<Preferences> = {};
   for (const [key, value] of Object.entries(document(raw))) {
     if (key === "version") continue;
-    if (!KEYS.some(k => k === key) || typeof value !== "boolean") throw new Error(`Invalid Archeologist preference: ${key}`);
+    if (!KEYS.some(k => k === key) || typeof value !== "boolean") throw new Error(`Invalid Context junkie preference: ${key}`);
     values[key as keyof Preferences] = value;
   }
   return values;
 }
 function read<T>(path: string, decode: (raw: unknown) => T): T {
-  return readJsonPreferences(path, () => decode(EMPTY), decode, "Archeologist preferences");
+  return readJsonPreferences(path, () => decode(EMPTY), decode, "Context junkie preferences");
 }
 function sessionDocument(sessionId: string, entries: readonly SessionEntry[]): unknown {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type !== "custom" || entry.customType !== ENTRY) continue;
     const data = entry.data as { sessionId?: unknown; values?: unknown } | null;
-    if (!data || typeof data.sessionId !== "string") throw new Error("Invalid Archeologist session preference");
+    if (!data || typeof data.sessionId !== "string") throw new Error("Invalid Context junkie session preference");
     if (data.sessionId === sessionId) return data.values;
   }
   return EMPTY;
@@ -82,7 +83,7 @@ function readProject<T>(cwd: string, agentDir: string, target: NonNullable<Retur
     const named = projectScope(cwd, agentDir)?.file;
     if (!named || current.dev !== target.file.dev || current.ino !== target.file.ino || current.nlink !== 1n || current.dev !== named.dev || current.ino !== named.ino) return decode(EMPTY);
     try { return decode(JSON.parse(readFileSync(fd, "utf8"))); }
-    catch (cause) { throw new Error(`Invalid Archeologist preferences in ${target.path}`, { cause }); }
+    catch (cause) { throw new Error(`Invalid Context junkie preferences in ${target.path}`, { cause }); }
   } finally { closeSync(fd); }
 }
 
@@ -95,7 +96,7 @@ export class InstructionPreferences {
     const projectTrusted = ctx.isProjectTrusted() === true && new ProjectTrustStore(this.agentDir).get(ctx.cwd) === true;
     const session = decode(sessionDocument(targets.session, ctx.sessionManager.getEntries()));
     const target = projectTrusted ? projectScope(ctx.cwd, this.agentDir) : null;
-    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, "archeologist-defaults.json"), decode), global: read(targets.global, decode),
+    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, MANAGED_FILE), decode), global: read(targets.global, decode),
       project: target ? readProject(ctx.cwd, this.agentDir, target, decode) : {}, projectTrusted, session };
   }
 
@@ -104,7 +105,7 @@ export class InstructionPreferences {
       () => sessionDocument(ctx.sessionManager.getSessionId(), entries ?? ctx.sessionManager.getEntries()),
       () => this.automaticProject(ctx),
       () => read(join(this.agentDir, FILE), document),
-      () => read(join(this.agentDir, "archeologist-defaults.json"), document),
+      () => read(join(this.agentDir, MANAGED_FILE), document),
     ];
     const reached: unknown[] = [];
     let active: boolean | undefined;
@@ -114,7 +115,7 @@ export class InstructionPreferences {
       active = enabled(raw);
       if (active !== undefined) break;
     }
-    if (!active) return { ...ALL_OFF };
+    if (!(active ?? DEFAULTS.enabled)) return { ...ALL_OFF };
     const [session, project, global, managed] = layers.map((layer, i) => decode(i < reached.length ? reached[i] : layer()));
     return { ...DEFAULTS, ...managed, ...global, ...project, ...session };
   }

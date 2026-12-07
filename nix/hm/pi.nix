@@ -745,12 +745,12 @@ in
       description = "Load the additive pi-claude-code-subagents backend alongside the managed Claude Code provider and ponygirls-subagents.";
     };
 
-    smind.hm.dev.llm.pi.archeologist = lib.mapAttrs (name: description: lib.mkOption {
+    smind.hm.dev.llm.pi.contextJunkie = lib.mapAttrs (_: description: lib.mkOption {
       type = lib.types.bool;
-      default = name != "enabled";
+      default = true;
       inherit description;
     }) {
-      enabled = "Enable Archeologist automatic instruction discovery and its editor badge.";
+      enabled = "Enable Context junkie automatic instruction discovery and its editor badge.";
       mainNested = "Discover nested instructions after successful main-session file access.";
       nested = "Discover nested instructions after successful subagent file access.";
       worktree = "Load instructions in the subagent checkout and allow named local instruction files.";
@@ -1193,7 +1193,7 @@ in
             # file ~/.pi/agent/subagents-policy.json: repos for `sandbox`
             # children, nesting, model, and gate limits).
             "${piExtensions}/ponygirls-subagents"
-            "${piExtensions}/ponygirls-archeologist"
+            "${piExtensions}/ponygirls-context-junkie"
             # Shared project journals outside repositories; explicitly selected model, default off.
             "${piExtensions}/ponygirls-historian"
             # One `recall` tool over the recall sources of a session (the Historian's journal, the context
@@ -1254,7 +1254,7 @@ in
       home.file."${piCfg.configDir}/subagents-policy.json".source = piSubagentsPolicyJson;
     })
     {
-      home.file."${piCfg.configDir}/archeologist-defaults.json".text = builtins.toJSON ({ version = 1; } // cfg.pi.archeologist);
+      home.file."${piCfg.configDir}/context-junkie-defaults.json".text = builtins.toJSON ({ version = 1; } // cfg.pi.contextJunkie);
     }
     (lib.mkIf (piCfg.historian.journalRoot != null || piCfg.historian.model != null) {
       home.file."${piCfg.configDir}/historian-defaults.json".text = builtins.toJSON {

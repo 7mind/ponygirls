@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseScopedToggleCommand, parseToggleCommand } from "@ponygirls/pi-settings";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, formatCount, type ArgumentChoice, type BorderBadge } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, completeArgument, formatCount, providePonyEntry, type ArgumentChoice, type BorderBadge } from "@ponygirls/pi-ui";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { registerAdmissionProvider, requestInventory, type AdmissionProvider } from "../context-rules/bridge.ts";
 import { DISCOVERY_OFF, type ContextFile } from "../context-rules/rules.ts";
@@ -11,17 +11,17 @@ import { InstructionPreferences } from "./preferences.ts";
 
 type Settings = ReturnType<InstructionPreferences["effective"]>;
 
-const COMMAND = "archeologist";
-const GLYPH = "🏺";
-const USAGE = "/archeologist [on|off|inherit|status|default on|default off|<session|project|global> <on|off|inherit>]";
+const COMMAND = "context-junkie";
+const GLYPH = "🗑️";
+const USAGE = `/${COMMAND} [on|off|inherit|status|default on|default off|<session|project|global> <on|off|inherit>]`;
 const SCOPES = ["session", "project", "global"];
 const choice = (token: string, description: string, continues: boolean): ArgumentChoice => ({ token, label: token, description, continues });
-const toggles = [choice("on", "Enable Archeologist", false), choice("off", "Disable Archeologist", false)];
+const toggles = [choice("on", "Enable Context junkie", false), choice("off", "Disable Context junkie", false)];
 const inherit = choice("inherit", "Remove this scope override", false);
 
 function completeArguments(prefix: string) {
   return completeArgument(prefix, previous => {
-    if (previous.length === 0) return [...toggles, inherit, choice("status", "Show Archeologist settings", false),
+    if (previous.length === 0) return [...toggles, inherit, choice("status", "Show Context junkie settings", false),
       choice("default", "Change the global default", true), ...SCOPES.map(scope => choice(scope, `Change ${scope} override`, true))];
     if (previous.length === 1) {
       const scope = previous[0].toLowerCase();
@@ -32,7 +32,7 @@ function completeArguments(prefix: string) {
   });
 }
 
-export default function archeologist(pi: ExtensionAPI): void {
+export default function contextJunkie(pi: ExtensionAPI): void {
   const prefs = new InstructionPreferences(getAgentDir());
   let current: ExtensionContext | undefined;
   let id: string | undefined;
@@ -74,7 +74,7 @@ export default function archeologist(pi: ExtensionAPI): void {
         pi.sendUserMessage(`/${command.name}`, { expandPromptTemplates: true });
         return { handled: true };
       },
-    }), { placement: "borderBottomLeft", order: BORDER_ORDER.archeologist });
+    }), { placement: "borderBottomLeft", order: BORDER_ORDER.contextJunkie });
   }
 
   function syncAdmission(ctx: ExtensionContext) {
@@ -98,12 +98,13 @@ export default function archeologist(pi: ExtensionAPI): void {
       next = prefs.effective(ctx, entries);
       diagnostic = undefined;
     } catch (error) {
-      const detail = `Archeologist discovery paused: ${String(error)}`;
-      if (detail !== diagnostic) {
+      const reason = String(error);
+      if (reason !== diagnostic) {
+        const detail = `Context junkie discovery paused: ${reason}`;
         if (ctx.mode === "tui" || ctx.mode === "rpc") ctx.ui.notify(detail, "error");
         else console.warn(detail);
       }
-      diagnostic = detail;
+      diagnostic = reason;
     }
     settings = next;
     if (!next?.mainNested) { turn?.cancelDiscovery(); turn = undefined; }
@@ -129,6 +130,7 @@ export default function archeologist(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", (_event, ctx) => {
     reset(); revokeAdmission(); current = undefined; id = undefined; base = []; runFiles = undefined;
+    settings = undefined; diagnostic = undefined;
     if (badgeCount !== undefined) ctx.ui.setWidget(COMMAND, undefined);
     badgeCount = undefined;
   });
@@ -196,24 +198,30 @@ export default function archeologist(pi: ExtensionAPI): void {
             : { key: "enabled", op: "set", value: action.enabled } as const;
           prefs.apply(pi, ctx, action.scope, [change]);
           const active = settingsApplied(ctx);
-          if (active) ctx.ui.notify(`Archeologist: ${active.enabled ? "ON" : "OFF"}`, "info");
-        } catch (error) { ctx.ui.notify(`Archeologist: ${String(error)}`, "error"); }
+          if (active) ctx.ui.notify(`Context junkie: ${active.enabled ? "ON" : "OFF"}`, "info");
+        } catch (error) { ctx.ui.notify(`Context junkie: ${String(error)}`, "error"); }
         return;
       }
       if (ctx.mode !== "tui" || !ctx.hasUI) {
         if (args.trim()) {
           const active = settingsApplied(ctx);
-          if (active) ctx.ui.notify(`Archeologist: ${active.enabled ? "ON" : "OFF"}`, "info");
+          if (active) ctx.ui.notify(`Context junkie: ${active.enabled ? "ON" : "OFF"}`, "info");
         }
         return;
       }
       if (pane) { pane.abort(); return; }
-      const dialog = pane = new AbortController();
       const rows = () => requestInventory(pi.events, { rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
-      const controller = prefs.controller(pi, ctx, () => rows() !== undefined, () => { settingsApplied(ctx); });
+      let controller: ReturnType<InstructionPreferences["controller"]>;
       try {
-        const { openArcheologist } = await import("./view.ts");
-        await openArcheologist(ctx, controller, () => {
+        controller = prefs.controller(pi, ctx, () => rows() !== undefined, () => { settingsApplied(ctx); });
+      } catch (error) {
+        ctx.ui.notify(`Cannot open Context junkie settings: ${String(error)}`, "error");
+        return;
+      }
+      const dialog = pane = new AbortController();
+      try {
+        const { openContextJunkie } = await import("./view.ts");
+        await openContextJunkie(ctx, controller, () => {
           const native = ctx.getSystemPromptOptions().contextFiles ?? [];
           const nested = nestedFiles(ctx, native);
           return { mainPaths: [...new Set([...native, ...nested].map(f => f.path))], subagents: rows() };
@@ -222,6 +230,17 @@ export default function archeologist(pi: ExtensionAPI): void {
         controller.dispose();
         if (pane === dialog) pane = undefined;
       }
+    },
+  });
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: COMMAND, title: "Context junkie", glyph: GLYPH, order: PONY_ORDER.contextJunkie,
+    actions: [{ key: PONY_ENTER, label: "settings", command: COMMAND }],
+    summary: ctx => {
+      if (matches(ctx)) {
+        if (diagnostic !== undefined) return { state: { text: "discovery paused", state: "error" }, facts: [[{ label: "Reason", value: [{ text: diagnostic }] }]] };
+        if (settings?.enabled) return { state: { text: "on", state: "ok" }, facts: [[{ label: "Main nested discovery", value: [{ text: settings.mainNested ? "on" : "off" }] }]] };
+      }
+      return { state: { text: "off", state: "settled" }, facts: [] };
     },
   });
 }

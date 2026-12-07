@@ -486,7 +486,7 @@ export default function (pi: ExtensionAPI): void {
   async function upgradeForDiscovery(binding: SessionBinding, ctx: ExtensionContext, signal: AbortSignal | undefined): Promise<SessionBinding> {
     const { created, reserved, resident, runnable, queued } = binding.supervisor.capacity();
     if (created !== 0 || reserved !== 0 || resident !== 0 || runnable !== 0 || queued !== 0 || binding.supervisor.needsRecovery) {
-      throw new Error("UPGRADE_RESTART_REQUIRED: this retained subagent runtime cannot admit Archeologist instructions; restart Pi to use discovery for new children");
+      throw new Error("UPGRADE_RESTART_REQUIRED: this retained subagent runtime cannot admit Context junkie instructions; restart Pi to use discovery for new children");
     }
     signal?.throwIfAborted();
     const slot = attachment;

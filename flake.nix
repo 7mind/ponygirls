@@ -1106,7 +1106,7 @@
           '';
           # The full suite requires Linux /proc process identity and bubblewrap.
           ponygirls-subagents = checkContextExtension "ponygirls-subagents";
-          ponygirls-archeologist = checkContextExtension "ponygirls-archeologist";
+          ponygirls-context-junkie = checkContextExtension "ponygirls-context-junkie";
           podman-module = import ./nix/tests/podman-module.nix { inherit pkgs nixpkgs; podmanModule = self.nixosModules.podman; };
           crawl4ai-startup = import ./nix/tests/crawl4ai-startup.nix { inherit pkgs; package = self.packages.${system}.crawl4ai; };
           oci-images = import ./nix/tests/oci-images.nix { inherit pkgs; oci = self.lib.oci { inherit pkgs; }; };
