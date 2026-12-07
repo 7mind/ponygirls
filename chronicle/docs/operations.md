@@ -1192,14 +1192,33 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
 
 ## The old search columns and their index (migration 043)
 
+**Which release this section speaks of, and what has happened since it was written** (a paragraph of the unit of
+"Vectors of a `text` space (migration 044)", added on 2026-12-07). In this section "this release" is the release that
+brought migration 043, and "the release before" is the release without that migration, as the section's second
+paragraph says. It is not the release of "Vectors of a `text` space (migration 044)", whose start runs the file of
+migration 043 and then the file of migration 044. The release that brought migration 043 runs on the team's deployment
+since 2026-12-07 (the deployment's Helm revision 76; the service's pod started at 19:15:38 UTC). Read there at
+19:46:49 UTC of that day: the ledger had row 43, no relation was named `ch_search_fts`, and the database was
+482,292,586,175 bytes; at 19:04:45 UTC, before that start, it had been 485,816,571,583 bytes. Both are read-only
+readings of the embedding-models campaign, its readings 66 and 67, one statement each: the earlier one read the
+database's size and the sessions of the service's role, the later one the size, the ledger's rows from 40 on, the
+relations of that name and the registry of embedding spaces. How long that start took was not read, and no way back
+was tried there. The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and 394
+ms of the release before, and the starts that failed) are the reviewer's and are of starts without migration 044. A
+start of the release that has both migrations also runs the file of migration 044, which on a database that has not
+had it takes the registry's `ACCESS EXCLUSIVE` lock ("The first start of this release" under "Vectors of a `text`
+space (migration 044)"): no such start was timed by that review, and no record of the release with migration 044 times
+one.
+
 From this release on no publication writes the two old `tsvector` columns named `document` (`ch_chunks.document`,
 `ch_search_chunks.document`), and the full-text index `ch_search_fts` over the second is dropped. No statement of the
 server reads either (the reading of its sources by the unit's author and by its reviewer): every search reads the word
 lists ([Word lists](#word-lists-migration-036)). No answer of a search, a publication, a read or a count changes. The
 specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R24 and O6.
 
-**This release has not run on production, and nothing of this section was tried there:** no start, no drop, no build and
-no way back. What is called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
+**When this section was written this release had not run on production, and nothing of this section had been tried
+there** (the paragraph above has what has happened since): no start, no drop, no build and no way back. What is
+called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
 release and of the release before it, on one test cluster of his own: a local disk, `fsync` off, 128 MB of shared
 buffers, small or synthetic data, a host loaded by other work. Its times are that cluster's and say nothing of
 production's. Sizes in MB are as PostgreSQL prints them. "The release before" is the release without migration 043; what
@@ -1261,9 +1280,14 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
   Without one its start builds the index, which is the next item.
 - **Rollback.** The migration has no down-script. Where the build of the index outlasts the statement timeout, the
   release before does not start until an operator has built the index again. Nothing of this item was tried on
-  production: the unit has not run there. The item rests on the review of the unit (2026-12-07), which ran the way back
-  with the code of both releases on the cluster described above; every time is that cluster's and none is production's,
-  and a sentence that has another source names it.
+  production: when this was written the unit had not run there; since then its start and the drop have happened there,
+  and the way back has not (the paragraph under the section's heading). The item rests on the review of the unit
+  (2026-12-07), which ran the way back with the code of both releases on the cluster described above; every time is
+  that cluster's and none is production's, and a sentence that has another source names it.
+  **Two ways back, told apart.** This item is of a way back to a release before migration 043. From the release of
+  "Vectors of a `text` space (migration 044)" back to the release that brought migration 043, nothing of this item is
+  needed: that release has no statement that makes the index, it starts without one, and the index stays dropped.
+  Either way is closed as the next sentence says.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
@@ -2998,19 +3022,24 @@ archive is converted. The first start that registers a `text` space is a one-way
 step" below), beside the one of a change of the model. The specification is
 `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`. In a quotation below `<id>` stands for the 64
 hexadecimal digits of a space's id and `<s>` for the first 32 of them. *The native run* below is one run, made once on
-2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: this release's, that of
-the release before it, which has the gate of "The one-way step", and that of one build without the gate. What it
-showed is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed
-rehearsal* below is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's
-code as it stood that day, before the old search columns stopped being written (migration 043). It ran on a sample
-that is a third of the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct
-texts, at 768 dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's
-mean width in the old `document` column, once into a `piece` space that a release before the stored forms had
-registered and once into a `text` space that the measured server's start registered; each space's vector index was
-built at once over the loaded rows, and both databases were read into memory. The service's role had 64 MB of
-`work_mem` and a statement timeout of 30 s; one search ran at a time, its query's vector given at once by a stub;
-other work shared the host throughout. The searches ran in two rounds, the forms in the opposite order in the second:
-a pair of figures below is of the first round and of the second. What it showed is in
+2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: an earlier build of
+this release's code (`d682a6f70`, from before its merges with the word search: its migration carried the number 043
+then, and the word search's migration 043 was not in it); `main` at `6551bc573`, which has the gate of "The one-way
+step" and not the word search's migration 043; and `main` at `1936d9ca7`, a build without the gate. No run in this
+release's records starts the release that is deployed today (`main` at `8477286fa`, which has migration 043) natively
+beside this code; the rollback rehearsal does (`chronicle/scripts/test-rollback-rehearsal.sh`), and the landing's
+verification runs it. What the native run showed is in
+`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed rehearsal* below
+is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's code as it stood
+that day, before the old search columns stopped being written (migration 043). It ran on a sample that is a third of
+the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct texts, at 768
+dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's mean width in
+the old `document` column, once into a `piece` space that a release before the stored forms had registered and once
+into a `text` space that the measured server's start registered; each space's vector index was built at once over the
+loaded rows, and both databases were read into memory. The service's role had 64 MB of `work_mem` and a statement
+timeout of 30 s; one search ran at a time, its query's vector given at once by a stub; other work shared the host
+throughout. The searches ran in two rounds, the forms in the opposite order in the second: a pair of figures below is
+of the first round and of the second. What it showed is in
 `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS-two.md`. A sentence below that says "the
 run" or "a run" without one of the two names is of an earlier run.
 
