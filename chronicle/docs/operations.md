@@ -3575,40 +3575,47 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* Where so few pieces are visible that a first pass ends its
-    walk at its 200,000 entries before 1,000 of them have passed, the leg is short: the server counts the leg's
-    visible set and, where that holds at most 20,000 pieces, ranks it exactly (`CONTRACT.md`; a larger set is asked of
-    the index again under the wider budget, as for the one search of the `piece` space above). With 4,375 and with
-    2,232 pieces visible by the `project` filter this happened in 143 and in 144 of the 144 searches, in each form and
+  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
+    leg's visible set counted, up to 20,001 pieces. Where the pass has returned as many pieces as the set holds, the
+    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 20,000 pieces, the
+    statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
+    index under the wider budget, as for the one search of the `piece` space above; and a leg that is still short
+    after its second execution is refused `unavailable` (`CONTRACT.md`). In the timed rehearsal, with 4,375 and with
+    2,232 pieces visible by the `project` filter, a first pass ended its walk at its 200,000 entries with fewer pieces
+    than its set held, and a count and an exact pass followed, in 143 and in 144 of the 144 searches, in each form and
     round. A search of those sets, as the client timed it, took 28.6 to 31.3 s at the median in the `text` space and
     22.2 to 23.9 s in the `piece` space, at most 39.6 s and 29.2 s: at the median, the forms in that order, a first
     pass of 6.0 to 6.7 s and of 2.8 to 3.1 s, a count of 4.3 to 4.5 s and of 9.8 to 10.6 s, and an exact pass of 18.2
     to 20.0 s and of 9.6 to 10.4 s. No search was refused and no statement was cancelled: the longest statement, an
     exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
-  - *Where that time goes.* It is the count's and the exact pass's, in both forms: each of the two statements read all
-    1,858,117 search rows of the sessions that the reader may see, of which 4,375 or 2,232 passed the filter, because
-    it tests the filter for each search row, on metadata that it brings for that row (seen in the rehearsal's log for
-    a `project` filter; by the code the other filters of a search are tested for each search row too). So what the two
-    statements read follows what the reader may see and not what the filter leaves; the sample is a third of the
-    team's archive, and what the statements take on the whole of it, and whether each stays under the statement
-    timeout there, was not measured. The exact pass of the `text` space also joined every reference by a hash that
-    outgrew the role's 64 MB and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal
-    that did. The release before this one builds the count and the exact pass of a `piece` space over the same join
-    (read in its code; it answered no search in the rehearsal). The hybrid mode has the same count and exact pass
-    (read in the code; not asked). The archive search (the dashboard's list and its search with evidence) has a count
-    and an exact pass of its own for an operand whose first pass comes back short. Each of its restrictions is a
-    condition on a session's one row of the statement's corpus and names no search row, so it is decided once for each
-    session and not once for each search row, and the cause that the rehearsal showed for `search_sessions` is not in
-    its statements; whether its count and its exact pass read the search rows of the admitted sessions alone is
-    PostgreSQL's choice of a method for the join of the search rows to that row, which no run has shown (read in the
-    code; not asked in the rehearsal). The lexical mode has no such leg and sends neither statement (read in the
-    code); the rehearsal asked no word search, and what a word search for a text of many matches does under a filter
-    is in "Very frequent words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's
-    deployment on 2026-12-07, which ran the release before this one, a search by meaning with one tag as its filter
-    was answered `unavailable`, "operation failed", twice, the second time after about 45 s, and a word search with
-    the same tag was answered at once, with a total of 20: one deployment, one tag, one day, and no figure of the
-    archive beyond that.
+  - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
+    two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
+    passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
+    tests the filter on metadata that it brings for each search row, so a search row is read before its session's
+    filter is known (by the code the other filters of a search are tested so too). The count stops at its cap, so
+    under a filter that more than 20,000 pieces pass it need not read every row, and what follows it then is the index
+    again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
+    read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
+    and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
+    measured. The exact pass of the `text` space also joined every reference by a hash that outgrew the role's 64 MB
+    and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
+    this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
+    no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
+    archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
+    operand whose first pass comes back short. Its restrictions are conditions on the session rows of the statement's
+    corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
+    `search_sessions`, is not in its statements; how often a restriction is evaluated, and which search rows its count
+    and its exact pass read, is PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
+    2026-12-07 the plans of these two statements were read on the timed rehearsal's sample for the specification of a
+    remedy (typed statements on a loaded host, no server; not part of this release's records): under each narrow
+    restriction that was tried, in both forms, each read every search row of the table and matched it against the
+    corpus by a hash. The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
+    asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
+    words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
+    which ran the release before this one, a search by meaning with one tag as its filter was answered `unavailable`,
+    "operation failed", twice, the second time after about 45 s, and a word search with the same tag was answered at
+    once, with a total of 20: one deployment, one tag, one day, and no figure of the archive beyond that.
   - *A text of very many pieces as the query.* With the sample's text of the most pieces as the query (3,137 pieces of
     987 sessions; 30 searches a form), each form answered every search from its first pass. The `text` space's pass
     gave out at most 83 entries of its index for its 1,000 pieces, where the `piece` space's gave out up to 1,884, and
@@ -3643,10 +3650,10 @@ run" or "a run" without one of the two names is of an earlier run.
   - *A remedy for the cost of a search by meaning under a narrow filter.* A leg of a `text` space reads an entry's
     references and their search rows before the reader's predicate rejects a piece, so a search whose filter rejects
     most pieces near its query does that work for each of them: with a fiftieth of the sessions visible the timed
-    rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. Under a filter that leaves too few
-    pieces for a first pass to fill its window, a search of either form waits for a count and an exact pass that read
-    every search row of the sessions that the reader may see ("What the timed rehearsal measured" above). No remedy
-    for either is built.
+    rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. In the timed rehearsal, under a
+    filter that left a set within 20,000 pieces which the first pass did not fill, a search of either form waited for
+    a count and an exact pass that each read every search row of the sessions that the reader could see ("What the
+    timed rehearsal measured" above). No remedy for either is built.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
