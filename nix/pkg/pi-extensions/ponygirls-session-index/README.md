@@ -369,6 +369,16 @@ step and closes its writer without a save. A worker that waits for the lease has
   is written it does not notice; a question does, and is refused with that reason, until text is next put.
 - **A restart** opens the writer on the saved graph, which the engine resumes from; what was embedded and
   stored is not embedded again, saved or not, because the vectors are in the store.
+- **A worker lives as long as its session, and the graph pays for short lives.** The engine sheds the keys of
+  vectors that are no longer live (documents of retired files) by building the graph again, which it begins at
+  a save that finds more than a quarter of the file's keys dead, and which takes three to seven minutes at
+  this host's size. A worker that is stopped during that build loses it: the saved file stays the one before,
+  and the next worker begins the build anew. So after a change that retires many files at once (other rules of
+  redaction, an emptied index) the file is renewed only once one worker holds the lease through a whole build.
+  Until then questions map the old file: they drop its dead keys, rank the first 4,096 newer vectors one by
+  one, and say how many passages beyond those were not ranked. A save that fails (a full disk) leaves a file
+  that no row names, which the next successful save or the next opening of a writer removes; the worker's look
+  fails with it, is recorded, and is tried again.
 - **Two versions.** A worker of a version that does not embed keeps the two indices as before while it holds
   the lease: what it puts has no vector, the documents it removes take their vectors with them (the vectors of
   a document that is gone are not live to the engine), and it writes nothing about the embedding. So that an
