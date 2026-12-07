@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 # On demand (not part of verify): semantic legs crowded by ≥ 200,000 invisible index entries, at production scale and
-# settings, through the native server built from this tree, once for each stored form of an embedding space's vectors
-# (StoredVector.scala), each form on an owned PostgreSQL cluster of its own (the role settings of production:
-# statement_timeout 30 s, work_mem 4 MB):
+# settings, through the native server built from this tree: once for each stored form of an embedding space's vectors
+# (StoredVector.scala) under each of two regimes of the service role's work_mem, four runs, each on an owned PostgreSQL
+# cluster of its own (the role's statement_timeout is production's 30 s in all four). The regimes, the deployment's
+# first:
+#   64MB   the team deployment's, by its chart and the operations text (chronicle/docs/operations.md, the place
+#          index's "Memory": "Production's role has 64 MB");
+#   4MB    the default of the repository's PostgreSQL module (nix/postgres/options.nix, workMem), which a deployment
+#          through the module has unless it states another.
+# Both, because the memory decides which of its two bounds ends a leg's first pass: the scan's memory is
+# hnsw.scan_mem_multiplier (4, CandidatePolicy.scanMemoryMultiplier) times work_mem. Under 4MB that is 16 MB, which
+# ends the walk of the vector index before hnsw.max_scan_tuples (200,000) can; under 64MB it is 256 MB, and the
+# 200,000 entries end it. The invisible entries planted here are more than that bound. Before 2026-12-07 the check ran
+# under 4MB alone, in both forms. A run sets the memory for the role, reads it back from a new session of the role
+# before its first phase and in the session of its own statement of the first pass, and ends where it is another.
+# The forms:
 #   piece  a vector in each chunk and in each search row, the HNSW index over the search rows. The space's row is
 #          written before the server's first start as the release before the forms registered one: the form of every
 #          deployed archive until its first model change;
@@ -18,11 +30,12 @@
 #   dead         the same rows rolled back (dead until VACUUM, as retired rows),
 # and in each state semantic, hybrid and project-filtered searches through MCP and Archive search through the browser
 # protocol must answer the complete window (compared with the exact nearest visible chunks) or fail `unavailable`,
-# never a short one; the leg's first pass alone (production budget, by SQL) shows the shortfall it repairs. The budget
-# and the assertions are the same in both forms. Every assertion prints `ok - <form>, …`; each form ends with a line of
-# JSON, its summary; the run fails if a form fails, and a form that fails does not keep the other from running. About
-# 5 minutes and 12 GB for the form piece (N = 220,000; 2026-11); 8 GB more for the form text, which was not timed with
-# the native server (2026-12). From the repository root:
+# never a short one; the leg's first pass alone (production budget, by SQL, as the service's role) shows the shortfall
+# it repairs. The budget and the assertions are the same in the four runs. Every assertion prints
+# `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
+# and a run that fails does not keep the others from running. Of two of the four runs, under 4MB: about 5 minutes and
+# 12 GB for the form piece (N = 220,000; 2026-11); 8 GB more for the form text, which was not timed with the native
+# server (2026-12). From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/ann-budget.XXXXXX)        # short: the PostgreSQL sockets live here
@@ -30,16 +43,19 @@
 #     CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #       bash chronicle/scripts/test-ann-budget.sh'
 #
-# ANN_INVISIBLE_ROWS (default 220000) sets N. Each cluster and server is stopped at the end of its form; ANN_DATA_DIR,
-# with a directory for each form, is left for the caller to remove.
+# ANN_INVISIBLE_ROWS (default 220000) sets N. Each cluster and server is stopped at the end of its run; ANN_DATA_DIR,
+# with a directory for each run (`<form>-<memory>`), is left for the caller to remove.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the native server executable built from this tree}"
 : "${POSTGRES_HOME:?run inside nix develop .#chronicle (PostgreSQL 18 with pgvector)}"
 : "${ANN_DATA_DIR:?set ANN_DATA_DIR to a new or empty directory on a disk with ≥ 30 GB free}"
 cd "$(dirname "$0")/../.."
-# Both forms, each to its end: a form that fails does not keep the other from running, and fails the run.
+# The four runs, the deployment's regime first, each to its end: a run that fails does not keep the others from
+# running, and fails the script.
 status=0
-for form in piece text; do
-  python3 chronicle/scripts/ann-budget.py "$form" || status=1
+for memory in 64MB 4MB; do
+  for form in piece text; do
+    python3 chronicle/scripts/ann-budget.py "$form" "$memory" || status=1
+  done
 done
 exit "$status"
