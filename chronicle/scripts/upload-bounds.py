@@ -2349,10 +2349,12 @@ STORED_EXCLUDED = ('ch_chunks.id', 'ch_chunks.generation', "ch_chunks.value->'id
                    'ch_context_spans.generation', 'ch_lineage_tags.lineage', 'ch_lineage_segments (which origin holds a row)')
 STORED_HELD = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
   held AS (SELECT m.kind, m.origin, m.lo_major, m.lo, m.hi_major, m.hi FROM g JOIN ch_lineage_segments m ON m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v))"""
-# A piece's fields: compared ones, and the excluded search-row revision, digested separately to show which differ.
-PIECE_FIELDS = {'chunk.value': "(c.value - 'id')::text", 'chunk.document': 'c.document::text', 'chunk.embedding': 'c.embedding::text',
+# A piece's fields: compared ones, and the excluded search-row revision, digested separately to show which differ. Not
+# among them: the old `document` columns of the chunk and of the search row, which no publication writes any more
+# (NULL; word-search specification R24).
+PIECE_FIELDS = {'chunk.value': "(c.value - 'id')::text", 'chunk.embedding': 'c.embedding::text',
                 'link.passage_ordinal': 'p.passage_ordinal::text', 'link.piece_ordinal': 'p.piece_ordinal::text', 'search.session_id': 'sc.session_id::text',
-                'search.profile': 'sc.profile', 'search.ordinal': 'sc.ordinal::text', 'search.document': 'sc.document::text', 'search.embedding': 'sc.embedding::text'}
+                'search.profile': 'sc.profile', 'search.ordinal': 'sc.ordinal::text', 'search.embedding': 'sc.embedding::text'}
 PIECE_EXCLUDED_FIELDS = {'search.revision (excluded)': 'sc.revision::text'}
 PIECE_SOURCE = """held m JOIN ch_chunks c ON m.kind='piece' AND c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi
                  LEFT JOIN ch_problem_pieces p ON p.generation=c.generation AND p.chunk_id=c.id LEFT JOIN ch_search_chunks sc ON sc.id=c.id"""
