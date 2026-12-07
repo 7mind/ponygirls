@@ -89,6 +89,8 @@
 #       --data-root="$UPLOAD_BOUNDS_DATA_ROOT" \
 #       nice -n 10 bash chronicle/scripts/test-upload-bounds.sh A|B|D|E|G|H'
 #
+# For H the command above also takes UPLOAD_BOUNDS_STAGE=l5 (the leg is of that stage), UPLOAD_BOUNDS_FORM=piece or text,
+# and the wrapper's --child-timeout-seconds=86400 (the leg ran 13 h 30 min at its own size).
 # CHRONICLE_S1_SERVER is needed by A only, MAIN_COLLECTOR, BASE_SERVER and BASE_CLI by E only, CHRONICLE_COLLECTOR by A, B, D, G and H; without
 # CHRONICLE_WEB_ROOT and CHRONICLE_CHROMIUM the dashboard download of A and B is `not run`. UPLOAD_BOUNDS_FORM=piece|text is
 # H's stored form (above; required, no default); A, B and E are of the form piece and refuse text, D and G state no form
