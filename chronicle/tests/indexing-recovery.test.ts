@@ -31,11 +31,11 @@ function run(executable: string, args: string[], input: string | undefined): str
 // the kernel's range of automatic ports as read now (a number that port 0 gave and that was released is any other
 // socket's by then: "Address already in use"), held until the test ends by a socket on the abstract Unix name
 // portHold+number, bound once on 127.0.0.1, never the kernel's own choice (port 0). The name is that fixture's, on
-// purpose: a number has one name, so the two fixtures never hand out the same one. The one bind learns less than that
-// fixture's: Node sets SO_REUSEADDR, so it finds that nothing listens on the number now and does not pass over a number
-// that only an earlier server's closed connections still hold. That is enough for the two servers here: PostgreSQL
-// binds with SO_REUSEADDR too, and the native server binds its own number again at the restart below, seconds after
-// its connections were closed.
+// purpose: a number has one name, so the two fixtures never hand out the same one. The one bind is not that fixture's:
+// Node sets SO_REUSEADDR on it, so it shows only that a listen on 127.0.0.1 succeeds for such a socket at that moment.
+// A number on which nothing is left but an earlier server's closed connections (TIME_WAIT) is passed over where that
+// server had bound without SO_REUSEADDR, and taken where it had bound with it; whether PostgreSQL or the native server
+// can then bind such a number is their own way of binding, which the probe does not show.
 const portRangeFile = '/proc/sys/net/ipv4/ip_local_port_range';
 const portBand = { start: 20_000, stop: 30_000 }, portsEnd = 65_536;
 const portHold = 'ponygirls-owned-clickhouse-port-';
