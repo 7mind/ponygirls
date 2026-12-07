@@ -2495,17 +2495,18 @@ the code and the reports and added, in a commit of its own: the next paragraph, 
 last paragraph of "Measured on production for U10", and one sentence of the operations text on an `ANALYZE` beside the
 operator's build.
 
-*The tree that lands is not the tree the reader checked.* The reader's check and both runs of deliberate faults saw the
-first landing branch (`751021ef1`). Minutes after the check another campaign landed on the main line and took the
-migration's number (U10-J), and the branch was made again on 2026-12-07: thirteen of its commits picked onto the newer
-main line, three small conflicts resolved with both sides kept (a test file, the start, the resource line), one commit
-that gives the migration the number 042, the correction of U10-R, these texts, and one comment of the count (it said
-that a scope has no index on the lists). No reader saw that tree. The coordinator read the resolutions and the
-renumbering, and compared the unit's added and removed lines on both branches: 1,633 of the first branch's 1,637 stand
-unchanged among the 1,635 of the picks, and the others are the pinned ledger's line, which the main line had changed
-already, and the resource line, which holds the other campaign's entry beside the unit's. One run of all the backend's
-suites passed on the picked tree (273 suites, 3,174 cases), and the repository's verification is run on the tree that
-lands, as for every unit (`…/campaign/landing/u10/PREP-REPORT-2.md`, `resolution-2.diff`, `range-diff-2.txt`).
+*The tree that lands is not the tree the reader checked.* The reader's check and the second run of deliberate faults saw
+the first landing branch (`751021ef1`); the first run had been made on the unit's first tree, before its correction
+round. Minutes after the check another campaign landed on the main line and took the migration's number (U10-J), and the
+branch was made again on 2026-12-07: thirteen of its commits picked onto the newer main line, three small conflicts
+resolved with both sides kept (a test file, the start, the resource line), one commit that gives the migration the
+number 042, the correction of U10-R, these texts, and one comment of the count (it said that a scope has no index on the
+lists). No reader saw that tree. The coordinator read the resolutions and the renumbering, and compared the unit's added
+and removed lines on both branches: 1,633 of the first branch's 1,637 stand unchanged among the 1,635 of the picks, and
+the others are the pinned ledger's line, which the main line had changed already, and the resource line, which holds the
+other campaign's entry beside the unit's. One run of all the backend's suites passed on the picked tree (273 suites,
+3,174 cases), and the repository's verification is run on the tree that lands, as for every unit
+(`…/campaign/landing/u10/PREP-REPORT-2.md`, `resolution-2.diff`, `range-diff-2.txt`).
 
 | Item | Change | Where | Source |
 |---|---|---|---|
