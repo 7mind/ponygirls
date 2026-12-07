@@ -16,8 +16,10 @@ the piece's search row (`ch_search_chunks.embedding`: the sampled query vectors,
 vector index over the search rows (`ch_search_hnsw_d<d>`). A piece of a space of the form `text` has no vector in its
 search row, and that space has an index of its own. Where the reader's target space is of the form `text` the probe
 measures nothing: without --dimensions its lookup of the space's dimensions finds no row and it ends there with a
-Python error (IndexError), rolled back, with no file written; with --dimensions a baseline run finds no visible row
-to sample and is ABORTED (exit 2). Read from the code, not observed. No probe of the leg of a `text` space is built.
+Python error ("IndexError: list index out of range", exit status 1), rolled back, with no file written; with
+--dimensions a baseline run finds no visible row to sample and is ABORTED ("only 0 visible rows for <reader>", exit
+status 2). Observed once, on 2026-12-07, against a cluster of the ANN budget check of the form `text` (300,100 search
+rows, none with a vector in the row). No probe of the leg of a `text` space is built.
 
 The connection is libpq's: PGHOST, PGPORT, PGDATABASE, PGUSER and a password file or service (`--dsn` instead); the probe
 never reads or prints credentials. It writes nothing to the database and makes no model call: its query vectors are
