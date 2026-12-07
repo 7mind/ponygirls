@@ -56,7 +56,8 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
   *
   * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
-  * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
+  * returned row (with the tags the row carries, [[ArchiveRows.shown]]) and, for a cursor's anchor, the key read again;
+  * PostgreSQL charges the rows of its page relation. */
 trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   /** The configuration of the archive's process, of which a search reads the dimensions of the embedding space: a
     * query's vector and a piece's are of that many, as PostgresSearch and PostgresArchiveIndex take them from the

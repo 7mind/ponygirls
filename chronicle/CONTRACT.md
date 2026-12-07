@@ -397,6 +397,19 @@ between pages; client deduplication does not guarantee complete enumeration.
 
 Both relevance flags are required in the current wire format; missing flags do not receive compatibility defaults. All column enums, limits, model failures and query language remain unchanged. No migration, embedding/profile change or reindex is required.
 
+`ArchiveRow.tags` is the first 32 of the session's tags, not the whole list
+(owner decision Q111; no wire change, 1.9.0), on a page of `Archive` and of
+`ArchiveSearch` alike. A session's tags are its HEAD metadata's and, while its
+owner's indexing is on, the generated ones of its published generation, each
+once, in the order of their Unicode-lowercase folds and then of the tags
+themselves, both by code point. A session with at most 32 shows all of them; of
+a longer list no reply carries the rest or their number: the length of `tags`
+is what the row carries, not how many tags the session has. `tag:` and the Tags
+column order read the whole list: `tag:` selects a session by any of its tags,
+also one its row does not show, and Tags orders by the session's first tag,
+which is the row's first. `head.metadata.tags` is unchanged: the HEAD
+metadata's own, at most 32.
+
 ArchiveRow.head.view is archive-only HEAD; publishedView and matchedView are
 separate immutable pins. A representative matchedView does not prove that every
 Boolean term matches the same revision. Both dialog panes must retain the same
@@ -620,7 +633,8 @@ pretending their revisions are identical. Summary is null for Literal and the
 selected stored chunk summary for Semantic.
 
 `ArchiveSearchPolicy` bounds page size to10 and matches per row to2. Mandatory
-cumulative source/locator admission is256KiB, including selected page metadata,
+cumulative source/locator admission is256KiB, including selected page metadata
+(of a session's tags the at most 32 its row carries, once),
 lookahead, cursor-anchor materialization, view projections and selected complete
 chunk JSON; admission occurs before selected variable-sized fields are fetched
 or decoded. Caller source budgets are additionally charged, never enlarged.

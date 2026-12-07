@@ -5,14 +5,22 @@ import java.time.Instant
 
 /** What the storage port fixes of an archive page (owner decision Q254), stated over the rows a page returns, so that
   * it holds of every backend's answer and can be checked on the answer alone: what a field of an archive expression
-  * means ([[holds]]), the order of a row's tags ([[tags]]), the key by which a column orders a row ([[key]]), the order
-  * of a column-ordered page ([[ordering]]) and where a page continues after a cursor's position ([[after]]). PostgreSQL
-  * computes each in SQL (PostgresArchiveIndex); the in-memory index applies this object; ArchiveIndexContract checks
-  * every page of both against it, and SearchRulesPostgresTest holds PostgreSQL's answers over generated values to it. */
+  * means ([[holds]]), the order of a session's tags ([[tags]]) and how many of them a row carries ([[shown]]), the key
+  * by which a column orders a row ([[key]]), the order of a column-ordered page ([[ordering]]) and where a page
+  * continues after a cursor's position ([[after]]). PostgreSQL computes each in SQL (PostgresArchiveIndex); the
+  * in-memory index applies this object; ArchiveIndexContract checks every page of both against it, and
+  * SearchRulesPostgresTest holds PostgreSQL's answers over generated values to it.
+  *
+  * One rule is not of the returned row alone (owner decision Q111): a row shows the first [[shownTags]] of its
+  * session's tags, while the field `tag:` and the order by Tags are decided by the session's whole list. The order's
+  * key is the session's first tag, which every row shows, so [[key]], [[ordering]] and [[after]] hold of a returned
+  * row as of the whole one; `tag:` may select a row by a tag the row does not show, so [[holds]] of a tag is exact of
+  * a returned row only while the row carries fewer than [[shownTags]] tags: such a row carries all its session has. */
 object ArchiveRows {
   private val byFoldThenText: Ordering[(String,String)] = Ordering.Tuple2(using TextOrder.codePoints,TextOrder.codePoints)
-  /** The tags of a row: the tags of the head's metadata and, of its published generation, the generated ones, each
-    * once as it is stored, ordered by their folds and then by themselves, both by code point (`Tag` before `tag`). */
+  /** The tags of a session: the tags of the head's metadata and, of its published generation, the generated ones, each
+    * once as it is stored, ordered by their folds and then by themselves, both by code point (`Tag` before `tag`). A
+    * page's field `tag:` and its order by Tags read this whole list; a row carries its start ([[shown]]). */
   def tags(values: Iterable[String]): List[String] = values.toList.distinct.sortBy(tag => (TextFold.fold(tag),tag))(using byFoldThenText)
   /** How many of its session's tags a row carries (owner decision Q111): one value for every backend. */
   val shownTags=32
@@ -24,7 +32,8 @@ object ArchiveRows {
     * ([[TextFold.same]]); the owner and a recorded yolo profile exactly; the status is the state of the head's job as
     * the row shows it, `unscheduled` a head without one; `after` holds from its instant on and `before` up to its
     * instant, both of the row's last timestamp, and neither of a row without one. A value the row does not have (no
-    * project, no model) is equal to nothing. */
+    * project, no model) is equal to nothing. A tag is one of the session's tags: `row` is to carry all of them
+    * ([[tags]]), as a returned row does that carries fewer than [[shownTags]]. */
   def holds(predicate: ArchivePredicate,row: ArchiveRow): Boolean = {
     val metadata=row.head.metadata
     predicate match {
@@ -55,7 +64,7 @@ object ArchiveRows {
   /** The key by which `sort` orders a row, None for a row that has no value there (its place is after every row that
     * has one, in both directions): the seconds of the last timestamp since the epoch with nine fraction digits, the
     * message count, the fold of the title, the owner, the project, the branch, the producer, the source format or the
-    * model, the state of the head's job, the fold of the row's first tag. */
+    * model, the state of the head's job, the fold of the row's first tag, which is its session's first. */
   def key(sort: ArchiveSort,row: ArchiveRow): Option[Key] = {
     val metadata=row.head.metadata
     def folded(value: Option[String]): Option[Key] = value.map(text => Key.Text(TextFold.fold(text)))

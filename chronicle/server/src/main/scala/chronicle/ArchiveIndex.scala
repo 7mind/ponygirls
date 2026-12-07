@@ -43,9 +43,13 @@ object ArchiveRanking {
   *    revision (`head`, whose view has no generation), its last timestamp (the latest of its messages' times, else its
   *    metadata's end, else its start) and message count, the job of the head revision under the owner's target profile
   *    as `SessionReads.statuses` shows a job, and, only while the owner's indexing is on, what is published of the
-  *    session: the published view, its format and the published generation's tags among the row's tags
+  *    session: the published view, its format and the published generation's tags among the session's tags
   *    ([[ArchiveRows.tags]]). A published generation that is not in the current passage format fails the page
   *    (`projection`).
+  *  - '''Tags.''' A row carries the first [[ArchiveRows.shownTags]] of its session's tags in their order
+  *    ([[ArchiveRows.shown]]; owner decision Q111), all of them when the session has no more, and nothing says how
+  *    many there are beyond them. The field `tag:` and the order by Tags are decided by the session's whole list: `tag:`
+  *    selects a session by any of its tags, also one its row does not show, and Tags orders by the session's first tag.
   *  - '''Times.''' A time of the archive is the instant `java.time.Instant.parse` reads of a text, to the
   *    nanosecond: the last timestamp, which a store derives when it stores a revision, and the bounds `after` and
   *    `before` of an expression, which may also be dates ([[ArchiveRows.holds]]). This is another rule than that of
@@ -118,7 +122,8 @@ trait ArchiveIndex {
     * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
     * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
     * nothing returned. Charged, each before it leaves the store: what the backend selects for the page with its
-    * lookahead and for a cursor's anchor, the view of each session evidence is read from ([[SessionReads]]) and the
+    * lookahead (of a session's tags the list its row carries, [[ArchiveRows.shown]], once, whatever the backend) and
+    * for a cursor's anchor, the view of each session evidence is read from ([[SessionReads]]) and the
     * rows of the evidence. The measure is the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
     * rows a backend selects to build a page is its own, so two backends may charge one search differently, while one
     * store charges the same search of the same state the same. The serialized result is at most
