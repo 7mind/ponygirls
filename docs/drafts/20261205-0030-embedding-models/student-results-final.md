@@ -63,8 +63,9 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
   family at 128 the primary interval there reaches below zero (−0.42): within the rule's bounds, and no gain shown.
 - **The stock model at 256** does not hold the conditions by any judge: primary −4.12 (−5.79 to −2.44), −2.46
   (−4.39 to −0.56) and −5.44 (−7.37 to −3.55); confirming −6.32 (−7.60 to −5.08) (section 6).
-- **The benchmark's controls** are as they should be: the random arm is far below, the baseline against itself is
-  0.00 (section 6).
+- **The benchmark's controls**: the random arm is far below by each judge; the baseline against itself is 0.00 for
+  the two judges for whom it was read (the first judge and the judge beside) and was not read for the judge of
+  another family (section 6).
 - **The run**: 78 jobs of one list, none failed, none started again, nothing removed; scripts' commit
   `59f5eef8276e9916d9e4147ff67ca0ad8a0ed389`, which is the manifest's and the result's (section 2).
 - **This is the rule's outcome and no more.** What it means in the plan's words, what it does not show and what
@@ -72,12 +73,13 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
 
 ## 2. The run and its provenance
 
-- **By whose word, and when.** The coordinator's word of 2026-12-06, 22:49 UTC, after the owner's decision (inbox
-  answer Q500, recorded 2026-12-06T21:58:09Z; the plan's 12.10) closed the window of the later queries at that
-  instant, where ruling 5 and A4 had 2026-12-08T01:00:00Z. The change of the one constant
-  (`final_prepare.WINDOW_END`) and of the texts that name it was made by another author and approved by a reviewer
-  of the second model family (commits `8be862e32` and `59f5eef82`); the rule's conditions, the slices, the arms,
-  the judges and the manifest did not change. **The window** is 2026-12-05T01:00:00Z to 2026-12-06T21:58:09Z.
+- **By whose word, and when.** The owner's decision (inbox answer Q500, recorded 2026-12-06T21:58:09Z; the plan's
+  12.10) fixed the end of the window of the later queries at 2026-12-06T21:58:09Z, where ruling 5 and A4 had
+  2026-12-08T01:00:00Z. The coordinator's word, given at 22:48 UTC by the coordinator's own account, let the run
+  start. The change of the one constant (`final_prepare.WINDOW_END`) and of the texts that name it was made by
+  another author and approved by a reviewer of the second model family (commits `8be862e32` and `59f5eef82`). The
+  rule's conditions, the slices, the arms, the judges and the form of the manifest did not change; of the manifest
+  the value of its window did. **The window** is 2026-12-05T01:00:00Z to 2026-12-06T21:58:09Z.
 - **Before the start [R]** (22:49 to 22:51 UTC): the worktree clean at `59f5eef82`, no bytecode directory under
   `scripts/`; the launchers under `student/env/` equal to the repository's `student-env/` (one, `stage3_jobs.py`,
   differed by the text that names the window's end and was copied from the repository); no directory or file of a
@@ -90,12 +92,17 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
   README's `nohup setsid` (section 8). Its last line: "queue ended: 78 done, 0 failed (), 0 not started", at
   2026-12-07T01:31:16Z. **No job failed, none was started again, nothing was removed, no claim was left** **[R]**
   (after the end: no claim of the list, of a store or of the scoring exists).
-- **The order, as the plan's 12.8 fixes it [R]** (times of each step's end, UTC): the scan 22:51:48; the queries
-  22:51:54; the reserved run 22:51:59; the draw 22:52:14; the audit of A2 22:52:51; slice S2 written 22:55:55 and
-  S2r 22:59:01; **the manifest 22:59:49**, before anything was embedded, ranked or graded; the four models' query
-  vectors, the rankings and the pools by 23:02:38; the three judges' views, options, gradings in parts and merges
-  from 23:02:39 to 00:20:21; the re-askings 00:24:47 and 00:29:14; the scoring 00:29:15 to 01:31:11 (3,716 s, four
-  measures side by side); the tables 01:31:11.
+- **The order, as the plan's 12.8 fixes it [R]** (the end of each job in the queue's status file, UTC). Before
+  the manifest: the scan 22:51:48; the queries 22:51:54; the reserved run laid out 22:51:59; the draw 22:52:14; the
+  audit of A2 22:52:51; slice S2 written 22:55:55 and S2r 22:59:01; **the manifest 22:59:49**, before anything was
+  embedded, ranked or graded. The whole run: the four models' query vectors by 23:01:14, its rankings by 23:02:30,
+  its pool 23:02:38. The reserved run: its query vectors by 23:02:50, its rankings by 23:03:40, its pool 23:03:48.
+  Each judge: the gradings in parts and then the merge, of the whole run and after it of the reserved run, then
+  its two re-askings. The first judge's merges 23:09:30 and 23:15:00, its re-askings 23:15:16 and 23:17:56; the
+  judge beside's merges 23:29:10 and 23:53:26, its re-askings 23:53:38 and 23:53:45; the judge of another family's
+  merges 00:01:11 and 00:20:26 (its last grading part ended 00:20:21), its re-askings 00:24:47 and 00:29:14. The
+  three judges' gradings ran side by side. The scoring ended 01:31:11 after 3,716 s (four measures side by side);
+  the tables 01:31:11.
 - **The manifest** (`student/final/manifest.json`, SHA-256 `5598394b2918ab9e…a66c`, which the result names): the
   window; the recorded choice and the delivered directory; the inputs and the exclusion tables; the training table
   of the chosen run (9 parts, 418,025 queries); the draw; both runs' members; the corpus's payload (19 members:
@@ -189,7 +196,8 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
 | Reserved run | 4,404 | 10,858 | 5,813 | 21,075 |
 
   10,322 pairs of the reserved run are in no list of the whole run; the others are the whole run's pairs, H′'s
-  5,813 among them. **A judge graded 31,520 pairs.**
+  5,813 among them. **31,520 pairs were sent to each judge**; at the end 31,520, 31,518 and 31,520 of them have a
+  grade (the first judge, the judge of another family, the judge beside).
 - **The judges [R]** (12.8; each graded into part files that were merged whole through `final_writers.py`; prompt
   `1e4258799821a5e1`, temperature 0, at most 96 tokens; vLLM 0.32.0; local models only).
 
@@ -208,7 +216,7 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
 | Answers of pooled pairs bound to the run's records | 31,521 | 31,532 | 31,520 |
 | Seconds of grading (after loading): whole; reserved | 241; 138 | 1,696; 861 (as its records say) | 1,335; 761 |
 
-- **The admission [R]** (12.8, point 9, and 12.9, point 4; `the_stores_are_admitted_by_their_logs` is true). For
+- **The admission [R]** (12.8, point 5, and 12.9, point 4; `the_stores_are_admitted_by_their_logs` is true). For
   each judge the log accounts for 31,520 pooled pairs in 2 gradings that sent 31,520 pairs and 2 records of asking
   again; the further answers (1, 12, 0) equal the requests of those records; 4 records of the run's jobs hold
   the bytes that every answer of a pooled pair lies in. Each store grew by exactly the pairs sent and the further
@@ -218,14 +226,15 @@ clusters, S2r 2,431 in 878. Queries with a value: the primary 226 of 226 by the 
   other is a pair of the reserved run's pool, in the lists of `eg2-256` and `eg2-128>256`. Neither is in a list of
   the chosen checkpoint or of the baseline. The bound declared beforehand (12.7) is three such pairs of a judge;
   two is within it, and the reading was made under each of the 4 × 4 assignments, 16 measures of each run. A
-  figure that differs is given with its least and most: the first pair moves the whole run's figures of R′+T′ by
-  at most 0.03 points for the chosen checkpoint (the baseline's level is 37.67 to 37.72), through the ideal
-  ranking of its query **[I]**; the second moves the reserved run's figures of `eg2-256` (−2.68 to −2.62) and
-  nothing of the chosen checkpoint at two decimals. **For the chosen checkpoint every condition, each outcome
-  and the verdict are the same under all 16.** Of the other arms one word differs with the grade: for `eg2-256`
-  in the reserved run the primary measure reads "a loss is shown" under some grades and "not decided at this
-  number of queries" under the others (the interval's upper end is −1.01 to −0.99); its condition fails under
-  all.
+  figure that differs is given with its least and most: the first pair moves the whole run's differences and
+  interval ends of R′+T′ for the chosen checkpoint at 256 and at 128, the widths the rule is read at, by no more
+  than about 0.03 points, and those of its 768 arm by up to 0.05 (the lower end of its clustered interval); the
+  baseline's level is 37.67 to 37.72. It does so through the ideal ranking of its query **[I]**. The second pair
+  moves the reserved run's figures of `eg2-256` (−2.68 to −2.62) and nothing of the chosen checkpoint at two
+  decimals. **For the chosen checkpoint every condition, each outcome and the verdict are the same under all
+  16.** Of the other arms one word differs with the grade: for `eg2-256` in the reserved run the primary measure
+  reads "a loss is shown" under some grades and "not decided at this number of queries" under the others (the
+  interval's upper end is −1.01 to −0.99); its condition fails under all.
 - **Scored queries without a value [R]**: nDCG is not defined for a query none of whose pooled pairs has a grade
   above 0 by that judge (A6, A7: "over the queries for which the measure is defined").
 
@@ -286,9 +295,11 @@ What the tables show, and no more:
   on its size (+12.66 against +8.02 to +8.03 at 256).
 - **Chronicle's queries carry about half of the pooled difference**: by the first judge at 256, R′'s 65 queries
   give 5.9 of the 12.7 points and T′'s 161 give 6.7 (the tuning split had 5.9 of 10.9 from 46 queries).
-- **The cohorts**: the difference is larger on the later queries than on the held-out ones by each judge. By the
-  judge of another family the held-out cohort's interval reaches below zero at both widths (−1.18, −0.33), and by
-  the judge beside at 128 (−1.00): above the rule's −2.0, and for that cohort alone no gain is shown by them.
+- **The cohorts**: by the point estimates of the primary measure the difference is larger on the later queries
+  than on the held-out ones, by each judge at both widths; for the guard it is the other way in all six
+  comparisons of the table above. No test of a contrast between the cohorts was made. By the judge of another
+  family the held-out cohort's primary interval reaches below zero at both widths (−1.18, −0.33), and by the judge
+  beside at 128 (−1.00): above the rule's −2.0, and for that cohort alone no gain is shown by them.
 - **A2**: without the 11 queries that a training passage holds, the primary difference at 256 is lower by 1.7, 1.2
   and 1.8 points, and its interval stays above zero by each judge at both widths. The same reading for the start
   (`student-256`): +0.86 where all queries give +1.11, by the first judge; for the stock model at 256: −4.35 where
@@ -354,7 +365,7 @@ of these texts are the harness's to that closeness, and it does not say that a r
 
 ## 8. What the run did that no rehearsal had done, and what differed
 
-**Done here for the first time [R]** (the rehearsals' record, sections 7 and 11, listed what they had not done)
+**Done here, and in no rehearsal [R]** (the rehearsals' record, sections 7 and 11, listed what they had not done)
 
 1. **The scan of the real transcripts by the final test's own command.** It ran once, 53 minutes after the
    window's end, complete in 14.4 s: 13,383 files, none unread; one file changed while read (section 3).
@@ -365,12 +376,14 @@ of these texts are the harness's to that closeness, and it does not say that a r
 3. **The three gradings into the judges' existing stores**, which held the tuning runs' answers (39,265, 37,848
    and 37,844 lines). Each grading was made in parts, merged whole and recorded by `final_writers.py`; each store
    was admitted by its log and by the run's records (section 4). The rehearsals had made new stores.
-4. **Pairs without a grade in a real grading, and the re-asking.** 9 first answers held no grade (1 of the first
-   judge, 8 of the judge of another family); 13 further requests under the stores' claims gave 7 grades; 2 pairs
-   of the judge of another family were left. **The reading under each grade was used with two pairs for the first
-   time**: 16 assignments, each measured on both runs, 62 minutes of scoring, where rehearsal (d) on the tuning
-   runs took 26 with every pair graded and 40 with one grade taken away by hand (4 assignments). The tuning
-   stage's one such pair had got its grade at the first further request.
+4. **A reading under 16 assignments of grades.** Pairs without a grade and their further requests were not new:
+   at the tuning stage the first judge left one of 39,264 pairs and none after one further request, and the judge
+   of another family left three of 37,844 and one after their further requests (the plan's 12.7). Here 9 first
+   answers held no grade (1 of the first judge, 8 of the judge of another family); the 13 further requests that
+   the rule plans (1, 12 and 0 by judge), made under the stores' claims, gave 7 grades; 2 pairs of the judge of
+   another family were left. **What this run did for the first time is the reading under each grade with two
+   pairs**: 16 assignments, each measured on both runs, 62 minutes of scoring, where rehearsal (d) on the tuning
+   runs took 26 with every pair graded and 40 with one grade taken away by hand (4 assignments).
 5. **The size**: 31,520 pairs a judge (the estimate was 40,000) and 240 queries (about 250); 6.81 GPU-hours of
    jobs (7 to 10), 5.48 of them the judge of another family's.
 6. **The final test's commands by their own names**, on the real directories: 78 of 78 jobs ended 0 at their first
@@ -396,8 +409,10 @@ a claim left by a killed job, a scoring that stopped before its result, a refusa
 5. **The estimate of the end that I gave the coordinator at 23:02 UTC (00:30 to 01:00 UTC) was exceeded by half an
    hour**: the two pairs without a grade made the judge of another family's measures sixteen-fold. The scoring ran
    four measures side by side for 62 minutes on a host that other units were using.
-6. Nothing else differed: no step was left out, repeated or reordered; no guard was changed; no file of a store, a
-   run or the manifest was touched by hand; nothing was scored, asked or graded a second time.
+6. Nothing else differed: no step was left out or reordered, and none was repeated but as the rule plans: the 13
+   further requests of pairs without a grade (1, 12 and 0 by judge; 12.7) are the only answers that were asked
+   for again. No guard was changed; no file of a store, a run or the manifest was touched by hand; nothing was
+   scored a second time.
 
 **One departure of this report's own making**: before I had taken in the coordinator's sentence that nothing
 under the private directory is written after the run, I wrote one helper there (`student/plan/b/final_read.py`, a
@@ -425,13 +440,19 @@ recommends nothing beyond it; the proposal is the coordinator's to put to the ow
 **What the outcome does not say, and what is not established**
 
 1. **Not the deployed search (A10).** The test is offline, on the benchmark's sample of the archive, by exact
-   cosine search, with Haystack's queries carried to Chronicle's corpus for T′. The index's approximation, the
-   services' filters and their hybrid ranking are not in it.
+   cosine search, with Haystack's queries carried to Chronicle's corpus for T′. For a query's candidates the
+   benchmark reproduces what `benchmark_eval.chronicle_candidate` and `haystack_candidate` read of its call: for
+   R′ a Chronicle call's `after` and `before` bounds (12.9, point 7) and its project; for H′ a Haystack call's
+   project and whether it asks for archived records; for T′ the rule of time and family alone. A call with a
+   filter that the parser refuses leaves the test, and this run had none. Nothing else of the services' filtering
+   was tested, nor the index's approximation, nor the hybrid ranking.
 2. **The corpus is not unseen text for the trained student**, in the whole run and in the reserved run alike:
    rule (e) removes a training passage that equals a corpus piece, and near-equal text stays (41.0 % of the long
    lines of sampled training passages are lines of corpus pieces: the tuning report's section 8). The reserved
-   run removes the families that were trained on, not text that families share. What is new to the student is
-   the queries: all were asked after the last record of everything it was trained on.
+   run removes the families that were trained on, not text that families share. What is new is the asking: every
+   query was asked after the last record of the training material. Its text need not be new: 12 of the 240 query
+   texts (11 of the 226 scored of R′+T′) are held by a training passage (A2), and section 5 gives the primary
+   figure without those 11 beside the figure over all.
 3. **Whose queries.** The archive's services have two users (12.10) and their agents: 226 scored queries of
    R′+T′ in 47 clusters, the later cohort's 135 in 25. The interval resamples those clusters; it says nothing of
    other users, other projects or another archive.
@@ -461,13 +482,17 @@ recommends nothing beyond it; the proposal is the coordinator's to put to the ow
     failure are shown by rehearsal or by the unit's cases only.
 12. **The baseline against itself for the judge of another family** was not read by me (section 6).
 
-**What had been parsed of these queries before the test** (A3, as completed after the reviewer's second check).
-Before this run's manifest no text of a held-out or later query was embedded, ranked, graded, printed or written,
-and no figure rests on one. Their rows or records were parsed in memory by: the lookup of the tuning queries'
-clusters, until it was made to read the tuning rows alone (12.9, point 8); the two counts of the later calls
-(2026-12-05, 13:30 UTC, and 2026-12-06T21:42:44Z, the second for the owner's decision: 12.10), which printed
-counts alone; stage 0's two scans, which kept no call; and rule (b) of the session list. The window's end was set
-by the owner with a count of queries before any scan, table, grading or score of the test existed (12.10).
+**What had been parsed of these queries before the test, and the order within it** (A3, as completed after the
+reviewer's second check). There are two boundaries. **Before the test** no text of a held-out or later query was
+embedded, ranked, graded, printed or written, and no figure of a model rests on one (A3). Their rows or records
+were parsed in memory by: the lookup of the tuning queries' clusters, until it was made to read the tuning rows
+alone (12.9, point 8); the two counts of the later calls (2026-12-05, 13:30 UTC, and 2026-12-06T21:42:44Z, the
+second for the owner's decision: 12.10), which printed counts alone; stage 0's two scans, which kept no call; and
+rule (b) of the session list. The window's end was set by the owner with a count of queries before any scan,
+table, grading or score of the test existed (12.10). **Within the run** the tables of the test's queries were
+written first (the job of the queries ended 22:51:54; the audit of A2 and the two synthetic slices followed, by
+22:59:01); the manifest binds those tables (22:59:49); every embedding, ranking and grading follows the manifest
+(section 2).
 
 ## 10. The tables, as the scoring wrote them
 
