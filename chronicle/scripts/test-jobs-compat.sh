@@ -3,12 +3,17 @@
 # R-f), its CLI alone. On one owned database the tree server runs serve-standby, the owner opted in:
 #   tokens with OperateJobs (configured and issued), a WS-minted typed token with its receipt, a token RetryJob receipt;
 #   base CLI × tree server: settings, tokens list/mint/revoke (the scoped and an unrelated token), whoami --auth bearer
-#     with a scoped token — all unchanged (typed scopes only, no header).
+#     with a scoped token — all unchanged (typed scopes only, no header);
+#   the tree server started again, this release alone: with a configuration that lacks OperateJobs for the configured
+#     token it refuses that token's PreviewRetryFailed over /api/jobs/v1 (403 with the pinned body), and a scoped token
+#     that this tree's CLI revoked before the restart is listed revoked and refused (jobs --auth bearer exits 3); with
+#     OperateJobs configured again it answers that preview 200.
 # The script went on to a rollback rehearsal with that release's server: its refusals, down-035 and down-034, the base
-# server on the same database, the tree server again. That half is retired: it could not run since 2026-12-04 (that
-# server refuses a configuration written from this tree's example), and no release before migration 035 is one to go
-# back to. scripts/test-rollback-rehearsal.sh, which began as that half, is the rehearsal against the release deployed
-# before this one; cli/test/cli.test.ts holds the tree CLI's old-server text.
+# server on the same database, and the tree server after it. That half is retired: it could not run since 2026-12-04
+# (that server refuses a configuration written from this tree's example), and no release before migration 035 is one to
+# go back to. What its last block asserted of the tree server alone is the block above (the revocation was the base
+# server's there). scripts/test-rollback-rehearsal.sh, which began as that half, is the rehearsal against the release
+# deployed before this one; cli/test/cli.test.ts holds the tree CLI's old-server text.
 # From the repository root:
 #
 #   CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
@@ -17,7 +22,7 @@
 #   "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
 #     bash chronicle/scripts/test-jobs-compat.sh
 #
-# Synthetic home, session and credentials in a private temporary directory; the server is stopped on exit.
+# Synthetic home, session and credentials in a private temporary directory; each server is stopped on exit.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the server executable built from this tree}"
 : "${CHRONICLE_CLI:?set CHRONICLE_CLI to the chronicle CLI built from this tree}"
@@ -34,6 +39,8 @@ OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
 assert Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OWNED)
+EXIT_AUTH = 3
+PINNED = b'{"code":"forbidden","message":"browser session required"}'
 READY_SECONDS = 60
 checks = []
 
@@ -187,6 +194,24 @@ def main():
                 check(f'base CLI × tree server: tokens revoke of the {name} token', True)
             whoami = ok(BASE_CLI, tree, 'base-cli', 'whoami', '--auth', 'bearer', token=root / 'scoped-b')['Whoami']['user']
             check('base CLI × tree server: whoami --auth bearer of a scoped token shows its typed scopes', whoami['scopes'] == ['Read'], whoami)
+
+            # The tree server again, this release alone: the configured token follows configuration, and a revoked token
+            # stays revoked. The revocation is made through this tree's CLI on this server.
+            ok(TREE_CLI, tree, 'tree-cli', 'tokens', 'revoke', issued['scoped-b'], '--yes')
+            check('tree CLI × tree server: tokens revoke of the scoped token scoped-b', True)
+            servers.pop().stop()
+            read_config, read = config('tree-read', ['Read'])
+            servers.append(Server(root, 'tree-2', TREE_SERVER, read_config, env))
+            status, body = post(read, '/api/jobs/v1', secret['operator'], {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}})
+            check('tree server, OperateJobs removed from configuration: the configured token is refused with today\'s bearer refusal', status == 403 and body == PINNED, (status, body))
+            login(TREE_CLI, read, 'tree-cli')
+            check('tree server: the token that the tree CLI revoked stays revoked after the restart', listed(TREE_CLI, read, 'tree-cli')[issued['scoped-b']]['revoked'])
+            result = cli(TREE_CLI, read, 'tree-cli', 'jobs', '--auth', 'bearer', token=root / 'scoped-b')
+            check('tree server: the revoked token is refused (exit 3)', result.returncode == EXIT_AUTH, result.stderr)
+            servers.pop().stop()
+            servers.append(Server(root, 'tree-3', TREE_SERVER, ops_config, env))
+            status, body = post(tree, '/api/jobs/v1', secret['operator'], {'requestId': str(uuid.uuid4()), 'operation': {'PreviewRetryFailed': {}}})
+            check('tree server, OperateJobs configured again: the configured token previews Retry failed', status == 200, (status, body))
             servers.pop().stop()
         except BaseException:
             for log in sorted(root.glob('*.log')):
