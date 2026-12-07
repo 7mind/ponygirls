@@ -3319,7 +3319,9 @@ that says "the run" or "a run" without that name is of an earlier run.
     state the form `piece` and plant it before their first start, and leg H's accounting of an append is of that
     form (a chunk's update for each superseded piece, where a `text` space deletes a reference). The `text` form of
     leg H is owed before a rollout that performs a change into a `text` space, run once on the tree to be rolled
-    out. The check of the semantic legs' budget (`chronicle/scripts/test-ann-budget.sh`) runs once for each form.
+    out. The check of the semantic legs' budget (`chronicle/scripts/test-ann-budget.sh`) runs once for each form
+    under each of two regimes of the service role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default
+    of the repository's PostgreSQL module): four runs.
   - *The storage on ClickHouse.* The two forms are of the PostgreSQL storage. Chronicle's storage on ClickHouse
     keeps a vector with each piece, and nothing of this section is built for it.
 
