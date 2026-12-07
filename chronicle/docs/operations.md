@@ -1059,7 +1059,10 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   builds nothing. They have not been run on a database of production's size. On the local copy of that size
   (6.16 million lists, a local disk, no other session writing) the concurrent build took 7.7 s and the index was 239 MB;
   a build beside writers was not run. A concurrent build waits, as every such build, for the transactions that have
-  written the table.
+  written the table. Run no `ANALYZE` of the table by hand while the build runs: PostgreSQL ends the build with a
+  deadlock error and leaves the index invalid, for which the refusal above has its further command (reproduced twice on
+  PostgreSQL 18.7 on 2026-12-07, on a small local table, by the reviewer of the campaign's runner for these commands;
+  there a `VACUUM` waited and the build succeeded, and autovacuum skipped the locked table).
 - **Why beside the earlier release.** The index is on the expression and not on `session_id`: no statement of a release
   before this one names the expression, so none can use the index, and the earlier release serves as it did while the
   index is built and afterwards. Measured on the local copy with the statements of the release before: with the index
