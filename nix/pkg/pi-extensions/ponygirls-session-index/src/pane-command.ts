@@ -74,15 +74,16 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
   let opening: { readonly abort: AbortController; shown: boolean } | null = null;
 
   /** What a pane shows. The session's own process reads the settings, which are small files; the index is read in
-   *  a process of its own, and not at all while the switch is off for the session. */
-  async function gather(ctx: ExtensionContext, signal: AbortSignal): Promise<PaneState> {
+   *  a process of its own, and not at all while the switch is off for the session. `meaning`: whether the state
+   *  of the search by meaning is read with it, which the status pane alone shows. */
+  async function gather(ctx: ExtensionContext, signal: AbortSignal, meaning: boolean): Promise<PaneState> {
     const snapshot = parts.configuration.read(ctx);
     const place = indexedPlace(parts.agentDirectory);
     const half = parts.half();
     const setting = place.read.kind === 'set' ? place.read.value : place.read.kind === 'absent' ? DEFAULT_SETTING : half.setting;
     const base = { enabled: snapshot.values.enabled, source: snapshot.sources.enabled, place, setting, half, root: parts.root, home: parts.home };
     if (!base.enabled) return { ...base, index: { kind: 'off' } };
-    const outcome = await parts.readIndex({ asked: { root: parts.root, setting }, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });
+    const outcome = await parts.readIndex({ asked: { root: parts.root, setting, agentDirectory: parts.agentDirectory, meaning }, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });
     const index: IndexSeen = outcome.kind === 'timed-out' ? { kind: 'late', bound: outcome.bound }
       : outcome.kind === 'failed' ? { kind: 'failed', reason: outcome.reason }
       : outcome.answer.kind === 'none' ? { kind: 'none' } : { kind: 'read', reading: outcome.answer.reading };
@@ -95,7 +96,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     indexedPlace: () => indexedPlace(parts.agentDirectory),
     writeIndexed: (setting) => { writeIndexedSetting(parts.agentDirectory, setting); },
     reconcile: (ctx) => { parts.reconcile(ctx); },
-    gather,
+    gather: (ctx, signal) => gather(ctx, signal, false),
   };
 
   /** Opens the status pane, or closes the one that is open. While one is open, and only then, the end of its session closes it. */
@@ -110,7 +111,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
         // that fails before there is a pane is the command's failure: the pane is closed and the failure said.
         let state: PaneState;
         try {
-          state = await gather(ctx, reading.signal);
+          state = await gather(ctx, reading.signal, true);
         } catch (error) {
           done();
           failed(error);
@@ -141,7 +142,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     const close = (): void => { mine.abort.abort(); view.dispose(); if (settingsView === view) settingsView = new ScopedSettingsView(); };
     const release = [pi.on('session_shutdown', close), pi.on('session_start', close), pi.on('session_tree', close)];
     try {
-      const first = await gather(ctx, mine.abort.signal);
+      const first = await gather(ctx, mine.abort.signal, false);
       if (mine.abort.signal.aborted) return;
       mine.shown = true;
       await view.show(ctx, () => sessionIndexSettingsController(ports, ctx, first), { title: SETTINGS_TITLE });
@@ -167,9 +168,9 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
         if (argument === SETTINGS_ARGUMENT) {
           if (terminal) await toggleSettings(ctx);
           // Outside the terminal interface the rows are text; nothing is set there.
-          else say(settingsText(ports, ctx, await gather(ctx, new AbortController().signal)), 'info');
+          else say(settingsText(ports, ctx, await gather(ctx, new AbortController().signal, false)), 'info');
         } else if (terminal) await toggleStatus(ctx, failed);
-        else say(statusText(await gather(ctx, new AbortController().signal)), 'info');
+        else say(statusText(await gather(ctx, new AbortController().signal, true)), 'info');
       } catch (error) {
         failed(error);
       }

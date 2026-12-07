@@ -2,14 +2,22 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readCatalogue, type Failure, type Lease, type Progress, type TextCounts } from './catalogue.ts';
 import { LEASE_EXPIRY_MILLISECONDS, type Clock } from './indexer.ts';
+import type { MeaningAsked, MeaningState } from './meaning-state.ts';
 import type { Origin, Setting } from './setting.ts';
 
 // What the two panes read of an index, when they open: its catalogue and the size of its files. It runs in a
 // process of its own (`pane-thread.ts`), never in a session's: the catalogue's reads grow with its rows and
 // wait for another connection's lock. Nothing here writes, and nothing is made where no catalogue is.
 
-/** What a pane asks: the index's directory, and the setting whose progress is wanted. */
-export interface ReadingAsked { readonly root: string; readonly setting: Setting }
+/** What a pane asks: the index's directory, the setting whose progress is wanted, and the agent directory whose
+ *  search settings name the embedding service. */
+/** `meaning`: whether the state of the search by meaning is read too. The status pane asks for it; the settings
+ *  pane shows nothing of it and reads the catalogue alone. */
+export interface ReadingAsked { readonly root: string; readonly setting: Setting; readonly agentDirectory: string; readonly meaning: boolean }
+
+/** The state of the search by meaning as a pane has it: none where the index has no conversation index yet; the
+ *  reader's own words where its reading failed, which leaves the other facts as they are. */
+export type MeaningRead = { readonly kind: 'none' } | { readonly kind: 'state'; readonly state: MeaningState } | { readonly kind: 'failed'; readonly reason: string };
 
 /** The catalogue of one moment, and the directory just after. */
 export interface IndexReading {
@@ -32,10 +40,14 @@ export interface IndexReading {
   readonly text: Readonly<Record<Origin, TextCounts>>;
   /** The sizes of the files under the root, added up. */
   readonly diskBytes: number;
+  /** How far the search by meaning is. */
+  readonly meaning: MeaningRead;
 }
 
 /** `none`: no catalogue is there (yet). */
 export type IndexRead = { readonly kind: 'none' } | { readonly kind: 'read'; readonly reading: IndexReading };
+/** The catalogue and the directory alone, as `readIndex` reads them. */
+export type CatalogueRead = { readonly kind: 'none' } | { readonly kind: 'read'; readonly reading: Omit<IndexReading, 'meaning'> };
 
 /** The sizes of the regular files under `directory`. A file that goes meanwhile (the engine removes its
  *  write-ahead log) counts nothing; links are not followed. */
@@ -51,8 +63,26 @@ function bytesUnder(directory: string): number {
   return bytes;
 }
 
-/** Reads the index under the asked root. `clock` is the one the workers of the index write their times by. */
-export function readIndex(asked: ReadingAsked, clock: Clock): IndexRead {
+/** Everything a pane reads of an index: its catalogue and directory, and then, only where that is asked and
+ *  there is a catalogue, the state of the search by meaning through `meaning` (`readMeaning` of
+ *  `meaning-state.ts`), which opens the conversation index and asks no service. */
+export async function readPane(asked: ReadingAsked, clock: Clock, meaning: (asked: MeaningAsked) => Promise<MeaningState | null>): Promise<IndexRead> {
+  const read = readIndex(asked, clock);
+  if (read.kind === 'none') return read;
+  if (!asked.meaning) return { kind: 'read', reading: { ...read.reading, meaning: { kind: 'none' } } };
+  let state: MeaningRead;
+  try {
+    const found = await meaning({ root: asked.root, agentDirectory: asked.agentDirectory });
+    state = found === null ? { kind: 'none' } : { kind: 'state', state: found };
+  } catch (error) {
+    state = { kind: 'failed', reason: error instanceof Error ? error.message : String(error) };
+  }
+  return { kind: 'read', reading: { ...read.reading, meaning: state } };
+}
+
+/** Reads the catalogue and the directory of the index under the asked root. `clock` is the one the workers of
+ *  the index write their times by. */
+export function readIndex(asked: Pick<ReadingAsked, 'root' | 'setting'>, clock: Clock): CatalogueRead {
   const catalogue = readCatalogue(asked.root);
   if (catalogue === null) return { kind: 'none' };
   try {

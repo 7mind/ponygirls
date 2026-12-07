@@ -9,7 +9,8 @@ import { Key, matchesKey } from '@earendil-works/pi-tui';
 import { PLAIN_THEME, formatBytes } from '@ponygirls/pi-ui';
 import { ROOT_NAME } from '../index.ts';
 import { COMMAND, registerSessionIndexPanes } from '../src/pane-command.ts';
-import { readIndex } from '../src/pane-reading.ts';
+import { readMeaning } from '../src/meaning-state.ts';
+import { readPane } from '../src/pane-reading.ts';
 import { ACTIVITY_KINDS, CONVERSATION_KINDS } from '../src/parts.ts';
 import { DEFAULT_SETTING, SETTINGS, activityWanted } from '../src/setting.ts';
 import { sessionIndexSwitch } from '../src/settings.ts';
@@ -97,12 +98,14 @@ export const size = formatBytes;
 /**
  * The two panes on a scripted pi in the terminal interface, over an agent directory and a project of a test.
  * `half` is this session's half and may be changed by a test at any time; `index` is how the index is read: by
- * default in this process, by the function the reading's process runs, with the clock of the fixture. `asked`
+ * default in this process, by the function the reading's process runs, with the clock of the fixture, and with
+ * `meaning` for the state of the search by meaning (by default the reading's own, over the agent directory's
+ * search settings). `asked`
  * lists what every reading asked, `readings` every reading as the panes asked for it, `reconciled` counts the calls of the one function that carries a saved
  * change out; any member of pi that is not scripted here throws. `home` is the user's home as the panes are given
  * it: by default one that holds nothing of a test, so that a pane shows the paths of the test whole.
  */
-export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME }) {
+export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME, meaning = readMeaning, root = join(agentDir, ROOT_NAME) }) {
   const manager = SessionManager.inMemory();
   const commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [], asked = [], readings = [], entriesAppended = [], selections = [];
   const bus = new EventEmitter();
@@ -123,12 +126,11 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
     used.push(name);
     return target[name];
   } });
-  const root = join(agentDir, ROOT_NAME);
   registerSessionIndexPanes(pi, {
     configuration: sessionIndexSwitch(pi, agentDir), agentDirectory: agentDir, root, home,
     half: () => state.half, found: () => state.found,
     reconcile: () => { state.reconciled += 1; },
-    readIndex: (reading) => { asked.push(reading.asked); readings.push(reading); return index === null ? Promise.resolve({ kind: 'answered', answer: readIndex(reading.asked, clock) }) : index(reading.asked, reading.signal); },
+    readIndex: (reading) => { asked.push(reading.asked); readings.push(reading); return index === null ? readPane(reading.asked, clock, meaning).then(answer => ({ kind: 'answered', answer })) : index(reading.asked, reading.signal); },
     write: text => { written.push(text); },
   });
   let opened = () => {};

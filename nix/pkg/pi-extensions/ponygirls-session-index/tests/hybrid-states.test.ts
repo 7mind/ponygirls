@@ -12,7 +12,7 @@ import { answerAskedBy, WALL, type AnsweringClock } from '../src/answering.ts';
 import { meaningState } from '../src/meaning-state.ts';
 import { nodeMeaning } from '../src/ranked.ts';
 import { againstOracle, ranked, withScene } from './hybrid-support.ts';
-import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
+import { clientOf, conversationParts, writeSettings, vectorsNow } from './meaning-support.ts';
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import { Corpus, NO_REDACTION, RUNNING, append, holdingBench, user, withScratch, write } from './support.ts';
 
@@ -252,7 +252,7 @@ test('vectors that the saved graph does not hold: a question ranks the first 4,0
         await bench.embed();
         const scene = { bench, corpus, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 0 } };
         const state = await meaningState(root, scene.meaning);
-        assert.deepEqual([state!.graph!.saved!.vectors, state!.graph!.newer, state!.withVector, state!.recorded.complete], [41, TAIL + 54, 41 + TAIL + 54, true], 'every passage has a vector, and the saved graph holds the first 41');
+        assert.deepEqual([state!.graph!.saved!.vectors, state!.graph!.newer, await vectorsNow(root, scene.meaning), state!.recorded.complete], [41, TAIL + 54, 41 + TAIL + 54, true], 'every passage has a vector, and the saved graph holds the first 41');
         const inScope = await ranked(scene, 'the fairway', { ...ALL, project: here }, FIRST);
         assert.ok(inScope.kind === 'ranked');
         assert.deepEqual([inScope.notRanked, inScope.embedding.complete], [4, true], 'four passages of this project stand beyond what a question ranks one by one; the 50 of the other project are none of its own');
