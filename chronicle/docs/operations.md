@@ -1113,9 +1113,11 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   that). Then the commands above, then the release. A start in between is refused first for the lists and, once the
   script has built them, for the index (the second by the author's reading of the start's order, not run).
 - **Memory, cache.** The measurements on the copy had the index in memory (prewarmed before each series of times); a
-  cold cache was not measured. A deployment that warms relations at its start has to be told about
-  `ch_search_words_place`, as about the relations of "Cache" under Word lists. What the searches need of `work_mem` is
-  in "Very frequent words in the MCP search" there: 64 MB for the service's role, which production has.
+  cold cache was not measured. A deployment that warms relations at its start has to cover `ch_search_words_place`, as
+  the relations of "Cache" under Word lists: a warm-up that reads a listed table's indexes with the table (the
+  team's chart describes its own so) covers it wherever `ch_search_words` is listed, and one that lists index files has
+  to be told. What the searches need of `work_mem` is in "Very frequent words in the MCP search" there: 64 MB for the
+  service's role, which production has.
 - **The way back.** The earlier release needs nothing. It starts and serves on a database that has the index and ledger
   row 42: none of its statements can use the index (the 157 planned cases above), it keeps the index with the lists it
   writes, so that this release starts again afterwards without a build, and by the reviewer's reading it reads the
