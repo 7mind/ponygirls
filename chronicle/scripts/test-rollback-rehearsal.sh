@@ -161,6 +161,11 @@ READY_SECONDS, REFUSAL_SECONDS = 60, 60
 # The script's own HTTP goes to the server that it started, on the loopback: through an opener without proxies, so that a
 # proxy of the caller's environment gets neither the readiness probe nor the ingest with its bearer token.
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# A server logs one line once it listens, `chronicle listening address=… workersEnabled=…` (Main.scala). As a start log of
+# this script's own runs has it, the logger's colour escapes taken out:
+#   I 2026-12-07T14:17:47.027 (Main.scala:208)  chronicle.Main$.serve [227:io-compute-117] chronicle listening address=server=/127.0.0.1:34291 workersEnabled=workersEnabled=false
+# Server.outcome looks for it, with the port of its own start, in its own process's log.
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
 CLIENTS = {'previous': PREVIOUS_CLI, 'this': THIS_CLI}
 # A migration of the difference: its way back, whether the previous release cannot start without it, and the section of
 # docs/operations.md that says so. One line a migration; the releases before migration 034 have none (not covered).
@@ -354,20 +359,25 @@ class Server:
     def __init__(self, root, label, binary, config, env):
         self.label, self.path = label, root / f'{label}.log'
         self.log = self.path.open('x')
-        self.origin = json.loads(config.read_text())['allowedOrigin']
+        configured = json.loads(config.read_text())
+        self.origin = configured['allowedOrigin']
+        self.listens = re.compile(rf'chronicle listening address=\S*/127\.0\.0\.1:{configured["listenPort"]}\s')
         self.process = subprocess.Popen([str(binary), 'serve-standby', str(config)], env=env, stdin=subprocess.DEVNULL, stdout=self.log,
                                         stderr=subprocess.STDOUT, start_new_session=True)
         STARTED.append(self)
 
     def outcome(self, seconds):
-        """`ready` once GET /api/versions answers 200, `exited` once the process has ended, `neither` after `seconds`."""
+        """`ready` once both hold: GET /api/versions on the configured port answers 200, and this process's own log has
+        the server's line that it listens on that port. The second makes the answer this server's: another listener
+        on the port that answers 200 while this process is still starting leaves no such line in this log. `exited`
+        once the process has ended; `neither` after `seconds`."""
         deadline = time.monotonic() + seconds
         while True:
             if self.process.poll() is not None:
                 return 'exited'
             try:
                 with DIRECT.open(self.origin + '/api/versions', timeout=1) as response:
-                    if response.status == 200:
+                    if response.status == 200 and self.listens.search(ANSI.sub('', self.output())) is not None:
                         return 'ready'
             except OSError:
                 pass
@@ -555,7 +565,8 @@ def main():
         def start(step, label, binary, configuration, what):
             server = Server(root, label, binary, configuration, env)
             outcome = server.outcome(READY_SECONDS)
-            check(f'step {step}: {what}', outcome == 'ready', f'{outcome}: {server.output()[-2000:]}')
+            check(f'step {step}: {what} (its own log has the line that it listens on the port, and GET /api/versions there answers 200)', outcome == 'ready',
+                  f'{outcome}: {server.output()[-2000:]}')
 
         def stop():
             STARTED[-1].stop()
