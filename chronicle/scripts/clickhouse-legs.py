@@ -17,10 +17,13 @@ ClickHouse lane:
 A suite that two directories report is counted from the later one.
 
 Read from the test sources, and kept nowhere in this script: which suites are the legs of which contract (a class
-that extends a contract with MemoryAdapter, PostgresAdapter or ClickHouseAdapter); which suites are the ClickHouse
-storage's own (the other suites of chronicle/storage/clickhouse); the parts of the archive that the ClickHouse
-storage has (ClickHouseAdapter.parts); and the parts each contract case is registered with (`on(parts)(name)`), from
-which the registrations that wait on ClickHouse follow, by the part they wait for.
+that extends a contract with an adapter; a class that extends an abstract class which itself extends the contract,
+and which is then no contract of its own; and a class that extends a leg. The adapter names the store whatever its
+form, MemoryAdapter or `new MemoryFormAdapter(…)`, PostgresAdapter or `new PostgresFormAdapter(…)`, ClickHouseAdapter,
+and is written at the class or at the abstract class between); which suites are the ClickHouse storage's own (the
+other suites of chronicle/storage/clickhouse); the parts of the archive that the ClickHouse storage has
+(ClickHouseAdapter.parts); and the parts each contract case is registered with (`on(parts)(name)`), from which the
+registrations that wait on ClickHouse follow, by the part they wait for.
 
 Prints Markdown. --waiting: also every registration that waits, with the parts it waits for. The exit status is 1
 when a leg on ClickHouse or a suite of the storage has no report in the directories given, or a report tells of a
@@ -36,6 +39,8 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 TESTS = os.path.join(ROOT, 'chronicle', 'server', 'src', 'test', 'scala', 'chronicle')
 STORES = ('memory', 'postgres', 'clickhouse')
 ADAPTERS = {'MemoryAdapter': 'memory', 'PostgresAdapter': 'postgres', 'ClickHouseAdapter': 'clickhouse'}
+# The adapters that are made for a stored form of the vectors: `new PostgresFormAdapter(SpaceForm.Piece)`.
+FORMS = {'MemoryFormAdapter': 'memory', 'PostgresFormAdapter': 'postgres'}
 
 
 def sources():
@@ -51,10 +56,42 @@ def sources():
 def legs(files):
     """contract -> store -> the suites that are its legs there, by their full names; and contract -> its source."""
     found, where = {}, {}
-    leg = re.compile(r'class (\w+) extends (\w+)\((?:[\w.]*\.)?(MemoryAdapter|PostgresAdapter|ClickHouseAdapter)\)')
-    for path, package, text in files:
-        for suite, contract, adapter in leg.findall(text):
-            found.setdefault(contract, {store: [] for store in STORES})[ADAPTERS[adapter]].append(package + '.' + suite)
+    # A class, what it extends, and the arguments written at each, which may hold one pair of parentheses.
+    written = r'(?:\(((?:[^()]|\([^()]*\))*)\))?'
+    declared = re.compile(r'(abstract )?\bclass (\w+)%s extends (\w+)%s' % (written, written))
+    # An argument that is an adapter, whatever its form.
+    adapter = re.compile(r'(?:^|,)\s*(?:(?:[\w.]*\.)?(%s)\s*(?=,|$)|new (?:[\w.]*\.)?(%s)\()' % ('|'.join(ADAPTERS), '|'.join(FORMS)))
+
+    def store(arguments):
+        named = adapter.search(arguments)
+        return None if not named else ADAPTERS[named.group(1)] if named.group(1) else FORMS[named.group(2)]
+
+    classes = [(package, bool(abstract), suite, extended, arguments) for path, package, text in files
+               for abstract, suite, parameters, extended, arguments in declared.findall(text)]
+    abstracts = {suite for package, abstract, suite, extended, arguments in classes if abstract}
+    # An abstract class that extends an abstract class stands between a contract and its legs: it is no contract, and
+    # the legs' adapter may be written there.
+    between = {suite: (extended, store(arguments)) for package, abstract, suite, extended, arguments in classes if abstract and extended in abstracts}
+    # The legs, by their place among the classes: (contract, store).
+    placed = {}
+    for index, (package, abstract, suite, extended, arguments) in enumerate(classes):
+        on = store(arguments)
+        while extended in between:
+            extended, given = between[extended]
+            on = on or given
+        if on and not abstract:
+            placed[index] = (extended, on)
+    # A class that extends a leg is a leg of that contract on that store (the leg's cases under another setting).
+    while True:
+        known = {classes[index][2]: leg for index, leg in placed.items()}
+        further = {index: known[extended] for index, (package, abstract, suite, extended, arguments) in enumerate(classes)
+                   if not abstract and index not in placed and extended in known}
+        if not further:
+            break
+        placed.update(further)
+    for index in sorted(placed):
+        contract, on = placed[index]
+        found.setdefault(contract, {store: [] for store in STORES})[on].append(classes[index][0] + '.' + classes[index][2])
     for path, package, text in files:
         for contract in found:
             if re.search(r'abstract class %s\b' % contract, text):

@@ -1182,10 +1182,10 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ActivityClaimOrderContract` | 18 | 19 | 14 | 4: Accounts 4 |
 | `ActivityContract` | 20 | 21 | 20 | none |
 | `AnnotationAttemptsContract` | 6 | 7 | 5 | 1: Accounts 1 |
-| `AnnotationContinuationContract` | 14+14 | 34 | 12+12 | 2: Accounts 2 |
-| `ArchiveContract` | 10 | 10 | 10 | none |
+| `AnnotationContinuationContract` | 14+14 | 34+34 | 12+12 | 2: Accounts 2 |
+| `ArchiveContract` | 10 | 10+10 | 10 | none |
 | `ArchiveLifecycleContract` | 17 | 17 | 7 | 10: Accounts 10 |
-| `ClaimOrderColumnsContract` | 8+8 | 15 | 2+2 | 6: Accounts 6 |
+| `ClaimOrderColumnsContract` | 8+8 | 15+15 | 2+2 | 6: Accounts 6 |
 | `ClaimOrderLaneContract` | 4 | 7 | 3 | 1: Accounts 1 |
 | `ClaimOrderLargeContinuationContract` | 1 | 2 | 1 | none |
 | `ClaimOrderLargeContract` | 5 | 5 | 5 | none |
@@ -1202,11 +1202,11 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ProviderCoolDownContract` | 9 | 9 | 9 | none |
 | `ProviderHoldContract` | 52 | 57 | 46 | 5: Accounts 5 |
 | `PublicationContract` | 16 | 16 | 5 | 5: Accounts 5 |
-| `SearchIndexContract` | 48 | 48 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
+| `SearchIndexContract` | 48+48 | 48+48 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 15 | 20 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
 | `SessionReadsContract` | 33 | 34 | 22 | 11: Accounts 11 |
-| `StorageMaintenanceContract` | 18 | 18 | 3 | 15: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4, Uploads 4 |
+| `StorageMaintenanceContract` | 18+18 | 18+18 | 3 | 15: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4, Uploads 4 |
 | `StoreFailureContract` | 33 | 33 | 21 | 11: Accounts 5, PartRetirement 6 |
 | `TransientRecordContract` | 25 | 25 | 24 | 1: Accounts 1 |
 | `WindowReuseContract` | 6 | 16 | 2 | 3: Accounts 3 |
@@ -1232,7 +1232,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 
 The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceSearchPostgresCases`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
