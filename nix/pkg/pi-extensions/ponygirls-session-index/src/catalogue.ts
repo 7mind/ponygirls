@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import type { FileStatus } from './discovery.ts';
@@ -68,6 +68,31 @@ const SCHEMA = `
     failure_at INTEGER
   ) STRICT;
   INSERT INTO state(only) VALUES (1);
+`;
+
+/** How far the embedding of the conversation is. The table is no part of the catalogue's form: a worker that
+ *  embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it.
+ *  `holder`: the worker that found the embedding complete. Whoever takes the lease after it, of whatever version,
+ *  may put text that has no vector, and a version that does not embed says nothing of it: so the taking itself,
+ *  which every version does by the same statement, ends "complete" unless the taker is that worker.
+ *  `changes` counts the writes of `complete`, whichever way: two readings that both say "complete" with the same
+ *  count have no such write between them, so no text was put between them either. */
+const EMBEDDING_TABLE = 'embedding';
+const EMBEDDING_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
+    only INTEGER PRIMARY KEY CHECK(only = 1),
+    complete INTEGER NOT NULL,
+    changes INTEGER NOT NULL DEFAULT 0,
+    holder TEXT,
+    unembedded INTEGER,
+    counted_at INTEGER,
+    failure TEXT,
+    failure_at INTEGER
+  ) STRICT;
+  INSERT OR IGNORE INTO ${EMBEDDING_TABLE}(only, complete) VALUES (1, 0);
+  CREATE TRIGGER IF NOT EXISTS embedding_of_another_holder AFTER INSERT ON lease
+    WHEN NEW.holder IS NOT (SELECT holder FROM ${EMBEDDING_TABLE})
+    BEGIN UPDATE ${EMBEDDING_TABLE} SET complete = 0, changes = changes + 1; END;
 `;
 
 /** The root of an index is not the user's own, or its group or others can read, write or enter it. */
@@ -175,6 +200,24 @@ export interface Lease {
 
 export interface Failure { readonly at: number; readonly text: string }
 
+/** How far the embedding of the conversation is, as the holder of the lease recorded it. */
+export interface EmbeddingState {
+  /** Every passage of the conversation index that can be embedded has a vector of the adopted model. It is
+   *  false from before text of the conversation is put or removed, and from when another worker takes the lease,
+   *  until a step of the worker has found nothing left to embed; and in a catalogue in which no worker has embedded. */
+  readonly complete: boolean;
+  /** How often `complete` was written, whichever way: a reader that finds "complete" twice with the same count
+   *  knows that nothing was put or removed between its two readings. */
+  readonly changes: number;
+  /** How many passages of the whole conversation index had no vector when the worker last counted, and when
+   *  that was; null where it has not counted. Where `complete`, these are passages that cannot be embedded. */
+  readonly unembedded: number | null;
+  readonly countedAt: number | null;
+  /** What the embedding failed at last; null where its last request succeeded. */
+  readonly failure: Failure | null;
+}
+const NOTHING_EMBEDDED: EmbeddingState = { complete: false, changes: 0, unembedded: null, countedAt: null, failure: null };
+
 /** What the index does not hold yet of what it should. */
 export interface Progress {
   /** The setting the worker last worked under; null before the first pass. */
@@ -255,6 +298,17 @@ export class Catalogue {
       throw error;
     } finally {
       this.#depth -= 1;
+    }
+  }
+
+  /** Runs `body` in one read transaction: what it reads is the catalogue of one moment, whatever a worker
+   *  commits meanwhile. */
+  reading<T>(body: () => T): T {
+    this.#database.exec('BEGIN');
+    try {
+      return body();
+    } finally {
+      this.#database.exec('COMMIT');
     }
   }
 
@@ -380,6 +434,27 @@ export class Catalogue {
     this.#run('UPDATE state SET failure = ?, failure_at = ?', failure === null ? null : failure.text, failure === null ? null : failure.at);
   }
 
+  #embedding(sql: string, ...values: SQLInputValue[]): void {
+    this.#write(() => {
+      this.#database.exec(EMBEDDING_SCHEMA);
+      this.#run(sql, ...values);
+    });
+  }
+
+  /** The embedding of the conversation is not complete: written before its text is put or removed. */
+  setEmbeddingIncomplete(): void { this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET complete = 0, changes = changes + 1`); }
+
+  /** How many passages of the conversation had no vector at `at`, and whether `holder`, the worker that counted,
+   *  found that this is all that can be embedded. */
+  setEmbeddingCount(unembedded: number, at: number, complete: boolean, holder: string): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET unembedded = ?, counted_at = ?, complete = ?, changes = changes + 1, holder = ?`, unembedded, at, complete ? 1 : 0, holder);
+  }
+
+  /** What the embedding of the conversation failed at last; null: its last request succeeded. */
+  setEmbeddingFailure(failure: Failure | null): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET failure = ?, failure_at = ?`, failure === null ? null : failure.text, failure === null ? null : failure.at);
+  }
+
   // ------------------------------------------------------------------------------------------- what anyone reads
 
   /** A live file by its id; null for a file that is gone, changed, or was never there. */
@@ -414,6 +489,17 @@ export class Catalogue {
     return row === undefined || row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
   }
 
+  /** How far the embedding of the conversation is, as a worker recorded it under its lease. */
+  embedding(): EmbeddingState {
+    if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return NOTHING_EMBEDDED;
+    const row = this.#one(`SELECT complete, changes, unembedded, counted_at, failure, failure_at FROM ${EMBEDDING_TABLE}`);
+    if (row === undefined) return NOTHING_EMBEDDED;
+    return {
+      complete: number(row, 'complete') === 1, changes: number(row, 'changes'), unembedded: optionalNumber(row, 'unembedded'), countedAt: optionalNumber(row, 'counted_at'),
+      failure: row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') },
+    };
+  }
+
   /** The text seen in the live files of one origin, by kind: of every kind, whatever the setting indexes. */
   textSeen(origin: Origin): TextCounts {
     const counts = noText();
@@ -423,6 +509,14 @@ export class Catalogue {
       counts[kind] = { parts: number(row, 'parts'), bytes: number(row, 'bytes') };
     }
     return counts;
+  }
+
+  /** How many live files have text in these counts: a file adds to them from its first part on, also while more
+   *  of it waits to be read; a file without any text never does. */
+  filesWithText(): number {
+    const row = this.#one(`SELECT count(DISTINCT s.file) AS files FROM text_seen s JOIN file f ON f.id = s.file WHERE f.${LIVE}`);
+    if (row === undefined) throw new Error('the catalogue gave no count');
+    return number(row, 'files');
   }
 
   textSeenOf(id: number): TextCounts {
@@ -497,6 +591,51 @@ export function openCatalogue(root: string): Catalogue {
     return new Catalogue(database);
   } catch (error) {
     database.close();
+    throw error;
+  }
+}
+
+/** The first bytes of a database file of the engine: its header, and the header of the page that holds the schema. */
+const DATABASE_MAGIC = 'SQLite format 3\u0000';
+const SCHEMA_PAGE_HEADER = 100;
+const SCHEMA_CELLS_AT = SCHEMA_PAGE_HEADER + 3;
+const SCHEMA_HEAD_BYTES = SCHEMA_CELLS_AT + 2;
+/** A page of a table that holds rows and no further pages. */
+const LEAF_TABLE_PAGE = 0x0d;
+const WRITE_AHEAD_LOG_SUFFIX = '-wal';
+
+/** Whether the file at `path` holds no table and nothing waits beside it in a write-ahead log: a file that was
+ *  made and not written (a worker that was interrupted before its first transaction), or an empty one. Read from
+ *  the file's own bytes: asking the engine would put the write-ahead log's two files beside such a file. */
+function holdsNoTable(path: string): boolean {
+  const log = statSync(`${path}${WRITE_AHEAD_LOG_SUFFIX}`, { throwIfNoEntry: false });
+  if (log !== undefined && log.size > 0) return false;
+  const head = Buffer.alloc(SCHEMA_HEAD_BYTES);
+  const descriptor = openSync(path, 'r');
+  let read: number;
+  try { read = readSync(descriptor, head, 0, SCHEMA_HEAD_BYTES, 0); } finally { closeSync(descriptor); }
+  if (read === 0) return true;
+  if (read < SCHEMA_HEAD_BYTES || head.toString('latin1', 0, DATABASE_MAGIC.length) !== DATABASE_MAGIC) return false;
+  return head[SCHEMA_PAGE_HEADER] === LEAF_TABLE_PAGE && head.readUInt16BE(SCHEMA_CELLS_AT) === 0;
+}
+
+/** Opens the catalogue of the index under `root` for reading where there is one, and makes nothing: null where
+ *  the root, the file or its tables are not there (yet). The engine keeps a read-only connection from writing;
+ *  beside a catalogue whose last connection has closed it puts the two files of the write-ahead log back. */
+export function readCatalogue(root: string): Catalogue | null {
+  const path = join(root, CATALOGUE_FILE_NAME);
+  if (statSync(path, { throwIfNoEntry: false }) === undefined || holdsNoTable(path)) return null;
+  const database = new DatabaseSync(path, { readOnly: true, timeout: BUSY_TIMEOUT_MILLISECONDS });
+  try {
+    if (database.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'version'`).get() === undefined) {
+      database.close();
+      return null;
+    }
+    const format = database.prepare('SELECT format FROM version').get()?.format;
+    if (format !== CATALOGUE_FORMAT) throw new CatalogueFormatChanged(Number(format));
+    return new Catalogue(database);
+  } catch (error) {
+    if (database.isOpen) database.close();
     throw error;
   }
 }

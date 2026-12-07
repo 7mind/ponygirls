@@ -13,7 +13,7 @@ import { anyWordExpression, indexBody, wordExpression } from './word-tokens.ts';
 
 /** `group`: the name of the one group the document belongs to, within the bound of a key; absent: it belongs to none. */
 export interface SearchDocument { readonly key: string; readonly digest: string; readonly text: string; readonly group?: string }
-/** `groups`: the documents of the groups named. The vectors, the graph and the search by meaning do not take it. */
+/** `groups`: the documents of the groups named. */
 export type Scope =
   | { readonly kind: 'all' }
   | { readonly kind: 'keys'; readonly keys: ReadonlySet<string> }
@@ -236,6 +236,12 @@ function inTransaction<T>(database: DatabaseSync, mode: 'DEFERRED' | 'IMMEDIATE'
  *  real path is taken so that a symbolic link and `..` mean what the operating system says; being absolute, it is
  *  none of SQLite's special names either. */
 function databaseIn(directory: string): string {
+  return join(privateDirectory(directory), DATABASE_FILE_NAME);
+}
+
+/** The real path of `directory`, which is created where there is none and refused where it is not private: what
+ *  the directory of an index is held to, and the directory of the files of a graph. */
+export function privateDirectory(directory: string): string {
   try {
     mkdirSync(directory, DIRECTORY_MODE);
     // The umask took part in the mode of the new directory; a directory that existed keeps its mode.
@@ -247,11 +253,16 @@ function databaseIn(directory: string): string {
   const bytes = realpathSync.native(directory, BYTES);
   const real = bytes.toString(UTF8);
   if (!Buffer.from(real, UTF8).equals(bytes)) throw new IndexDirectoryNotNameable(directory);
-  const status = statSync(real);
+  requirePrivate(real);
+  return real;
+}
+
+/** Refuses a directory that is not the user's own, or whose mode lets its group or others read, write or enter it. */
+export function requirePrivate(directory: string): void {
+  const status = statSync(directory);
   if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
-  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(real, 'not-owned');
-  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(real, 'accessible-to-others');
-  return join(real, DATABASE_FILE_NAME);
+  if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(directory, 'not-owned');
+  if ((status.mode & ACCESS_OF_OTHERS) !== 0) throw new IndexDirectoryNotPrivate(directory, 'accessible-to-others');
 }
 
 /** Opens the index of `directory` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */

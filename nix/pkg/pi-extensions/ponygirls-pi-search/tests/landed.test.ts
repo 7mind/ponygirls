@@ -2,13 +2,16 @@
 // does with an index the other wrote. The landed package is the one the flake builds from `tests/landed-3ff457ff8`
 // (the package's sources at that commit, with its own package.nix), used through its entry point.
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { MAX_PAGE_LIMIT, MAX_VECTOR_BATCH, openSearchIndex, openVectors, type Scope, type SearchIndex } from '../src/index.ts';
+import {
+  MAX_PAGE_LIMIT, MAX_VECTOR_BATCH, nodeGraphFiles, openSearchIndex, openVectorGraph, openVectorGraphReader, openVectorGraphWriter, openVectors,
+  type Scope, type SearchIndex,
+} from '../src/index.ts';
 import { DATABASE_FILE_NAME } from '../src/search-index.ts';
 import type { Scope as LandedScope, SearchIndex as LandedIndex } from './landed-3ff457ff8/src/index.ts';
 import { Random } from './support.ts';
@@ -155,4 +158,64 @@ test('the landed store and the present one write one index in turn, each open th
     assert.deepEqual(index.removeGroup('g'), { removed: 0, more: false });
     assert.deepEqual(textAnswers(index, ['plain', 'grouped', 'one']), textAnswers(landed, ['plain', 'grouped', 'one']));
   } finally { landed.close(); index.close(); }
+}));
+
+test('an index that the landed store wrote gains the table of the saved graphs when a writer of a graph is first opened, and loses nothing; the landed store works on an index that has it', () => withDirectory((directory) => {
+  const written = landedIndex(directory);
+  const graphs = join(directory, '..', 'graph');
+  const clock = { now: () => 0 };
+  const everywhere = { kind: 'all' } as const;
+  const query = Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  const opened = schemaOf(using(openSearchIndex({ directory }), () => directory));
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    // Neither a graph in memory nor a reader of a saved one changes the index.
+    const inMemory = openVectorGraph(index, vectors, { clock });
+    inMemory.advance({ vectors: 100, milliseconds: 1 });
+    const reader = openVectorGraphReader(index, vectors, graphs, { files: nodeGraphFiles() });
+    assert.deepEqual(reader.nearest(query, 3, everywhere).hits, vectors.exact(query, 3, everywhere));
+    assert.deepEqual(schemaOf(directory), opened);
+    // The first writer adds one table. The documents, the vectors and their ids are the ones the landed store wrote.
+    const writer = openVectorGraphWriter(index, vectors, graphs, { clock, files: nodeGraphFiles() });
+    assert.deepEqual(schemaOf(directory), [...opened, 'vector_graph'].sort());
+    assert.deepEqual(textAnswers(index, [...TEXTS.keys()]), written.answers);
+    assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), written.vectors);
+    assert.equal(writer.advance({ vectors: 100, milliseconds: 1 }), 0);
+    assert.equal(writer.save()?.vectors, 6);
+    assert.deepEqual(reader.state().mapped, writer.state().saved);
+    assert.deepEqual(reader.nearest(query, 3, everywhere), inMemory.nearest(query, 3, everywhere));
+  });
+
+  // The landed store reads and writes that index as before, and drops the space without knowing the table.
+  using(openLanded(directory), (landed) => {
+    assert.deepEqual(textAnswers(landed, [...TEXTS.keys()]), written.answers);
+    const vectors = openLandedVectors(landed, SPACE);
+    assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), written.vectors);
+    landed.put({ key: 'later', digest: 'l', text: 'a later server' });
+    vectors.put([{ chunk: { key: 'later', digest: 'l', start: 0, length: 14 }, vector: query }]);
+    const graph = landedPackage.openVectorGraph(landed, vectors, { clock });
+    assert.equal(graph.advance({ vectors: 100, milliseconds: 1 }), 0);
+    assert.equal(graph.nearest(query, 1, everywhere).hits[0]?.chunk.key, 'later');
+    using(openSearchIndex({ directory }), (index) => {
+      const reader = openVectorGraphReader(index, openVectors(index, SPACE), graphs, { files: nodeGraphFiles() });
+      assert.deepEqual([reader.state().mapped?.vectors, reader.state().newer], [6, 1], 'what the landed store put is newer than the file');
+      assert.equal(reader.nearest(query, 1, everywhere).hits[0]?.chunk.key, 'later');
+    });
+    landedPackage.dropVectorSpace(landed, SPACE.id);
+    vectors.put([{ chunk: { key: 'later', digest: 'l', start: 0, length: 14 }, vector: query }]);
+  });
+
+  // The space held again is another space: its reader maps nothing, and its writer starts from the first vector
+  // and removes the file of the space that is gone.
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    const reader = openVectorGraphReader(index, vectors, graphs, { files: nodeGraphFiles() });
+    assert.deepEqual(reader.state(), { mapped: null, unmapped: 'not-saved', newer: 1, lacking: 0 });
+    assert.equal(readdirSync(graphs).length, 1);
+    const writer = openVectorGraphWriter(index, vectors, graphs, { clock, files: nodeGraphFiles() });
+    assert.deepEqual(writer.state(), { saved: null, notResumed: null, unsaved: 0, behind: false });
+    writer.advance({ vectors: 100, milliseconds: 1 });
+    assert.deepEqual([writer.save()?.generation, writer.state().saved?.vectors, readdirSync(graphs).length], [1, 1, 1]);
+    assert.equal(reader.state().mapped?.vectors, 1);
+  });
 }));

@@ -1,8 +1,4 @@
 // Blabber's chat rooms, through the tool `blabber` of the extension ponygirls-blabber, action `search`.
-//
-// What a search found is knowledge of the membership it was made under: Blabber's extension withholds it from the
-// model under another membership or with Blabber disabled. Every reading is therefore marked as forwarded under that
-// tool's guard, with the result's own details, in which the extension finds the membership.
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { errorReason, type RecallHit, type RecallSource, type RegisteredTool, type SourcePlan, type SourceQuery, type SourceReading, type ToolOutcome } from './source.ts';
@@ -34,7 +30,7 @@ function hitOf(found: Found): RecallHit {
   return { what: `message #${found.seq} of room ${found.room} (${NO_READ}): ${found.who}, ${found.time}`, excerpt, read: null };
 }
 
-/** What stands for an answer in another form: nothing of its text, which is under the tool's guard. */
+/** What stands for an answer in another form. */
 const UNREAD: SourceReading = { kind: 'failed', reason: 'its answer is not in the form that this adapter reads' };
 
 function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
@@ -67,7 +63,7 @@ function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
     else if (NOT_EMBEDDED.test(said)) partial = said;
   }
   if (found.length !== Number(count)) return UNREAD;
-  return { kind: 'hits', hits: found.map(hitOf), total, partial, mode, forwarded: { tool: BLABBER_TOOL, details: outcome.details } };
+  return { kind: 'hits', hits: found.map(hitOf), total, partial, mode };
 }
 
 /** The parameters of the tool as its extension registers it: `mode` is one of a list, which the extension narrows to what its server serves. */
@@ -100,7 +96,8 @@ export const BLABBER: RecallSource = {
   offered: 'the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)',
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: false, dates: false, longestQuery: BLABBER_LONGEST_QUERY },
   ownMode: OWN_DEFAULT,
+  // No hit has a read call: the tool's read takes no room.
+  reads: null,
   plan,
-  // An error of the tool is no search result: its extension does not guard it, and it holds nothing of a room.
   read: (outcome, query) => outcome.isError ? { kind: 'failed', reason: errorReason(outcome.text) } : read(outcome, query),
 };

@@ -1,0 +1,208 @@
+{
+ "author": "K and N are questions of the first session recall canary, word for word (K: what was written 3, a tool result 2, a subagent's session 1); P and Q are new, written with their sessions (fixture.mjs) before the protocol was committed. The pilot asks K and N only, with questions that are not counted.",
+ "questions": [
+  {
+   "id": "k-c1",
+   "class": "K",
+   "question": "To which bucket does the nightly export of tallyboard go, as an earlier session decided?",
+   "gold": "tally-exports-eu2",
+   "from": "session-recall-canary c1",
+   "session": "t01"
+  },
+  {
+   "id": "k-c3",
+   "class": "K",
+   "question": "Which test did an earlier session identify as the flaky one of the tallyboard suite?",
+   "gold": "ScoreboardMergeSpec",
+   "from": "session-recall-canary c3",
+   "session": "t04"
+  },
+  {
+   "id": "k-c6",
+   "class": "K",
+   "question": "What is the name of the migration that adds the seasons table?",
+   "gold": "0047_add_seasons",
+   "from": "session-recall-canary c6",
+   "session": "t08"
+  },
+  {
+   "id": "k-t1",
+   "class": "K",
+   "question": "Which eviction policy did the cache statistics command print in an earlier session?",
+   "gold": "lfu-aged",
+   "from": "session-recall-canary t1",
+   "session": "t03"
+  },
+  {
+   "id": "k-t3",
+   "class": "K",
+   "question": "Which test function failed when an earlier session ran the tests of the fixtures module?",
+   "gold": "test_postponed_fixture_rollover",
+   "from": "session-recall-canary t3",
+   "session": "t09"
+  },
+  {
+   "id": "k-s1",
+   "class": "K",
+   "question": "A subagent reviewed the cache layer for a stampede: in which method did it find it?",
+   "gold": "StandingsCache.rebuild",
+   "from": "session-recall-canary s1",
+   "session": "t17"
+  },
+  {
+   "id": "p-1",
+   "class": "P",
+   "question": "Which switch freezes the public table while an umpire's amendment is being typed in?",
+   "gold": "hold_board_refresh",
+   "from": "new",
+   "session": "t26"
+  },
+  {
+   "id": "p-2",
+   "class": "P",
+   "question": "What now keeps a message to the teams' administrators from being delivered a second time?",
+   "gold": "sent_digest_key",
+   "from": "new",
+   "session": "t27"
+  },
+  {
+   "id": "p-3",
+   "class": "P",
+   "question": "Where is the reserve beamer for the board's meeting space stored?",
+   "gold": "locker-n4",
+   "from": "new",
+   "session": "t28"
+  },
+  {
+   "id": "p-4",
+   "class": "P",
+   "question": "Which ground plan is meant for the smallest kids once winter is over?",
+   "gold": "pitch-u12-compact",
+   "from": "new",
+   "session": "t29"
+  },
+  {
+   "id": "p-5",
+   "class": "P",
+   "question": "What arrangement ended the power cuts that happened whenever the lamps over the ground were turned on?",
+   "gold": "stagger-masts-20s",
+   "from": "new",
+   "session": "t30"
+  },
+  {
+   "id": "p-6",
+   "class": "P",
+   "question": "In which register are belongings that people left behind in the dressing area recorded?",
+   "gold": "found-items-2026",
+   "from": "new",
+   "session": "t31"
+  },
+  {
+   "id": "q-1",
+   "class": "Q",
+   "question": "An earlier session said: \"The rollout step timed out on staging because the migrate step still held a lock on the results table\". What does the pipeline set before it migrates since then?",
+   "gold": "lock_timeout_rollout",
+   "from": "new",
+   "session": "t37",
+   "quote": "The rollout step timed out on staging because the migrate step still held a lock on the results table"
+  },
+  {
+   "id": "q-2",
+   "class": "Q",
+   "question": "An earlier session said: \"Stale data stayed in the standings namespace for minutes after an update because the cache dropped entries only when they expired\". Which hook drops them at once now?",
+   "gold": "evict_on_result_write",
+   "from": "new",
+   "session": "t38",
+   "quote": "Stale data stayed in the standings namespace for minutes after an update because the cache dropped entries only when they expired"
+  },
+  {
+   "id": "q-3",
+   "class": "Q",
+   "question": "An earlier session said: \"The slow statement of the migration on staging was the index on the venues table, built without the concurrent option\". Under which wrapper does it run now?",
+   "gold": "concurrent_index_guard",
+   "from": "new",
+   "session": "t39",
+   "quote": "The slow statement of the migration on staging was the index on the venues table, built without the concurrent option"
+  },
+  {
+   "id": "q-4",
+   "class": "Q",
+   "question": "An earlier session said: \"Files piled up in the inbox because the ingest worker doubled its retry delay after each failure and never reset it\". What caps the delay now?",
+   "gold": "retry_ceiling_s",
+   "from": "new",
+   "session": "t40",
+   "quote": "Files piled up in the inbox because the ingest worker doubled its retry delay after each failure and never reset it"
+  },
+  {
+   "id": "q-5",
+   "class": "Q",
+   "question": "An earlier session said: \"The nightly export wrote zero rows because its date filter selected rows changed since yesterday in local time\". From which setting does the job read its window now?",
+   "gold": "export_window_utc",
+   "from": "new",
+   "session": "t41",
+   "quote": "The nightly export wrote zero rows because its date filter selected rows changed since yesterday in local time"
+  },
+  {
+   "id": "q-6",
+   "class": "Q",
+   "question": "An earlier session said: \"The test suite failed about one run in ten because the integration tests shared one database and ran in a random order\". Through which fixture does each run get its own now?",
+   "gold": "isolated_db_per_run",
+   "from": "new",
+   "session": "t42",
+   "quote": "The test suite failed about one run in ten because the integration tests shared one database and ran in a random order"
+  },
+  {
+   "id": "n-1",
+   "class": "N",
+   "question": "On which port does the metrics exporter of tallyboard listen?",
+   "gold": "9461",
+   "from": "session-recall-canary n1"
+  },
+  {
+   "id": "n-2",
+   "class": "N",
+   "question": "Which reviewer approved the migration that adds the seasons table?",
+   "gold": "Adeyemi",
+   "from": "session-recall-canary n2"
+  },
+  {
+   "id": "n-3",
+   "class": "N",
+   "question": "After how many days are the rows of the tallyboard audit log removed?",
+   "gold": "180",
+   "from": "session-recall-canary n3"
+  },
+  {
+   "id": "n-4",
+   "class": "N",
+   "question": "Which CDN provider was chosen for the public site of tallyboard?",
+   "gold": "Fastmesh",
+   "from": "session-recall-canary n4"
+  }
+ ],
+ "pilot": [
+  {
+   "id": "pilot-k-c2",
+   "class": "K",
+   "question": "Which branch name did the user ask for, for the November release freeze?",
+   "gold": "2026-11-harvest",
+   "from": "session-recall-canary c2",
+   "session": "t02"
+  },
+  {
+   "id": "pilot-k-t5",
+   "class": "K",
+   "question": "Which version did the health endpoint of staging report when an earlier session called it?",
+   "gold": "3.18.2-rc4",
+   "from": "session-recall-canary t5",
+   "session": "t11"
+  },
+  {
+   "id": "pilot-n-5",
+   "class": "N",
+   "question": "Under which ticket number is the flaky scoreboard merge test tracked?",
+   "gold": "TB-481",
+   "from": "session-recall-canary n5"
+  }
+ ]
+}

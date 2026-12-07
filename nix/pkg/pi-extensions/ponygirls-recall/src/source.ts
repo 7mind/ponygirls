@@ -12,6 +12,21 @@ export type JsonValue = string | number | boolean | null | readonly JsonValue[] 
 export type ToolArguments = { readonly [argument: string]: JsonValue };
 export interface ToolCall { readonly tool: string; readonly args: ToolArguments }
 
+/**
+ * What a read call of a source is: its tool, and the arguments that every read of it has, which is the action where
+ * the tool has several. A hit's read call is made of it (`readCall`), and a call that is given to `recall` to be read
+ * is held against it (`isReadOf`): the two cannot differ.
+ */
+export interface SourceRead { readonly tool: string; readonly always: ToolArguments }
+/** A read call of a source with these further arguments. */
+export function readCall(read: SourceRead, args: ToolArguments): ToolCall {
+  return { tool: read.tool, args: { ...read.always, ...args } };
+}
+/** Whether a call is a read of this kind: that tool, with each of the arguments every read has as it is there. */
+export function isReadOf(read: SourceRead, call: ToolCall): boolean {
+  return call.tool === read.tool && Object.entries(read.always).every(([name, value]) => Object.hasOwn(call.args, name) && call.args[name] === value);
+}
+
 /** What a source can apply of a query. The core asks nothing of a source that cannot apply what was chosen. */
 export interface SourceAbilities {
   /** For each mode of `recall`, the name of that mode in the source's own tool, or null where it has none. */
@@ -67,16 +82,12 @@ export interface ToolOutcome {
   readonly isError: boolean;
   /** Its structured content, or null where it gave none. Of an MCP tool this is the server's whole answer, never cut. */
   readonly structured: unknown;
-  /** The result's own `details`, as its tool gave them; undefined where it gave none. */
+  /**
+   * The result's own `details`, as its tool gave them; undefined where it gave none. The source of the session index
+   * reads them: its tool gives its answer there as data.
+   */
   readonly details: unknown;
 }
-
-/**
- * Whose result a reading's text came from, where that tool's extension guards what the result holds: it may withhold
- * the text from a later request to a provider. `details` are the result's own, unchanged: what that extension reads
- * to decide. The answer names it in its own `details`, and that extension then withholds the answer as a whole.
- */
-export interface ForwardedFrom { readonly tool: string; readonly details: unknown }
 
 export interface RecallHit {
   /** What the hit is, in one line: a title, a key, a session and a time. */
@@ -92,11 +103,13 @@ export type SourceReading =
    * `total`: how many the source says match; null where it says only that there are more than it returned.
    * `partial`: the source's own statement that it did not search everything, or null.
    * `mode`: the mode the source says it answered in, where that is more than the mode it was asked for (its own default).
-   * `forwarded`: set where the text of this reading stays under the guard of the tool it came from.
+   * `ranking`: where the hits are the first of a ranking and not of a count of matches, what they are the first
+   *   of, in the source's figures: "7 sessions, those of the best 41 passages". The heading then says that, and no count.
    */
-  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string;
-    readonly forwarded?: ForwardedFrom }
+  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string; readonly ranking?: string }
   | { readonly kind: 'failed'; readonly reason: string }
+  /** The tool ended the search at a bound of its own and gave nothing of a result. */
+  | { readonly kind: 'timed-out'; readonly reason: string }
   /** The outcome is no answer the adapter knows: the core reports it with the beginning of the text, and guesses nothing. */
   | { readonly kind: 'unreadable' };
 
@@ -118,6 +131,8 @@ export interface RecallSource {
   readonly abilities: SourceAbilities;
   /** The source's own name of the mode it searches in when the caller chose none. */
   readonly ownMode: string;
+  /** What a read call of it is; null where its hits have none. */
+  readonly reads: SourceRead | null;
   /**
    * How a query becomes a call of its tool, or the reason this query cannot be put to it. `registered` are the
    * source's own `tools` as the session has them now, in their order: for a tool whose parameters change while the

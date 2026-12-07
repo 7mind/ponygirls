@@ -1,0 +1,1564 @@
+{
+ "batch": "pilot",
+ "runs": 12,
+ "alarms": [],
+ "codings": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "all": {
+      "runs": 5,
+      "correct": 5,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "right": 5,
+      "mechanicalRight": 5,
+      "calls": {
+       "median": 6,
+       "mean": 7.8
+      },
+      "tokens": {
+       "median": 45294,
+       "all": 64304.8,
+       "input": 8,
+       "cached": 63459,
+       "output": 837.8
+      },
+      "seconds": 10.514199999999999
+     },
+     "classes": {
+      "G": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "U": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "M": {
+       "runs": 3,
+       "correct": 3,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 3,
+       "mechanicalRight": 3,
+       "calls": {
+        "median": 6,
+        "mean": 8
+       },
+       "tokens": {
+        "median": 45294,
+        "all": 73907.66666666667,
+        "input": 8.666666666666666,
+        "cached": 73030.33333333333,
+        "output": 868.6666666666666
+       },
+       "seconds": 10.991
+      },
+      "P": {
+       "runs": 2,
+       "correct": 2,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 2,
+       "mechanicalRight": 2,
+       "calls": {
+        "median": 7.5,
+        "mean": 7.5
+       },
+       "tokens": {
+        "median": 49900.5,
+        "all": 49900.5,
+        "input": 7,
+        "cached": 49102,
+        "output": 791.5
+       },
+       "seconds": 9.799
+      },
+      "X": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "N": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "halves": {
+      "dev": {
+       "runs": 5,
+       "correct": 5,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 5,
+       "mechanicalRight": 5,
+       "calls": {
+        "median": 6,
+        "mean": 7.8
+       },
+       "tokens": {
+        "median": 45294,
+        "all": 64304.8,
+        "input": 8,
+        "cached": 63459,
+        "output": 837.8
+       },
+       "seconds": 10.514199999999999
+      },
+      "held": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "notRight": []
+    },
+    "B": {
+     "all": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "right": 1,
+      "mechanicalRight": 1,
+      "calls": {
+       "median": 2,
+       "mean": 2
+      },
+      "tokens": {
+       "median": 25818,
+       "all": 25818,
+       "input": 6,
+       "cached": 25567,
+       "output": 245
+      },
+      "seconds": 5.241
+     },
+     "classes": {
+      "G": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "U": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "M": {
+       "runs": 1,
+       "correct": 1,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 1,
+       "mechanicalRight": 1,
+       "calls": {
+        "median": 2,
+        "mean": 2
+       },
+       "tokens": {
+        "median": 25818,
+        "all": 25818,
+        "input": 6,
+        "cached": 25567,
+        "output": 245
+       },
+       "seconds": 5.241
+      },
+      "P": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "X": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "N": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "halves": {
+      "dev": {
+       "runs": 1,
+       "correct": 1,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 1,
+       "mechanicalRight": 1,
+       "calls": {
+        "median": 2,
+        "mean": 2
+       },
+       "tokens": {
+        "median": 25818,
+        "all": 25818,
+        "input": 6,
+        "cached": 25567,
+        "output": 245
+       },
+       "seconds": 5.241
+      },
+      "held": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "notRight": []
+    }
+   },
+   "differences": {
+    "right": {
+     "difference": 0,
+     "low": 0,
+     "high": 0,
+     "questions": 1
+    },
+    "rightByHalf": {
+     "dev": {
+      "difference": 0,
+      "low": 0,
+      "high": 0,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "rightByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": 0,
+      "low": 0,
+      "high": 0,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "calls": {
+     "difference": -4,
+     "low": -4,
+     "high": -4,
+     "questions": 1
+    },
+    "callsByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": -4,
+      "low": -4,
+      "high": -4,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokens": {
+     "difference": -6065,
+     "low": -6065,
+     "high": -6065,
+     "questions": 1
+    },
+    "output": {
+     "difference": -288,
+     "low": -288,
+     "high": -288,
+     "questions": 1
+    },
+    "seconds": {
+     "difference": -1.992,
+     "low": -1.992,
+     "high": -1.992,
+     "questions": 1
+    },
+    "callsByHalf": {
+     "dev": {
+      "difference": -4,
+      "low": -4,
+      "high": -4,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokensByHalf": {
+     "dev": {
+      "difference": -6065,
+      "low": -6065,
+      "high": -6065,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokensByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": -6065,
+      "low": -6065,
+      "high": -6065,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    }
+   },
+   "reading": {
+    "complete": false,
+    "notLess": true,
+    "lossClasses": [],
+    "fewerCalls": false,
+    "wrongN": {
+     "A": 0,
+     "B": 0
+    },
+    "harmful": false,
+    "verdict": "no case shown"
+   },
+   "fourth": {
+    "G": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "U": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "M": {
+     "runs": 1,
+     "calledRecall": 1,
+     "searches": 1,
+     "readsThroughRecall": 0,
+     "ownCalls": 1,
+     "ownReads": 1,
+     "toolSearch": 0,
+     "first": {
+      "recall": 1,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "P": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "X": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "N": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "all": {
+     "runs": 1,
+     "calledRecall": 1,
+     "searches": 1,
+     "readsThroughRecall": 0,
+     "ownCalls": 1,
+     "ownReads": 1,
+     "toolSearch": 0,
+     "first": {
+      "recall": 1,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    }
+   },
+   "second": {
+    "A": {
+     "runs": 3,
+     "right": 3,
+     "secondDeferred": 2,
+     "deferredWithToolSearch": 2,
+     "deferredThroughRecallRead": 0,
+     "calledSecondOwnTool": 3,
+     "retried": 2,
+     "secondCalls": 9,
+     "noSecondSourceCall": 0
+    },
+    "B": {
+     "runs": 1,
+     "right": 1,
+     "secondDeferred": 0,
+     "deferredWithToolSearch": 0,
+     "deferredThroughRecallRead": 0,
+     "calledSecondOwnTool": 1,
+     "retried": 0,
+     "secondCalls": 1,
+     "noSecondSourceCall": 0
+    }
+   },
+   "declaration": {
+    "recallBytes": 4050,
+    "firstRequestBytesA": 16447,
+    "firstRequestBytesB": 20497
+   },
+   "reads": {
+    "A": {
+     "viaDeferred": 0,
+     "viaDirect": 0,
+     "viaNotRead": 0,
+     "viaNotALine": 0,
+     "ownDeferred": 1,
+     "ownDirect": 2
+    },
+    "B": {
+     "viaDeferred": 0,
+     "viaDirect": 0,
+     "viaNotRead": 0,
+     "viaNotALine": 0,
+     "ownDeferred": 0,
+     "ownDirect": 1
+    }
+   },
+   "ownCallsBySource": {
+    "A": {
+     "haystack": 11,
+     "historian": 3,
+     "sessions": 3,
+     "chronicle": 5,
+     "archive": 4,
+     "manure": 5,
+     "blabber": 4
+    },
+    "B": {
+     "haystack": 1,
+     "historian": 0,
+     "sessions": 0,
+     "chronicle": 0,
+     "archive": 0,
+     "manure": 0,
+     "blabber": 0
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "all": {
+      "runs": 5,
+      "correct": 4,
+      "wrong": 0,
+      "declined": 1,
+      "none": 0,
+      "right": 4,
+      "mechanicalRight": 4,
+      "calls": {
+       "median": 7,
+       "mean": 10
+      },
+      "tokens": {
+       "median": 48613,
+       "all": 47273,
+       "input": 11121.8,
+       "cached": 35788.8,
+       "output": 362.4
+      },
+      "seconds": 9.1236
+     },
+     "classes": {
+      "G": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "U": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "M": {
+       "runs": 3,
+       "correct": 3,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 3,
+       "mechanicalRight": 3,
+       "calls": {
+        "median": 7,
+        "mean": 7.666666666666667
+       },
+       "tokens": {
+        "median": 48613,
+        "all": 45926.333333333336,
+        "input": 10290.333333333334,
+        "cached": 35328,
+        "output": 308
+       },
+       "seconds": 8.412333333333335
+      },
+      "P": {
+       "runs": 2,
+       "correct": 1,
+       "wrong": 0,
+       "declined": 1,
+       "none": 0,
+       "right": 1,
+       "mechanicalRight": 1,
+       "calls": {
+        "median": 13.5,
+        "mean": 13.5
+       },
+       "tokens": {
+        "median": 49293,
+        "all": 49293,
+        "input": 12369,
+        "cached": 36480,
+        "output": 444
+       },
+       "seconds": 10.1905
+      },
+      "X": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "N": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "halves": {
+      "dev": {
+       "runs": 5,
+       "correct": 4,
+       "wrong": 0,
+       "declined": 1,
+       "none": 0,
+       "right": 4,
+       "mechanicalRight": 4,
+       "calls": {
+        "median": 7,
+        "mean": 10
+       },
+       "tokens": {
+        "median": 48613,
+        "all": 47273,
+        "input": 11121.8,
+        "cached": 35788.8,
+        "output": 362.4
+       },
+       "seconds": 9.1236
+      },
+      "held": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "notRight": [
+      "pilot-sol-A-p-2 declined: NOT FOUND"
+     ]
+    },
+    "B": {
+     "all": {
+      "runs": 1,
+      "correct": 1,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "right": 1,
+      "mechanicalRight": 1,
+      "calls": {
+       "median": 2,
+       "mean": 2
+      },
+      "tokens": {
+       "median": 18693,
+       "all": 18693,
+       "input": 7334,
+       "cached": 11264,
+       "output": 95
+      },
+      "seconds": 4.586
+     },
+     "classes": {
+      "G": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "U": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "M": {
+       "runs": 1,
+       "correct": 1,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 1,
+       "mechanicalRight": 1,
+       "calls": {
+        "median": 2,
+        "mean": 2
+       },
+       "tokens": {
+        "median": 18693,
+        "all": 18693,
+        "input": 7334,
+        "cached": 11264,
+        "output": 95
+       },
+       "seconds": 4.586
+      },
+      "P": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "X": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      },
+      "N": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "halves": {
+      "dev": {
+       "runs": 1,
+       "correct": 1,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 1,
+       "mechanicalRight": 1,
+       "calls": {
+        "median": 2,
+        "mean": 2
+       },
+       "tokens": {
+        "median": 18693,
+        "all": 18693,
+        "input": 7334,
+        "cached": 11264,
+        "output": 95
+       },
+       "seconds": 4.586
+      },
+      "held": {
+       "runs": 0,
+       "correct": 0,
+       "wrong": 0,
+       "declined": 0,
+       "none": 0,
+       "right": 0,
+       "mechanicalRight": 0,
+       "calls": {
+        "median": null,
+        "mean": null
+       },
+       "tokens": {
+        "median": null,
+        "all": null,
+        "input": null,
+        "cached": null,
+        "output": null
+       },
+       "seconds": null
+      }
+     },
+     "notRight": []
+    }
+   },
+   "differences": {
+    "right": {
+     "difference": 0,
+     "low": 0,
+     "high": 0,
+     "questions": 1
+    },
+    "rightByHalf": {
+     "dev": {
+      "difference": 0,
+      "low": 0,
+      "high": 0,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "rightByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": 0,
+      "low": 0,
+      "high": 0,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "calls": {
+     "difference": -5,
+     "low": -5,
+     "high": -5,
+     "questions": 1
+    },
+    "callsByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": -5,
+      "low": -5,
+      "high": -5,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokens": {
+     "difference": -29920,
+     "low": -29920,
+     "high": -29920,
+     "questions": 1
+    },
+    "output": {
+     "difference": -193,
+     "low": -193,
+     "high": -193,
+     "questions": 1
+    },
+    "seconds": {
+     "difference": -4.275,
+     "low": -4.275,
+     "high": -4.275,
+     "questions": 1
+    },
+    "callsByHalf": {
+     "dev": {
+      "difference": -5,
+      "low": -5,
+      "high": -5,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokensByHalf": {
+     "dev": {
+      "difference": -29920,
+      "low": -29920,
+      "high": -29920,
+      "questions": 1
+     },
+     "held": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    },
+    "tokensByClass": {
+     "G": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "U": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "M": {
+      "difference": -29920,
+      "low": -29920,
+      "high": -29920,
+      "questions": 1
+     },
+     "P": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "X": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     },
+     "N": {
+      "difference": null,
+      "low": null,
+      "high": null,
+      "questions": 0
+     }
+    }
+   },
+   "reading": {
+    "complete": false,
+    "notLess": true,
+    "lossClasses": [],
+    "fewerCalls": false,
+    "wrongN": {
+     "A": 0,
+     "B": 0
+    },
+    "harmful": false,
+    "verdict": "no case shown"
+   },
+   "fourth": {
+    "G": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "U": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "M": {
+     "runs": 1,
+     "calledRecall": 1,
+     "searches": 1,
+     "readsThroughRecall": 0,
+     "ownCalls": 1,
+     "ownReads": 1,
+     "toolSearch": 0,
+     "first": {
+      "recall": 1,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "P": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "X": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "N": {
+     "runs": 0,
+     "calledRecall": 0,
+     "searches": 0,
+     "readsThroughRecall": 0,
+     "ownCalls": 0,
+     "ownReads": 0,
+     "toolSearch": 0,
+     "first": {
+      "recall": 0,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    },
+    "all": {
+     "runs": 1,
+     "calledRecall": 1,
+     "searches": 1,
+     "readsThroughRecall": 0,
+     "ownCalls": 1,
+     "ownReads": 1,
+     "toolSearch": 0,
+     "first": {
+      "recall": 1,
+      "own": 0,
+      "toolSearch": 0,
+      "none": 0
+     },
+     "afterEmpty": {}
+    }
+   },
+   "second": {
+    "A": {
+     "runs": 3,
+     "right": 3,
+     "secondDeferred": 2,
+     "deferredWithToolSearch": 2,
+     "deferredThroughRecallRead": 0,
+     "calledSecondOwnTool": 3,
+     "retried": 2,
+     "secondCalls": 9,
+     "noSecondSourceCall": 0
+    },
+    "B": {
+     "runs": 1,
+     "right": 1,
+     "secondDeferred": 0,
+     "deferredWithToolSearch": 0,
+     "deferredThroughRecallRead": 0,
+     "calledSecondOwnTool": 1,
+     "retried": 0,
+     "secondCalls": 1,
+     "noSecondSourceCall": 0
+    }
+   },
+   "declaration": {
+    "recallBytes": 4034,
+    "firstRequestBytesA": 16447,
+    "firstRequestBytesB": 20481
+   },
+   "reads": {
+    "A": {
+     "viaDeferred": 0,
+     "viaDirect": 0,
+     "viaNotRead": 0,
+     "viaNotALine": 0,
+     "ownDeferred": 1,
+     "ownDirect": 4
+    },
+    "B": {
+     "viaDeferred": 0,
+     "viaDirect": 0,
+     "viaNotRead": 0,
+     "viaNotALine": 0,
+     "ownDeferred": 0,
+     "ownDirect": 1
+    }
+   },
+   "ownCallsBySource": {
+    "A": {
+     "haystack": 12,
+     "historian": 4,
+     "sessions": 2,
+     "chronicle": 8,
+     "archive": 5,
+     "manure": 7,
+     "blabber": 6
+    },
+    "B": {
+     "haystack": 1,
+     "historian": 0,
+     "sessions": 0,
+     "chronicle": 0,
+     "archive": 0,
+     "manure": 0,
+     "blabber": 0
+    }
+   }
+  }
+ }
+}

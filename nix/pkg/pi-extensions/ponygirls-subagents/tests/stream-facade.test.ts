@@ -7,21 +7,9 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { adaptStream, isFacadeLocalCompletion } from "../src/stream-facade.ts";
+import { requireSdkRoot } from "./verified-sdk.ts";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
-
-const SDK_ROOT = process.env["PI_SUBAGENTS_SDK_ROOT"] ?? null;
-
-function requireSdkRoot(): string {
-  assert.ok(SDK_ROOT, "PI_SUBAGENTS_SDK_ROOT must be set (pinned production SDK 1.7.0)");
-  const root: string = SDK_ROOT;
-  assert.ok(existsSync(root), `pinned SDK root missing: ${root}`);
-  const version: unknown = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: unknown }).version;
-  assert.equal(version, "1.7.0", `pinned SDK must be 1.7.0 (got ${String(version)})`);
-  return root;
-}
 
 interface TestStream {
   push: (event: AssistantMessageEvent) => void;

@@ -177,7 +177,10 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     val byScript=state(config)
     assertEquals(headsWithoutLists(config),0)
     db.initialize()
-    assertEquals(byScript,byStart)
+    // What the script builds is what a start builds of migration 036. The index of a list's place (migration 042)
+    // stands on 036's table and went with it; the script does not build it, the start that follows does (unit U10).
+    assertEquals(byStart.objects.count(_==placeBuilt),1)
+    assertEquals(byScript,byStart.copy(objects=byStart.objects.filterNot(_==placeBuilt)))
     assertEquals(state(config),byStart)
     // Both are the lists the triggers wrote with the rows; of the metadata lists only the heads' are built again.
     assertEquals(byStart.lists,written.lists)
@@ -639,7 +642,11 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     complete(config,130)
     val applied=downScript(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan.value("DOWN036.plan"))
     assertEquals((applied.exit,applied.last),(0,"DOWN036.result|applied"),applied.all)
-    assertEquals(schema(),without)
+    // The table took the index of a list's place (migration 042) with it; the ledger keeps its row 42, and the
+    // start below builds the index again (unit U10).
+    val place="CREATE INDEX ch_search_words_place ON public.ch_search_words USING btree (uuid_send(session_id), ordinal)"
+    assert(without("indexes")(place))
+    assertEquals(schema(),without.updated("indexes",without("indexes")-place))
     assertEquals(downScript(config).last,"DOWN036.result|absent")
     // The release before migration 036 serves on it: its statement writes search rows, and nothing lists them.
     planted(config,generation(config,db),1,6)
@@ -648,5 +655,140 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     db.initialize()
     assertEquals(schema(),before)
     complete(config,135)
+  }}
+
+  // The index on a list's place (migration 042; the word-search specification, section 11): the start's gate, the
+  // operator's commands, and the expression without planner statistics.
+
+  /** A start of `db` with `bound` for the index of a list's place and the production's other bounds; the lines it
+    * reported beside the claim order's. */
+  private def placeStart(config: Config,db: Database,bound: Long): List[String] = {
+    val lines=scala.collection.mutable.ListBuffer.empty[String]
+    new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,
+      Database.startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes,bound).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),line => { lines+=line; () })
+    lines.toList.filterNot(_.startsWith("claim order start fill rows="))
+  }
+  /** The index of a list's place as the catalog has it: its definition with its validity, the statistics target of
+    * its expression (none: the default) and how many statistics the catalog stores of it (the fixture's role reads
+    * `pg_statistic`). None: no such index. */
+  private def place(config: Config): Option[(String,Option[Int],Int)] = connected(config)(c => Sql.one(c,"""SELECT concat_ws(' ',pg_get_indexdef(i.indexrelid),i.indisvalid),
+    (SELECT a.attstattarget FROM pg_attribute a WHERE a.attrelid=i.indexrelid AND a.attnum=1),(SELECT count(*) FROM pg_statistic st WHERE st.starelid=i.indexrelid)
+    FROM pg_index i WHERE i.indexrelid=to_regclass('ch_search_words_place')""")(r => (r.getString(1),Option(r.getObject(2)).map(_ => r.getInt(2)),r.getInt(3))))
+  private val placeBuilt="CREATE INDEX ch_search_words_place ON public.ch_search_words USING btree (uuid_send(session_id), ordinal) t"
+  /** The index as a start leaves it: valid, the target 0, no statistics. */
+  private val placeSettled=Some((placeBuilt,Some(0),0))
+  private val placeTargetLine="index ch_search_words_place: the statistics target of its expression set to 0 (it was the default)"
+  private val placeStatisticsLine="index ch_search_words_place: the planner statistics of its expression removed"
+  /** The operator's psql session: autocommit, as CREATE INDEX CONCURRENTLY requires. */
+  private def operator(config: Config,statements: String*): Unit = Using.resource(DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Fixtures.databasePassword))(exec(_,statements*))
+  /** The psql commands a refusal prints, as it prints them: what stands after the words that say where to run them,
+    * one command to each semicolon. */
+  private def printed(detail: String): List[String] = {
+    val where="in psql as the table's owner (the serving release may keep running): "
+    assert(detail.contains(where) && detail.endsWith(";"),detail)
+    detail.drop(detail.indexOf(where)+where.length).split(';').toList.map(_.trim)
+  }
+  /** Statistics of the table's own columns that an `ANALYZE` stored: the control of "no statistics of the expression". */
+  private def tableStatistics(config: Config): Int = count(config,"SELECT count(*) FROM pg_statistic WHERE starelid='ch_search_words'::regclass")
+
+  test("specified: a start builds the index of a list's place with the statistics target 0 of its expression, and an ANALYZE stores no statistics of it") { started { (config,db) =>
+    assertEquals(Database.placeIndex,"ch_search_words_place")
+    // On an empty database: built by the start, in the start's transaction, with the target.
+    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=42")),(placeSettled,1))
+    planted(config,generation(config,db),1,401)
+    complete(config,400)
+    admin(config,"ANALYZE ch_search_words")
+    // The table's columns have their statistics, `words` and the index's expression none.
+    assertEquals((place(config),tableStatistics(config)),(placeSettled,6))
+    assertEquals(count(config,"SELECT count(*) FROM pg_stats WHERE tablename='ch_search_words' AND attname='words'")+count(config,"SELECT count(*) FROM pg_stats WHERE tablename='ch_search_words_place'"),0)
+    // A second start finds it, changes nothing and reports nothing; also with no byte of the table admitted.
+    val oid=count(config,"SELECT 'ch_search_words_place'::regclass::oid::int")
+    assertEquals((placeStart(config,db,Database.startupPlaceIndexBytes),placeStart(config,db,0L)),(Nil,Nil))
+    assertEquals((place(config),count(config,"SELECT 'ch_search_words_place'::regclass::oid::int")),(placeSettled,oid))
+    // The index gone and the ledger's row there (the down-script of migration 036 leaves that: it drops the table):
+    // a start builds it again within the bound.
+    operator(config,"DROP INDEX CONCURRENTLY ch_search_words_place")
+    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=42")),(None,1))
+    assertEquals(placeStart(config,db,Database.startupPlaceIndexBytes),Nil)
+    assertEquals(place(config),placeSettled)
+    admin(config,"ANALYZE ch_search_words")
+    assertEquals(place(config),placeSettled)
+  }}
+
+  test("specified: a table of lists above the bound without the index of a list's place, and an invalid index at any size, refuse the start with the operator's commands, and the commands as printed let the next start pass") { started { (config,db) =>
+    assertEquals(Database.startupPlaceIndexBytes,1024L*1024*1024)
+    assertEquals((Database.placeIndexBuild,Database.placeIndexUnmeasured),
+      ("CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal)","ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 0"))
+    planted(config,generation(config,db),1,401)
+    val bytes=count(config,"SELECT pg_relation_size('ch_search_words')::int")
+    assert(bytes>0)
+    def refused(bound: Long): String = {
+      val error=intercept[DomainError](placeStart(config,db,bound))
+      assertEquals(error.code,"migration-required")
+      error.detail
+    }
+    val commands="CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal); ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 0;"
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    // No index, and the table's pages above a bound of one byte less.
+    operator(config,"DROP INDEX CONCURRENTLY ch_search_words_place")
+    val missing=refused(bytes-1L)
+    assertEquals(missing,s"ch_search_words has $bytes bytes, more than the ${bytes-1L} a start builds index ch_search_words_place on; before starting this release, $psql $commands")
+    assertEquals(place(config),None,"the refused start built nothing")
+    // The commands as printed, and an ANALYZE after them: a start above the bound passes, and corrects nothing.
+    assertEquals(printed(missing),List("SET statement_timeout=0","SET lock_timeout=0","CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal)","ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 0"))
+    operator(config,printed(missing)*)
+    admin(config,"ANALYZE ch_search_words")
+    assertEquals((placeStart(config,db,0L),place(config)),(Nil,placeSettled))
+    // At the bound itself a start builds.
+    operator(config,"DROP INDEX CONCURRENTLY ch_search_words_place")
+    assertEquals((placeStart(config,db,bytes.toLong),place(config)),(Nil,placeSettled))
+    // An interrupted operator build: it waits for an open writer of the table until its lock timeout ends it.
+    operator(config,"DROP INDEX CONCURRENTLY ch_search_words_place")
+    connected(config) { writer =>
+      writer.setAutoCommit(false)
+      Sql.exec(writer,"UPDATE ch_search_words SET ordinal=ordinal")
+      intercept[SQLException](operator(config,"SET lock_timeout='100ms'",Database.placeIndexBuild))
+      writer.rollback()
+    }
+    assertEquals(place(config).map(_._1.takeRight(1)),Some("f"))
+    // Refused at any size: with the production's bound, which is above the table, and with none.
+    val invalid=refused(Database.startupPlaceIndexBytes)
+    assertEquals(invalid,s"index ch_search_words_place is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ch_search_words_place; $commands")
+    assertEquals(refused(0L),invalid)
+    assertEquals(place(config).map(_._1.takeRight(1)),Some("f"),"the refused start left the index as it was")
+    assertEquals(printed(invalid).drop(2).head,"DROP INDEX CONCURRENTLY ch_search_words_place")
+    operator(config,printed(invalid)*)
+    assertEquals((placeStart(config,db,0L),place(config)),(Nil,placeSettled))
+  }}
+
+  test("specified: a start leaves the expression of the index of a list's place without statistics: it sets another target to 0, removes stored statistics, and reports each") { started { (config,db) =>
+    planted(config,generation(config,db),1,401)
+    def rebuilt(after: String*): Unit = operator(config,(List("DROP INDEX CONCURRENTLY ch_search_words_place",Database.placeIndexBuild)++after)*)
+    // The operator's first command alone: the target is the default one. No ANALYZE ran: no statistics.
+    rebuilt()
+    assertEquals(place(config),Some((placeBuilt,None,0)))
+    assertEquals((placeStart(config,db,0L),place(config)),(List(placeTargetLine),placeSettled))
+    admin(config,"ANALYZE ch_search_words")
+    assertEquals((place(config),tableStatistics(config)),(placeSettled,6))
+    // An ANALYZE between the operator's two commands: the row it stored stays through the second command and
+    // through every later ANALYZE. The target is 0: the start removes the row.
+    rebuilt("ANALYZE ch_search_words",Database.placeIndexUnmeasured,"ANALYZE ch_search_words")
+    assertEquals(place(config),Some((placeBuilt,Some(0),1)))
+    assertEquals((placeStart(config,db,0L),place(config)),(List(placeStatisticsLine),placeSettled))
+    admin(config,"ANALYZE ch_search_words")
+    assertEquals(place(config),placeSettled)
+    // Both: the first command, an ANALYZE, and no second command.
+    rebuilt("ANALYZE ch_search_words")
+    assertEquals(place(config),Some((placeBuilt,None,1)))
+    assertEquals((placeStart(config,db,0L),place(config)),(List(placeTargetLine,placeStatisticsLine),placeSettled))
+    admin(config,"ANALYZE ch_search_words")
+    assertEquals(place(config),placeSettled)
+    // A target that somebody set: named in the line.
+    operator(config,"ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 100","ANALYZE ch_search_words")
+    assertEquals(place(config),Some((placeBuilt,Some(100),1)))
+    assertEquals((placeStart(config,db,Database.startupPlaceIndexBytes),place(config)),
+      (List("index ch_search_words_place: the statistics target of its expression set to 0 (it was 100)",placeStatisticsLine),placeSettled))
+    // Nothing left to correct: nothing reported. The table's own statistics were not touched.
+    assertEquals((placeStart(config,db,0L),place(config),tableStatistics(config)),(Nil,placeSettled,6))
   }}
 }

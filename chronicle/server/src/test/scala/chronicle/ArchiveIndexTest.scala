@@ -92,6 +92,11 @@ abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
         if(form==SpaceForm.Text) Sql.exec(c,"ANALYZE")
       }
     }
+    // An autovacuum pass that reads these tables while the transaction above is open records them as "0 rows in N pages";
+    // the planner then expects one row from each and joins this suite's 1,105 heads by nested loops, seconds a statement,
+    // until the next pass a minute later. A manual ANALYZE after the commit is always the last record: VACUUM and ANALYZE
+    // of one table exclude each other, and autovacuum skips a table that is locked.
+    db.transaction { c => Sql.exec(c,"ANALYZE"); () }
   }
   // PostgreSQL-only: its 1,105 sources are rows written by SQL, which no port writes that fast.
   test("BG GoodCommunication specified: raw browsing, Lexical literal membership and Hybrid membership by a metadata word remain unbounded beyond ANN1000 over heads that are not published") { database { (config,db,archive,index) =>

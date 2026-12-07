@@ -1,9 +1,21 @@
 {
   "name": "ponygirls-session-index",
   "version": "0.1.0",
-  "description": "A local index of the Pi session files of a host: the reader, the catalogue and the worker that keeps it",
+  "description": "A local index of the Pi session files of a host, and the tool session_recall that finds, lists and reads them",
   "type": "module",
-  "engines": { "node": ">=24" },
-  "dependencies": { "@ponygirls/pi-search": "0.1.0", "@ponygirls/chronicle-privacy": "0.1.0" },
-  "scripts": { "test": "node --test tests/*.test.ts" }
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@ponygirls/pi-search": "0.1.0",
+    "@ponygirls/chronicle-privacy": "0.1.0",
+    "@ponygirls/pi-settings": "0.1.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
 }

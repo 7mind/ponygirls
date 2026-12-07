@@ -184,6 +184,17 @@ object SearchPolicy {
     * matching pieces before it reads the session's later ones (owner decision Q89): [[LexicalRanking]]. It changes
     * no answer, only what a search reads; 64 is the fastest of the values measured on production (2026-12-06). */
   val rankedWindow = 64
+  /** The list rows below [[rankedWindow]] that the first step of the statement through the index of a list's place
+    * must have found for each session of the reader's corpus, on average, and more, for the statement to go on
+    * through the index (owner decision Q103): a text is ''dense'' when the first step's rows number more than this
+    * many times the corpus' sessions ([[LexicalRanking]], `dense`). For a dense text most sessions are finished
+    * below the window and the second step has little to read; for any other the second step asks the index for
+    * most of the reader's lists to find a few rows, and the statement reads every matching row once instead, as it
+    * did before the index. A heuristic of speed: no answer depends on it. 8 was chosen from one measurement, on a
+    * copy of production's size (2026-12-06): the texts that the two steps answered faster than the statement
+    * before them, or as fast, had 11.1 to 45.9 rows a session in the first step, and those they answered slower 2.0
+    * to 6.8, alike with and without a filter. */
+  val rankedDensity = 8
   /** Exactly equal scores are ordered by these columns of the candidates (ascending; a chunk of an earlier release has no
     * ordinal and comes after the ordered ones): a chunk's place in its session, not its id, which a publication assigns
     * anew (ingest-limits spec §5.6.2 "Ranking"). */
@@ -279,6 +290,29 @@ object SearchPolicy {
   def configure(c: Connection): Unit = {
     CandidateSql.configureStatements.foreach(Sql.exec(c,_))
   }
+  /** The least `work_mem` under which a lexical search with a text runs ([[configureLists]]). The statements that
+    * read the word lists build the bitmap of every list that holds a word, and the statement for many matches
+    * intersects it with the bitmap of the reader's sessions ([[Database.placeIndex]]). A bitmap that does not fit
+    * `work_mem` keeps whole pages, and every list on such a page is read and tested again: measured on a copy of
+    * 6.2 million lists (2026-12-06), with 4 MB the statement for many matches of a frequent word did not end within
+    * 60 s, with 16 MB the one that reads through the index did not, and with 32 MB and with 64 MB both ran as with
+    * any larger value. 64 MB is what the deployment measured gives the service's role. A threshold of cost: no
+    * answer depends on it. */
+  val minimumListWorkMemory = "64MB"
+  /** Gives the transaction of `c` at least [[minimumListWorkMemory]] of `work_mem`, to its end and for it alone,
+    * as [[ArchiveSearchPolicy.configureLexical]] gives the archive's search its own floor: a session that has more
+    * keeps what it has, and the session's own value is back when the transaction ends. For a lexical search with a
+    * text only. A hybrid search keeps the session's value: there `work_mem` is also what the vector scan's memory is
+    * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change. So a hybrid search for
+    * a text of very many matches reads the lists through the index of a list's place only where its session has
+    * this much from the role or the database it runs as, and is sent the statement that reads every matching row
+    * where it has less ([[PostgresSearch]], `taken`). The statement's
+    * one row is read to its end and nothing of it is taken: a read under a budget admits nothing while a result of
+    * its transaction is open or was left unread. */
+  def configureLists(c: Connection): Unit = {
+    Sql.rows(c,"SELECT set_config('work_mem',greatest(pg_size_bytes(current_setting('work_mem')),pg_size_bytes(?))::text||'B',true)",minimumListWorkMemory)(_ => ())
+    ()
+  }
 }
 /** The sessions that carry a producer's session id, on PostgreSQL: one statement for [[SessionScope]]'s resolution
   * ([[PostgresSearch]]) and for the lookup of a read by that id ([[PostgresArchiveIndex.producerSessions]]). */
@@ -329,10 +363,38 @@ private[chronicle] object ProducerSessionRows {
   * session's first `sessionPieces` matching pieces without numbering every matching piece (owner decision Q89). A
   * session with that many matching pieces at an ordinal below `window` is ranked by the first of those, and nothing
   * of it from `window` on is tested, sorted or numbered; of the other sessions alone the statement goes on to the
-  * matching pieces from `window` on. At least 1; a value above every ordinal makes the first step the whole. */
-final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int) {
-  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1,"config","invalid lexical ranking")
+  * matching pieces from `window` on. At least 1; a value above every ordinal makes the first step the whole.
+  *
+  * `place` is no part of the rule either: no answer depends on it. It says whether a search takes the forms of the
+  * statement for many matches that read the lists through the index of a list's place ([[PlaceForms]]). The
+  * product does; a suite withholds them, to hold their answers to those of the statement that does not.
+  *
+  * `dense` is no part of the rule either: no answer depends on it. After its first step the statement through the
+  * index (without a scope) goes on to its second step only for a text whose first step found more rows than `dense`
+  * times the corpus' sessions, and reads every matching row once for any other ([[SearchPolicy.rankedDensity]]). At
+  * least 0, with which every text that has a row below the window is dense; a suite sets it to both ends. */
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity) {
+  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0,"config","invalid lexical ranking")
 }
+/** Whether a search whose text takes the statement for many matches is sent the forms of that statement that read
+  * the lists through the index of a list's place ([[Ranked.Placed]]; [[Database.placeIndex]], migration 042).
+  * `Sent`: the product ([[LexicalRanking.production]]; nothing of a configuration or of a request sets it).
+  * `Withheld`: every such search is sent the statement that reads every matching row ([[Ranked.Many]]), which the
+  * product keeps for a text with a phrase and for one without an indexable part; a suite takes it as the oracle of
+  * the forms through the index. It switches that choice and nothing else: not the count, not the scoped statement
+  * for few matches, not the working memory. */
+private[chronicle] enum PlaceForms { case Sent, Withheld }
+/** The statement a search with a text takes ([[PostgresSearch.statement]], [[LexicalRanking]]).
+  *
+  *  - `Every`: the statement that ranks every matching piece, for a text whose words stand together in at most
+  *    `manyAbove` lists.
+  *  - `Many`: the statement for many matches that reads the row of every matching list once (`matched`). For a
+  *    text with a phrase, without a scope: a phrase's lists must be read to compare the places of its words, and the
+  *    two steps would read them where this statement's own steps read rows it already has. And for a text without
+  *    an indexable part, with or without a scope: the word index answers nothing for it.
+  *  - `Placed`: the statement for many matches that reads the lists through the index of a list's place: without a
+  *    scope, for a text without a phrase, in two steps; under a scope, for every text with an indexable part. */
+private[chronicle] enum Ranked { case Every, Many, Placed }
 object LexicalRanking {
   val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces,SearchPolicy.rankedWindow)
 }
@@ -372,6 +434,11 @@ object PostgresSearch {
     * [[WordRule.websearch]]'s, whose words are of letters and digits alone, so no lexeme holds a `<`. Not for a tree
     * that is [[unindexable]]: read as a query, that text is a word. */
   private[chronicle] def together(tree: String): String = s"regexp_replace($tree,'<(-|[0-9]+)>','&','g')::tsquery"
+  /** Whether the query `query` (an SQL expression of the type `tsquery`) has a phrase, in SQL: its text holds a
+    * phrase operator (`<->`, `<2>` ...), also inside a negated part. This is PostgreSQL's reading of the bound text:
+    * a quoted term of several lexemes, or a run that [[WordRule.websearch]] quotes, is a phrase; a quoted term of
+    * which stemming and the stop words leave one lexeme is none. A lexeme holds no `<` ([[together]]). */
+  private[chronicle] def phrased(query: String): String = s"$query::text ~ '<(-|[0-9]+)>'"
   /** The stored form of the vectors of the space that a semantic leg compares in: every statement with such a leg is
     * built by it, from the read that verified the space's descriptor (IndexProfiles.semantic). A statement without
     * a leg is built without one. */
@@ -424,6 +491,17 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   }
   /** The predicate of a scope on `column`, a session's id, and its argument (none without a scope). */
   private def within(column: String,scope: Option[String]): (String,List[Sql.Param]) = scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND $column=ANY(?::uuid[])",List(ids)))
+  /** The predicate of a scope on `column`, the session of a list row that the word index returned, and its argument
+    * (none without a scope): whether the session is one of the scope's, asked of a hashed set of their ids. The
+    * set is made once a statement, by one cast of the bound literal, and a row is tested in constant time, before
+    * its access is decided. [[within]] on such a row is a filter that casts the literal again for every row (the
+    * driver binds it as a string, and the cast of a string is no constant to the planner): 0.45 ms a row under a
+    * scope of 1,000 sessions, measured on production (2026-12-06). The membership stands inside a CASE, which is
+    * never made a join, so the form does not depend on a value the planner sees or on its estimates: a cached
+    * generic plan is the same plan. It is no condition of an index: such a statement reaches its rows through
+    * the word index alone, as it did. */
+  private def among(column: String,scope: Option[String]): (String,List[Sql.Param]) =
+    scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND CASE WHEN $column IN (SELECT named.id FROM unnest(?::uuid[]) named(id)) THEN true END",List(ids)))
   /** The reader's corpus as the relation `corpus`, a term of a WITH list: one row a session the reader may read whose
     * owner's indexing is on, that has a published generation, passes the filter and is in the scope, with the
     * generation's id, lineage and lineage version and the metadata of the generation's revision. */
@@ -515,10 +593,53 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     *    and, in the second step, its session have admitted it.
     *
     * W is a literal of the text, K and `rankedPieces` are bound as they were; no branch and no test depends on a
-    * value being known to the planner, so a cached generic plan does the same work. */
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,stored,pass,scope,false)
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = {
+    * value being known to the planner, so a cached generic plan does the same work.
+    *
+    * `ranked` ([[Ranked]]; `many` above is `Many`). What is said of the statement for many matches so far is `Many`:
+    * it reads the row of every matching list, which for a word in most lists is most rows of the table. `Placed`
+    * reads the lists of the reader's sessions through the index of a list's place ([[Database.placeIndex]],
+    * migration 042), intersected with the word index, and picks the same pieces (owner decision Q93):
+    *
+    *  - Without a scope, for a text without a phrase: the first step comes first and is one read through both
+    *    indexes: `below` is the matching rows at an ordinal below W of the corpus' sessions. Then a gate (owner
+    *    decision Q103): the text is ''dense'' when those rows number more than `ranking.dense` times the corpus'
+    *    sessions ([[SearchPolicy.rankedDensity]]). A corpus whose sessions times W are no more than `rankedPieces`
+    *    makes not even the first step and is not dense: under a filter that leaves few sessions the two steps
+    *    seldom find more pieces than are ranked whole, and the statement then paid both steps and the read of
+    *    every matching row as well (1.19 to 1.44 times the request of before, measured on a copy of production's
+    *    size, 2026-12-06). A rule of speed as the gate is: no answer depends on it.
+    *    Dense: `win` is the pieces of `below`; `head` and `unfinished` are as above; `beyond` is the matching rows
+    *    from W on of the unfinished sessions, a second read through both indexes, and `rest` the pieces among them.
+    *    `win` and `rest` are pieces of the reader, so more of them than `rankedPieces` (`bounded`) means that the
+    *    reader has more, and no other row is read. Else `matched`, `whole` and the count over them run as above,
+    *    under a filter evaluated once, and decide exactly; whenever the answer is "more", `picked` is each
+    *    session's first K of `head` and `rest`; else `whole`. So a dense text that the two steps do not decide pays
+    *    them before the statement above: a phrase would always (its lists must be read to compare places, by the
+    *    steps and then again by `matched`), which is why a text with a phrase is not sent here.
+    *    Not dense: the second step is not made (for such a text it asked the index for most of the reader's lists
+    *    to find a few rows). `matched` is read, once, and the answer is formed from it by the relations of the
+    *    statement above, the same text under the names `read_win`, `read_head`, `read_unfinished` and `read_rest`.
+    *    Such a text pays the first step before the statement above. No answer depends on the gate.
+    *  - Under a scope, for every text with an indexable part: `matched` is the matching rows of the scope's sessions
+    *    at every ordinal, read through both indexes; the rest is the statement above.
+    *
+    * What the form keeps from the planner there, beside what is said above: the sessions reach the index as an
+    * array that a subquery makes (a length the planner does not know; with a bound array of a known length it left
+    * the intersection for a text of two words), and the words as a query that a subquery gives (it cannot see how
+    * many words; with the query visible it left the intersection for three). The index's expression has no
+    * statistics, as `words` has none, so both estimates are fixed shares of the table and grow with it alike. The
+    * rows are joined with the corpus by a full join, which is never a loop ([[Ranked.Placed]]'s relations say why).
+    * Nothing of this is forced: that each step is one intersection, and not the index of the place alone with the
+    * words tested on every list of the reader's sessions, is the planner's choice among those estimates, held by
+    * SearchManyMatchesTest on an archive it builds and measured on a copy of production's size. */
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,stored,pass,scope,Ranked.Every)
+  /** `many`: [[Ranked.Many]], else [[Ranked.Every]]. */
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = statement(reader,q,vector,stored,pass,scope,if(many) Ranked.Many else Ranked.Every)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],ranked: Ranked): SearchStatement = {
+    val many=ranked!=Ranked.Every
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
+    // Where the text selects the list rows the scope is asked of a hashed set (`among`).
+    val (listedIn,listedIds)=among("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
     // the published generation, whose revision's metadata the filters read.
     val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
@@ -540,20 +661,109 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       // that a segment of its session's lineage holds (GenerationRows.piece of a row without a generation of its own).
       val piece=s"(m.own OR ${GenerationRows.piece("NULL::uuid","m.lineage","m.lineage_version","m")})"
       def gate(condition: String): String = s"(SELECT $condition FROM many)"
+      // Whether the first step found a dense text (LexicalRanking.dense), in the statement that has the relation.
+      val dense="(SELECT dense FROM density)"
       def numbered(relation: String): String = s"(SELECT r.*,row_number() OVER(PARTITION BY r.session_id ORDER BY ${SearchPolicy.tieBreakSql("r.")}) AS place FROM $relation r) x"
-      /** Whether the session of the row `of` is unfinished: asked of the hashed ids, inside a CASE alone. */
-      def unfinished(of: String): String = s"$of.session_id IN (SELECT u.id FROM unfinished u)"
       val (window,sessionPieces,rankedPieces)=(ranking.window,ranking.sessionPieces,ranking.rankedPieces)
-      SearchStatement(s"${readable.sql},"+
-        s"matched AS MATERIALIZED(SELECT ${of("ch")},c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
-        s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
+      /** The two steps over the rows of `matched` (and over `whole` where the count made it): the relations `win`,
+        * `head`, `unfinished` and `rest` of the statement that reads every matching row, each under the name
+        * `named` gives it, their branches gated by `gated` of a condition on `many`'s `above` and `tested`.
+        * Arguments: the pieces a session, twice. */
+      def stepped(named: String => String,gated: String => String): String = {
+        /** Whether the session of the row `of` is unfinished: asked of the hashed ids, inside a CASE alone. */
+        def unfinished(of: String): String = s"$of.session_id IN (SELECT u.id FROM ${named("unfinished")} u)"
+        s"${named("win")} AS(SELECT ${of("m")} FROM matched m WHERE ${gated("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gated("above AND tested")} AND w.ordinal<$window),"+
+        s"${named("head")} AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(named("win"))} WHERE x.place<=?),"+
+        s"${named("unfinished")} AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM ${named("head")} h) t WHERE ${gated("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
+        s"${named("rest")} AS(SELECT ${of("m")} FROM matched m WHERE ${gated("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gated("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"
+      }
+      // What a row of the lists carries of its session beside itself: `own`, and for a row of another generation the
+      // lineage and version its test needs.
+      val kept="c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version"
+      // The relations after `matched` of the statement that reads every matching row, and their arguments.
+      val counted=s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
         s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
-        s"win AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal<$window THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND w.ordinal<$window),"+
-        s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
-        s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t WHERE ${gate("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
-        s"rest AS(SELECT ${of("m")} FROM matched m WHERE ${gate("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gate("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"+
-        s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head UNION ALL SELECT $row FROM rest)")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
-        readable.args++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
+        stepped(identity,gate)+
+        s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head UNION ALL SELECT $row FROM rest)")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})"
+      val countedArgs=List[Sql.Param](rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces)
+      // The text's query, computed once and where the planner cannot see it: `query`, what the text asks; `together`,
+      // what the index is asked; `plain`, whether the two are one. For a text without a phrase the index is asked
+      // the query itself and answers it exactly, negated words included, without reading a list. For a text with a
+      // phrase it is asked for the words of the query's tree together (PostgresSearch.together: the query of the
+      // count), which every list the text matches holds, and the lists it returns are tested against the query.
+      // A text without an indexable part is not sent here; the index would be asked its own query.
+      val asked=s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT websearch_to_tsquery('english',?) AS query) w) t)"
+      /** The relation `name`: the matching list rows of the sessions of `sessions` (a relation of ids) at the
+        * ordinals `ordinals` (a condition, or none), as `matched` has its rows, read through the index of a list's
+        * place. Inside the fence (OFFSET 0) nothing but the lists is read: the sessions are an array that a subquery
+        * makes, whose length the planner does not know, the ordinals a range of the same index, and the words a
+        * query it cannot see, so that it has one fixed estimate for each and intersects the two indexes. The rows
+        * are then given their sessions' rows of the corpus. That join is an inner join by its WHERE, which keeps the
+        * pairs alone, and is written as a full join for its plan: PostgreSQL executes a full join by hashing or by
+        * merging, never by a loop. Written as an inner join it could be planned as a loop over the fence's rows
+        * with the corpus read again for each, wherever the planner takes both for a few rows: it takes a fence for
+        * a few always, and the corpus under a filter (9 sessions estimated where 5,731 passed, on a copy of
+        * production's size), and the loop would then compare hundreds of thousands of rows with thousands. The
+        * pairs are chosen inside a CASE, which the planner does not read as a condition on either side and so does
+        * not use to make the join an inner one. Should a later PostgreSQL reduce it all the same, no answer
+        * changes: the rows are those of the inner join either way, and the cases of SearchManyMatchesTest that read
+        * the join's kind in an executed plan fail. Which side is hashed is the planner's choice. Measured on one
+        * copy of production's size (2026-12-06; that copy's plans): the corpus in 124 of 124 such joins, at most
+        * 1,174 kB in one batch, also where the fence returned 584,537 rows and where the corpus was estimated at
+        * 9 sessions. Were it the fence, a row of it takes about 100 bytes of the hash memory (a table of the
+        * author's: 60 MB for 600,000 rows; beyond `work_mem` times `hash_mem_multiplier` in batches on disk).
+        * Arguments: in hybrid the space. */
+      def reached(name: String,sessions: String,ordinals: String): String =
+        s"$name AS MATERIALIZED(SELECT ${of("ch")},$kept FROM (SELECT ${of("ch")} FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM $sessions x))$ordinals AND ${compatible}ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN corpus c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END)"
+      ranked match {
+        case Ranked.Placed if scope.isEmpty =>
+          // The first step through the index, then the gate, then the second step and the count, or one read of
+          // every matching row.
+          // `below` is the matching rows below the window of every session of the corpus. `density` says whether
+          // the text is dense: more such rows than `ranking.dense` times the corpus' sessions (compared as numeric:
+          // no value of either overflows). It asks that only of a corpus whose sessions times the window number
+          // more than `rankedPieces`. A smaller corpus is not dense whatever its rows, and `below`, which is read
+          // for the gate and by `win` alone, is then never executed: the index is not asked at all, and the
+          // statement is the read of every matching row with the count of the corpus before it.
+          // Dense: `win` is the pieces of `below`, `head` and `unfinished` are as in the other statement, `beyond`
+          // is the matching rows from the window on of the unfinished sessions, read through the index, and `rest`
+          // the pieces among them. Together the pieces of the two steps are pieces of the reader: more of them than
+          // `rankedPieces` (`bounded`) and the reader has more, with no other row read. Else `matched`, `whole` and
+          // the count over them decide as in the other statement, under a filter that is evaluated once, and
+          // whenever the answer is "more" the two steps' rows are the picked ones; else every piece.
+          // Not dense: `win` and `rest` are gated and empty, so that nothing of `below` is tested and `beyond`, which
+          // `rest` alone reads, is never executed: the index is asked no second time. The two steps then decide
+          // nothing, `matched` is read, once, and the answer is formed from it as the other statement forms it:
+          // `many` has that statement's `tested` and, the steps having decided nothing, its `above`; `read_win`,
+          // `read_head`, `read_unfinished` and `read_rest` are that statement's two steps over `matched` and
+          // `whole`, the same text under other names, gated to a text that is not dense; no row is tested twice
+          // and nothing joins after the read.
+          // `picked` numbers the steps' rows of whichever kind ran, and is `whole` where the pieces are not more.
+          def read(name: String): String = s"read_$name"
+          SearchStatement(s"${readable.sql},$asked,"+
+            s"${reached("below","corpus",s" AND ch.ordinal<$window")},"+
+            s"density AS MATERIALIZED(SELECT CASE WHEN (SELECT count(*) FROM corpus)::numeric*$window>? THEN (SELECT count(*) FROM below)>?::numeric*(SELECT count(*) FROM corpus) ELSE false END AS dense),"+
+            s"win AS MATERIALIZED(SELECT ${of("m")} FROM below m WHERE $dense AND $piece),"+
+            s"head AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered("win")} WHERE x.place<=?),"+
+            s"unfinished AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM head h) t GROUP BY t.id HAVING sum(t.n)<?),"+
+            s"${reached("beyond","unfinished",s" AND ch.ordinal>=$window")},"+
+            s"rest AS MATERIALIZED(SELECT ${of("m")} FROM beyond m WHERE $dense AND $piece),"+
+            s"bounded AS MATERIALIZED(SELECT (SELECT count(*) FROM win)+(SELECT count(*) FROM rest)>? AS decided),"+
+            s"matched AS MATERIALIZED(SELECT ${of("ch")},$kept FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE (SELECT NOT decided FROM bounded) AND ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
+            s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
+            s"many AS MATERIALIZED(SELECT $dense AS dense,n.own<=? AS tested,CASE WHEN (SELECT decided FROM bounded) THEN true WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
+            stepped(read,condition => gate(s"NOT dense AND $condition"))+
+            s"picked AS MATERIALIZED(SELECT ${of("x")} FROM ${numbered(s"(SELECT $row FROM head WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM rest WHERE ${gate("dense AND above")} UNION ALL SELECT $row FROM ${read("head")} UNION ALL SELECT $row FROM ${read("rest")})")} WHERE x.place<=? UNION ALL SELECT $row FROM whole WHERE ${gate("NOT above")})",
+            readable.args++List[Sql.Param](text)++space++List[Sql.Param](rankedPieces,ranking.dense,sessionPieces,sessionPieces)++space++List[Sql.Param](rankedPieces)++space++List[Sql.Param](text,rankedPieces,rankedPieces,rankedPieces,rankedPieces,sessionPieces,sessionPieces,sessionPieces))
+        case Ranked.Placed =>
+          // Under a scope the corpus is the scope's sessions: `matched` is their matching rows at every ordinal,
+          // read through the index, and from there the statement is the other one.
+          SearchStatement(s"${readable.sql},$asked,${reached("matched","corpus","")},$counted",readable.args++List[Sql.Param](text)++space++countedArgs)
+        case _ =>
+          SearchStatement(s"${readable.sql},"+
+            s"matched AS MATERIALIZED(SELECT ${of("ch")},$kept FROM ch_search_words ch JOIN corpus c ON c.id=ch.session_id WHERE ${compatible}ch.words @@ websearch_to_tsquery('english',?)),"+
+            counted,readable.args++space++List[Sql.Param](text)++countedArgs)
+      }
     }
     if(q.mode==SearchMode.Lexical && q.query.isEmpty) {
       SearchStatement(s"WITH candidates AS(SELECT $listed,ch.embedding,0::real AS lex FROM ch_search_chunks ch WHERE $authorized$in),$sessions",acl++ids)
@@ -561,7 +771,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val chosen=picked(false)
       SearchStatement(s"WITH ${chosen.sql},candidates AS(SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,ts_rank_cd(list.words,websearch_to_tsquery('english',?)) AS lex FROM picked p JOIN ch_search_words list ON list.id=p.id),$sessions",chosen.args++List[Sql.Param](text))
     } else if(q.mode==SearchMode.Lexical) {
-      SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in),$sessions",List[Sql.Param](text,text)++acl++ids)
+      SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn),$sessions",List[Sql.Param](text,text)++acl++listedIds)
     } else {
       val dimensions=SearchPolicy.dimensions(config)
       val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
@@ -600,7 +810,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       } else if(hybrid && q.query.nonEmpty) {
         // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which
         // stands where the search rows are joined, so that no vector of another dimension reaches a distance.
-        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best$bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++ids++List(text))
+        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best$bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++listedIds++List(text))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
       // Shared executable reranking retains the exact original-vector/RRF/entity algorithm.
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
@@ -610,19 +820,38 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   /** The one count that chooses the statement of a search with a text ([[LexicalRanking]]): the word lists that hold
     * the text's words together ([[PostgresSearch.together]]), counted to one past `manyAbove` and no further; NULL,
     * and nothing counted, for a text without an indexable part, which may match any list. The count applies no
-    * authorization, no filter and no scope (a scope has no index on the lists, and its predicate would make the count
-    * visit every list of a frequent word): it decides which statement runs and never what a search returns. Every
+    * authorization, no filter and no scope (when it was made a scope had no index on the lists, and its predicate
+    * would have made the count visit every list of a frequent word; since the index of a list's place it still
+    * applies none): it decides which statement runs and never what a search returns. Every
     * matching piece of every reader is among the lists counted, so a count of at most `manyAbove` means that the
-    * other statement ranks no more pieces than that. The index answers it without reading a list. */
+    * other statement ranks no more pieces than that. The index answers it without reading a list. Its second column
+    * says whether the text has a phrase ([[PostgresSearch.phrased]]), computed from the bound text alone. */
   private[chronicle] def bound(q: SearchQuery): SearchStatement =
-    SearchStatement(s"SELECT CASE WHEN bound.tree<>'${PostgresSearch.unindexable}' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ ${PostgresSearch.together("bound.tree")} LIMIT ?) m) END FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree) bound",
-      List(ranking.manyAbove+1L,WordRule.websearch(q.query)))
-  /** Whether a search with a text takes the statement for many matches: more lists than `manyAbove` hold its words
-    * together, or the text has no indexable part. As [[visibleCount]], which chooses a leg's pass: asked in the
-    * read's transaction and state, and not charged (a number that never leaves the read). */
-  private def manyMatches(c: Connection,q: SearchQuery): Boolean = {
+    SearchStatement(s"SELECT CASE WHEN bound.tree<>'${PostgresSearch.unindexable}' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ ${PostgresSearch.together("bound.tree")} LIMIT ?) m) END,bound.phrase FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree,${PostgresSearch.phrased("websearch_to_tsquery('english',?)")} AS phrase) bound",
+      List(ranking.manyAbove+1L,WordRule.websearch(q.query),WordRule.websearch(q.query)))
+  /** The statement a search with a text takes ([[Ranked]]). The statement for many matches: more lists than
+    * `manyAbove` hold its words together, or the text has no indexable part. Of its two forms, the one through the
+    * index of a list's place where the text has an indexable part and either no phrase or a scope, unless the forms
+    * are withheld ([[PlaceForms]]); whether the text has a phrase is the count's second column, PostgreSQL's reading
+    * of the bound text, learned with the count. In hybrid mode a form through the index is taken only where the
+    * session's `work_mem` is at least [[SearchPolicy.minimumListWorkMemory]]: with less, the intersections keep
+    * whole pages and test every list on them again (with 16 MB such a search took 25.9 s where the statement that
+    * reads every matching row took 3.7 s, on a copy of production's size, 2026-12-06), and the search is sent the
+    * statement that reads every matching row. The setting is read, by one statement of its own that reads no
+    * table and is sent only where a form through the index would be taken, and not changed. As [[visibleCount]],
+    * which chooses a leg's pass: asked in the read's transaction and state, and not charged (a number and flags
+    * that never leave the read). */
+  private def taken(c: Connection,q: SearchQuery,scoped: Boolean): Ranked = {
     val count=bound(q)
-    Sql.one(c,count.sql,count.args*)(r => Option(r.getObject(1)).map(_ => r.getLong(1))).get.forall(_>ranking.manyAbove)
+    val (lists,phrase)=Sql.one(c,count.sql,count.args*)(r => (Option(r.getObject(1)).map(_ => r.getLong(1)),r.getBoolean(2))).get
+    // A lexical search has the lists' working memory by now (SearchPolicy.configureLists). A hybrid search has what
+    // its session has, which nothing here changes; with less than that floor it is not sent a form that needs it.
+    def roomy: Boolean = q.mode==SearchMode.Lexical || Sql.one(c,"SELECT pg_size_bytes(current_setting('work_mem'))>=pg_size_bytes(?)",SearchPolicy.minimumListWorkMemory)(_.getBoolean(1)).get
+    lists match {
+      case Some(held) if held<=ranking.manyAbove => Ranked.Every
+      case Some(_) if ranking.place==PlaceForms.Sent && (scoped || !phrase) && roomy => Ranked.Placed
+      case _ => Ranked.Many
+    }
   }
   /** The leg's visible set from the source side (the session index, not the vector index): pieces of the published
     * generations of visible sessions passing the filters (read as the authorization reads them), of a compatible
@@ -700,10 +929,14 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val semanticLeg= !legacy && q.mode!=SearchMode.Lexical
     // A text in lexical and in hybrid mode: one count, once a search, chooses the statement of every pass. It is taken
     // when the first pass has built the statement that ranks every piece: building it refuses what a search refuses
-    // before it reads (a malformed filter, a missing or malformed vector).
-    lazy val many= !legacy && q.query.nonEmpty && q.mode!=SearchMode.Semantic && manyMatches(c,q)
+    // before it reads (a malformed filter, a missing or malformed vector). In lexical mode the count is the read's
+    // first statement that reads the lists: the transaction gets the lists' working memory before it.
+    lazy val ranked=if(!legacy && q.query.nonEmpty && q.mode!=SearchMode.Semantic) {
+      if(q.mode==SearchMode.Lexical) SearchPolicy.configureLists(c)
+      taken(c,q,within.isDefined)
+    } else Ranked.Every
     def execute(pass: LegPass): List[(Int,Option[Reference],Long)] = {
-      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector,stored) else { val every=statement(reader,q,vector,stored,pass,within); if(many) statement(reader,q,vector,stored,pass,within,true) else every },q)
+      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector,stored) else { val every=statement(reader,q,vector,stored,pass,within); if(ranked==Ranked.Every) every else statement(reader,q,vector,stored,pass,within,ranked) },q)
       Sql.rows(c,page.sql,page.args*) { r =>
         // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
         val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>

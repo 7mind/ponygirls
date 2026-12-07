@@ -1,0 +1,472 @@
+{
+ "batch": "pilot",
+ "runs": 8,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 7.5,
+      "tokensARun": 62794,
+      "outputARun": 861,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 2,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 2,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "runs": 2,
+     "callsARun": 7.5,
+     "tokensARun": 62794,
+     "viaRecall": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "fromLine": 0,
+      "notFromLine": [],
+      "bad": [],
+      "refused": [],
+      "withOther": [],
+      "compared": {
+       "same": 0,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 3,
+      "deferred": 1,
+      "direct": 2,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__chronicle__get_messages": 1,
+      "mcp__manure__get_artifact": 1
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 4.5,
+      "tokensARun": 36703,
+      "outputARun": 665,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 2,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 1,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "runs": 2,
+     "callsARun": 4.5,
+     "tokensARun": 36703,
+     "viaRecall": {
+      "all": 3,
+      "deferred": 3,
+      "direct": 0,
+      "fromLine": 2,
+      "notFromLine": [
+       "pilot-fable-B-p-c1: mcp__chronicle__read_message_context (not read)"
+      ],
+      "bad": [],
+      "refused": [
+       "pilot-fable-B-p-c1: mcp__chronicle__read_message_context: not read: failed; Validation failed for tool \"mcp__chronicle__read_message_context\": - afterBytes: expected <= 0 Received arguments: { \"sessionId\": \"1d16a4ee-9e59-4974-99dc-dd7e84d537a9\", \"view\": { \"revision\": 1, \"generationId\": \"e74affb2-bfab-4608-922c-aec092234072\" },"
+      ],
+      "withOther": [],
+      "compared": {
+       "same": 2,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "unanswered": 0
+     },
+     "deferredTools": {}
+    }
+   },
+   "rule": {
+    "complete": false,
+    "holds": {
+     "one": true,
+     "two": false,
+     "three": true,
+     "four": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 3,
+      "tokensARun": 25385,
+      "outputARun": 151,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 2,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 2,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "runs": 2,
+     "callsARun": 3,
+     "tokensARun": 25385,
+     "viaRecall": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "fromLine": 0,
+      "notFromLine": [],
+      "bad": [],
+      "refused": [],
+      "withOther": [],
+      "compared": {
+       "same": 0,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 2,
+      "deferred": 2,
+      "direct": 0,
+      "unanswered": 0
+     },
+     "deferredTools": {
+      "mcp__chronicle__read_message_context": 1,
+      "mcp__manure__get_artifact": 1
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "D": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 2,
+      "tokensARun": 14027,
+      "outputARun": 124,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 2,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "L": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "N": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "notDesired": [],
+      "callsARun": 0,
+      "tokensARun": 0,
+      "outputARun": 0,
+      "goldInRecall": 0,
+      "routes": {
+       "loaded": 0,
+       "through recall": 0,
+       "searched again": 0,
+       "neither": 0
+      },
+      "toolSearch": 0,
+      "unloadedErrors": 0
+     },
+     "runs": 2,
+     "callsARun": 2,
+     "tokensARun": 14027,
+     "viaRecall": {
+      "all": 2,
+      "deferred": 2,
+      "direct": 0,
+      "fromLine": 2,
+      "notFromLine": [],
+      "bad": [],
+      "refused": [],
+      "withOther": [],
+      "compared": {
+       "same": 2,
+       "another text": 0,
+       "no direct call to compare": 0
+      }
+     },
+     "ownReads": {
+      "all": 0,
+      "deferred": 0,
+      "direct": 0,
+      "unanswered": 0
+     },
+     "deferredTools": {}
+    }
+   },
+   "rule": {
+    "complete": false,
+    "holds": {
+     "one": true,
+     "two": false,
+     "three": true,
+     "four": true
+    }
+   }
+  }
+ },
+ "verdict": "not readable"
+}

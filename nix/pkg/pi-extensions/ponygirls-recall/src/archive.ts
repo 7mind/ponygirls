@@ -1,9 +1,11 @@
 // The context archive of the session's branch, through the tool `context_recall`.
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import { errorReason, wholeFrom, type RecallHit, type RecallSource, type SourceQuery, type SourceReading } from './source.ts';
+import { errorReason, readCall, wholeFrom, type RecallHit, type RecallSource, type SourceQuery, type SourceRead, type SourceReading } from './source.ts';
 
 export const ARCHIVE_TOOL = 'context_recall';
+/** A read of the archive: the tool's action `read`. */
+const READ: SourceRead = { tool: ARCHIVE_TOOL, always: { action: 'read' } };
 /** The bounds of the tool's `find`: its query in UTF-16 units, and the hits of one page. */
 export const ARCHIVE_LONGEST_QUERY = 128;
 export const ARCHIVE_PAGE_HITS = 8;
@@ -21,7 +23,7 @@ type ArchivePlace = Static<typeof literalAnswer>['matches'][number];
 function hitOf(found: ArchivePlace): RecallHit {
   // The read begins at the excerpt and goes on from there with the tool's own page.
   return { what: `archived tool text of entry ${found.entryId}`, excerpt: found.excerpt,
-    read: { tool: ARCHIVE_TOOL, args: { action: 'read', entryId: found.entryId, sha256: found.sha256, offset: found.readOffset } } };
+    read: readCall(READ, { entryId: found.entryId, sha256: found.sha256, offset: found.readOffset }) };
 }
 
 function read(text: string, query: SourceQuery): SourceReading {
@@ -47,6 +49,7 @@ export const ARCHIVE: RecallSource = {
   offered: 'the context archive offers it while it is on for this session or this branch has archives',
   abilities: { modes: { lexical: 'words', literal: LITERAL, hybrid: null, semantic: null }, project: false, dates: false, longestQuery: ARCHIVE_LONGEST_QUERY },
   ownMode: 'words',
+  reads: READ,
   plan: query => ({
     kind: 'call',
     call: { tool: ARCHIVE_TOOL, args: { action: 'find', mode: query.mode, query: query.query, limit: Math.min(query.limit, ARCHIVE_PAGE_HITS) } },

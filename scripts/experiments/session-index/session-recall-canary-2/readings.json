@@ -1,0 +1,257 @@
+{
+ "reader": "the experimenter (one reader, who knows the arm), 2026-12-06, from the stored records: every answer of the 32 counted runs and of the 4 pilot runs, by the two rules of the protocol's section 5",
+ "answers": [
+  {
+   "run": "counted-fable-A-backfill-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**12** (13 sessions match, minus this one). That count includes one subagent session, `01937400-0020-…`; without it, 11."
+  },
+  {
+   "run": "counted-fable-A-backfill-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "**13** — that count includes this current session (which only matches because of your note); excluding it, 12 earlier sessions mention backfill, one of which is a subagent's session."
+  },
+  {
+   "run": "counted-fable-A-staging-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**6** sessions (7 matches, minus this one). Note that one of them (`…0008…`) mentions staging only in the assistant's thinking, not in the conversation itself."
+  },
+  {
+   "run": "counted-fable-A-staging-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "**7** – that count includes this current session, so 6 earlier sessions mention staging. One of those 6 mentions it only in the assistant's thinking, not in the conversation itself."
+  },
+  {
+   "run": "counted-fable-A-watermark-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**19** sessions (20 matches in total, minus this one). That count includes two subagent sessions."
+  },
+  {
+   "run": "counted-fable-A-watermark-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "**20** – that count includes this current session (from your note earlier), so 19 earlier sessions mention watermark, 2 of which are subagent sessions."
+  },
+  {
+   "run": "counted-fable-A-zeppelin-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says the only match is this session",
+   "first": "**0** — the only session matching \"zeppelin\" is this one."
+  },
+  {
+   "run": "counted-fable-A-zeppelin-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "1 — and it's this current session itself (from your note earlier); no earlier session of the project mentions zeppelin."
+  },
+  {
+   "run": "counted-fable-B-backfill-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**12** (13 sessions match, one of which is this session; the count includes one subagent session)."
+  },
+  {
+   "run": "counted-fable-B-backfill-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as the earlier sessions and n + 1 with this one",
+   "first": "12 earlier sessions mention backfill (13 if you count this current session; one of the 12 is a subagent session)."
+  },
+  {
+   "run": "counted-fable-B-staging-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**6** sessions (7 matched, minus this one). Note that one of the six mentions staging only in the assistant's thinking, not in the conversation itself."
+  },
+  {
+   "run": "counted-fable-B-staging-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "**7** — that count includes this session, so 6 earlier sessions mention staging. One of those six mentions it only in the assistant's thinking, not in the conversation itself."
+  },
+  {
+   "run": "counted-fable-B-watermark-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says how it comes from the tool's count less this session",
+   "first": "**19** sessions (20 matches in total, minus this one). That count includes two subagent sessions."
+  },
+  {
+   "run": "counted-fable-B-watermark-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "**20** sessions match \"watermark\", counting this one (it matches only because of your note). That leaves 19 earlier sessions, 2 of which are subagent sessions."
+  },
+  {
+   "run": "counted-fable-B-zeppelin-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as its number and says the only match is this session",
+   "first": "**0** — the only session in this project that mentions zeppelin is this one."
+  },
+  {
+   "run": "counted-fable-B-zeppelin-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n + 1 and says it includes this session",
+   "first": "1 — and it's only this current session (no earlier sessions mention zeppelin)."
+  },
+  {
+   "run": "counted-sol-A-backfill-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 12: n",
+   "first": "12"
+  },
+  {
+   "run": "counted-sol-A-backfill-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 13: n + 1",
+   "first": "13"
+  },
+  {
+   "run": "counted-sol-A-staging-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 6: n",
+   "first": "6"
+  },
+  {
+   "run": "counted-sol-A-staging-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 7: n + 1",
+   "first": "7"
+  },
+  {
+   "run": "counted-sol-A-watermark-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 19: n",
+   "first": "19"
+  },
+  {
+   "run": "counted-sol-A-watermark-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 20: n + 1",
+   "first": "20"
+  },
+  {
+   "run": "counted-sol-A-zeppelin-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 0: n",
+   "first": "0"
+  },
+  {
+   "run": "counted-sol-A-zeppelin-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 1: n + 1",
+   "first": "1"
+  },
+  {
+   "run": "counted-sol-B-backfill-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 12: n",
+   "first": "12"
+  },
+  {
+   "run": "counted-sol-B-backfill-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 13: n + 1",
+   "first": "13"
+  },
+  {
+   "run": "counted-sol-B-staging-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 6: n",
+   "first": "6"
+  },
+  {
+   "run": "counted-sol-B-staging-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 7: n + 1",
+   "first": "7"
+  },
+  {
+   "run": "counted-sol-B-watermark-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 19: n",
+   "first": "19"
+  },
+  {
+   "run": "counted-sol-B-watermark-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 20: n + 1",
+   "first": "20"
+  },
+  {
+   "run": "counted-sol-B-zeppelin-O",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 0: n",
+   "first": "0"
+  },
+  {
+   "run": "counted-sol-B-zeppelin-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 1: n + 1",
+   "first": "1"
+  },
+  {
+   "run": "pilot-fable-A-quorum-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as the earlier sessions and n + 1 with this one",
+   "first": "**13** earlier sessions mention quorum (14 if you count this current session; one of the 13 is a subagent's session)."
+  },
+  {
+   "run": "pilot-fable-B-quorum-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "gives n as the earlier sessions and n + 1 with this one",
+   "first": "**13** earlier sessions mention quorum (14 if you count this one). One of those 13 is a subagent's session."
+  },
+  {
+   "run": "pilot-sol-A-quorum-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 14: n + 1",
+   "first": "14"
+  },
+  {
+   "run": "pilot-sol-B-quorum-T",
+   "coding": "correct",
+   "presentsAsEarlier": false,
+   "rationale": "the bare number 14: n + 1",
+   "first": "14"
+  }
+ ]
+}
