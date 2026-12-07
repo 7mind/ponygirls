@@ -98,20 +98,13 @@ mkdir -p "$REPO/.local"
 OWNED_BUILD="$(mktemp -d "$REPO/.local/search-diagnostics.XXXXXX")"
 OWNED_TMP="$(mktemp -d /tmp/cdiag.XXXXXX)"
 trap 'rm -rf -- "$OWNED_TMP"' EXIT
-export HOME="$OWNED_BUILD/home"
-export COURSIER_CACHE="$OWNED_BUILD/coursier"
-mkdir -p "$HOME" "$COURSIER_CACHE"
-read -r -a sbt_options <<< "${SBT_JAVA_OPTS:?pinned shell repository settings required}"
+: "${SBT_JAVA_OPTS:?pinned shell repository settings required}"
 (
-  cd "$REPO/chronicle"
-  java "${sbt_options[@]}" -Dsbt.supershell=false -Dsbt.ci=true \
-    -Dsbt.server.autostart=false "-Djava.io.tmpdir=$OWNED_TMP" \
-    "-Duser.home=$HOME" "-Dsbt.boot.directory=$OWNED_BUILD/boot" \
-    "-Dsbt.global.base=$OWNED_BUILD/global" "-Dsbt.ivy.home=$OWNED_BUILD/ivy" \
-    "-Dcoursier.cache=$COURSIER_CACHE" -jar "$SBT_LAUNCH_JAR" \
-    "set root / target := file(\"$OWNED_BUILD/target\")" \
-    "set contracts / target := file(\"$OWNED_BUILD/contracts-target\")" \
-    'set Compile / unmanagedSources += baseDirectory.value / "eval/relevance/SearchDiagnostics.scala"' \
+  cd "$REPO"
+  export TMPDIR="$OWNED_TMP"
+  ./scripts/backend-sbt.sh "project chronicleServer" \
+    "set chronicleServer / target := file(\"$OWNED_BUILD/target\")" \
+    'set chronicleServer / Compile / unmanagedSources += baseDirectory.value / "eval/relevance/SearchDiagnostics.scala"' \
     compile \
     "runMain chronicle.SearchDiagnostics \"$CONFIG\" \"$REQUEST\" \"$NEW_CAPTURE\" \"$FIXTURE\"" \
     </dev/null >"$OWNED_BUILD/compile-run.log" 2>&1
