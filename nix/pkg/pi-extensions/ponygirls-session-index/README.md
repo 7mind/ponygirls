@@ -102,6 +102,28 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   activity is to be added, with the bytes to read again (in a first build every main session that is not read
   yet is among them, with its header: so `progress` counts); files whose activity is to be removed; files that
   are gone or changed and not cleared yet. A file whose last line is not finished waits with that line.
+- `Meaning`: how far the search by meaning is (below, The state, for a pane), read after the catalogue in the
+  same process and under the same bound, and only where the pane reads the index at all: off, and before any
+  catalogue, nothing of it is opened and the pane has no such fact. It opens the conversation index as a
+  question does, which adds the engine's own tables to an index that lacks them. Its segments, in this order,
+  each left out where its datum is not there:
+  - without an embedding service in the account's search settings: `off · no embedding service in the search
+    settings`, and nothing else; where the settings cannot be read, the reader's reason in the fact's place;
+  - how far the embedding is, by the worker's own record and never by a count of the pane's: `339,004 passages
+    embedded` where the record says complete; `127,604 of 339,004 passages not embedded 40s ago` where it does
+    not (the first number is the worker's last count of the passages without a vector, of 40 s ago; the second
+    is the passages now); `339,004 passages · how many have a vector is not counted yet` before the worker has
+    counted; `embedding complete · 12 of 339,004 passages cannot be embedded` where the record says complete
+    and holds a count;
+  - `mode hybrid has nothing to rank with yet` while no model is adopted or no graph is saved; where the graph's
+    addon cannot be loaded or the service cannot be asked as the adopted model, that reason instead;
+  - `model <name>, <dimensions> wide`: the model the index adopted (a name over 24 characters is cut). Another
+    model than before has no words of its own: the fact reads as embedding under the adopted one;
+  - `graph of N vectors saved 40s ago`, by the time of the saved graph's file, and `M not in it yet`: the
+    vectors newer than the saved graph, which a question ranks one by one.
+  A failure of embedding stands while the worker's record holds one (the worker clears it when a request
+  succeeds): it is an `Error` fact, `embedding failed 2m ago: <what was recorded>`, and the title reads
+  `attention`; `Meaning` reads as it otherwise does.
 - `Worker`: whose worker holds the lease (this session's, by its process id, or another session's), or that
   nobody does, or that the lease was not renewed for 30 s; what the holder was doing at its last renewal, and
   when that was. `idle` is the worker's `waiting`. `first build` stands exactly while no pass has begun or no
@@ -416,15 +438,20 @@ worker that waits for the lease has no writer open.
 
 **The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request:
 whether a service is configured, the model that the index adopted and when, the chunks
-of the conversation and how many have a vector (counted then: it reads every chunk), what the saved graph holds
-(generation, vectors, bytes), how many vectors are newer than it and how many of those a question would not
-rank, and what the worker recorded (complete, its last count, its last failure). Where the catalogue or the
+of the conversation now, what the saved graph holds (generation, vectors, bytes) and when its file was last
+written, how many vectors are newer than it and how many of those a question would not rank, and what the
+worker recorded (complete, its last count of the chunks without a vector and when, its last failure). It
+counts nothing itself: the engine's count of the chunks without a vector is a join over every vector (0.7 s at
+this host's size), which the worker pays when it counts and no reading does. The engine names the file of a
+saved graph to nobody; the function is told it by the size that the engine's reader asks of that one file
+before it maps it, and gives no time where the reader asked of none or of several. Where the catalogue or the
 conversation index's directory is not there it opens nothing and gives null. Otherwise it reads the catalogue
 through a connection for reading only, and opens the conversation index as a question does, by the engine's
 ordinary opening: that adds the engine's own tables to an index that lacks them, and empties an index that was
 written under other versions of the engine, as it does for any question. `readMeaning(asked)` is the same for
 a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the index
-runs. No pane shows it yet.
+runs. The status pane shows it as its fact `Meaning` (above, The panes), read in the pane's own reading
+(`readPane` of `src/pane-reading.ts`).
 
 **What the search by meaning costs**, measured on this host's own sessions on 6 and 7 December 2026 (13,448
 session files, 345,000 chunks of conversation, a model of 768 dimensions served on the host, the worker at its
@@ -811,5 +838,9 @@ an untrusted project, links, files of another form, a change from outside while 
 choice, a refused save and the value list (`tests/pane-settings.test.mjs`); in real sessions of Pi, that a
 saved change is carried out without a turn, also the switching off while the setting's file is faulty, that
 the tool is declared to the model as before the panes, and both commands in print runs of Pi's own program
-(`tests/pane-session.test.mjs`). The panes on a host's real session files, numbers only:
+(`tests/pane-session.test.mjs`); the fact `Meaning` in each of its states at both widths, from a scene that a
+real worker and a scripted embedding service made, that a pane's reading does not call the engine's count, and
+the fact over the index of a real session while a request for vectors is held and when the embedding is
+complete (`tests/pane-meaning.test.mjs`, `tests/pane-session.test.mjs`). The panes on a host's real session
+files, numbers only:
 `docs/drafts/20261206-1300-recall-and-session-index-panes/session-index-trial.mjs`.
