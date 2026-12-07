@@ -719,8 +719,10 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   begins. The migration locks the table before the statements that check and carry the tokens (as migration 034 locks
   `ch_sessions` before the one that carries the sessions): they read the rows as they are once the start holds the
   table, with what an earlier server committed while the start waited for it, and nothing is written to the table
-  afterwards. So the move rests on the migration's lock; the earlier release is stopped for the wait above and for
-  what it answers afterwards.
+  afterwards. It was observed so for the tokens, where the role's default level in the database was repeatable read: a
+  transaction that had issued one token and revoked another held the table while a start waited for it, and committed
+  then; after the start the shared table had the first, and the second as revoked. So the move rests on the
+  migration's lock; the earlier release is stopped for the wait above and for what it answers afterwards.
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
   adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
   code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
