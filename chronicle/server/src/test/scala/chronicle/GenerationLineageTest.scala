@@ -3,7 +3,7 @@ package chronicle
 import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.{CandidatePolicy,CandidateSql}
 import scala.concurrent.duration.*
 import ProblemPassages.{Decision,Part,Point}
 import GenerationRows.Kind
@@ -378,7 +378,7 @@ final class GenerationLineageTest extends munit.FunSuite {
   private final case class Hidden(s1: UUID,s2: UUID,secret: UUID,invisible: Set[UUID],otherOrigin: Long,visibleOwn: Long)
   private val hiddenWord="hiddenword"
   private val hiddenVector=List(0.0,0.0,1.0)
-  private def hidden(f: Fixture): Hidden = {
+  private def hidden(f: Fixture,pieces: Int=400): Hidden = {
     f.db.transaction(c => Sql.exec(c,"TRUNCATE ch_groups CASCADE"))
     val s1=root(f,"a")
     val s2=root(f,"a")
@@ -395,7 +395,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     grow(f,secret,revise(f,"c",secret,8),"revised goal","t-revised",Some(("interim goal","t-interim",7)))
     f.db.transaction { c =>
       Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",replaced)
-      List((published(f,s2),200),(f.archive.session("c",secret).view.generationId.get,400)).foreach { (generation,count) =>
+      List((published(f,s2),200),(f.archive.session("c",secret).view.generationId.get,pieces)).foreach { (generation,count) =>
         Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id),model.document,model.embedding,1000+x.i
           FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT value,document,embedding FROM ch_chunks WHERE generation=? ORDER BY ordinal LIMIT 1) model""",generation,count,generation)
         Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=1000",generation)
@@ -409,14 +409,14 @@ final class GenerationLineageTest extends munit.FunSuite {
       // hidden row is hidden for one reason.
       val reasons=rows.flatMap(_._2).groupBy(identity).view.mapValues(_.size).toMap
       assertEquals(reasons-"private",Map("staged"->1,"retired"->6,"superseded"->3))
-      assert(reasons("private")>400 && rows.forall(_._2.size<=1),reasons.toString)
+      assert(reasons("private")>pieces && rows.forall(_._2.size<=1),reasons.toString)
       val invisible=rows.filter(_._2.nonEmpty).map(_._1).toSet
       // Vectors on a cone around the query (hidden rows within 0.09 rad, visible ones at 0.3-0.52), the rows re-inserted
       // hidden first and the vector index rebuilt in that order: an HNSW graph built over interleaved groups can leave one
       // group unreachable from the other, which no visibility rule explains.
       Sql.exec(c,s"""CREATE TEMP TABLE marked ON COMMIT DROP AS SELECT sc.id,sc.generation,sc.session_id,sc.revision,sc.profile,sc.ordinal,h.hidden,h.k,
         CASE WHEN h.hidden THEN sc.document||to_tsvector('english','$hiddenWord') ELSE sc.document END AS document,ARRAY[sin(h.theta)*cos(h.k*2.399),sin(h.theta)*sin(h.k*2.399),cos(h.theta)]::vector AS embedding
-        FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden THEN 0.002+0.0002*k ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k
+        FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden AND 0.0002*n<=0.25 THEN 0.002+0.0002*k WHEN hidden THEN 0.002+0.25*sqrt(k::float8/n) ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k,count(*) OVER(PARTITION BY hidden) AS n
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
       // The search rows go with their lists, and the heap is left empty: no row of before lies among the rows below.
@@ -442,6 +442,22 @@ final class GenerationLineageTest extends munit.FunSuite {
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }
     f.db.transaction { c => Sql.exec(c,s"REINDEX INDEX ch_search_hnsw_d${f.config.embedding.dimensions}"); Sql.exec(c,"ANALYZE") }
+    // The rebuilt index gives every search row to a scan that tests none, in the product's order and under a scan
+    // budget beyond the table. A search of a case that then lacks rows (it is refused as incomplete, or runs a second
+    // pass where one was to do) lacks them for its own tests of the rows, not for the index: without this, an index
+    // that keeps rows from every scan, as a graph built over another order of the heap did (above), reads as a
+    // fault of visibility.
+    f.db.transaction { c =>
+      val dimensions=SearchPolicy.dimensions(f.config)
+      val index=s"ch_search_hnsw_d$dimensions"
+      val scan=s"SELECT sc.id FROM ch_search_chunks sc WHERE vector_dims(sc.embedding)=$dimensions ORDER BY ${CandidateSql.annDistance(dimensions,"sc.embedding")} LIMIT 1000000"
+      val nearest=SearchPolicy.vector(hiddenVector,f.config)
+      SearchPolicy.configure(c)
+      List("enable_seqscan = off","hnsw.max_scan_tuples = 1000000","hnsw.scan_mem_multiplier = 64").foreach(setting => Sql.exec(c,s"SET LOCAL $setting"))
+      val plan=Sql.rows(c,s"EXPLAIN $scan",nearest)(_.getString(1)).mkString("\n")
+      assert(plan.contains(s"Index Scan using $index"),plan)
+      assertEquals(Sql.one(c,s"SELECT count(*) FROM ($scan) reached",nearest)(_.getLong(1)),Sql.one(c,"SELECT count(*) FROM ch_search_chunks")(_.getLong(1)),s"a scan of $index that tests no row, under a budget beyond the table, does not return every search row: what a search lacks on this index is no fault of a visibility rule")
+    }
     Hidden(s1,s2,secret,invisible,otherOrigin,visibleOwn)
   }
 
@@ -455,7 +471,7 @@ final class GenerationLineageTest extends munit.FunSuite {
   }
 
   test("visibility: no search path finds a staged, retired, superseded or unreadable row, through the index, its wider second pass or the exact one; Archive search's semantic and literal matches neither") { database { f => recording(f) { (r,statements) =>
-    val h=hidden(f)
+    val h=hidden(f,2*CandidatePolicy.efSearch)
     def chunks(result: SearchResult): Set[UUID] = result.hits.flatMap(_.chunks.map(_.id)).toSet
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits,Nil)
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter.copy(tags=List("t-secret")),10,0),None).hits,Nil)
