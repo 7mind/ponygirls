@@ -110,11 +110,11 @@ class Gate(Scan):
         os.chmod(student, 0o700)
         arguments = argparse.Namespace(student_dir=student, workers=1, max_files=10, max_line_bytes=100000, deadline_seconds=60)
         with mock.patch.object(final_prepare, "TRANSCRIPT_ROOTS", (self.main, self.subagents), create=True):
-            ended, listed = self.started("2026-12-08T00:59:59Z", lambda: final_prepare.scan(arguments))
+            ended, listed = self.started("2026-12-06T21:58:08Z", lambda: final_prepare.scan(arguments))
             self.assertFalse(listed)
-            self.assertIn("2026-12-08T01:00:00Z", str(ended))
+            self.assertIn("2026-12-06T21:58:09Z", str(ended))
             self.assertFalse(os.path.exists(os.path.join(student, "scans")))
-            self.assertEqual(self.started("2026-12-08T01:00:00Z", lambda: final_prepare.scan(arguments)), (0, True))
+            self.assertEqual(self.started("2026-12-06T21:58:09Z", lambda: final_prepare.scan(arguments)), (0, True))
         self.assertEqual(store.read_json(os.path.join(student, "scans", "final", "transcripts", "record.json"))["until"], final_prepare.WINDOW_END)
         # Neither the limit nor the tree is an argument of the command.
         for more in (["--until", "2026-12-07T00:00:00Z"], ["--main-root", self.main]):

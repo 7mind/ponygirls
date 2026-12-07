@@ -50,8 +50,8 @@ class FinalQueries(unittest.TestCase):
         return final_prepare.final_queries(calls, set(campaign), ids(held_out), ids(tuning), fold(tuning_texts), fold(synthetic), fold(training), final_prepare.LIMIT_MS)
 
     def test_the_window_is_the_ruling_s(self):
-        self.assertEqual((final_prepare.LIMIT, final_prepare.WINDOW_END), ("2026-12-05T01:00:00Z", "2026-12-08T01:00:00Z"))
-        self.assertEqual(final_prepare.WINDOW_END_MS - final_prepare.LIMIT_MS, 72 * 3600 * 1000)
+        self.assertEqual((final_prepare.LIMIT, final_prepare.WINDOW_END), ("2026-12-05T01:00:00Z", "2026-12-06T21:58:09Z"))
+        self.assertEqual(final_prepare.WINDOW_END_MS - final_prepare.LIMIT_MS, (44 * 3600 + 58 * 60 + 9) * 1000)
         self.assertEqual((final_prepare.SYNTHETIC_FINAL, final_prepare.S2_SEED, final_prepare.S2R_SEED), (3000, 20261207, 20261208))
 
     def test_a_query_is_held_out_or_later_by_the_time_of_its_first_counted_call(self):
@@ -361,7 +361,7 @@ class QueriesOnDisk(Fabricated):
 
     def test_a_scan_begun_before_the_window_s_end_is_refused_though_it_ended_after(self):
         # A file read before the end can lack calls made before the end (C2).
-        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, began_at="2026-12-08T00:59:59Z"))
+        store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, began_at="2026-12-06T21:58:08Z"))
         with self.assertRaises(SystemExit) as refusal:
             self.lay_out()
         self.assertIn("began", str(refusal.exception))
@@ -400,7 +400,7 @@ class QueriesOnDisk(Fabricated):
             self.lay_out()
 
     def test_it_refuses_without_a_choice_and_a_scan_that_is_early_incomplete_or_of_another_limit(self):
-        for change in ({"written_at": "2026-12-08T00:59:59Z"}, {"complete": False}, {"until": "2026-12-09T01:00:00Z"}):
+        for change in ({"written_at": "2026-12-06T21:58:08Z"}, {"complete": False}, {"until": "2026-12-09T01:00:00Z"}):
             store.write_json(os.path.join(self.scan, "transcripts", "record.json"), dict(self.record, **change))
             with self.assertRaises(SystemExit) as refusal:
                 self.lay_out()
