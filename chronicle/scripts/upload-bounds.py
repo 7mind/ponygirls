@@ -3025,7 +3025,8 @@ def run_h(root):
     deltas. Each append is an incremental version writing exactly the tail plus none or all of the passage open at the cut,
     every write and model call is bounded by that (append_bounds), and WAL, lag and writes do not grow over the versions.
     Then the head is republished twice as a root (RetryJob of its Complete job on another server instance with
-    indexing.incrementalPublication=false: a cached republication, no model call); the second root is the ANN baseline.
+    indexing.incrementalPublication=false: a republication from the job's accepted windows, with no annotation call;
+    every piece is embedded again); the second root is the ANN baseline.
     The incremental head and both roots must have (1) equal stored content (stored_content, identifiers excluded by name),
     (2) equal exact nearest-neighbour semantic and hybrid answers (exact_answer), (4) equal lexical answers, chunk
     and passage pages and session; (3) every ANN difference is a tie or an approximation (scores shown) and the incremental

@@ -97,7 +97,8 @@
 # UPLOAD_BOUNDS_EVIDENCE=DIR keeps the server logs, probe samples, collector output and Chromium's log;
 # UPLOAD_BOUNDS_PROXY=1 puts U8's logging proxy between collector and server (diagnostic: status and time of every
 # request). To try the harness (not an acceptance run): UPLOAD_BOUNDS_SCALE=0.01 shrinks the fixtures, the raw read
-# bound and the indexing budget; UPLOAD_BOUNDS_D_DELAY=0.3 shortens D's annotation delay.
+# bound and the indexing budget (leg H: at 0.01 none of the ten appends writes pieces of the open passage again, at
+# 0.0101 four do, by where the stub's passages fall); UPLOAD_BOUNDS_D_DELAY=0.3 shortens D's annotation delay.
 set -euo pipefail
 usage='Usage: chronicle/scripts/test-upload-bounds.sh A|B|D|E|G|H'
 [[ $# == 1 && $1 =~ ^[ABDEGH]$ ]] || { echo "$usage" >&2; exit 2; }
