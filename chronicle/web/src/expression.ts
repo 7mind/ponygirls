@@ -118,33 +118,77 @@ export function splitGlobalMode(expression: string): ExpressionParts {
   return { body, modeDirective: expression.slice(first.start, last.end), mode };
 }
 // An item as the server reads it (ExpressionSyntax): a quoted phrase is its JSON value, a bare word the word without
-// its escapes. Null for a token that is neither (a quotation mark inside a word), which the server refuses.
+// its escapes (a backslash stands for the scalar after it, a quotation mark among them). Null for a token that is
+// neither (a quotation mark inside a word that is not escaped), which the server refuses.
 function itemText(token: Token): string | null {
   if (!token.literal) return token.text;
   if (token.text.startsWith('"')) { try { return quotedValue(token.text); } catch { return null; } }
-  return token.text.includes('"') ? null : token.text.replace(/\\(.)/gsu, '$1');
+  let text = '';
+  for (let index = 0; index < token.text.length; index++) {
+    const char = token.text[index]!;
+    if (char === '"') return null;
+    if (char !== '\\') { text += char; continue; }
+    const scalar = token.text.codePointAt(++index);
+    if (scalar === undefined) return null;
+    text += String.fromCodePoint(scalar); if (scalar > 0xffff) index++;
+  }
+  return text;
 }
 // The texts of the terms of ONE item (one bare word or one quoted phrase) of a conversation expression, each once, in
 // the order typed. The server's reading (ExpressionSyntax.Dialect.Archive): the items that stand together without a
 // written operator are one term; a written AND, OR or NOT and a group end such a run, the operand of a NOT stands by
-// itself, and a field or the mode directive is no item and ends no run. In mode:lexical every item is a term of its
-// own. A result's link starts the conversation's Find only with the text of such a term (Search.tsx, matchLink): the
-// text of a term of several items need not occur anywhere. None for an expression the editing gate refuses.
+// itself, and a field or the mode directive is no item and ends no run. A field's value is one token or, unquoted,
+// that token with what colons join to it without a space (`after:2026-12-01T00:00:00Z`). In mode:lexical every item is
+// a term of its own. A result's link starts the conversation's Find only with the text of such a term (Search.tsx,
+// matchLink): the text of a term of several items need not occur anywhere.
+//
+// This reads the expression itself, on this file's tokenizer and operator rule; it does not ask the quick-filter gate
+// (splitGlobalMode, validateStructure), which refuses expressions that the server accepts. Both readings are held to
+// one fixture, tests/archive-one-item-terms.json. None for an expression that cannot be read: an open quote or group,
+// a missing operand or field value, a directive that is no outer conjunct or stands twice.
 export function oneItemTermTexts(expression: string): string[] {
-  let scanned: Token[], lexical: boolean;
-  try { lexical = splitGlobalMode(expression).mode === 'Lexical'; scanned = tokens(expression, true); } catch { return []; }
-  const texts = new Set<string>();
-  let run: (string | null)[] = [], negated = false;
-  const end = () => { if (lexical || run.length === 1) for (const text of run) if (text !== null) texts.add(text); run = []; };
+  let scanned: Token[];
+  try { scanned = tokens(expression, true); } catch { return []; }
+  const structural = (token: Token | undefined, ...texts: string[]) => token !== undefined && !token.literal && texts.includes(token.text);
+  const quoted = (token: Token) => token.text.startsWith('"');
+  const runs: (string | null)[][] = [];
+  let run: (string | null)[] = [], negated = false, needsOperand = true, directive = false, lexical = false, outerOr = false;
+  const end = () => { if (run.length > 0) runs.push(run); run = []; };
   for (let index = 0; index < scanned.length; index++) {
     const token = scanned[index]!;
-    if (!token.literal && ['(', ')', '{', '}'].includes(token.text)) { end(); negated = false; continue; }
-    if (operatorOf(token, 'AND', false) || operatorOf(token, 'OR', false)) { end(); continue; }
-    if (operatorOf(token, 'NOT', false)) { end(); negated = true; continue; }
-    if (scanned[index + 1]?.text === ':') index += 2; else run.push(itemText(token));
+    if (structural(token, '(', '{')) { end(); negated = false; needsOperand = true; continue; }
+    if (structural(token, ')', '}')) { if (needsOperand) return []; end(); continue; }
+    if (operatorOf(token, 'AND', false) || operatorOf(token, 'OR', false)) {
+      if (needsOperand) return [];
+      if (token.text === 'OR' && token.depth === 0) outerOr = true;
+      end(); needsOperand = true; continue;
+    }
+    if (operatorOf(token, 'NOT', false)) { end(); negated = true; needsOperand = true; continue; }
+    if (structural(token, ':')) return [];
+    if (structural(scanned[index + 1], ':')) {
+      // A field, or the mode directive: its name, the colon and its value.
+      let value = scanned[index + 2];
+      if (token.literal || value === undefined || structural(value, ':', '(', ')', '{', '}')) return [];
+      let text = itemText(value); index += 2;
+      while (!quoted(value) && structural(scanned[index + 1], ':') && scanned[index + 1]!.start === value.end) {
+        const colon = scanned[index + 1]!, part = scanned[index + 2];
+        if (part === undefined || part.start !== colon.end || structural(part, ':', '(', ')', '{', '}') || quoted(part)) return [];
+        const more = itemText(part); text = text === null || more === null ? null : `${text}:${more}`;
+        value = part; index += 2;
+      }
+      if (token.text.toLowerCase() === 'mode') {
+        const mode = text === null ? null : text.toLowerCase();
+        if (directive || negated || token.depth !== 0 || (mode !== 'lexical' && mode !== 'semantic' && mode !== 'hybrid')) return [];
+        directive = true; lexical = mode === 'lexical';
+      }
+    } else run.push(itemText(token));
+    needsOperand = false;
     if (negated) { end(); negated = false; }
   }
+  if ((scanned.length > 0 && needsOperand) || (directive && outerOr)) return [];
   end();
+  const texts = new Set<string>();
+  for (const items of runs) if (lexical || items.length === 1) for (const text of items) if (text !== null) texts.add(text);
   return [...texts];
 }
 function filterAttribute(attribute: string): string {

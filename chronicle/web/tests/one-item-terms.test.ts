@@ -51,7 +51,7 @@ test('specified: an item\'s text is what the server reads: a phrase without its 
   assert.deepEqual(oneItemTermTexts('"mode:lexical" OR budget'), ['mode:lexical', 'budget']);
 });
 
-test('specified: an expression that is incomplete or that the editing gate refuses has no such term: the link then lands without Find', () => {
+test('specified: an expression that is incomplete, or whose mode directive is no outer conjunct or stands twice, has no such term: the link then lands without Find', () => {
   for (const expression of ['', '   ', 'read AND', '"unterminated', '(read', 'read OR mode:lexical budget', 'mode:lexical mode:hybrid read', 'project:']) assert.deepEqual(oneItemTermTexts(expression), [], expression);
   assert.deepEqual(oneItemTermTexts('ab"cd"'), [], 'a quotation mark inside a word: the server refuses it');
 });
