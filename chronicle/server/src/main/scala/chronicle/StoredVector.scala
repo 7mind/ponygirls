@@ -103,6 +103,17 @@ object StoredVector {
       * space is this one: a leg's order, an exact ranking, a second ranking of candidates and an Archive operand's
       * relevance. */
     def distance(stored: String): String = s"$stored <=> ?::$parameter"
+    /** The distance that a leg through the space's index gives out, for the readers of the leg's rows: [[distance]]
+      * with pgvector's `+ 0` (its README, "Iterative index scans": "`+ 0` is needed for Postgres 17+"), another
+      * expression than the one that the leg's scan is ordered by, which stays the bare operator, as the index scan
+      * needs it ([[nearest]]). The index's order is approximate: it orders an entry by the inner product of the value
+      * that it holds and the query's, entries that are equal for it come from it in an order that it does not define,
+      * and their stored distances differ. Were the leg's column the expression of its `ORDER BY`, PostgreSQL would
+      * take the leg's rows for sorted by the column (it plans a statement with its parameters' values, and from 17
+      * on hands a materialized relation's order to its readers), and a reader's `ORDER BY distance, …` would be an
+      * incremental sort over the index's order: with a limit, the first rows that arrive, whichever the nearer are.
+      * With another expression a reader sorts the distances themselves. The value is the same. */
+    def output(stored: String): String = s"(${distance(stored)}) + 0"
     /** The source, the order and the limit of a leg through the space's index (SV.R10), for a statement that selects
       * its columns before it (`SELECT … FROM` and this text). The entries of the vector table, `v`, come nearest
       * first to the query's vector ([[distance]]: the statement's last parameter of this text), an entry being one
