@@ -1,6 +1,6 @@
 // A step of the background moves on whatever its budget: one whose time is spent inside its one reading of a page
-// of chunks without a vector still deals with a chunk of that page, so the steps come to an end at any size of
-// the store. The time passes on a clock that the tests move inside the reading.
+// of chunks without a vector still deals with a chunk of that page, and its graph still has a turn, so the steps
+// come to an end at any size of the store. The time passes on a clock that the tests move inside the reading.
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,17 +31,24 @@ async function withMemoryIndex(body: (index: SearchIndex) => Promise<void>): Pro
   try { await body(index); } finally { index.close(); }
 }
 
-/** From now on every reading of a page of chunks without a vector takes the whole time of `BUDGET` on the clock
- *  given back. `pages` names each page read by the key of its first chunk; null is an empty page. */
-function slowPages(index: SearchIndex): { readonly clock: ManualClock; readonly pages: (string | null)[] } {
-  const clock = new ManualClock(0);
+/** A clock on which a millisecond passes at every reading, and as much more as a test says. */
+class TickingClock extends ManualClock {
+  override now(): number {
+    this.advance(1);
+    return super.now();
+  }
+}
+
+/** From now on every reading of a page of chunks without a vector takes `milliseconds` on `clock`. The pages read
+ *  are given back, each named by the key of its first chunk; null is an empty page. */
+function slowPages(index: SearchIndex, clock: ManualClock, milliseconds: number): (string | null)[] {
   const pages: (string | null)[] = [];
   watchingReads(index, MISSING_CHUNKS_STATEMENT, (rows) => {
-    clock.advance(BUDGET.milliseconds);
+    clock.advance(milliseconds);
     const first = rows[0];
     pages.push(first === undefined ? null : String(first['key']));
   });
-  return { clock, pages };
+  return pages;
 }
 
 /** Runs steps of `BUDGET` until one says that nothing is left, at most `most` of them, and gives the reports. */
@@ -60,7 +67,8 @@ async function stepsWithin(search: SemanticSearch, most: number): Promise<StepRe
 async function everyChunkIsEmbedded(index: SearchIndex, opening: Opening): Promise<void> {
   const service = new ScriptedService(FIRST_MANIFEST);
   const texts = new Texts();
-  const { clock, pages } = slowPages(index);
+  const clock = new ManualClock(0);
+  const pages = slowPages(index, clock, BUDGET.milliseconds);
   const single = putNumbered(index, texts, 'a', 4);
   const several = 3;
   const long = textOfChunks(several, 'word');
@@ -79,6 +87,9 @@ async function everyChunkIsEmbedded(index: SearchIndex, opening: Opening): Promi
     [[first.embedded, first.more], [second.embedded, second.more], pages, texts.asked],
     [[1, true], [1, true], [single[0], single[1]], [single[0], single[1]]],
   );
+  // The graph has taken in what the steps stored: no time passes on this clock while it works.
+  const early = search.status();
+  assert.deepEqual([early.withVector, early.inGraph], [2, 2]);
   // A step for the manifest, one for each document, and one that finds no chunk without a vector.
   const rest = await stepsWithin(search, documents + 2 - [learning, first, second].length);
   assert.deepEqual(rest.map((report) => [report.embedded, report.more]), [[1, true], [1, true], [several, true], [0, false]]);
@@ -88,7 +99,7 @@ async function everyChunkIsEmbedded(index: SearchIndex, opening: Opening): Promi
   search.close();
 }
 
-test('a step whose budget is spent inside its reading of a page embeds a chunk of the page: every chunk gets its vector in a step for each document and two more', async () => withMemoryIndex((index) => everyChunkIsEmbedded(index, searching)));
+test('a step whose budget is spent inside its reading of a page embeds a chunk of the page and lets the graph take in: every chunk is embedded and in the graph after a step for each document and two more', async () => withMemoryIndex((index) => everyChunkIsEmbedded(index, searching)));
 
 test('the same through the object of the process that writes the graph', async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'pi-search-semantic-progress-')));
@@ -107,7 +118,8 @@ test('the same through the object of the process that writes the graph', async (
 test('documents whose text cannot be read back are passed over a step each, asked for once, and the pass ends', async () => withMemoryIndex(async (index) => {
   const service = new ScriptedService(FIRST_MANIFEST);
   const texts = new Texts();
-  const { clock, pages } = slowPages(index);
+  const clock = new ManualClock(0);
+  const pages = slowPages(index, clock, BUDGET.milliseconds);
   const chunksOfEach = 2;
   const keys = ['a-without-text', 'b-without-text', 'c-without-text'];
   for (const key of keys) {
@@ -130,5 +142,29 @@ test('documents whose text cannot be read back are passed over a step each, aske
   assert.deepEqual(pages, keys);
   const status = search.status();
   assert.deepEqual([status.chunks, status.withVector, status.unavailable, service.documentRequests.length], [keys.length * chunksOfEach, 0, keys.length * chunksOfEach, 0]);
+  search.close();
+}));
+
+test('the turn of the graph in a step whose budget was spent before it is bounded by the time of the budget: every such step takes in a vector, and fewer than the budget has milliseconds', async () => withMemoryIndex(async (index) => {
+  const service = new ScriptedService(FIRST_MANIFEST);
+  const texts = new Texts();
+  const short: WorkBudget = { vectors: BUDGET.vectors, milliseconds: 4 };
+  const clock = new TickingClock(0);
+  slowPages(index, clock, short.milliseconds);
+  // One document, whose chunks one request holds: the step after the manifest's stores a vector for each.
+  texts.put(index, 'document', textOfChunks(CHUNKS_PER_REQUEST, 'word'));
+  const search = searching(index, service, texts, clock);
+  await search.step(short, NEVER_ABORTED);
+  const taken: number[] = [];
+  // A step that takes in one vector at least needs no more steps than there are vectors.
+  while (taken.length < CHUNKS_PER_REQUEST) {
+    const before = search.status().inGraph;
+    const report = await search.step(short, NEVER_ABORTED);
+    taken.push(search.status().inGraph - before);
+    if (!report.more) break;
+  }
+  const status = search.status();
+  assert.deepEqual([status.withVector, status.inGraph], [CHUNKS_PER_REQUEST, CHUNKS_PER_REQUEST]);
+  assert.ok(taken.length > 1 && taken.every((vectors) => vectors >= 1 && vectors < short.milliseconds), `the steps took in ${taken.join(' ')} vectors`);
   search.close();
 }));
