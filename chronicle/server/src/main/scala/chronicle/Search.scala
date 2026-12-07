@@ -776,8 +776,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   /** The one count that chooses the statement of a search with a text ([[LexicalRanking]]): the word lists that hold
     * the text's words together ([[PostgresSearch.together]]), counted to one past `manyAbove` and no further; NULL,
     * and nothing counted, for a text without an indexable part, which may match any list. The count applies no
-    * authorization, no filter and no scope (a scope has no index on the lists, and its predicate would make the count
-    * visit every list of a frequent word): it decides which statement runs and never what a search returns. Every
+    * authorization, no filter and no scope (when it was made a scope had no index on the lists, and its predicate
+    * would have made the count visit every list of a frequent word; since the index of a list's place it still
+    * applies none): it decides which statement runs and never what a search returns. Every
     * matching piece of every reader is among the lists counted, so a count of at most `manyAbove` means that the
     * other statement ranks no more pieces than that. The index answers it without reading a list. Its second column
     * says whether the text has a phrase ([[PostgresSearch.phrased]]), computed from the bound text alone. */
