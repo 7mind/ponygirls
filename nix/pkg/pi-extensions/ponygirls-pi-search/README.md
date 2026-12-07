@@ -1013,12 +1013,25 @@ of chunks without a vector and stores the vectors that come back; lets the graph
   lasts, a step still lets the graph take in vectors. A step throws nothing that the service did; what is no
   failure of the embedding client (a broken invariant, an error of the store) is thrown.
 - **The budget** is the graph's (`{ vectors, milliseconds }`, checked as there: `budget-out-of-range`). Its time is
-  measured on the graph's clock and counts the work of the step, not its wait for the service. It bounds the work
-  that grows with the corpus: once it is spent, no further page of chunks is read from the store (256 at a time,
-  `MISSING_PAGE_CHUNKS`), no document is asked for and cut, and the proof before a removal (below) is not begun;
-  the next step goes on where this one stopped. The graph gets what is left of the time, and the number of
-  vectors. Two things are outside it (What it costs, below): the graph's count of its live keys, and the proof
-  once it has begun.
+  measured on the graph's clock and counts the work of the step, not its wait for the service. It bounds each
+  part of the work that grows with the corpus, and not their sum: once it is spent, no further page of chunks is
+  read from the store (256 at a time, `MISSING_PAGE_CHUNKS`), no further document is asked for and cut but the
+  one of the first chunk of a page that the step has read (next point), and the proof before a removal (below)
+  is not begun; the next step goes on where this one stopped. The graph gets the number of vectors, and what is
+  left of the time, or the time of the budget anew where none is left (next point). Two things are outside it
+  (What it costs, below): the graph's count of its live keys, and the proof once it has begun.
+- **A step always moves on.** The time of the budget need not cover the reading of a page, which SQLite does not
+  interrupt. A step that has read a page deals with the first chunk of it whatever time is left: it asks for that
+  chunk's document and embeds the chunks of it that one request holds, or passes the document over as
+  unavailable. The graph has its turn in every step that comes to it, which is every step but one that was
+  cancelled, that holds, or that has no manifest yet: where the time was spent before its turn, by the reading
+  of a page or by the text source, the graph gets the time of the budget anew. So a step that says `more: true`
+  has embedded a chunk, passed one over, moved the place of its pass, let the graph take in a vector, or (a
+  writer) discarded its graph to build it again. The exceptions: its request failed or was cancelled, it waits
+  after a failure (`nextAttemptAt`), or it meets one of the limits below (What a budget must cover). Beyond its
+  budget a step works at the most for the reading of one page, for one document (asked for, cut, and the vectors
+  of its request stored), and for the time of the budget once more in the graph; what no budget bounds is said
+  under What it costs.
 - **Removing the vectors of other spaces.** A step whose pass came to the last chunk without a vector and found
   none to embed looks whether the index holds another space. Where it holds none, there is nothing to prove, and
   no later step looks again. Where it holds one, the step proves in one transaction that every chunk without a
@@ -1181,7 +1194,23 @@ every other one `openSemanticReader`, over a graph as a file (above).
   the spaces with their vectors and counts the chunks and the vectors of the adopted space: it reads every chunk
   and every vector once, and runs only in a step that finds nothing to embed while the index holds another space.
   The budget is looked at between the pages of a pass, not inside SQLite: `Vectors.missing` reads the chunks from
-  the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page.
+  the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page. Where few chunks lack a
+  vector, the reading of a page scans to the end of the store: more than 250 ms at 345,000 chunks on a loaded
+  host, in the trial of the session index. A step pays that once, whatever its budget.
+- **What a budget must cover.** A step moves on with any budget that lets it read a page (above); three things
+  need more of it. A step reads its first page only if time is left after its look at the adoption of the index,
+  which reads one row: a budget that is spent before that reads no page, moves nothing and says `more: true` at
+  every call. The vectors of other spaces are removed only by a step whose budget outlasts the reading
+  of its page and the graph's turn: the proof before the removal is not begun once the time is spent. A step
+  that would have begun it says `more: false` where the graph lacks nothing, so nothing spins, but the other
+  spaces stay. And the graph in memory of `openSemanticSearch` counts its live keys inside the time of its turn,
+  before it takes in a vector (0.7 s for 339,000; A graph as a file, above): at a size where the count outlasts
+  the budget the graph takes nothing in, and its steps say `more: true` for as long as it lacks a vector. That
+  is read from the code, not measured. A writer does not count in its turn, which is one more reason why an
+  index of that size has one process that writes the graph.
+- **A request that holds fewer chunks than its step put together** (a client whose requests are smaller than
+  `CHUNKS_PER_REQUEST`) makes the next step ask the source again for the documents of the chunks that were not
+  sent: only the text asked for last is kept, and the pass had read on beyond them.
 - **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
   costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
 - **`status()` counts in the store** and asks the graph one question to learn what it lacks. The count is
@@ -1196,7 +1225,8 @@ every other one `openSemanticReader`, over a graph as a file (above).
   page does not count; `unembedded(scope)` costs the same when it is asked.
 - **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
   the pages read, the texts asked for and the graph, not the storing of at most 16 vectors, one page, or one text
-  that is being cut.
+  that is being cut. Each of these parts is bounded, not their sum: a step whose page takes all its time still
+  asks for one document, stores its vectors, and lets the graph work for the time of the budget once more.
 - **An unavailable document is not looked at again** by the object that found it so, also where the consumer
   could give its text later. The next object asks again.
 - **The time of an adoption and of the next attempt** are readings of the clock given; a clock that is set back
@@ -1210,6 +1240,12 @@ every other one `openSemanticReader`, over a graph as a file (above).
 object over a real store and a real graph, in memory and in a directory, with a scripted embedding service
 (`tests/semantic-support.ts`): the vector of a text is made of its words, so texts that share words are near; it
 fails in the client's ways, serves another manifest, and waits until a test lets it answer. The clocks move when
-a test moves them, and one of them lets a test act between two pieces of a step's work. `tests/semantic-exchange.test.ts`
-runs the object over the embedding client itself and a scripted transport, and counts what reaches the service
-request by request.
+a test moves them, and one of them lets a test act between two pieces of a step's work.
+`tests/semantic-exchange.test.ts` runs the object over the embedding client itself and a scripted transport, and
+counts what reaches the service request by request. `tests/semantic-progress.test.ts` lets the whole time of a
+step's budget pass inside every reading of a page of chunks without a vector, on a clock that the test moves,
+through `openSemanticSearch` and through `openSemanticWriter`: every chunk is embedded and in the graph after one
+step for the manifest, one for each document and one that finds none left; documents without a text are passed
+over one a step and asked for once; the graph's turn in such a step takes in a vector and ends with the time of
+the budget; and after one such step, a request that holds a part of its chunks leaves no chunk without a vector
+and asks for no document more than twice.
