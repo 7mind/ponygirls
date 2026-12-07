@@ -33,9 +33,11 @@
 # never a short one; the leg's first pass alone (production budget, by SQL, as the service's role) shows the shortfall
 # it repairs. The budget and the assertions are the same in the four runs. Every assertion prints
 # `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
-# and a run that fails does not keep the others from running. Of two of the four runs, under 4MB: about 5 minutes and
-# 12 GB for the form piece (N = 220,000; 2026-11); 8 GB more for the form text, which was not timed with the native
-# server (2026-12). From the repository root:
+# and a run that fails does not keep the others from running. With the native server on 2026-12-07 (N = 220,000,
+# beside other work on the host), under 64MB: 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for the form
+# text. Under 4MB, of earlier runs: about 5 minutes and 12 GB for the form piece (2026-11), and 8 GB for the form
+# text, which was not timed with the native server (2026-12). The four runs' directories together are about 45 GB.
+# From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/ann-budget.XXXXXX)        # short: the PostgreSQL sockets live here
@@ -43,17 +45,19 @@
 #     CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #       bash chronicle/scripts/test-ann-budget.sh'
 #
-# ANN_INVISIBLE_ROWS (default 220000) sets N. Each cluster and server is stopped at the end of its run; ANN_DATA_DIR,
-# with a directory for each run (`<form>-<memory>`), is left for the caller to remove.
+# ANN_INVISIBLE_ROWS (default 220000) sets N. ANN_WORK_MEMS (default "64MB 4MB") names the regimes to run, in that
+# order: one of them alone where the four runs do not fit one sitting, both forms under it. Each cluster and server is
+# stopped at the end of its run; ANN_DATA_DIR, with a directory for each run (`<form>-<memory>`), is left for the
+# caller to remove.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the native server executable built from this tree}"
 : "${POSTGRES_HOME:?run inside nix develop .#chronicle (PostgreSQL 18 with pgvector)}"
-: "${ANN_DATA_DIR:?set ANN_DATA_DIR to a new or empty directory on a disk with ≥ 30 GB free}"
+: "${ANN_DATA_DIR:?set ANN_DATA_DIR to a new or empty directory on a disk with ≥ 50 GB free}"
 cd "$(dirname "$0")/../.."
 # The four runs, the deployment's regime first, each to its end: a run that fails does not keep the others from
 # running, and fails the script.
 status=0
-for memory in 64MB 4MB; do
+for memory in ${ANN_WORK_MEMS:-64MB 4MB}; do
   for form in piece text; do
     python3 chronicle/scripts/ann-budget.py "$form" "$memory" || status=1
   done
