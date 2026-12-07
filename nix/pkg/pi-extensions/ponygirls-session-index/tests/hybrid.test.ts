@@ -80,19 +80,32 @@ test('hybrid under every filter alone and joined gives the sessions of the oracl
     const empty = await ranked(scene, 'alpha', none, { limit: PAGE, offset: 0, view: null });
     assert.ok(empty.kind === 'ranked');
     assert.deepEqual([empty.hits, empty.sessions, empty.passages], [[], 0, 0]);
-    assert.equal(((await ranked(scene, 'alpha', none, { limit: PAGE, offset: 100, view: empty.view })) as Refused).reason, `the ranking holds 0 sessions, those of its best 0 passages, and it ranks ${LEG_WINDOW} passages at most: there is no page at offset 100`);
+    assert.equal(((await ranked(scene, 'alpha', none, { limit: PAGE, offset: 5, view: empty.view })) as Refused).reason, `the ranking holds 0 sessions, those of its best 0 passages, and it ranks ${LEG_WINDOW} passages at most: there is no page at offset 5`);
+    const beyondTheWindow = `a ranking holds ${LEG_WINDOW} passages at most, and no more sessions than passages: there is no page at offset ${LEG_WINDOW}`;
+    assert.equal(((await ranked(scene, 'alpha', none, { limit: PAGE, offset: LEG_WINDOW, view: empty.view })) as Refused).reason, beyondTheWindow);
     assert.equal(((await ranked(scene, '?!', none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query has no word: a word is a run of letters or digits');
     assert.equal(((await ranked(scene, '   ', none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query has no word: a word is a run of letters or digits');
     assert.equal(((await ranked(scene, 'a'.repeat(1_025), none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query is longer than 1024 characters');
     assert.equal(service.queries().length, queries, 'none of these asked the service anything');
+    // A page at or beyond the window, under a filter that leaves sessions: it is refused for the window before
+    // the query is sent, so a service that fails then is not what the answer says. Below the window the query
+    // is sent, and the service's failure is the reason.
+    service.failing = 500;
+    assert.equal(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW, view: first.view })) as Refused).reason, beyondTheWindow);
+    assert.equal(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW + 50, view: null })) as Refused).reason, beyondTheWindow.replace(/offset \d+$/, `offset ${LEG_WINDOW + 50}`));
+    assert.equal(service.queries().length, queries, 'no request was sent');
+    assert.match(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW - 1, view: first.view })) as Refused).reason, /^the query could not be embedded: the embedding service answered with status 500/);
+    assert.equal(service.queries().length, queries + 1);
+    service.failing = null;
 
     // The state as a pane reads it: no request, and nothing made.
+    const askedBefore = service.asked.length;
     const state = await meaningState(scene.root, scene.meaning);
     assert.ok(state !== null && state.graph !== null && state.graph.saved !== null);
     assert.deepEqual({ ...state, model: { ...state.model, adoptedAt: 0 }, graph: { ...state.graph, saved: { ...state.graph.saved, bytes: 0, frontier: 0 } }, recorded: { ...state.recorded, changes: 0 } },
       { service: true, unavailable: null, model: { name: 'scripted/model', revision: 'r1', dimensions: 256, adoptedAt: 0 }, chunks: parts.length, withVector: parts.length,
         graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, changes: 0, unembedded: 0, countedAt: 1_000_000, failure: null } });
-    assert.equal(service.queries().length, queries);
+    assert.equal(service.asked.length, askedBefore);
     assert.equal(await meaningState(join(scene.scratch, 'no-index-here'), scene.meaning), null, 'no index: nothing is made');
   });
 });

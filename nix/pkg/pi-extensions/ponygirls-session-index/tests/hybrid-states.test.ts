@@ -165,18 +165,27 @@ test('text that is put while the query is with the service: the answer, which ra
     assert.equal(answer.embedding.complete, false, 'the catalogue said "complete" when the question began');
     assert.ok(linesOf(answer).some((line) => line.startsWith('The embedding of the conversation is not complete')));
     // The same holds where the worker has embedded the text and found the embedding complete again before the
-    // question reads the catalogue a second time: the index that was ranked may have been the one between.
+    // question reads the catalogue a second time: both readings say "complete", and only the count of the
+    // record's writes tells that the index that was ranked may have been the one between them.
+    service.coming = () => {};
+    await bench.embed();
+    const settled = await ranked(scene, 'lodging', ALL, FIRST);
+    assert.ok(settled.kind === 'ranked' && settled.embedding.complete, 'the embedding is complete before the second question');
+    const before = bench.index.catalogue.embedding();
+    assert.equal(before.complete, true);
     let embedded = false;
     service.coming = async (asked) => {
       if (asked.kind !== 'query' || embedded) return;
       embedded = true;
       append(files[0]!.path, [user(901, 'hotel was the plan')]);
       await bench.pass('everything');
+      assert.equal(bench.index.catalogue.embedding().complete, false);
       await bench.embed();
-      assert.equal(bench.index.catalogue.embedding().complete, true);
     };
     const between = await ranked(scene, 'lodging', ALL, FIRST);
-    assert.ok(embedded && between.kind === 'ranked' && between.embedding.complete === false);
+    const after = bench.index.catalogue.embedding();
+    assert.ok(embedded && after.complete && after.changes > before.changes, 'the record says "complete" again, after two more writes');
+    assert.ok(between.kind === 'ranked' && between.embedding.complete === false, 'and the answer does not say that the embedding was complete');
     service.coming = () => {};
     assert.equal((await ranked(scene, 'lodging', ALL, FIRST) as Ranked).embedding.complete, true, 'and a question that nothing is put under says nothing of it');
   });
