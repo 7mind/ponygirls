@@ -372,9 +372,18 @@ final class GenerationLineageTest extends munit.FunSuite {
 
   /** Rows reader `a` must not find, each holding `hiddenWord` and a vector nearer `hiddenVector` than any visible row: of `s1` (a lineage at version 2) the superseded pieces of its root and version 1 (outside version 2's piece
     * segments) and a staged version 3's pieces; of `s2`, re-published as a new root, the replaced root's pieces, marked
-    * retired and not yet purged; every row of `private` (owner `c`, grown once), 400 more of its own pieces among them, more
-    * than a first index pass meets. `s2`'s published root holds 200 more pieces. `otherOrigin`: the index's rows of a
-    * generation other than their source's published one. */
+    * retired and not yet purged; every row of `private` (owner `c`, grown once), `pieces` more of its own pieces among
+    * them (400 unless a case gives another). `s2`'s published root holds 200 more pieces. `otherOrigin`: the index's
+    * rows of a generation other than their source's published one.
+    *
+    * Whether a first index pass meets a visible row depends on `pieces`. Whatever its scan budget, a pass through the
+    * vector index reads the index's first batch whole: `hnsw.ef_search` elements, 1,000 (`CandidatePolicy.efSearch`
+    * says how). With 400 extra pieces the fixture has 633 search rows, 419 of them hidden: that batch is the whole
+    * index, a first pass returns each of the 214 visible rows, and no second pass runs. A case that is to reach a
+    * second pass asks for twice the constant, so that its number follows the constant: 2,019 hidden rows of 2,233
+    * at 1,000.
+    *
+    * After the vector index is rebuilt the fixture asserts that a scan which tests no row returns every search row. */
   private final case class Hidden(s1: UUID,s2: UUID,secret: UUID,invisible: Set[UUID],otherOrigin: Long,visibleOwn: Long)
   private val hiddenWord="hiddenword"
   private val hiddenVector=List(0.0,0.0,1.0)
@@ -411,9 +420,14 @@ final class GenerationLineageTest extends munit.FunSuite {
       assertEquals(reasons-"private",Map("staged"->1,"retired"->6,"superseded"->3))
       assert(reasons("private")>pieces && rows.forall(_._2.size<=1),reasons.toString)
       val invisible=rows.filter(_._2.nonEmpty).map(_._1).toSet
-      // Vectors on a cone around the query (hidden rows within 0.09 rad, visible ones at 0.3-0.52), the rows re-inserted
-      // hidden first and the vector index rebuilt in that order: an HNSW graph built over interleaved groups can leave one
-      // group unreachable from the other, which no visibility rule explains.
+      // Vectors on a cone around the query, every hidden row nearer than every visible one for any number of them: the
+      // visible ones at 0.3-0.52 rad; the hidden ones 0.0002 rad apart from 0.002 on while that keeps them within
+      // 0.252 rad (up to 1,250 rows: the default's 419 lie within 0.09 rad), and a larger number spread over that cap
+      // with an equal area a row. Not 2,019 rows on the line at a smaller step: the rows nearest the query then lie
+      // close together, and a scan of the rebuilt index that tests no row did not return two or three of them (the
+      // first, fifth and seventh of the heap, in 30 of 30 builds; with the equal areas every row, in 30 of 30). The
+      // rows are re-inserted hidden first and the vector index is rebuilt in that order: an HNSW graph built over
+      // interleaved groups can leave one group unreachable from the other, which no visibility rule explains.
       Sql.exec(c,s"""CREATE TEMP TABLE marked ON COMMIT DROP AS SELECT sc.id,sc.generation,sc.session_id,sc.revision,sc.profile,sc.ordinal,h.hidden,h.k,
         CASE WHEN h.hidden THEN sc.document||to_tsvector('english','$hiddenWord') ELSE sc.document END AS document,ARRAY[sin(h.theta)*cos(h.k*2.399),sin(h.theta)*sin(h.k*2.399),cos(h.theta)]::vector AS embedding
         FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden AND 0.0002*n<=0.25 THEN 0.002+0.0002*k WHEN hidden THEN 0.002+0.25*sqrt(k::float8/n) ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k,count(*) OVER(PARTITION BY hidden) AS n
@@ -486,8 +500,12 @@ final class GenerationLineageTest extends munit.FunSuite {
       assertEquals((result.hits.map(_.session.id).toSet,result.total),(sessions,sessions.size),s"$reader $scope")
       if(reader=="a") assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$reader $scope")
     }
-    // A first pass of one tuple meets only the hidden rows nearest the query: the second pass is exact (visible set within
-    // the exact limit) or the wider index scan (exact limit 0).
+    // A first pass with a scan budget of one tuple ends with the index's first batch, `hnsw.ef_search` elements (1,000,
+    // `CandidatePolicy.efSearch`), which is read whole before the budget is asked. The fixture has twice the
+    // constant of hidden rows nearer the query than every visible one, and follows it: the batch leaves visible rows
+    // unreached, the leg comes back short (the control below holds that), and the second pass is exact (visible set
+    // within the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first
+    // pass goes on to the visible rows and is whole.
     val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
     // That each label's pass runs is proved twice. By a control: under a budget without an exact ranking and with a
     // second scan no wider than the first, the search is refused as incomplete, so the first pass through the index
