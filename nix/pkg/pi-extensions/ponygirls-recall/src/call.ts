@@ -1,6 +1,6 @@
 // One call of `recall`: which sources are asked, each under its bound of time, and what each came to.
 import { mcpAbsence } from './mcp.ts';
-import { RECALL_MODES, type ForwardedFrom, type RecallHit, type RegisteredTool, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolOutcome } from './source.ts';
+import { isReadOf, RECALL_MODES, type RecallHit, type RegisteredTool, type RecallMode, type RecallScope, type RecallSource, type SessionProject, type SourceQuery, type ToolArguments, type ToolCall, type ToolOutcome } from './source.ts';
 
 /** How long one source has, by where it is, and how long the whole call has. */
 export interface RecallBounds { readonly localSourceMs: number; readonly remoteSourceMs: number; readonly callMs: number }
@@ -58,17 +58,19 @@ export interface RecallQuery {
 /** What was asked of a source that was called. `modeChosen` is false where the mode is the source's own. */
 interface Asked { readonly mode: string; readonly modeChosen: boolean; readonly searched: string; readonly durationMs: number }
 type AskedOutcome =
-  // `forwarded` is there only where the source's reading had it: the text of this result stays under its tool's guard.
-  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly forwarded?: ForwardedFrom }
-  | { readonly status: 'empty'; readonly partial: string | null; readonly forwarded?: ForwardedFrom }
+  // `ranking` is there only where the source's reading had it: the hits are the first of a ranking, which it names.
+  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly ranking?: string }
+  | { readonly status: 'empty'; readonly partial: string | null }
   | { readonly status: 'failed' | 'timed-out'; readonly reason: string };
 type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-applicable'; readonly reason: string };
 export type SourceResult = { readonly id: string; readonly title: string } & ((Asked & AskedOutcome) | UnaskedOutcome);
 export type SourceStatus = SourceResult['status'];
 
+/** White space, and U+0085, the one line end of the Unicode Standard that the language does not count as white space. */
+const WHITE_SPACE = /[\s\u0085]+/g;
 /** The beginning of a text, in one line, without parting a surrogate pair. */
 export function beginning(text: string, most: number): string {
-  const line = text.replace(/\s+/g, ' ').trim();
+  const line = text.replace(WHITE_SPACE, ' ').trim();
   if (line.length <= most) return line;
   let end = most - 1;
   const before = line.codePointAt(end - 1);
@@ -165,14 +167,12 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       if (settled || overdue()) return;
       const reading = source.read(outcome, planned.query);
       if (reading.kind === 'failed') failed(reading.reason);
+      // The tool's own bound ended the search: the nested call has ended by itself, and there is nothing to abort.
+      else if (reading.kind === 'timed-out') settle({ status: 'timed-out', reason: beginning(reading.reason, REASON_MAX_CHARS) }, asked);
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
-      else {
-        const guarded = reading.forwarded === undefined ? {} : { forwarded: reading.forwarded };
-        const mode = reading.mode === undefined ? asked : reading.mode;
-        if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial, ...guarded }, mode);
-        // A source that returns more than was asked for is cut to what was asked.
-        else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial, ...guarded }, mode);
-      }
+      else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
+      // A source that returns more than was asked for is cut to what was asked.
+      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial, ...(reading.ranking === undefined ? {} : { ranking: reading.ranking }) }, reading.mode === undefined ? asked : reading.mode);
     }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
   });
 }
@@ -205,4 +205,59 @@ export async function recall(sources: readonly RecallSource[], query: RecallQuer
     cancelBound();
     signal.removeEventListener('abort', onCancel);
   }
+}
+
+/** What a read through `recall` came to. `text` is the tool's text as it gave it. */
+export type ReadResult = { readonly id: string; readonly title: string; readonly tool: string } & (
+  | { readonly status: 'read'; readonly text: string; readonly durationMs: number }
+  | { readonly status: 'failed' | 'timed-out'; readonly reason: string; readonly durationMs: number }
+  | { readonly status: 'unavailable' | 'not-installed'; readonly reason: string });
+
+/** The source whose read this call is, or undefined: no other call is made through `recall`. */
+export function sourceOfRead(sources: readonly RecallSource[], call: ToolCall): RecallSource | undefined {
+  return sources.find(source => source.reads !== null && isReadOf(source.reads, call));
+}
+
+/**
+ * Reads a hit: the call of its read line, made once, under what holds for a search of that source. Whether the
+ * source's tools can be called is `presence`'s to say; the source's own bound ends a read that takes longer, and an
+ * outcome that comes at or after the bound is a timeout too. Rejects when `signal` ends the call, and where the call
+ * is no read of a source of `sources`: the caller refuses such a call before it comes here.
+ */
+export async function readHit(sources: readonly RecallSource[], call: ToolCall, host: ToolHost, timers: RecallTimers, bounds: RecallBounds, signal: AbortSignal): Promise<ReadResult> {
+  if (signal.aborted) throw new Error(CANCELLED);
+  const source = sourceOfRead(sources, call);
+  if (source === undefined) throw new Error(`Recall invariant violated: ${call.tool} is no read of a source`);
+  const named = { id: source.id, title: source.title, tool: call.tool };
+  const absent = presence(source, { registered: host.registered(), active: new Set(host.active()) });
+  if (absent !== null) return { ...named, status: absent.status === 'not-installed' ? 'not-installed' : 'unavailable', reason: absent.reason };
+  const own = source.place === 'local' ? bounds.localSourceMs : bounds.remoteSourceMs;
+  const nested = new AbortController();
+  const started = timers.elapsed();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (end: () => void) => {
+      if (settled) return;
+      settled = true;
+      cancelOwn();
+      signal.removeEventListener('abort', onCancel);
+      end();
+    };
+    const took = () => Math.round(timers.elapsed() - started);
+    const failed = (reason: string) => settle(() => resolve({ ...named, status: 'failed', reason: reason.trim() === '' ? NO_REASON : beginning(reason, REASON_MAX_CHARS), durationMs: took() }));
+    const givenUp = () => { settle(() => resolve({ ...named, status: 'timed-out', reason: `no answer within its ${own} ms`, durationMs: took() })); nested.abort(); };
+    const overdue = (): boolean => {
+      if (timers.elapsed() - started < own) return false;
+      givenUp();
+      return true;
+    };
+    const onCancel = () => { settle(() => reject(new Error(CANCELLED))); nested.abort(); };
+    const cancelOwn = timers.after(own, givenUp);
+    signal.addEventListener('abort', onCancel, { once: true });
+    (async () => host.execute(call.tool, call.args, nested.signal))().then(outcome => {
+      if (settled || overdue()) return;
+      if (outcome.isError) failed(outcome.text);
+      else settle(() => resolve({ ...named, status: 'read', text: outcome.text, durationMs: took() }));
+    }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
+  });
 }

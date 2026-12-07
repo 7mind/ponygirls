@@ -251,23 +251,30 @@ export function putNumbered(index: SearchIndex, texts: Texts, prefix: string, co
   return keys;
 }
 
-/** Counts, from now on, how often the store of `index` is asked for rows by a statement whose text holds `marker`:
- *  how a test sees how much of the store a piece of work read. Statements prepared before are not counted. */
-export function countingReads(index: SearchIndex, marker: string): () => number {
+/** Gives `act`, from now on, the rows that the store of `index` answers to a statement whose text holds `marker`,
+ *  each time it is asked for them. Statements prepared before are not touched. */
+export function watchingReads(index: SearchIndex, marker: string, act: (rows: readonly Record<string, unknown>[]) => void): void {
   const { database } = storeOf(index);
   const prepare = database.prepare.bind(database);
-  let reads = 0;
   database.prepare = (sql: string) => {
     const statement = prepare(sql);
     if (sql.includes(marker)) {
       const all = statement.all.bind(statement);
       statement.all = ((...parameters: Parameters<typeof all>) => {
-        reads += 1;
-        return all(...parameters);
+        const rows = all(...parameters);
+        act(rows);
+        return rows;
       }) as typeof statement.all;
     }
     return statement;
   };
+}
+
+/** Counts, from now on, how often the store of `index` is asked for rows by a statement whose text holds `marker`:
+ *  how a test sees how much of the store a piece of work read. Statements prepared before are not counted. */
+export function countingReads(index: SearchIndex, marker: string): () => number {
+  let reads = 0;
+  watchingReads(index, marker, () => { reads += 1; });
   return () => reads;
 }
 /** What the statements of `Vectors.missing` and `missingAfter` have and no other statement has. */

@@ -7,11 +7,13 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode}
 import scala.concurrent.duration.*
 import scala.util.Try
 
-/** Connections that keep the text of every statement prepared on them, in the order of the calls. */
-private[chronicle] final class RecordedStatements extends ponygirls.runtime.JdbcConnectionFactory {
+/** Connections that keep the text of every statement prepared on them, in the order of the calls. `options`: the
+  * startup options of their sessions (none: the cluster's settings). */
+private[chronicle] final class RecordedStatements(options: Option[String]=None) extends ponygirls.runtime.JdbcConnectionFactory {
   private val texts=new java.util.concurrent.ConcurrentLinkedQueue[String]()
   def open(url: String,properties: java.util.Properties): java.sql.Connection = {
-    val c=java.sql.DriverManager.getConnection(url,properties)
+    val own=new java.util.Properties(); own.putAll(properties); options.foreach(own.setProperty("options",_))
+    val c=java.sql.DriverManager.getConnection(url,own)
     java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
       def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
         val args=Option(raw).getOrElse(Array.empty[AnyRef])
@@ -26,9 +28,11 @@ private[chronicle] final class RecordedStatements extends ponygirls.runtime.Jdbc
 
 /** [[PostgresSearch]] with the product's numbers and with a case's ([[LexicalRanking]]), on a pool of the configured
   * database that records what a search sends. For the suites that hold the statement for many matches to today's
-  * statement over their own fixtures: this one, GenerationLineageTest and IndexedSearchTest. */
-private[chronicle] final class RankedSearches(config: Config) extends AutoCloseable {
-  private val recorded=new RecordedStatements
+  * statement over their own fixtures: this one, GenerationLineageTest and IndexedSearchTest. `memory`: the `work_mem`
+  * of the pool's sessions, 64 MB unless a case gives another: what the role of the deployment measured has, and what
+  * a hybrid search needs of its session to be sent a form through the index of a list's place (unit U10). */
+private[chronicle] final class RankedSearches(config: Config,memory: String="64MB") extends AutoCloseable {
+  private val recorded=new RecordedStatements(Some(s"-c work_mem=$memory"))
   private val db=Database.withFactory(config,IndexProfileCatalog.current(config),recorded)
   private val archive=new PostgresArchive(db,config)
   def index(ranking: LexicalRanking,budget: SemanticLegBudget=SemanticLegBudget.production): PostgresSearch = new PostgresSearch(db,archive,config,budget,ranking)
@@ -136,11 +140,37 @@ private[chronicle] final class RankedSearches(config: Config) extends AutoClosea
       (ranked,session) -> before
     }.toMap
   }
+  /** Holds the forms of the statement for many matches that read through the index of a list's place to the
+    * statement that reads every matching row, for one search under `ranking`, which sends every text with an
+    * indexable part to the statement for many matches: the search answers one and the same (hits, chunks, scores,
+    * order, total, count scope and ranking limit, or the same refusal) whether the forms are sent or withheld
+    * ([[PlaceForms]]). `placed`: whether the product sends this search a form through the index (a text without a
+    * phrase, or a scope); held of what was sent. The search withheld sends the other statement. Returns the answer.
+    * The pool's sessions have the working memory with which a hybrid search is sent such a form. */
+  def through(reader: String,q: SearchQuery,scope: SessionScope=SessionScope.none,vector: Option[List[Double]]=None,placed: Boolean=true)(ranking: LexicalRanking,clue: String="",densities: List[Int]=Nil): Either[(String,String),SearchResult] = {
+    Check(ranking.place==PlaceForms.Sent && ranking.manyAbove== -1 && q.query.nonEmpty && q.mode!=SearchMode.Semantic,"test","a ranking that sends every text to the statement for many matches, and a text")
+    val (withheld,withheldSent)=sent(outcome(index(ranking.copy(place=PlaceForms.Withheld)).search(reader,q,scope,vector,ReadBudget.unrestricted)))
+    // A search that is refused before its statements sends none.
+    if(withheld.isRight) munit.Assertions.assert(withheldSent.exists(_.contains(RankedSearches.manyMatches)) && !withheldSent.exists(_.contains(RankedSearches.throughPlace)),s"$clue: reader $reader, $q, $scope, $ranking: withheld, the statement that reads every matching row was not the one sent\n${withheldSent.mkString("\n")}")
+    // `densities`: the same with each of these in the place of the ranking's `dense` (none: the ranking's own).
+    (if(densities.isEmpty) List(ranking.dense) else densities).map { dense =>
+      val said=s"$clue: reader $reader, $q, $scope, ${ranking.copy(dense=dense)}"
+      val (sentForms,formsSent)=sent(outcome(index(ranking.copy(dense=dense)).search(reader,q,scope,vector,ReadBudget.unrestricted)))
+      munit.Assertions.assertEquals(sentForms,withheld,said)
+      if(withheld.isRight) {
+        munit.Assertions.assertEquals(formsSent.tail.map(_.contains(RankedSearches.throughPlace)),formsSent.tail.map(_ => placed),s"$said\n${formsSent.mkString("\n")}")
+        munit.Assertions.assert(formsSent.size>=2 && formsSent.tail.forall(_.contains(RankedSearches.manyMatches)),s"$said\n${formsSent.mkString("\n")}")
+      }
+      sentForms
+    }.head
+  }
   def close(): Unit = db.close()
 }
 private[chronicle] object RankedSearches {
   /** What only the statement for many matches holds. */
   val manyMatches = "matched AS MATERIALIZED"
+  /** What only the forms of the statement for many matches hold that read through the index of a list's place. */
+  val throughPlace = "asked AS MATERIALIZED"
   /** A window above every ordinal of every fixture ([[LexicalRanking]]): the statement for many matches finds a
     * session's first matching pieces in its first step alone, and its second step has no piece to take. */
   val wide = Int.MaxValue
@@ -221,7 +251,22 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     Sql.one(c,s"EXPLAIN ($options,FORMAT JSON) "+statement.sql,statement.args*)(_.getString(1)).get
   }
 
+  /** Leaves no entry of the word index pending. A fixture whose cases compare the rows that a scan of the word
+    * index returned ends with this. The index takes new entries into a pending list first (`fastupdate`), which a
+    * manual `ANALYZE` leaves and an autovacuum worker moves into the index when it next visits the table. A scan
+    * that has read an entry in the list and meets it again in the index, moved there meanwhile, counts it twice
+    * (the bitmap holds it once): the plan's rows of the index scan are then more than the lists that match, by
+    * the worker's timing. Reproduced outside the suite on 2026-12-06 (PostgreSQL 18.7): with the list flushed
+    * while the scans ran, an index scan returned 9,000 rows for 8,760 lists in 26 of 30 rounds; with the list left
+    * alone, or flushed before, never. The second flush finds nothing to remove. */
+  private def settled(store: PostgresStore): Unit = store.db.transaction { c =>
+    Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+    assertEquals(Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)),Some(0L),"the word index's pending list was flushed and is not empty")
+  }
   private val word="manyword"
+  /** Two further words that the rows of a generated archive may hold beside the word ([[worded]]). */
+  private val alsoWord="alsoword"
+  private val thirdWord="thirdword"
   /** A piece that holds the word `count` times: the more often, the higher today's score. */
   private def holding(count: Int,place: String): String = (List.fill(count)(word):+place).mkString(" ")
   /** Reader `a`'s sessions with the word: `late` and `inner` hold it most often in a piece after their first two
@@ -458,14 +503,29 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
       val pass=if(q.mode==SearchMode.Hybrid && within.isDefined) LegPass.Exact else LegPass.Index
       val built=index.statement("a",q,vector,searches.stored(q),pass,within)
       // The pass through the vector index is the one kept from before; the exact pass of a scope is compared as built.
-      if(pass==LegPass.Index) assertEquals(built,before(store,"a",q,vector,within),s"$q $within")
+      if(pass==LegPass.Index && within.isEmpty) assertEquals(built,before(store,"a",q,vector,within),s"$q $within")
+      // Under a scope the statement for few matches asks a hashed set for a list row's session (unit U10): its text
+      // is the one kept from before with that clause in the place of the earlier one, which stands there once, its
+      // arguments are the same, and the two return the same rows.
+      if(pass==LegPass.Index && within.isDefined) {
+        val earlier=before(store,"a",q,vector,within)
+        assertEquals(earlier.sql.sliding(scopeBefore.length).count(_==scopeBefore),1,s"$q $within")
+        assertEquals(built,earlier.copy(sql=earlier.sql.replace(scopeBefore,scopeNow)),s"$q $within")
+        assertEquals(searches.answered(index.pageStatement(built,q)),searches.answered(index.pageStatement(earlier,q)),s"$q $within")
+        assertEquals(searches.answered(index.pageStatement(built,q))._1,1,s"$q $within")
+      }
       val (result,sent)=searches.sent(index.search("a",q,within.fold(SessionScope.none)(_ => SessionScope(List(s.inner,s.tied),Nil)),vector,ReadBudget.unrestricted))
       assertEquals(sent,List(index.bound(q).sql,index.pageStatement(built,q).sql),s"$q $within")
       assertEquals(result,searches.product.search("a",q,within.fold(SessionScope.none)(_ => SessionScope(List(s.inner,s.tied),Nil)),vector,ReadBudget.unrestricted),s"$q $within")
     }
     // Above it: the count, then the statement for many matches.
     val (_,above)=searches.sent(index.search("a",lexical(word),None))
-    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,None,true),lexical(word)).sql))
+    assertEquals(above,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,None,Ranked.Placed),lexical(word)).sql))
+    // A text with a phrase, and a text without an indexable part: the statement that reads every matching row, as before the index (unit U10).
+    for(typed <- List(s"\"$word $word\"",s"-$word")) {
+      val (_,kept)=searches.sent(index.search("a",lexical(typed),None))
+      assertEquals(kept,List(index.bound(lexical(typed)).sql,index.pageStatement(index.statement("a",lexical(typed),None,None,LegPass.Index,None,true),lexical(typed)).sql),typed)
+    }
     // The empty query and semantic mode count nothing and send what they sent.
     val (_,browse)=searches.sent(index.search("a",lexical(""),None))
     assertEquals(browse,Nil)
@@ -473,7 +533,7 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(semantic,Nil)
     // The oracle ranks every piece, whatever the numbers.
     assertEquals(pieces(index.searchLegacy("a",lexical(word),None)),s.today)
-  }}
+      }}
 
   test("specified: the count is taken once a search and its choice holds for both passes of a hybrid search") { database { (store,searches) =>
     // SemanticLegBudgetTest's device: pieces of another owner nearest the query, more than a first pass of one tuple
@@ -494,18 +554,26 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
       val (result,sent)=searches.sent(index.search("a",q,Some(east)))
       assertEquals(sent.size,3,s"$ranking\n${sent.mkString("\n")}")
       assertEquals(sent.head,index.bound(q).sql)
-      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),searches.stored(q),pass,None,many),q).sql),ranking.toString)
+      assertEquals(sent.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",q,Some(east),searches.stored(q),pass,None,if(many) Ranked.Placed else Ranked.Every),q).sql),ranking.toString)
+      // A text with a phrase above the number: the statement that reads every matching row, as before the index, in both passes (unit U10).
+      if(many) {
+        val phrase=hybrid(s"\"$word $word\"")
+        val (_,kept)=searches.sent(index.search("a",phrase,Some(east)))
+        assertEquals(kept.tail,List(LegPass.Index,LegPass.Exact).map(pass => index.pageStatement(index.statement("a",phrase,Some(east),searches.stored(phrase),pass,None,true),phrase).sql),ranking.toString)
+      }
       assertEquals(sent.tail.map(_.contains(RankedSearches.manyMatches)),List(many,many))
       // The session's pieces are all among the nearest, where the rerank credits each for its own list: what the leg
       // takes does not show in the answer here, only in what was sent.
       assertEquals(result.hits.map(_.session.id),List(own),ranking.toString)
-    }
+          }
   }}
 
   /** Pieces of reader `a` in which `copper` and `bridge` stand together, in two of them next to each other. */
   private def bridges(store: PostgresStore): (UUID,UUID) = {
     val apart=session(store,"a","bound-apart",List.tabulate(8)(index => s"copper narrow bridge number $index"))
     val adjacent=session(store,"a","bound-adjacent",List("the copper bridge","plain tunnel","a copper bridge twice, the copper bridge","copper alone","bridge alone"))
+    // A case of this fixture compares the rows a scan of the word index returned.
+    settled(store)
     (apart,adjacent)
   }
 
@@ -924,6 +992,8 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     // which side of the one join inside `matched` is read once. The estimates are to be of these rows. Without this
     // they are of an earlier case's rows (the ANALYZE of the case of the two passes; TRUNCATE keeps the column
     // statistics) until autovacuum analyzes again, once a minute, and a case passed or failed by that timing.
+    // And a case of this fixture compares the rows a scan of the word index returned.
+    settled(store)
     store.db.transaction(c => Sql.exec(c,"ANALYZE"))
     Probed(done,open,mixed,late)
   }
@@ -1074,11 +1144,11 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     * version holds; `Stray`: a row of another generation that the published one does not hold, no piece), and whether
     * its profile is of the configured space. */
   private enum Kept { case Own,Held,Stray }
-  private final case class Listed(id: UUID,ordinal: Int,count: Int,kept: Kept,compatible: Boolean=true)
+  private final case class Listed(id: UUID,ordinal: Int,count: Int,kept: Kept,compatible: Boolean=true,also: Boolean=false,third: Boolean=false)
   /** A generated session: `lineage`, its published generation is a version of a lineage ([[lineage]]); else a
     * stray row is a replaced generation's ([[replaced]]). */
   private final case class Planned(name: String,owner: String,project: Option[String],lineage: Boolean,rows: List[Listed]) {
-    def text(row: Listed): String = if(row.count>0) holding(row.count,s"$name at ${row.ordinal}") else s"nothing $name at ${row.ordinal}"
+    def text(row: Listed): String = (if(row.count>0) holding(row.count,s"$name at ${row.ordinal}") else s"nothing $name at ${row.ordinal}")+(if(row.also) s" $alsoWord" else "")+(if(row.third) s" $thirdWord" else "")
     /** The matching pieces a search can return, in the order of their places (`profiles`: those of a compatible profile, as hybrid's leg takes them). */
     def matching(profiles: Boolean): List[Listed] = rows.filter(row => row.kept!=Kept.Stray && row.count>0 && (row.compatible || !profiles)).sortBy(_.ordinal)
   }
@@ -1233,6 +1303,992 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     }
     // Reader `a` finds the word in the 4 sessions of `sessions`, the 8 of `steps` and the 4 of `probed`.
     assertEquals(searches.unchanged("a",lexical(word))(List((0,2)),windows)((0,2))._1,16)
+  }}
+
+  // The index on a list's place (owner decision Q93; migration 042): the forms of the statement for many matches
+  // that read the lists through it ([[Ranked.Placed]]), the scoped statement for few matches, the working memory.
+
+  /** A generated archive whose matching rows hold further words, for texts of two and of three words: every
+    * matching row of `exact`, `long` and `private` holds both (so that for each text `exact` is finished below the
+    * window and has matches beyond it), three of four of the others the second word, and half of those the third.
+    * And `beyond`, which the first step does not finish, has a matching piece of a profile of another space from
+    * the window on, the one that holds the word most often but one. */
+  private def worded(archive: Archive): Archive = {
+    val random=new scala.util.Random(archive.seed+1)
+    archive.copy(planned=archive.planned.map { planned =>
+      val every=Set("exact","long","private")(planned.name)
+      planned.copy(rows=planned.rows.map { row =>
+        if(row.count==0) row else { val also=every || random.nextInt(4)>0; row.copy(also=also,third=also && (every || random.nextBoolean())) }
+      // `beyond` has no match below the window: the second step reads it. Its best piece is of another space.
+      }.map(row => if(planned.name=="beyond" && row.ordinal==archive.window+3) row.copy(compatible=false) else row))
+    })
+  }
+  /** The texts of one, two and three words, each with the number of its words. */
+  private val wordTexts=List(1 -> word,2 -> s"$word $alsoWord",3 -> s"$word $alsoWord $thirdWord")
+  /** Whether a generated row holds the first `words` words. */
+  private def holds(row: Listed,words: Int): Boolean = row.count>0 && (words<2 || row.also) && (words<3 || row.third)
+  /** Of a corpus, for a text of `words` words: the pieces the two steps find with `session` pieces a session and a
+    * window of `window` ordinals (those below the window of every session, and from it on those of the sessions
+    * with fewer than `session` below it), and the pieces in all. */
+  private def stepped(corpus: List[Planned],words: Int,profiles: Boolean,session: Int,window: Int): (Int,Int) = {
+    val pieces=corpus.map(_.matching(profiles).filter(holds(_,words)))
+    (pieces.map { rows => val below=rows.count(_.ordinal<window); below+(if(below<session) rows.count(_.ordinal>=window) else 0) }.sum,pieces.map(_.size).sum)
+  }
+
+  List(20261206L,89L,7L).foreach { seed =>
+    test(s"specified: the statement through the index answers as the statement without it: a generated archive (seed $seed)") { database { (store,searches) =>
+      val archive=worded(generated(seed))
+      val (pieces,window)=(archive.pieces,archive.window)
+      val clue=s"seed $seed, $pieces a session, a window of $window"
+      // What the archive holds by construction: everything the case of the window lists.
+      def below(name: String): Int = archive(name).matching(false).count(_.ordinal<window)
+      def beyond(name: String): Int = archive(name).matching(false).count(_.ordinal>=window)
+      def matches(name: String,ordinal: Int,kept: Kept): Boolean = archive(name).rows.exists(row => row.ordinal==ordinal && row.count>0 && row.kept==kept)
+      assert(below("exact")==pieces && beyond("exact")>=1,clue)
+      assert(below("short")==pieces-1 && beyond("short")>=2 && matches("short",window-1,Kept.Own) && matches("short",window,Kept.Own),clue)
+      assert(below("beyond")==0 && beyond("beyond")>pieces,clue)
+      assert(below("few")+beyond("few")>=1 && below("few")+beyond("few")<pieces,clue)
+      assert(below("held beyond")==pieces-1 && beyond("held beyond")>=2 && archive("held beyond").rows.forall(row => row.kept==(if(row.ordinal<window) Kept.Own else Kept.Held)),clue)
+      assert(below("held below")==pieces-1 && beyond("held below")>=2 && archive("held below").rows.forall(row => row.kept==(if(row.ordinal<window) Kept.Held else Kept.Own)),clue)
+      assert(matches("stray",0,Kept.Stray) && matches("stray",window,Kept.Stray) && below("stray")==pieces-1 && beyond("stray")>=2 && archive("stray").lineage,clue)
+      assert(matches("replaced",0,Kept.Stray) && below("replaced")==pieces-1 && !archive("replaced").lineage,clue)
+      assert(archive("private").owner=="c" && archive("private").matching(false).nonEmpty,clue)
+      assert(archive("profile").rows.exists(row => !row.compatible && row.count>0 && row.ordinal<window) && archive("profile").matching(false).count(_.ordinal<window)==pieces && archive("profile").matching(true).count(_.ordinal<window)==pieces-1,clue)
+      assert(matches("long",SearchPolicy.rankedWindow-1,Kept.Own) && matches("long",SearchPolicy.rankedWindow,Kept.Own),clue)
+      // A matching piece of a profile of another space from the window on, in a session without a match below it.
+      assert(below("beyond")==0 && archive("beyond").rows.exists(row => !row.compatible && row.count>0 && row.ordinal>=window) && archive("beyond").matching(true).size<archive("beyond").matching(false).size,clue)
+      // And for the texts of two and three words: rows that hold the word without the second, and the second without
+      // the third; `exact` finished below the window with matches beyond it, for each text.
+      val every=archive.planned.flatMap(_.rows)
+      assert(every.exists(row => holds(row,1) && !holds(row,2)) && every.exists(row => holds(row,2) && !holds(row,3)) && every.exists(holds(_,3)),clue)
+      wordTexts.foreach((words,_) => assert(archive("exact").matching(false).filter(holds(_,words)).count(_.ordinal<window)==pieces && archive("exact").matching(false).filter(holds(_,words)).exists(_.ordinal>=window),s"$clue: $words words"))
+      val ids=stored(store,archive)
+      // As stored: the lists that each text matches are the rows planned to hold its words.
+      wordTexts.foreach((words,text) => assertEquals(lists(store,"words @@ websearch_to_tsquery('english',?)",WordRule.websearch(text)),every.count(holds(_,words)),s"$clue: $text"))
+      val alphaOnly=unfiltered.copy(project=Some("alpha"))
+      val scope=List("exact","short","held beyond","stray","private","long","any 0","any 3").map(ids)
+      val scores=scala.collection.mutable.Map.empty[UUID,Double]
+      /** What a lexical search for the word answers by the rule, from the plan of the archive alone (the case of the window). */
+      def ruled(corpus: List[Planned],ranked: Int,session: Int): (Int,List[(UUID,UUID)]) = {
+        val whole=corpus.map(_.matching(false).size).sum<=ranked
+        val hits=corpus.flatMap { planned =>
+          val picked=if(whole) planned.matching(false) else planned.matching(false).take(session)
+          picked.sortBy(row => (-row.count,row.ordinal)).headOption.map(best => (ids(planned.name),best))
+        }.sortBy((id,best) => (-best.count,id.toString))
+        (hits.size,hits.map((id,best) => (id,best.id)))
+      }
+      // How the count was decided, by the number of the text's words, in the searches without a scope: by the two
+      // steps' pieces; by the count of every piece although the two steps found no more than are ranked ("more");
+      // every piece ranked.
+      val decided=scala.collection.mutable.Map.empty[(SearchMode,Int,String),Int].withDefaultValue(0)
+      // The gate after the first step, both ways and as the product has it: with 0 every text with a row below
+      // the window is dense and takes the second step; with the largest number none is.
+      val densities=List(0,SearchPolicy.rankedDensity,Int.MaxValue)
+      // The corpora met under and over the line of their size, by mode and by whether a filter stood.
+      val sized=scala.collection.mutable.Map.empty[(SearchMode,Boolean,Boolean),Int].withDefaultValue(0)
+      var compared=0
+      for((reader,mode,filter,within) <- List[(String,SearchMode,SearchFilter,List[UUID])](
+        ("a",SearchMode.Lexical,unfiltered,Nil),("a",SearchMode.Lexical,alphaOnly,Nil),("a",SearchMode.Lexical,unfiltered,scope),("a",SearchMode.Lexical,alphaOnly,scope),("c",SearchMode.Lexical,unfiltered,Nil),
+        ("a",SearchMode.Hybrid,unfiltered,Nil),("a",SearchMode.Hybrid,alphaOnly,Nil),("a",SearchMode.Hybrid,alphaOnly,scope),("a",SearchMode.Hybrid,unfiltered,scope)); (words,text) <- wordTexts) {
+        val hybridMode=mode==SearchMode.Hybrid
+        val corpus=archive.planned.filter(planned => planned.owner==reader && filter.project.forall(planned.project.contains) && (within.isEmpty || within.contains(ids(planned.name))))
+        val q=SearchQuery(text,mode,filter,100,0)
+        val vector=Option.when(hybridMode)(east)
+        val sessionScope=if(within.isEmpty) SessionScope.none else SessionScope(within,Nil)
+        // The case's numbers; one piece a session and a window of one ordinal; the product's window; no bound on a
+        // session's pieces; a window above every ordinal.
+        for((session,ordinals) <- List((pieces,window),(1,1),(pieces,SearchPolicy.rankedWindow),(Int.MaxValue,window),(pieces+1,RankedSearches.wide))) {
+          val (lower,all)=stepped(corpus,words,hybridMode,session,ordinals)
+          // The line under which a corpus makes no step through the index: its sessions times the window are no
+          // more than the pieces ranked whole.
+          val line=corpus.size.toLong*ordinals
+          // On both sides of what the two steps find, and of the pieces; and on both sides of that line: at it the
+          // corpus is under it, with one piece fewer ranked whole it is over it.
+          for(ranked <- (List(0,lower-1,lower,all-1,all)++(if(line>=1 && line<=Int.MaxValue) List(line.toInt,line.toInt-1) else Nil)).filter(_>=0).distinct) {
+            val said=s"$clue: $words words, $ranked ranked whole, $session a session, a window of $ordinals"
+            val result=searches.through(reader,q,sessionScope,vector)(LexicalRanking(ranked,session,-1,ordinals),said,densities).toOption.get
+            compared+=1
+            // With the gate at 0 a text with a row below the window is dense, and the two steps are made.
+            val dense=corpus.flatMap(_.rows).exists(row => holds(row,words) && row.ordinal<ordinals && (row.compatible || !hybridMode))
+            if(within.isEmpty && dense && line>ranked) decided((mode,words,if(ranked<lower) "the two steps" else if(ranked<all) "counted, more" else "every piece"))+=1
+            if(within.isEmpty) sized((mode,filter.project.isDefined,line>ranked))+=1
+            if(!hybridMode && words==1) {
+              val (total,hits)=searches.shown(result)
+              assertEquals((total,hits.map((id,piece,_) => (id,piece))),ruled(corpus,ranked,session),said)
+              hits.foreach((_,piece,score) => assertEquals(score,scores.getOrElseUpdate(piece,scored(store,piece,word)),said))
+            }
+          }
+        }
+        // Below the number the search ranks every piece by the other statement. Under a scope that statement asks
+        // a hashed set for a row's session: it returns the rows of the statement of the release before, which
+        // tests the bound scope on every row and which this case runs itself.
+        if(within.nonEmpty) {
+          val literal=within.map(_.toString).distinct.sorted.mkString("{",",","}")
+          val built=searches.product.statement(reader,q,vector,searches.stored(q),LegPass.Index,Some(literal))
+          val earlier=before(store,reader,q,vector,Some(literal))
+          assert(built.sql!=earlier.sql && built.args==earlier.args,s"$clue: $q")
+          assertEquals(searches.answered(searches.product.pageStatement(built,q)),searches.answered(searches.product.pageStatement(earlier,q)),s"$clue: $q under the scope, below the number")
+          if(!hybridMode) assertEquals(searches.shown(searches.product.search(reader,q,sessionScope,vector,ReadBudget.unrestricted)),searches.answered(searches.product.pageStatement(earlier,q)),s"$clue: $q under the scope, below the number")
+          compared+=1
+        }
+      }
+      // Each way of deciding was met for each text, in lexical and in hybrid mode (with the gate at 0, where a text
+      // with a piece below the window takes both steps), for a corpus over the line of its size.
+      for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); (words,_) <- wordTexts; way <- List("the two steps","counted, more","every piece")) assert(decided((mode,words,way))>0,s"$clue: $mode, $words words, $way: $decided")
+      // A corpus under the line and one over it were met in each mode, with a filter and without.
+      for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); filtered <- List(false,true); over <- List(false,true)) assert(sized((mode,filtered,over))>0,s"$clue: $mode, a filter $filtered, over the line $over: $sized")
+      assert(compared>=400,s"$clue: $compared searches")
+    }}
+  }
+
+  test("specified: the statement through the index answers as the statement without it: the sessions of the cases above, and sessions in every state the corpus of a reader distinguishes") { database { (store,searches) =>
+    val s=sessions(store)
+    val t=steps(store)
+    val p=probed(store)
+    val state=corpus(store)
+    // Reader `a`'s rows with the word: 12 pieces of `sessions`, all own; 24 of `steps`, 22 of them own; 19 of `probed`, 9 own.
+    val (matching,own)=(s.matching+24+p.pieces,s.matching+22+p.own)
+    val numbers=List((0,1),(0,2),(0,3),(own-1,2),(own,2),(matching-1,2),(matching,2),(0,SearchPolicy.rankedSessionPieces),(0,Int.MaxValue),(own,Int.MaxValue))
+    val windows=List(1,3,RankedSearches.wide)
+    var compared=0
+    def held(reader: String,q: SearchQuery,scope: SessionScope,placed: Boolean)(ranking: LexicalRanking): Either[(String,String),SearchResult] = {
+      compared+=1
+      searches.through(reader,q,scope,Option.when(q.mode==SearchMode.Hybrid)(east),placed)(ranking,"",List(0,SearchPolicy.rankedDensity))
+    }
+    // Texts without a phrase: words together, a negated word, `or`, a word that nothing holds, a quoted term that
+    // is one lexeme. With a phrase: sent the forms through the index under a scope alone.
+    val texts=List("copper" -> false,"copper bridge" -> false,"copper -bridge" -> false,"copper OR plain" -> false,"bridge -copper tunnel" -> false,"neitherword" -> false,"\"bridges\"" -> false,
+      "\"copper bridge\"" -> true,"copper-bridge" -> true,"bridge -\"copper bridge\"" -> true,"tunnel OR \"plain bridge\"" -> true)
+    val scopes=List(SessionScope(List(state.first,state.shared,state.other,t.finished),Nil),SessionScope(Nil,List("session")))
+    /** Every comparison of one state of the archive; the sessions reader `a` finds for `copper`. */
+    def compare(readers: List[(String,SearchMode)]): Set[UUID] = {
+      for((reader,mode) <- readers) {
+        for((ranked,session) <- numbers; window <- windows) held(reader,SearchQuery(word,mode,unfiltered,100,0),SessionScope.none,true)(LexicalRanking(ranked,session,-1,window))
+        for((text,phrase) <- texts; filter <- List(unfiltered,unfiltered.copy(project=Some("alpha"))); (ranked,session,window) <- List((0,1,1),(3,1,3))) {
+          val q=SearchQuery(text,mode,filter,100,0)
+          held(reader,q,SessionScope.none,!phrase)(LexicalRanking(ranked,session,-1,window))
+          scopes.foreach(scope => held(reader,q,scope,true)(LexicalRanking(ranked,session,-1,window)))
+        }
+        // The filters by a tag of a generation and by time.
+        for(filter <- List(unfiltered.copy(tags=List("gen-tag")),unfiltered.copy(after=Some("2026-02-01T00:00:00Z"))); scope <- SessionScope.none::scopes.take(1)) held(reader,SearchQuery("copper",mode,filter,100,0),scope,true)(LexicalRanking(1,2,-1,2))
+        // A page inside the hits, under a scope and without one.
+        held(reader,SearchQuery(word,mode,unfiltered,3,2),SessionScope(List(t.finished,t.unfinished,t.kept,t.strayed,p.done,p.open,s.late,state.first),Nil),true)(LexicalRanking(9,2,-1,3))
+        held(reader,SearchQuery(word,mode,unfiltered,3,2),SessionScope.none,true)(LexicalRanking(9,2,-1,3))
+      }
+      // A text without an indexable part is sent the other statement, with a scope and without.
+      for(text <- List("-copper","copper OR -bridge"); scope <- List(SessionScope.none,SessionScope(List(state.first,state.shared),Nil))) held("a",lexical(text),scope,false)(LexicalRanking(0,1,-1,3))
+      held("a",lexical("copper"),SessionScope.none,true)(LexicalRanking(0,1,-1,3)).toOption.get.hits.map(_.session.id).toSet
+    }
+    assertEquals(compare(List(("a",SearchMode.Lexical),("a",SearchMode.Hybrid),("b",SearchMode.Lexical),("c",SearchMode.Hybrid))),Set(state.first,state.second,state.bare,state.shared,state.pending))
+    // A malformed filter is refused alike.
+    assertEquals(held("a",lexical(word,unfiltered.copy(after=Some("yesterday"))),SessionScope.none,true)(LexicalRanking(0,1,-1,3)).left.map(_._1),Left("invalid"))
+    // The third owner's session shared; then an owner whose indexing is off: its sessions are in no reader's corpus.
+    store.share("c","a")
+    assertEquals(compare(List(("a",SearchMode.Lexical))),Set(state.first,state.second,state.bare,state.shared,state.other,state.pending))
+    store.chooseIndexing("a",false)
+    assertEquals(compare(List(("a",SearchMode.Hybrid))),Set(state.shared,state.other))
+    assert(compared>900,s"$compared comparisons")
+  }}
+
+  /** The plan a statement ran by: planned for its bound values, as a search sends it, or (`generic`) as PostgreSQL
+    * plans a statement that the driver prepared by name once it stops planning for the values: prepared with the
+    * types the driver declares for the bound values (a string is `varchar`), under `force_generic_plan`. */
+  private def executed(store: PostgresStore,statement: SearchStatement,generic: Boolean,settings: String*): String = if(!generic) explained(store,"ANALYZE",statement,settings*) else store.db.transaction { c =>
+    SemanticLeg.configure(c,SemanticLegBudget.production)
+    settings.foreach(Sql.exec(c,_))
+    val pieces=statement.sql.split("\\?",-1)
+    assertEquals(pieces.size-1,statement.args.size,"one bound value a parameter")
+    def declared(value: Sql.Param): String = value match { case _: String => "varchar"; case _: Int => "int4"; case _: Long => "int8"; case _: Boolean => "bool"; case _: UUID => "uuid" }
+    def constant(value: Sql.Param): String = value match {
+      case text: String => "'"+text.replace("'","''")+"'"
+      case id: UUID => s"'$id'"
+      case other => other.toString
+    }
+    Sql.exec(c,s"PREPARE ch_test_placed(${statement.args.map(declared).mkString(",")}) AS "+pieces.head+pieces.tail.zipWithIndex.map((piece,index) => s"$$${index+1}$piece").mkString)
+    try {
+      Sql.exec(c,"SET LOCAL plan_cache_mode = force_generic_plan")
+      Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE ch_test_placed(${statement.args.map(constant).mkString(",")})")(_.getString(1)).get
+    } finally Sql.exec(c,"DEALLOCATE ch_test_placed")
+  }
+  private def kind(node: Json): String = node.hcursor.get[String]("Node Type").toOption.get
+  /** A node's inputs: the nodes below it that are no subplan of an expression of it. */
+  private def inputs(node: Json): List[Json] = node.hcursor.downField("Plans").values.toList.flatten.filterNot(_.hcursor.get[String]("Parent Relationship").toOption.exists(Set("InitPlan","SubPlan")))
+  private def under(node: Json): List[Json] = inputs(node).flatMap(input => input :: under(input))
+  /** Whether a node reads rows of the lists otherwise than one list by its key. */
+  private def readsLists(node: Json): Boolean = node.hcursor.get[String]("Relation Name").toOption.contains("ch_search_words") && !node.hcursor.get[String]("Index Name").toOption.contains("ch_search_words_pkey")
+  /** How a plan reads the lists in the plan of the WITH relation `relation` (the empty name: outside every one): for
+    * each scan of the lists there (but of one list by its key) the scan's kind, the indexes it and the nodes below
+    * it ask, sorted, with how often each was executed (none: a plan that was not executed), and the rows the scan
+    * returned. */
+  private def reads(plan: String,relation: String): List[(String,List[(String,Option[Double])],Option[Long])] = RankedSearches.placed(plan).collect { case (`relation`,node) if readsLists(node) =>
+    (kind(node),(node :: under(node)).flatMap(asked => asked.hcursor.get[String]("Index Name").toOption.map(_ -> asked.hcursor.get[Double]("Actual Loops").toOption)).sorted,
+      node.hcursor.get[Double]("Actual Rows").toOption.map(_ => RankedSearches.returned(node)))
+  }
+  /** One intersection of the index of a list's place with the word index, each asked once, that returned `rows`. */
+  private def intersection(rows: Long): List[(String,List[(String,Option[Double])],Option[Long])] = List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(1.0),Database.placeIndex -> Some(1.0)),Some(rows)))
+  /** The joins of a plan, in the plan of the WITH relation `relation`, that have rows of the lists below them: kind and type. */
+  private def joined(plan: String,relation: String): List[(String,String)] = RankedSearches.placed(plan).collect {
+    case (`relation`,node) if (kind(node).contains("Join") || kind(node)=="Nested Loop") && under(node).exists(readsLists) => (kind(node),node.hcursor.get[String]("Join Type").toOption.getOrElse(""))
+  }
+  /** Every index a plan asks, wherever. */
+  private def indexes(plan: String): Set[String] = RankedSearches.nodes(plan).flatMap(_.hcursor.get[String]("Index Name").toOption).toSet
+
+  test("specified: the pieces that the two steps through the index find decide the count where they number more than a search ranks; else every matching row is read and decides as before; the steps' pieces are picked whenever there are more") { database { (store,searches) =>
+    val s=probed(store)
+    // Three sessions without the word beside the fixture's four: 7 sessions times a window of three ordinals are
+    // more than the 20 pieces ranked whole below, so that the corpus makes its steps through the index.
+    List.tabulate(3)(n => session(store,"a",s"probe-bare-$n",List("nothing 0","nothing 1")))
+    // Two pieces a session and a window of three ordinals. The reader's 19 pieces: 6 below the window, and from it
+    // on the 6 of the two sessions with fewer than two below it. The two steps find 12.
+    assertEquals((s.below+s.beyond,s.pieces),(12,19))
+    def piece(count: Int,place: String): (String,Double) = (holding(count,place),density(count))
+    val byTwo=Map(s.done -> piece(2,"done 1"),s.open -> piece(3,"open 3"),s.mixed -> piece(2,"mixed 1"),s.late -> piece(2,"late 4"))
+    val whole=Map(s.done -> piece(8,"done 7"),s.open -> piece(5,"open 5"),s.mixed -> piece(5,"mixed 4"),s.late -> piece(3,"late 5"))
+    /** The piece that represents each session, with its score; how often the plan read the rows of `matched`
+      * through the lists, and probed the lineage's segments, by relation. */
+    def read(ranked: Int,q: SearchQuery,generic: Boolean): (Map[UUID,(String,Double)],List[Double],Map[String,Long]) = {
+      // The gate at 0: the fixture's 7 rows below the window in 4 sessions are a dense text, and both steps are made.
+      val index=searches.index(LexicalRanking(ranked,2,-1,3,dense=0))
+      val (result,sent)=searches.sent(index.search("a",q,Option.when(q.mode==SearchMode.Hybrid)(east)))
+      val statement=index.pageStatement(index.statement("a",q,Option.when(q.mode==SearchMode.Hybrid)(east),searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      assertEquals(sent.tail.head,statement.sql,s"$ranked ranked whole")
+      val plan=executed(store,statement,generic)
+      val matched=RankedSearches.placed(plan).collect { case ("matched",node) if readsLists(node) => node.hcursor.get[Double]("Actual Loops").toOption.get }
+      (result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,matched,RankedSearches.probes(plan).view.filterKeys(Set("win","rest","whole")).toMap)
+    }
+    for(generic <- plans) {
+      // Fewer ranked whole than the two steps find: they decide, and no row of `matched` is read. The rows of
+      // another generation are tested where a step takes them: `mixed`'s stray row below the window, `open`'s
+      // three from it on.
+      List(0,11).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(byTwo,List(0.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 0L)),s"$ranked ranked whole, generic plan $generic"))
+      // From 12 to 18 the two steps do not decide: every matching row is read, once, and its 11 rows of another
+      // generation are tested for the count of the 19 pieces. More than are ranked: the two steps' pieces are picked.
+      List(12,18).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(byTwo,List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"$ranked ranked whole, generic plan $generic"))
+      // 19 and more: every piece is ranked.
+      List(19,20).foreach(ranked => assertEquals(read(ranked,lexical(word),generic),(whole,List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"$ranked ranked whole, generic plan $generic"))
+      // With the product's number the corpus is under the line of its size: no step through the index is made and
+      // nothing of one is tested; every matching row is read, and every piece ranked.
+      assertEquals(read(SearchPolicy.rankedPieces,lexical(word),generic),(whole,List(1.0),Map("win" -> 0L,"rest" -> 0L,"whole" -> 11L)),s"the product's number, generic plan $generic")
+      // Hybrid's leg alike: what is read and tested.
+      assertEquals(read(11,hybrid(word),generic) match { case (_,matched,probes) => (matched,probes) },(List(0.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 0L)),s"hybrid, generic plan $generic")
+      assertEquals(read(12,hybrid(word),generic) match { case (_,matched,probes) => (matched,probes) },(List(1.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 11L)),s"hybrid, generic plan $generic")
+    }
+    // Hybrid's answers are those of the statement before the two steps, which this suite keeps.
+    List(0,11,12,18,19).foreach { ranked =>
+      val index=searches.index(LexicalRanking(ranked,2,-1,3,dense=0))
+      assertEquals(searches.answered(index.pageStatement(index.statement("a",hybrid(word),Some(east),searches.stored(hybrid(word)),LegPass.Index,None,Ranked.Placed),hybrid(word))),
+        searches.answered(searches.product.pageStatement(searches.manyBefore("a",hybrid(word),Some(east),None,LexicalRanking(ranked,2,-1,RankedSearches.wide)),hybrid(word))),s"$ranked ranked whole")
+    }
+    // A window of one ordinal, and a window above every ordinal: there the two steps find all 19 pieces (no session
+    // has two below ordinal 1; every piece is below the wide window) and decide up to 18.
+    for(window <- List(1,RankedSearches.wide); (ranked,represented) <- List(18 -> byTwo,19 -> whole)) {
+      val result=searches.index(LexicalRanking(ranked,2,-1,window,dense=0)).search("a",lexical(word),None)
+      assertEquals(result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,represented,s"$ranked ranked whole, window $window")
+    }
+  }}
+
+  test("specified: under a scope the statement for many matches reads the matching rows of the scope's sessions through the index and counts and picks as before") { database { (store,searches) =>
+    val s=probed(store)
+    val other=session(store,"c","probe-private",List(holding(9,"private 0")))
+    // `done`, `open` and `late`, and a session the reader may not read: 15 matching rows of the reader, 7 of them
+    // own, 15 pieces. `mixed` is outside the scope.
+    val scope=SessionScope(List(s.done,s.open,s.late,other),Nil)
+    val literal=List(s.done,s.open,s.late,other).map(_.toString).sorted.mkString("{",",","}")
+    def piece(count: Int,place: String): (String,Double) = (holding(count,place),density(count))
+    val byTwo=Map(s.done -> piece(2,"done 1"),s.open -> piece(3,"open 3"),s.late -> piece(2,"late 4"))
+    val whole=Map(s.done -> piece(8,"done 7"),s.open -> piece(5,"open 5"),s.late -> piece(3,"late 5"))
+    def read(ranked: Int): (Map[UUID,(String,Double)],Int) = {
+      val index=searches.index(LexicalRanking(ranked,2,-1,3))
+      val (result,sent)=searches.sent(index.search("a",lexical(word),scope,None,ReadBudget.unrestricted))
+      assertEquals(sent.tail,List(index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,Some(literal),Ranked.Placed),lexical(word)).sql),s"$ranked ranked whole")
+      assert(sent.tail.head.contains(RankedSearches.throughPlace) && sent.tail.head.contains("uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM corpus x)) AND ch.words @@ (SELECT together FROM asked)"),sent.tail.head)
+      (result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,result.total)
+    }
+    // More own rows than are ranked; the pieces counted, more than are ranked; no more rows than are ranked.
+    List(0,6).foreach(ranked => assertEquals(read(ranked),(byTwo,3),s"$ranked ranked whole"))
+    List(7,14).foreach(ranked => assertEquals(read(ranked),(byTwo,3),s"$ranked ranked whole"))
+    List(15,16).foreach(ranked => assertEquals(read(ranked),(whole,3),s"$ranked ranked whole"))
+    // A phrase under a scope takes the same form: the index is asked for its words together, and the lists it
+    // returns are tested against the phrase. `done`'s pieces hold "manyword done": the phrase of the word and the
+    // place's first word stands in `done` alone, and in every piece of it.
+    val phrase=lexical(s"\"$word done\"")
+    List(0,7,100).foreach { ranked =>
+      val index=searches.index(LexicalRanking(ranked,2,-1,3))
+      val (result,sent)=searches.sent(index.search("a",phrase,scope,None,ReadBudget.unrestricted))
+      assertEquals(sent.tail,List(index.pageStatement(index.statement("a",phrase,None,None,LegPass.Index,Some(literal),Ranked.Placed),phrase).sql),s"$ranked ranked whole")
+      assertEquals((result.hits.map(_.session.id),result.total),(List(s.done),1),s"$ranked ranked whole")
+      assertEquals(result,searches.index(LexicalRanking(ranked,2,-1,3,PlaceForms.Withheld)).search("a",phrase,scope,None,ReadBudget.unrestricted),s"$ranked ranked whole")
+    }
+  }}
+
+  private def sha256(text: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
+
+  test("specified: a text with a phrase, and a text without an indexable part, take the statement that reads every matching row, which is the statement before the index to the character; a text without a phrase takes the two steps") { database { (store,searches) =>
+    val (apart,adjacent)=bridges(store)
+    session(store,"a","phrase-other",List("deck of a bridge","the bridge deck","copper deck","two bridges"))
+    // Every text with an indexable part goes to the statement for many matches.
+    val index=searches.index(LexicalRanking(0,1,-1,3))
+    val scope=SessionScope(List(apart,adjacent),Nil)
+    val literal=List(apart,adjacent).map(_.toString).sorted.mkString("{",",","}")
+    /** What PostgreSQL reads of the typed text, as the count returns it: the lists counted (none: no indexable part), and whether the text has a phrase. */
+    def counted(text: String): (Option[Long],Boolean) = { val bound=index.bound(lexical(text)); store.db.transaction(c => Sql.one(c,bound.sql,bound.args*)(r => (Option(r.getObject(1)).map(_ => r.getLong(1)),r.getBoolean(2)))).get }
+    val texts=List[(String,Boolean,Boolean)](
+      // (typed, a phrase, an indexable part)
+      // A quoted pair; a typed run that the word rule cuts in two, and one it cuts in three beside a word; a quoted
+      // run whose stop words leave two lexemes at a distance; a phrase inside a negation; a phrase beside `or`.
+      ("\"copper bridge\"",true,true),("copper-bridge",true,true),("copper_bridge.twice bridge",true,true),("\"deck of a bridge\"",true,true),("copper -\"narrow bridge\"",true,true),("copper OR \"bridge deck\"",true,true),
+      // No phrase: a quoted pair of which one word is a stop word; a quoted word that stemming makes the lexeme of
+      // another; words together; a negated word; `or`.
+      ("\"the bridge\"",false,true),("\"bridges\"",false,true),("copper bridge",false,true),("copper -bridge",false,true),("copper OR deck",false,true),
+      // Without an indexable part: with a phrase and without.
+      ("-copper",false,false),("-\"copper bridge\"",true,false),("copper OR -bridge",false,false))
+    texts.foreach { (typed,phrase,indexable) =>
+      assertEquals((counted(typed)._1.isDefined,counted(typed)._2),(indexable,phrase),typed)
+      val q=lexical(typed)
+      // Without a scope: the two steps for a text without a phrase alone. Under a scope: the form through the
+      // index for every text with an indexable part.
+      for((within,pushed) <- List[(Option[String],Ranked)](None -> (if(indexable && !phrase) Ranked.Placed else Ranked.Many),Some(literal) -> (if(indexable) Ranked.Placed else Ranked.Many))) {
+        val (result,sent)=searches.sent(index.search("a",q,within.fold(SessionScope.none)(_ => scope),None,ReadBudget.unrestricted))
+        assertEquals(sent,List(index.bound(q).sql,index.pageStatement(index.statement("a",q,None,None,LegPass.Index,within,pushed),q).sql),s"$typed $within")
+        // The statement that reads every matching row is the builder's of before: `many`.
+        if(pushed==Ranked.Many) assertEquals(index.statement("a",q,None,None,LegPass.Index,within,Ranked.Many),index.statement("a",q,None,None,LegPass.Index,within,true),s"$typed $within")
+        assertEquals(sent.last.contains(RankedSearches.throughPlace),pushed==Ranked.Placed,s"$typed $within")
+        assertEquals(result,searches.index(LexicalRanking(0,1,-1,3,PlaceForms.Withheld)).search("a",q,within.fold(SessionScope.none)(_ => scope),None,ReadBudget.unrestricted),s"$typed $within")
+      }
+    }
+    // Hybrid alike, in both passes.
+    for((typed,pushed) <- List("\"copper bridge\"" -> Ranked.Many,"copper bridge" -> Ranked.Placed)) {
+      val q=hybrid(typed)
+      val (_,sent)=searches.sent(index.search("a",q,Some(east)))
+      assertEquals(sent.tail.take(1),List(index.pageStatement(index.statement("a",q,Some(east),searches.stored(q),LegPass.Index,None,pushed),q).sql),typed)
+    }
+    // What the texts find: the phrase in two pieces of one session, the words together in both sessions.
+    assertEquals(index.search("a",lexical("\"copper bridge\""),None).hits.map(_.session.id),List(adjacent))
+    assertEquals(index.search("a",lexical("copper bridge"),None).hits.map(_.session.id).toSet,Set(apart,adjacent))
+    // The statement that reads every matching row, to the character: the digests of its text as the release before
+    // the index built it (commit b92ed2132), for a text in lexical and in hybrid mode, with a filter, under a scope,
+    // with the product's numbers. One character changed in the builder changes a digest.
+    val product=searches.product
+    val filtered=unfiltered.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z"))
+    val pinned=List[(String,SearchStatement,String)](
+      ("lexical",product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true),"8871d224c7d194f1a95949a5e6a974d157377451a8348805e00de2e13e230074"),
+      ("lexical, a filter",product.statement("a",lexical("\"copper bridge\"",filtered),None,None,LegPass.Index,None,true),"727b2a4175b98e626872aebf711188f89912990073374d410a290b2debfbce8f"),
+      ("lexical, a scope",product.statement("a",lexical("-copper"),None,None,LegPass.Index,Some(literal),true),"dcc5e4230d093e826ae4ef827c8a74e7a559e55256dabb2787202eb994d541d2"),
+      ("hybrid",product.statement("a",hybrid("\"copper bridge\""),Some(east),searches.stored(hybrid("\"copper bridge\"")),LegPass.Index,None,true),"eb1450de3dfaf16d7b52dd492d5800f128863f880d1a082bcf191fb6d5b6739a"),
+      ("hybrid, the exact pass, a scope",product.statement("a",hybrid("\"copper bridge\""),Some(east),searches.stored(hybrid("\"copper bridge\"")),LegPass.Exact,Some(literal),true),"b35ff52a25340352004a3f40ba8dfae94206d79bcea57abe442ca4bac5a2800e"),
+      // The statement for few matches without a scope, and the count's first column, limit and source.
+      ("few, lexical",product.statement("a",lexical("copper"),None,None),"965b4ac0c28cbe1effaeda99aa1c1d6bd695d2d060091960995c3b647041a69f"),
+      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"dfcf5ae5af7af49bf8dad9bdad3805e05a22d81723bb626f7f2f70d5580effae"))
+      // The digests of the hybrid statements are of a space of the form `piece`, whose statements they pin (the unit of
+      // the stored vectors, SV.R22). Of the form `text` a hybrid statement has the space's own leg and reaches a
+      // candidate's vector through its reference (SV.R10, SV.R11): another text, by that unit's purpose, in the leg, in
+      // the lexical leg's join and in the cast of the second ranking, and the same text in every relation of the lists.
+      .filter((name,_,_) => form==SpaceForm.Piece || !name.contains("hybrid"))
+    assertEquals(pinned.map((name,statement,_) => name -> sha256(statement.sql)),pinned.map((name,_,digest) => name -> digest))
+    assertEquals(product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true).args,List[Sql.Param]("a","a","a","\"copper bridge\"",200000,200000,200000,200000,8,8,8,"\"copper bridge\""))
+    assert(product.bound(lexical("copper")).sql.startsWith("SELECT CASE WHEN bound.tree<>'T' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ regexp_replace(bound.tree,'<(-|[0-9]+)>','&','g')::tsquery LIMIT ?) m) END,bound.phrase FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree,"),product.bound(lexical("copper")).sql)
+  }}
+
+  /** The scope clause of the statement for few matches as the release before the index wrote it on the list rows
+    * (commit b92ed2132, kept in `before`), and as it stands now. */
+  private val scopeBefore=" AND ch.session_id=ANY(?::uuid[])"
+  private val scopeNow=" AND CASE WHEN ch.session_id IN (SELECT named.id FROM unnest(?::uuid[]) named(id)) THEN true END"
+  /** Of an executed plan: the filters of the scans of the lists, and how often the plan made the set of a scope's
+    * sessions (the executions of the scan that unnests the bound literal as `named`). */
+  private def scopeTests(plan: String): (List[String],List[Double]) = {
+    val nodes=RankedSearches.nodes(plan)
+    (nodes.filter(_.hcursor.get[String]("Relation Name").toOption.contains("ch_search_words")).flatMap(_.hcursor.get[String]("Filter").toOption),
+      nodes.filter(node => kind(node)=="Function Scan" && node.hcursor.get[String]("Function Name").toOption.contains("unnest") && node.hcursor.get[String]("Alias").toOption.contains("named")).map(_.hcursor.get[Double]("Actual Loops").toOption.get))
+  }
+
+  test("specified: the scoped statement for few matches evaluates its scope once a statement: a list row is tested against a hashed set of the scope's sessions, not against the bound literal cast again") { database { (store,searches) =>
+    val s=sessions(store)
+    session(store,"c","few-private",List(holding(4,"private")))
+    val within=List(s.late,s.inner,s.without)
+    val scope=SessionScope(within,Nil)
+    val literal=within.map(_.toString).sorted.mkString("{",",","}")
+    // The product's numbers: the word stands in 13 lists, and the search takes the statement for few matches.
+    val index=searches.product
+    for(q <- List(lexical(word),hybrid(word)); pass <- (if(q.mode==SearchMode.Lexical) List(LegPass.Index) else List(LegPass.Exact,LegPass.Index)); generic <- plans) {
+      val clue=s"${q.mode}, $pass, generic plan $generic"
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),pass,Some(literal)),q)
+      // The reproduction (it failed on the release before, which wrote `ch.session_id=ANY(?::uuid[])` on the list
+      // rows: the scan's filter held the cast of the literal, evaluated for every row the word index returned).
+      // Meant to catch a scope that reaches a list row as a value to cast, whatever the plan.
+      val (filters,sets)=scopeTests(executed(store,statement,generic))
+      assert(filters.nonEmpty,clue)
+      assertEquals(filters.filter(_.contains("uuid[]")),Nil,clue)
+      // One hashed set a statement, made once.
+      assertEquals((filters.count(_.contains("hashed SubPlan")),sets),(1,List(1.0)),clue)
+    }
+    // What a search under the scope sends is that statement; without a scope the statement has no such test.
+    val (result,sent)=searches.sent(index.search("a",lexical(word),scope,None,ReadBudget.unrestricted))
+    assertEquals(sent,List(index.bound(lexical(word)).sql,index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,Some(literal)),lexical(word)).sql))
+    assertEquals((sent.last.sliding(scopeNow.length).count(_==scopeNow),sent.last.contains(scopeBefore),index.statement("a",lexical(word),None,None).sql.contains("named(id)")),(1,false,false))
+    // The page is the one of the release before: its statement, kept in this suite and run here.
+    for(q <- List(lexical(word),lexical(word).copy(limit=1,offset=1),lexical("third"),hybrid(word)); reader <- List("a","c")) {
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val now=index.statement(reader,q,vector,searches.stored(q),LegPass.Index,Some(literal)); val earlier=before(store,reader,q,vector,Some(literal))
+      assertEquals(searches.answered(index.pageStatement(now,q)),searches.answered(index.pageStatement(earlier,q)),s"$reader $q")
+    }
+    assertEquals((searches.shown(result),result.total),(searches.answered(index.pageStatement(before(store,"a",lexical(word),None,Some(literal)),lexical(word))),2))
+    assertEquals(pieces(result),Map(s.late -> holding(3,"third"),s.inner -> holding(3,"fifth")))
+  }}
+
+  /** A connection factory that sees the working memory of a session where a search prepares a statement that reads
+    * the word lists, and again when that transaction has ended. `options`: the session's startup options. */
+  private final class MemorySeen(options: Option[String]) extends ponygirls.runtime.JdbcConnectionFactory {
+    val inside=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val after=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    private def memory(c: java.sql.Connection): String = scala.util.Using.resource(c.createStatement()) { statement => scala.util.Using.resource(statement.executeQuery("SELECT current_setting('work_mem')")) { rows => rows.next(); rows.getString(1) } }
+    def open(url: String,properties: java.util.Properties): java.sql.Connection = {
+      val own=new java.util.Properties(); own.putAll(properties); options.foreach(own.setProperty("options",_))
+      val c=java.sql.DriverManager.getConnection(url,own)
+      var read=false
+      java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
+        def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+          val args=Option(raw).getOrElse(Array.empty[AnyRef])
+          if(method.getName=="prepareStatement") args.headOption.foreach { case sql: String if sql.contains("ch_search_words") => inside.add(memory(c)); read=true; case _ => () }
+          val result=try method.invoke(c,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+          // The transaction of the read has ended: the session's value, read in a transaction of its own.
+          if(read && Set("commit","rollback")(method.getName) && args.isEmpty) { read=false; after.add(memory(c)); if(!c.getAutoCommit) c.rollback() }
+          result
+        }
+      }).asInstanceOf[java.sql.Connection]
+    }
+    def taken(): (List[String],List[String]) = (Iterator.continually(inside.poll()).takeWhile(_!=null).toList,Iterator.continually(after.poll()).takeWhile(_!=null).toList)
+  }
+
+  test("specified: a lexical search with a text runs with at least 64 MB of working memory, in its transaction alone; a session with more keeps it; a hybrid search keeps the session's") { database { (store,_) =>
+    val s=sessions(store)
+    assertEquals(SearchPolicy.minimumListWorkMemory,"64MB")
+    def watched(options: Option[String])(run: (PostgresSearch,PostgresSearch,MemorySeen) => Unit): Unit = {
+      val seen=new MemorySeen(options)
+      val db=Database.withFactory(store.config,IndexProfileCatalog.current(store.config),seen)
+      val archive=new PostgresArchive(db,store.config)
+      // The statement for few matches, and the statement for many matches.
+      try run(new PostgresSearch(db,archive,store.config,SemanticLegBudget.production,LexicalRanking.production),new PostgresSearch(db,archive,store.config,SemanticLegBudget.production,LexicalRanking(0,1,-1,3)),seen) finally db.close()
+    }
+    val session=store.db.transaction(c => Sql.one(c,"SELECT current_setting('work_mem')")(_.getString(1))).get
+    assertEquals(session,"4MB","the fixture's sessions have PostgreSQL's default")
+    watched(None) { (few,many,seen) =>
+      val scope=SessionScope(List(s.late,s.early),Nil)
+      for(index <- List(few,many); within <- List(SessionScope.none,scope)) {
+        seen.taken()
+        assertEquals(index.search("a",lexical(word),within,None,ReadBudget.unrestricted).total,if(within.isEmpty) 4 else 2)
+        // The count and the page statement, both inside; afterwards the session has its own value again.
+        assertEquals(seen.taken(),(List("64MB","64MB"),List("4MB")),s"$within")
+        // A hybrid search leaves the working memory as the session has it: it is also what the vector scan's memory is a multiple of.
+        assertEquals(index.search("a",hybrid(word),within,Some(east),ReadBudget.unrestricted).hits.nonEmpty,true)
+        val (inside,after)=seen.taken()
+        assertEquals((inside.distinct,inside.size>=2,after),(List("4MB"),true,List("4MB")),s"$within")
+      }
+    }
+    // A session that has more keeps it, inside and afterwards.
+    watched(Some("-c work_mem=128MB")) { (few,many,seen) =>
+      for(index <- List(few,many)) {
+        assertEquals(index.search("a",lexical(word),None).total,4)
+        assertEquals(seen.taken(),(List("128MB","128MB"),List("128MB")))
+        index.search("a",hybrid(word),Some(east))
+        assertEquals(seen.taken()._1.distinct,List("128MB"))
+      }
+    }
+  }}
+
+  /** An archive of a size at which the planner chooses for the lists as it does on a large one (the cases say how
+    * that was established). 90 sessions of reader `a` and 6 of another owner whom the reader may not read, each
+    * of the project `crowd`, with one piece of its own publication at ordinal 0 that holds no word of a case, and 300 list rows more at the
+    * ordinals 1 to 300, written here by SQL as rows of the published generation (search rows without a list's
+    * trigger and with a vector of another number of dimensions, which no semantic leg reads; lists of thirty filler
+    * words). By the session's kind:
+    *
+    *  - `dense` (30, and the 6 hidden ones): the word at every ordinal that 5 does not divide, 240 rows, 51 of them
+    *    below ordinal 64;
+    *  - `sparse` (30): the word at the ordinals 10, 70, 140 and 210;
+    *  - `bare` (30): no word.
+    *
+    * A row with the word holds the second word at an even ordinal. Every tenth session, in the order of the ids,
+    * holds `rareword` at ordinal 7. */
+  private final case class Crowd(dense: List[UUID],sparse: List[UUID],bare: List[UUID],hidden: List[UUID]) {
+    val own=dense++sparse++bare
+    /** The lists that hold the word: the reader's, and those of every owner. */
+    val (matching,listed)=(30*240+30*4,36*240+30*4)
+    /** With 8 pieces a session and a window of 64 ordinals: the entries of the index of a list's place for the
+      * corpus below the window (ordinals 0 to 63 of 90 sessions) and the matching rows there; the entries from the
+      * window on of the 60 sessions with fewer than 8 below it (ordinals 64 to 300) and the matching rows there. */
+    val (belowEntries,below,beyondEntries,beyond)=(90*64,30*51+30,60*237,30*3)
+    /** What the two steps find, and what is picked: 8 of each dense session, 4 of each sparse one. */
+    val (found,picked)=(30*51+30+30*3,30*8+30*4)
+  }
+  private def crowd(store: PostgresStore): Crowd = {
+    // The rows that this fixture writes by SQL are pieces that no semantic leg reads: of the form `piece` by a vector
+    // of another number of dimensions in the search row, as said above. In a space of the form `text` the same rows are
+    // served pieces without a reference, each with a vector in its search row: a break of that form's invariant I1T
+    // (the unit of the stored vectors, SV.R5), which the fixture plants and says so. No leg reads them there either:
+    // a leg of that form reaches a piece through its reference, and so does the lexical leg's join.
+    if(form==SpaceForm.Text) store.breaking()
+    val crowded=plain.copy(project=Some("crowd"),startedAt=Some("2026-01-10T00:00:00Z"))
+    val own=List.tabulate(90)(n => session(store,"a",s"crowd-$n",List(s"nothing crowd $n"),crowded))
+    val hidden=List.tabulate(6)(n => session(store,"c",s"crowd-hidden-$n",List(s"nothing hidden $n"),crowded))
+    val (dense,sparse,bare)=(own.zipWithIndex.collect { case (id,n) if n%3==0 => id },own.zipWithIndex.collect { case (id,n) if n%3==1 => id },own.zipWithIndex.collect { case (id,n) if n%3==2 => id })
+    def literal(ids: List[UUID]): String = ids.map(_.toString).mkString("{",",","}")
+    store.db.transaction { c =>
+      // No trigger writes a list for these search rows, and no foreign key is checked row by row.
+      Sql.exec(c,"SET LOCAL session_replication_role = replica")
+      Sql.exec(c,s"""WITH own AS(SELECT s.id AS session_id,s.published AS generation,g.revision,g.profile,CASE WHEN s.id=ANY(?::uuid[]) THEN 0 WHEN s.id=ANY(?::uuid[]) THEN 1 ELSE 2 END AS kind,row_number() OVER(ORDER BY s.id) AS n
+          FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=ANY(?::uuid[])),
+        planned AS MATERIALIZED(SELECT gen_random_uuid() AS id,own.session_id,own.generation,own.revision,own.profile,o AS ordinal,
+          CASE WHEN own.kind=0 AND o%5<>0 OR own.kind=1 AND o IN(10,70,140,210) THEN '$word '||CASE WHEN o%2=0 THEN '$alsoWord ' ELSE '' END ELSE '' END||CASE WHEN o=7 AND own.n%10=0 THEN 'rareword ' ELSE '' END
+            ||(SELECT string_agg('w'||((own.n*31+o*17+j*7)%5000),' ') FROM generate_series(1,30) j) AS text
+          FROM own CROSS JOIN generate_series(1,300) o),
+        chunks AS(INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT id,generation,jsonb_build_object('text',text),''::tsvector,NULL,ordinal FROM planned),
+        searched AS(INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,''::tsvector,?::vector,ordinal FROM planned)
+        INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words) SELECT id,generation,session_id,revision,profile,ordinal,to_tsvector('english',text) FROM planned""",
+        literal(dense++hidden),literal(sparse),literal(own++hidden),List.fill(SearchPolicy.dimensions(store.config)+1)(1).mkString("[",",","]"))
+    }
+    // Cases of this fixture compare the rows a scan of the word index returned: no entry of it stays pending. And
+    // the planner's estimates are to be of these rows (as `probed` says).
+    settled(store)
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    val made=Crowd(dense,sparse,bare,hidden)
+    assertEquals((lists(store,"true"),lists(store,"words @@ websearch_to_tsquery('english',?)",word),lists(store,"words @@ websearch_to_tsquery('english',?) AND session_id=ANY(?::uuid[])",word,literal(own)),
+      lists(store,"words @@ websearch_to_tsquery('english',?) AND session_id=ANY(?::uuid[]) AND ordinal<64",word,literal(own))),(96*301,made.listed,made.matching,made.below))
+    // The index of a list's place is as a start leaves it: no statistics of its expression after the ANALYZE.
+    assertEquals(store.db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM pg_statistic WHERE starelid=to_regclass(?)),(SELECT attstattarget FROM pg_attribute WHERE attrelid=to_regclass(?) AND attnum=1)",Database.placeIndex,Database.placeIndex)(r => (r.getInt(1),r.getInt(2)))),Some((0,0)))
+    made
+  }
+  test("specified: each of the two steps reads the lists by one intersection of the index of a list's place with the word index and joins its rows with the corpus by one hash join; where the two steps decide, no other row of the lists is read but the picked pieces' lists") { database { (store,searches) =>
+    val s=crowd(store)
+    // What the cases of this fixture are meant to catch, each a form that was measured to fail on a copy of
+    // production's size (the probe of 2026-12-06, 6.2 million lists): a step that leaves the words' condition out
+    // of the fence or lets the planner see the query (the index of the place alone, the words tested on every list
+    // of the reader's sessions: here a scan that asks one index and returns 5,760 or 14,220 rows); a step that
+    // joins the lists with the sessions or asks `IN` (a loop over the sessions with the word's bitmap built for
+    // each: an index asked 90 times); one step that reads `matched` (the word index alone, 8,760 rows); a count
+    // that reads `matched` although the steps decide.
+    // That the plans here are those of a large archive: the planner has no statistics of `words` and none of the
+    // index's expression, so its estimates for both conditions are fixed shares of the table's rows (0.5 % for
+    // the words, 5 % for an array of sessions whose length it does not know), here as there; what it compares is
+    // the cost of fetching the rows one index finds against the cost of asking the other index too, and both grow
+    // with the table (the probe's report, section 4.3, has the arithmetic). The plans are read here at this size,
+    // executed; the probe read the same shape on its copy in every run, and with the statistics of up to fifty
+    // times the rows. What this suite cannot hold is the choice at production's size itself: the cost of a fetch
+    // depends on the pages the table has, and planning here with the catalog's row counts multiplied (the probe's
+    // way) leaves the pages as they are; tried with 200 times the rows, the second step and the scoped `matched`
+    // then take the word index alone, because 29,000 lists on 2,500 pages are cheaper to fetch than 230,000 index
+    // entries are to read, which no table of that many rows offers.
+    // 500 ranked whole: the two steps find 1,650 pieces with the word and 870 with both words.
+    val index=searches.index(LexicalRanking(500,8,-1,64))
+    assert(s.found>500 && s.found<s.matching)
+    for(q <- List(lexical(word),hybrid(word),lexical(s"$word $alsoWord")); generic <- plans) {
+      val clue=s"$q, generic plan $generic"
+      val statement=index.pageStatement(index.statement("a",q,Option.when(q.mode==SearchMode.Hybrid)(east),searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      if(q.query==word) {
+        // Step 1: the entries of the corpus' sessions below the window and every list that holds the word, intersected.
+        assertEquals(reads(plan,"below"),intersection(s.below),clue)
+        assertEquals(reads(plan,"beyond"),intersection(s.beyond),clue)
+        val asked=RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond")(relation) && node.hcursor.get[String]("Index Name").toOption.exists(Set(Database.wordIndex,Database.placeIndex)) => (relation,node.hcursor.get[String]("Index Name").toOption.get,RankedSearches.returned(node)) }
+        assertEquals(asked.toSet,Set(("below",Database.wordIndex,s.listed.toLong),("below",Database.placeIndex,s.belowEntries.toLong),("beyond",Database.wordIndex,s.listed.toLong),("beyond",Database.placeIndex,s.beyondEntries.toLong)),clue)
+      } else {
+        // Two words: the same intersection (the planner cannot see how many words the query has).
+        assertEquals((reads(plan,"below").map(read => (read._1,read._2)),reads(plan,"beyond").map(read => (read._1,read._2))),(intersection(0).map(read => (read._1,read._2)),intersection(0).map(read => (read._1,read._2))),clue)
+      }
+      // The rows of each step meet the corpus in one hash join, which is a full join in the plan.
+      assertEquals((joined(plan,"below"),joined(plan,"beyond")),(List(("Hash Join","Full")),List(("Hash Join","Full"))),clue)
+      // The two steps found more pieces than are ranked whole: `matched` was not read.
+      assertEquals(reads(plan,"matched").map(read => (read._2.flatMap(_._2).distinct,read._3)),List((List(0.0),Some(0L))),clue)
+      val tables=RankedSearches.placed(plan).collect { case ("matched",node) if node.hcursor.get[String]("Relation Name").toOption.nonEmpty => node.hcursor.get[Double]("Actual Loops").toOption.get }
+      assert(tables.nonEmpty && tables.forall(_==0.0),s"$clue: a table was read in `matched`: $tables")
+      // Outside the two steps the lists are read one by its key, a picked piece's (and in hybrid a nearest piece's).
+      val elsewhere=RankedSearches.placed(plan).collect { case (relation,node) if !Set("below","beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.contains("ch_search_words") => node.hcursor.get[String]("Index Name").toOption }
+      assert(elsewhere.nonEmpty && elsewhere.forall(_.contains("ch_search_words_pkey")),s"$clue: $elsewhere")
+    }
+    // The lists that are ranked are the picked pieces': 8 of each dense session, 4 of each sparse one, of 7,320.
+    List(lexical(word),hybrid(word)).foreach { q =>
+      val plan=explained(store,"ANALYZE,VERBOSE",index.pageStatement(index.statement("a",q,Option.when(q.mode==SearchMode.Hybrid)(east),searches.stored(q),LegPass.Index,None,Ranked.Placed),q))
+      val computing=RankedSearches.nodes(plan).filter(_.hcursor.get[List[String]]("Output").toOption.exists(_.exists(_.startsWith("ts_rank_cd("))))
+      assert(computing.nonEmpty,plan)
+      assertEquals(computing.map(RankedSearches.returned).sum,s.picked.toLong,q.mode.toString)
+      // No step hands a list on: the fence returns the rows without their lists.
+      val handed=RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond","win","rest","head","unfinished","bounded")(relation) => node.hcursor.get[List[String]]("Output").toOption.toList.flatten }.flatten
+      assertEquals(handed.filter(_.contains("words")),Nil,q.mode.toString)
+    }
+    // The answers on this archive: the statement through the index and the one that reads every matching row.
+    for(q <- List(lexical(word),hybrid(word),lexical(s"$word $alsoWord")); ranked <- List(500,869,870,s.found-1,s.found,s.matching-1,s.matching)) {
+      val two=searches.index(LexicalRanking(ranked,8,-1,64)); val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      assertEquals(searches.answered(two.pageStatement(two.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)),searches.answered(two.pageStatement(two.statement("a",q,vector,searches.stored(q),LegPass.Index,None,true),q)),s"$q, $ranked ranked whole")
+    }
+    assertEquals(searches.answered(index.pageStatement(index.statement("a",lexical(word),None,None,LegPass.Index,None,Ranked.Placed),lexical(word)))._1,60)
+  }}
+
+  test("specified: under a filter that leaves the planner few sessions the rows of each step are still joined with the corpus by a hash join") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch the inner join: the planner takes the corpus under a filter for a few sessions and a fence
+    // for a few rows, and could loop over one for each row of the other, where a filter in fact leaves thousands
+    // of sessions and a fence returns hundreds of thousands of rows. A full join is hashed (or merged) whatever
+    // the two estimates are. Every session of the fixture passes these filters, and the planner estimates one.
+    // Tried once with the inner join put back (2026-12-06, PostgreSQL 18.7): this case failed, the first step a
+    // nested loop over its 1,560 rows with the corpus scanned for each; so did the case of the two steps without a
+    // filter, alike, and the case of the scope by the join's type alone (a hash join there).
+    val index=searches.index(LexicalRanking(1000,8,-1,64))
+    for(filter <- List(unfiltered.copy(project=Some("crowd")),unfiltered.copy(project=Some("crowd"),after=Some("2000-01-01T00:00:00Z"),before=Some("2100-01-01T00:00:00Z"))); generic <- plans) {
+      val q=lexical(word,filter)
+      val statement=index.pageStatement(index.statement("a",q,None,None,LegPass.Index,None,Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      val estimated=RankedSearches.placed(plan).collect { case ("corpus",node) if node.hcursor.get[String]("Subplan Name").toOption.contains("CTE corpus") => (node.hcursor.get[Double]("Plan Rows").toOption.get,RankedSearches.returned(node)) }
+      val clue=s"$filter, generic plan $generic: the corpus estimated and returned $estimated"
+      assertEquals(estimated.map(_._2),List(90L),clue)
+      assert(estimated.forall(_._1<=5),clue)
+      assertEquals((reads(plan,"below"),reads(plan,"beyond")),(intersection(s.below),intersection(s.beyond)),clue)
+      assertEquals((joined(plan,"below"),joined(plan,"beyond")),(List(("Hash Join","Full")),List(("Hash Join","Full"))),clue)
+    }
+  }}
+
+  test("specified: under a scope the statement for many matches reads the lists by one intersection of the index of a list's place with the word index, at every ordinal, and joins its rows with the corpus by one hash join") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch `matched` written as a join of the lists with the corpus beside the array (the index of the
+    // place alone, the words tested on every list of the scope's sessions: 3,010 rows from one index), and
+    // `matched` left as it was (the word index alone: 8,760 rows, of every owner).
+    // 5 dense and 5 sparse sessions, and 2 that the reader may not read.
+    val within=s.dense.take(5)++s.sparse.take(5)++s.hidden.take(2)
+    val literal=within.map(_.toString).sorted.mkString("{",",","}")
+    val (entries,rows)=(10*301,5*240+5*4)
+    for(ranked <- List(0,rows); q <- List(lexical(word),hybrid(word),lexical(s"\"$word $alsoWord\"")); generic <- plans) {
+      val clue=s"$ranked ranked whole, $q, generic plan $generic"
+      val index=searches.index(LexicalRanking(ranked,8,-1,64))
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),if(q.mode==SearchMode.Hybrid) LegPass.Exact else LegPass.Index,Some(literal),Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      if(q.query==word) {
+        assertEquals(reads(plan,"matched"),intersection(rows),clue)
+        val asked=RankedSearches.placed(plan).collect { case ("matched",node) if node.hcursor.get[String]("Index Name").toOption.exists(Set(Database.wordIndex,Database.placeIndex)) => (node.hcursor.get[String]("Index Name").toOption.get,RankedSearches.returned(node)) }
+        assertEquals(asked.toSet,Set((Database.wordIndex,s.listed.toLong),(Database.placeIndex,entries.toLong)),clue)
+      } else {
+        // A phrase: the index is asked for its words together (the rows at an even ordinal), and the lists are
+        // read to compare the places: the word stands directly before the second word in each of them.
+        assertEquals(reads(plan,"matched"),intersection(5*120+5*4),clue)
+      }
+      assertEquals(joined(plan,"matched"),List(("Hash Join","Full")),clue)
+      // After `matched` nothing joins, as before.
+      val steps=Set("whole","many","head","unfinished","picked")
+      assertEquals(RankedSearches.placed(plan).collect { case (relation,node) if steps(relation) && (kind(node).contains("Join") || kind(node)=="Nested Loop") => kind(node) },Nil,clue)
+      assertEquals(searches.answered(statement),searches.answered(index.pageStatement(index.statement("a",q,vector,searches.stored(q),if(q.mode==SearchMode.Hybrid) LegPass.Exact else LegPass.Index,Some(literal),true),q)),clue)
+    }
+  }}
+
+  test("specified: no statement but the forms for many matches that read through it asks the index of a list's place: not the statements for few matches, the statement that reads every matching row, the count or the archive's search") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch a statement whose plan the index changes without the unit having changed its text (an index
+    // on the session itself changed 21 of 33 kinds of the release's statements on the probe's copy), and a scoped
+    // statement for few matches that reaches its rows through the scope's sessions instead of the word index.
+    val within=s.dense.take(5)++s.sparse.take(5)
+    val literal=within.map(_.toString).sorted.mkString("{",",","}")
+    val product=searches.product
+    val many=searches.index(LexicalRanking(0,8,-1,64))
+    val parsed=ArchiveExpression.parse(word)
+    val archive=store.archiveIndex.statement("a",ArchiveQuery(word,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,east)),None,Option.when(parsed.mode!=SearchMode.Lexical)(PostgresAdapter.stored(store.db,store.config)))
+    val unchanged=List[(String,SearchStatement)](
+      "few, lexical" -> product.pageStatement(product.statement("a",lexical("rareword"),None,None),lexical("rareword")),
+      "few, lexical, the frequent word" -> product.pageStatement(product.statement("a",lexical(word),None,None),lexical(word)),
+      "few, hybrid" -> product.pageStatement(product.statement("a",hybrid("rareword"),Some(east),searches.stored(hybrid("rareword"))),hybrid("rareword")),
+      "few, lexical, a scope" -> product.pageStatement(product.statement("a",lexical(word),None,None,LegPass.Index,Some(literal)),lexical(word)),
+      "few, hybrid, a scope" -> product.pageStatement(product.statement("a",hybrid(word),Some(east),searches.stored(hybrid(word)),LegPass.Exact,Some(literal)),hybrid(word)),
+      "many, every matching row, lexical" -> many.pageStatement(many.statement("a",lexical(word),None,None,LegPass.Index,None,true),lexical(word)),
+      "many, every matching row, hybrid" -> many.pageStatement(many.statement("a",hybrid(word),Some(east),searches.stored(hybrid(word)),LegPass.Index,None,true),hybrid(word)),
+      "many, every matching row, a scope" -> many.pageStatement(many.statement("a",lexical(word),None,None,LegPass.Index,Some(literal),true),lexical(word)),
+      "the count" -> product.bound(lexical(word)),
+      "the archive's search" -> SearchStatement(archive.text,archive.args))
+    for((name,statement) <- unchanged; generic <- plans) {
+      val asked=indexes(executed(store,statement,generic))
+      assert(!asked(Database.placeIndex),s"$name, generic plan $generic: $asked")
+      // Each reaches the lists through the word index (the archive's search and hybrid's nearest pieces also by key).
+      assert(asked(Database.wordIndex),s"$name, generic plan $generic: $asked")
+    }
+    // The control: the forms through the index do ask it, on this archive.
+    assert(indexes(executed(store,many.pageStatement(many.statement("a",lexical(word),None,None,LegPass.Index,None,Ranked.Placed),lexical(word)),false))(Database.placeIndex))
+    // The scoped statement for few matches on this archive: the word index alone, each of its 7,320 rows of the
+    // reader's and 1,440 of another owner's tested against the hashed set before its access is decided, the set
+    // made once.
+    for(generic <- plans) {
+      val plan=executed(store,unchanged(3)._2,generic)
+      val (filters,sets)=scopeTests(plan)
+      assertEquals((filters.count(_.contains("hashed SubPlan")),filters.filter(_.contains("uuid[]")),sets),(1,Nil,List(1.0)),s"generic plan $generic")
+      val scans=RankedSearches.nodes(plan).filter(readsLists)
+      assertEquals(scans.map(node => (kind(node),RankedSearches.returned(node))),List(("Bitmap Heap Scan",(5*240+5*4).toLong)),s"generic plan $generic")
+    }
+  }}
+
+  // The gate after the first step (owner decision Q103; LexicalRanking.dense), and the working memory a hybrid
+  // search needs for a form through the index.
+
+  /** Of an executed plan of the statement through the index without a scope: how often the plan of each relation
+    * read a table at all (the largest number of executions of a node that reads one; 0: never), for the second
+    * step (`beyond`) and for the read of every matching row (`matched`); and how often the lineage's segments
+    * were probed, by the relation of the probe (the steps over `matched` stand in `read_head` and in `picked`). */
+  private def gated(plan: String): (Map[String,Double],Map[String,Long]) =
+    (RankedSearches.placed(plan).collect { case (relation,node) if Set("beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.nonEmpty => relation -> node.hcursor.get[Double]("Actual Loops").toOption.get }.groupMapReduce(_._1)(_._2)(math.max),
+      RankedSearches.probes(plan).view.filterKeys(Set("win","rest","whole","read_head","picked")).toMap)
+
+  test("specified: the second step through the index is made for a dense text alone: one whose first step found more rows than the number times the corpus' sessions; any other reads every matching row once; the answer is the same") { database { (store,searches) =>
+    val s=probed(store)
+    List.tabulate(3)(n => session(store,"a",s"probe-bare-$n",List("nothing 0","nothing 1")))
+    // Two pieces a session, a window of three ordinals, no piece ranked whole: where both steps are made they
+    // decide the count. 7 sessions; 7 matching rows below the window (6 pieces and `mixed`'s stray row).
+    assertEquals((lists(store,"words @@ websearch_to_tsquery('english',?) AND ordinal<3",word),store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_sources WHERE owner='a'")(_.getInt(1))).get),(7,7))
+    def piece(count: Int,place: String): (String,Double) = (holding(count,place),density(count))
+    val byTwo=Map(s.done -> piece(2,"done 1"),s.open -> piece(3,"open 3"),s.mixed -> piece(2,"mixed 1"),s.late -> piece(2,"late 4"))
+    def read(dense: Int,q: SearchQuery,generic: Boolean): (Map[String,Double],Map[String,Long]) = {
+      val index=searches.index(LexicalRanking(0,2,-1,3,dense=dense))
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      val (result,sent)=searches.sent(index.search("a",q,vector))
+      assertEquals(sent.tail.head,statement.sql,s"the number $dense")
+      if(q.mode==SearchMode.Lexical) assertEquals(result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,byTwo,s"the number $dense")
+      else assertEquals(searches.shown(result),searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,vector,None,LexicalRanking(0,2,-1,RankedSearches.wide)),q)),s"the number $dense")
+      gated(executed(store,statement,generic))
+    }
+    // Dense: the second step read the lists, `matched` was not read, and the steps tested the rows of another
+    // generation that they took. Not dense: the second step was not executed and tested nothing, nothing of
+    // `below` was tested, `matched` was read once, and the steps over it tested what the statement that reads
+    // every matching row tests: `mixed`'s stray row below the window, `open`'s three from it on.
+    val dense=(Map("beyond" -> 1.0,"matched" -> 0.0),Map("win" -> 1L,"rest" -> 3L,"whole" -> 0L,"read_head" -> 0L,"picked" -> 0L))
+    val other=(Map("beyond" -> 0.0,"matched" -> 1.0),Map("win" -> 0L,"rest" -> 0L,"whole" -> 0L,"read_head" -> 1L,"picked" -> 3L))
+    // Meant to catch the gate's branches swapped (a dense text that reads `matched` although its steps decide; a
+    // text that is not dense and asks the index in a second step), a gate that compares the wrong way or with the
+    // wrong side of the boundary, and a product of the number and the sessions that overflows.
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic"
+      // 7 rows are more than 0 times 7 sessions: dense. They are not more than 1 times 7: not dense.
+      assertEquals(read(0,q,generic),dense,s"$clue: the number 0")
+      assertEquals(read(1,q,generic),other,s"$clue: the number 1")
+      List(2,SearchPolicy.rankedDensity,Int.MaxValue).foreach(number => assertEquals(read(number,q,generic),other,s"$clue: the number $number"))
+    }
+    // One row more below the window, a row of a replaced generation of `late` that is no piece: 8 rows are more
+    // than 1 times 7 sessions, and not more than 2 times 7. The first step tests that row too.
+    replaced(store,s.late,List((0,holding(6,"late stray 0"),UUID.randomUUID())))
+    assertEquals(lists(store,"words @@ websearch_to_tsquery('english',?) AND ordinal<3",word),8)
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic, 8 rows"
+      assertEquals(read(1,q,generic),(dense._1,dense._2.updated("win",2L)),s"$clue: the number 1")
+      assertEquals(read(2,q,generic),(other._1,other._2.updated("read_head",2L)),s"$clue: the number 2")
+    }
+  }}
+
+  test("specified: for a text that is not dense the statement through the index reads the lists twice, in its first step and once for every matching row; its second step is not executed, and after the read it joins nothing") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch a second step that is executed for a text that is not dense (its fence asked for no session
+    // still builds the word's bitmap where the planner asks the word index first), a second read of the matching
+    // rows, and steps over `matched` that join where the statement that reads every matching row asks a hashed set.
+    // The word with a number that nothing reaches; and a word that is not dense by the product's number: 9 rows
+    // below the window in 90 sessions.
+    val rare=lists(store,"words @@ websearch_to_tsquery('english',?)","rareword")
+    val rareOwn=lists(store,"words @@ websearch_to_tsquery('english',?) AND session_id=ANY(?::uuid[])","rareword",s.own.map(_.toString).mkString("{",",","}"))
+    assert(rareOwn>0 && rareOwn<=SearchPolicy.rankedDensity*s.own.size && s.below>SearchPolicy.rankedDensity*s.own.size,s"$rareOwn rows of the rare word")
+    val after=Set("whole","many","read_head","read_unfinished","picked")
+    val member="""ANY \(\(*[\w.]+ = \((hashed )?SubPlan""".r
+    for((text,number,below,listed) <- List((word,Int.MaxValue,s.below,s.listed),("rareword",SearchPolicy.rankedDensity,rareOwn,rare)); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); generic <- plans) {
+      val q=SearchQuery(text,mode,unfiltered,100,0); val vector=Option.when(mode==SearchMode.Hybrid)(east)
+      val clue=s"$text, the number $number, $mode, generic plan $generic"
+      val index=searches.index(LexicalRanking(0,8,-1,64,dense=number))
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      // The first step: one intersection. The second: planned as one, and no node of it executed, no row, no page.
+      assertEquals(reads(plan,"below"),intersection(below),clue)
+      assertEquals(reads(plan,"beyond"),List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(0.0),Database.placeIndex -> Some(0.0)),Some(0L))),clue)
+      val second=RankedSearches.placed(plan).collect { case ("beyond",node) => node }
+      assertEquals(second.map(_.hcursor.get[Double]("Actual Loops").toOption.get).distinct,List(0.0),clue)
+      assertEquals(second.flatMap(node => List("Exact Heap Blocks","Lossy Heap Blocks").flatMap(node.hcursor.get[Long](_).toOption)).filter(_>0),Nil,clue)
+      // Every matching row is read once, through the word index alone, as the other statement reads it.
+      assertEquals(reads(plan,"matched"),List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(1.0)),Some(listed.toLong))),clue)
+      // So the word index is asked twice in all, and the index of a list's place once.
+      val asked=RankedSearches.nodes(plan).flatMap(node => node.hcursor.get[String]("Index Name").toOption.filter(Set(Database.wordIndex,Database.placeIndex)).map(_ -> node.hcursor.get[Double]("Actual Loops").toOption.get)).filter(_._2>0)
+      assertEquals(asked.groupMapReduce(_._1)(_._2)(_+_),Map(Database.wordIndex -> 2.0,Database.placeIndex -> 1.0),clue)
+      // After the read nothing joins, and the two memberships of the second step over `matched` are of a hashed set.
+      val nodes=RankedSearches.placed(plan).collect { case (relation,node) if after(relation) => node }
+      assertEquals(nodes.map(kind).filter(name => name.contains("Join") || name=="Nested Loop"),Nil,clue)
+      assertEquals(nodes.flatMap(_.hcursor.get[String]("Filter").toOption).flatMap(member.findAllMatchIn).map(_.group(1)),List.fill(2)("hashed "),clue)
+      // The answer is the one of the statement that reads every matching row, and of a dense reading of the text.
+      val every=searches.answered(index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,true),q))
+      assertEquals(searches.answered(statement),every,clue)
+      val made=searches.index(LexicalRanking(0,8,-1,64,dense=0))
+      assertEquals(searches.answered(made.pageStatement(made.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)),every,clue)
+    }
+  }}
+
+  test("specified: a hybrid search is sent a form through the index only where its session has the lists' working memory; with less it is sent the statement that reads every matching row, to the character, and answers the same") { database { (store,_) =>
+    val s=sessions(store)
+    val scope=SessionScope(List(s.late,s.early,s.tied),Nil)
+    val literal=List(s.late,s.early,s.tied).map(_.toString).sorted.mkString("{",",","}")
+    // Every text with an indexable part goes to the statement for many matches.
+    val ranking=LexicalRanking(0,1,-1,3)
+    /** What a search sends, and answers, on a pool whose sessions have `memory` of `work_mem`. */
+    def searched(memory: String,q: SearchQuery,within: Boolean,ranked: LexicalRanking=ranking): (SearchResult,List[String]) = {
+      val searches=new RankedSearches(store.config,memory)
+      try {
+        val index=searches.index(ranked)
+        searches.sent(index.search("a",q,if(within) scope else SessionScope.none,Option.when(q.mode==SearchMode.Hybrid)(east),ReadBudget.unrestricted))
+      } finally searches.close()
+    }
+    val builder=new PostgresSearch(store.db,store.postgres,store.config,SemanticLegBudget.production,ranking)
+    for(within <- List(false,true)) {
+      val q=hybrid(word)
+      // Under a scope the semantic leg ranks exactly; without one the first pass is through the vector index.
+      val pass=if(within) LegPass.Exact else LegPass.Index
+      val every=builder.pageStatement(builder.statement("a",q,Some(east),Some(PostgresAdapter.stored(store.db,store.config)),pass,Option.when(within)(literal),true),q).sql
+      val through=builder.pageStatement(builder.statement("a",q,Some(east),Some(PostgresAdapter.stored(store.db,store.config)),pass,Option.when(within)(literal),Ranked.Placed),q).sql
+      assert(every!=through && !every.contains(RankedSearches.throughPlace) && through.contains(RankedSearches.throughPlace))
+      // Less than 64 MB, to the kilobyte below it: the statement that reads every matching row, as the builder of
+      // before the index gives it (its digests are held by the case of the texts). 64 MB and more: through the index.
+      val answers=List("4MB" -> every,"16MB" -> every,"65535kB" -> every,"64MB" -> through,"65536kB" -> through,"128MB" -> through).map { (memory,statement) =>
+        val (result,sent)=searched(memory,q,within)
+        assertEquals((sent.head,sent(1)),(builder.bound(q).sql,statement),s"$memory, a scope $within")
+        // A second pass of the search is the same kind of statement.
+        assertEquals(sent.tail.map(_.contains(RankedSearches.throughPlace)).distinct,List(statement==through),s"$memory, a scope $within")
+        result
+      }
+      assertEquals(answers.distinct.size,1,s"a scope $within")
+      // And the answer of a search from which the forms are withheld.
+      assertEquals(searched("64MB",q,within,ranking.copy(place=PlaceForms.Withheld))._1,answers.head,s"a scope $within")
+      // A lexical search gives its transaction the memory and is sent the form through the index whatever the session has.
+      val lexicalSent=searched("16MB",lexical(word),within)._2
+      assertEquals(lexicalSent.tail,List(builder.pageStatement(builder.statement("a",lexical(word),None,None,LegPass.Index,Option.when(within)(literal),Ranked.Placed),lexical(word)).sql),s"a scope $within")
+    }
+    // The scoped statement for few matches keeps its scope clause whatever the session has: it needs no memory.
+    val few=new RankedSearches(store.config,"16MB")
+    try {
+      val (_,sent)=few.sent(few.product.search("a",hybrid(word),scope,Some(east),ReadBudget.unrestricted))
+      assertEquals(sent.tail.map(text => (text.sliding(scopeNow.length).count(_==scopeNow),text.contains(RankedSearches.manyMatches))),List((1,false)))
+    } finally few.close()
+  }}
+
+  // A corpus too small for the window to prove the count (unit U10, correction B2): its sessions times the window
+  // are no more than the pieces ranked whole.
+
+  /** Of an executed plan of the statement through the index without a scope: how often the plan of each of the
+    * three reads of the lists read a table at all (the largest number of executions of a node that reads one). */
+  private def fences(plan: String): Map[String,Double] = RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.nonEmpty =>
+    relation -> node.hcursor.get[Double]("Actual Loops").toOption.get }.groupMapReduce(_._1)(_._2)(math.max)
+
+  test("specified: a corpus whose sessions times the window are no more than the pieces ranked whole makes no step through the index: every matching row is read once; one session more, or one piece fewer ranked whole, and the first step is made") { database { (store,searches) =>
+    val s=probed(store)
+    List.tabulate(3)(n => session(store,"a",s"probe-bare-$n",List("nothing 0","nothing 1")))
+    // 7 sessions, a window of three ordinals: the line is at 21 pieces ranked whole. The text is dense wherever
+    // the first step is made (the gate at 0), and has 20 matching rows and 19 pieces: with 20 and more ranked
+    // whole every piece is ranked, whichever way.
+    def piece(count: Int,place: String): (String,Double) = (holding(count,place),density(count))
+    val whole=Map(s.done -> piece(8,"done 7"),s.open -> piece(5,"open 5"),s.mixed -> piece(5,"mixed 4"),s.late -> piece(3,"late 5"))
+    def read(ranked: Int,q: SearchQuery,generic: Boolean): Map[String,Double] = {
+      val index=searches.index(LexicalRanking(ranked,2,-1,3,dense=0))
+      val vector=Option.when(q.mode==SearchMode.Hybrid)(east)
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      val (result,sent)=searches.sent(index.search("a",q,vector))
+      assertEquals(sent.tail.head,statement.sql,s"$ranked ranked whole")
+      if(q.mode==SearchMode.Lexical) assertEquals(result.hits.map(hit => hit.session.id -> (hit.chunks.head.text,hit.score)).toMap,whole,s"$ranked ranked whole")
+      else assertEquals(searches.shown(result),searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,vector,None,LexicalRanking(ranked,2,-1,RankedSearches.wide)),q)),s"$ranked ranked whole")
+      fences(executed(store,statement,generic))
+    }
+    // Meant to catch a first step that is made for a corpus under the line (a count of `below` that is evaluated
+    // although the corpus' size has answered), the line compared the wrong way or on its wrong side, and a product
+    // of the sessions and the window that overflows.
+    val under=Map("below" -> 0.0,"beyond" -> 0.0,"matched" -> 1.0)
+    // Over the line the two steps are made; they find 12 pieces, no more than are ranked whole, and every matching row is read too.
+    val over=Map("below" -> 1.0,"beyond" -> 1.0,"matched" -> 1.0)
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic"
+      // 7 times 3 are more than 20; they are not more than 21, nor than the product's number or the largest.
+      assertEquals(read(20,q,generic),over,s"$clue: 20 ranked whole")
+      List(21,22,SearchPolicy.rankedPieces,Int.MaxValue).foreach(ranked => assertEquals(read(ranked,q,generic),under,s"$clue: $ranked ranked whole"))
+    }
+    // One session more: 8 times 3 are more than 21 and 23, and not more than 24.
+    session(store,"a","probe-bare-more",List("nothing 0"))
+    for(q <- List(lexical(word),hybrid(word)); generic <- plans) {
+      val clue=s"${q.mode}, generic plan $generic, 8 sessions"
+      List(21,23).foreach(ranked => assertEquals(read(ranked,q,generic),over,s"$clue: $ranked ranked whole"))
+      assertEquals(read(24,q,generic),under,s"$clue: 24 ranked whole")
+    }
+    // A window above every ordinal with the largest number of pieces ranked whole: 8 times 2,147,483,647 are more.
+    val wide=searches.index(LexicalRanking(Int.MaxValue,2,-1,RankedSearches.wide,dense=0))
+    assertEquals(fences(executed(store,wide.pageStatement(wide.statement("a",lexical(word),None,None,LegPass.Index,None,Ranked.Placed),lexical(word)),false)).get("below"),Some(1.0))
+  }}
+
+  test("specified: for a corpus under the line the statement through the index asks neither index for a step: no node of either step is executed, every matching row is read once through the word index, and after the read it joins nothing") { database { (store,searches) =>
+    val s=crowd(store)
+    // Meant to catch a first step that is executed for a corpus under the line, whatever it then does with its
+    // rows, and a read of every matching row that is not the other statement's.
+    // 90 sessions and the product's window: the line is at 5,760 pieces ranked whole. The reader's 7,320 pieces
+    // are more: the steps over `matched` pick 360.
+    val line=s.own.size*SearchPolicy.rankedWindow
+    assert(line<s.matching)
+    val after=Set("whole","many","read_head","read_unfinished","picked")
+    for(mode <- List(SearchMode.Lexical,SearchMode.Hybrid); generic <- plans) {
+      val q=SearchQuery(word,mode,unfiltered,100,0); val vector=Option.when(mode==SearchMode.Hybrid)(east)
+      val clue=s"$mode, generic plan $generic"
+      val index=searches.index(LexicalRanking(line,8,-1,SearchPolicy.rankedWindow,dense=0))
+      val statement=index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      val plan=executed(store,statement,generic)
+      // Both steps are planned as one intersection each, and no node of either was executed.
+      val never=List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(0.0),Database.placeIndex -> Some(0.0)),Some(0L)))
+      assertEquals((reads(plan,"below"),reads(plan,"beyond")),(never,never),clue)
+      val steps=RankedSearches.placed(plan).collect { case (relation,node) if Set("below","beyond")(relation) => node }
+      assertEquals(steps.map(_.hcursor.get[Double]("Actual Loops").toOption.get).distinct,List(0.0),clue)
+      assertEquals(steps.flatMap(node => List("Exact Heap Blocks","Lossy Heap Blocks").flatMap(node.hcursor.get[Long](_).toOption)).filter(_>0),Nil,clue)
+      // Every matching row is read once, through the word index alone; the index of a list's place is not asked.
+      assertEquals(reads(plan,"matched"),List(("Bitmap Heap Scan",List(Database.wordIndex -> Some(1.0)),Some(s.listed.toLong))),clue)
+      val asked=RankedSearches.nodes(plan).flatMap(node => node.hcursor.get[String]("Index Name").toOption.filter(Set(Database.wordIndex,Database.placeIndex)).map(_ -> node.hcursor.get[Double]("Actual Loops").toOption.get)).filter(_._2>0)
+      assertEquals(asked.groupMapReduce(_._1)(_._2)(_+_),Map(Database.wordIndex -> 1.0),clue)
+      // After the read nothing joins.
+      val nodes=RankedSearches.placed(plan).collect { case (relation,node) if after(relation) => node }
+      assertEquals(nodes.map(kind).filter(name => name.contains("Join") || name=="Nested Loop"),Nil,clue)
+      // The lists ranked are the picked pieces', and the answer is the one of the statement that reads every matching row.
+      val every=searches.answered(index.pageStatement(index.statement("a",q,vector,searches.stored(q),LegPass.Index,None,true),q))
+      assertEquals(searches.answered(statement),every,clue)
+      // One piece fewer ranked whole and the corpus is over the line: the first step is one intersection, and the
+      // answer the same.
+      val made=searches.index(LexicalRanking(line-1,8,-1,SearchPolicy.rankedWindow,dense=0))
+      val through=made.pageStatement(made.statement("a",q,vector,searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+      assertEquals(reads(executed(store,through,generic),"below"),intersection(s.below),clue)
+      assertEquals(searches.answered(through),every,clue)
+    }
+  }}
+
+  test("specified: a piece of a profile that is not compatible is no candidate of Hybrid's lexical leg where the second step through the index reads it: in a session that the first step does not finish, from the window on") { database { (store,searches) =>
+    // Two pieces a session, a window of three ordinals, no piece ranked whole. `near` is finished below the window.
+    // `far` has no match below it: the second step reads its rows from the window on. The first of them holds the
+    // word most often and is of a profile of another space; the next two are its first two pieces for a hybrid search.
+    val near=session(store,"a","second-near",List(holding(1,"near 0"),holding(1,"near 1")),piece=place => new UUID(6L,place.toLong))
+    val far=session(store,"a","second-far",List("nothing 0","nothing 1","nothing 2",holding(4,"far 3"),holding(1,"far 4"),holding(2,"far 5"),holding(3,"far 6")),piece=place => new UUID(7L,place.toLong))
+    incompatible(store,List(new UUID(7L,3L)))
+    val ranking=LexicalRanking(0,2,-1,3,dense=0)
+    val index=searches.index(ranking)
+    val q=hybrid(word)
+    // Meant to catch a second step that reads the lists without hybrid's profile test (found by the campaign's
+    // deliberate faults on 2026-12-06: with the test taken out of the second step's fence every case passed).
+    // The pieces picked: read from the statement the search sends, cut after `picked`.
+    val statement=index.pageStatement(index.statement("a",q,Some(east),searches.stored(q),LegPass.Index,None,Ranked.Placed),q)
+    val (result,sent)=searches.sent(index.search("a",q,Some(east)))
+    assertEquals(sent.tail.head,statement.sql)
+    val cut=statement.sql.indexOf(",lexical AS MATERIALIZED(")
+    assert(cut>0 && statement.sql.substring(0,cut).contains("picked AS MATERIALIZED("),statement.sql)
+    val picked=store.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      Sql.rows(c,statement.sql.substring(0,cut)+" SELECT id FROM picked",statement.args.take(statement.sql.substring(0,cut).count(_=='?'))*)(_.getObject(1,classOf[UUID])).toSet
+    }
+    assertEquals(picked,Set(new UUID(6L,0L),new UUID(6L,1L),new UUID(7L,4L),new UUID(7L,5L)))
+    // Both steps were made, and the second read `far`'s rows: the plan of the statement as sent.
+    val made=RankedSearches.placed(executed(store,statement,false)).collect { case (relation,node) if Set("beyond","matched")(relation) && node.hcursor.get[String]("Relation Name").toOption.contains("ch_search_words") => relation -> node.hcursor.get[Double]("Actual Loops").toOption.get }
+    assertEquals(made.toMap,Map("beyond" -> 1.0,"matched" -> 0.0))
+    // The answer is the one with the forms withheld and the one of the statement before the two steps. `far` is
+    // represented by its best compatible piece, which the semantic leg brings (every compatible piece of this
+    // fixture is among the nearest, and the rerank credits each candidate for its own list); the piece of the
+    // other space holds the word more often and would represent the session were it a candidate, which it can be
+    // through the lexical leg alone.
+    assertEquals((result.hits.map(_.session.id).toSet,pieces(result)(far)),(Set(near,far),holding(3,"far 6")))
+    assertEquals(searches.through("a",q,SessionScope.none,Some(east))(ranking).map(searches.shown),Right(searches.shown(result)))
+    assertEquals(searches.shown(result),searches.answered(searches.product.pageStatement(searches.manyBefore("a",q,Some(east),None,LexicalRanking(0,2,-1,RankedSearches.wide)),q)))
+    // Lexical mode ranks the piece as any other: it is `far`'s first matching piece.
+    assertEquals(pieces(searches.index(ranking).search("a",lexical(word),None))(far),holding(4,"far 3"))
   }}
 }
 class SearchManyMatchesTest extends SearchManyMatchesCases(SpaceForm.Text)

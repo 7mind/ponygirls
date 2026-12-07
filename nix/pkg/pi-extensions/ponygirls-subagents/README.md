@@ -1,6 +1,6 @@
 # ponygirls-subagents
 
-Supervisor/worker subagents for pi 1.1.0: durable asynchronous delegation
+Supervisor/worker subagents for pi: durable asynchronous delegation
 with inspectable progress, attributed messages, interruption, resumption,
 bounded nesting, reviewer-panel validation gates, and one-shot advisory reviews.
 
@@ -35,7 +35,7 @@ genuine limitations.
 - `src/tools.ts` — child tool contract: pi-shaped schemas, argument
   validation, file-tool scripts (arguments on stdin)
 - `src/broker.ts` — supervisor-owned tool brokering and owned jobs
-- `src/governing-runtime.ts` — pinned (1.1.0) governing-session adapter:
+- `src/governing-runtime.ts` — pinned governing-session adapter:
   handle snapshots, prototype-preserving scoped contexts, result bounds
 - `src/external-dispatcher.ts` — approved external (MCP etc) dispatch with
   child-owned IDs/signals, independent journal, public `runToolCall`
@@ -573,7 +573,7 @@ external work.
 This is independent subagent authorization (same model as the file/shell
 broker): governing `tool_call`/`tool_result` hooks, permission prompts,
 transcript events, and `nestedCalls` summaries are NOT replayed for
-delegated calls. The pinned 1.1.0 five-argument runtime adapter is an
+delegated calls. The pinned five-argument runtime adapter is an
 implementation constraint, not hook equivalence.
 
 Extensions whose tools need the preparation such a hook performs opt in
@@ -911,6 +911,9 @@ nix build .#checks.x86_64-linux.ponygirls-subagents   # tsc + the suite, in the 
 
 Locally, link `node_modules` as the check does and run
 `node --test tests/*.test.ts`. Most tests need no credentials;
-`tests/sdk-worker.test.ts` needs `PI_SUBAGENTS_SDK_ROOT` pointing at the
-pi 1.0.0 monorepo (deterministic provider; still no network). Live-provider
-runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.
+the tests on real workers need `PI_SUBAGENTS_SDK_ROOT` pointing at the
+Pi monorepo the flake builds (deterministic provider; still no network).
+`VERIFIED_SDK_VERSION` in `src/types.ts` is the one statement of the Pi SDK version the
+extension was verified against, and "pinned" in this document means that version. Three test
+files fail on any other (`tests/verified-sdk.ts`), and the message says what to do after an upgrade.
+Live-provider runs are manual: `pi --no-extensions -e <this dir>/index.ts --model ... -p ...`.

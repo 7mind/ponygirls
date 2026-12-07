@@ -58,16 +58,17 @@ private[chronicle] object RecordedTransactions {
   * lock whether or not it has anything to make), by file and line, with the mode; where the first lock admits
   * readers, the later one that does not is beside it. Then the two tables that the shared account library's
   * initialiser locks for its indexes, and the table of the start's last transaction. Last the registry of the
-  * embedding spaces: no start locks it but the one that applies migration 042 for the first time
+  * embedding spaces: no start locks it but the one that applies migration 043 for the first time
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A9). Read from the files and observed
-  * on PostgreSQL 18.7 (the unit's build log has the audit). A migration that locks a further table at every start
-  * adds it here. */
+  * on PostgreSQL 18.7 (the unit's build log has the audit, and the log of its merge with the storage ports the
+  * second reading, with the lines as they are since). A migration that locks a further table at every start adds
+  * it here. */
 private[chronicle] object StartLocks {
   val tables: List[String] = List(
-    "ch_jobs",                        // 001.sql:14 SHARE; 003_index_progress.sql:1 ACCESS EXCLUSIVE
-    "ch_chunks",                      // 001.sql:16 ACCESS EXCLUSIVE
+    "ch_jobs",                        // 001.sql:13 SHARE; 003_index_progress.sql:1 ACCESS EXCLUSIVE
+    "ch_chunks",                      // 001.sql:15 ACCESS EXCLUSIVE
     "ch_search_chunks",               // 002.sql:12 SHARE; 028_generation_lineage.sql:63 ACCESS EXCLUSIVE
-    "ch_tokens",                      // 005_static_tokens.sql:1 ACCESS EXCLUSIVE
+    "ch_tokens",                      // 005_static_tokens.sql:9 ACCESS EXCLUSIVE, while it is a table: before migration 035 alone, which leaves a view
     "ch_revision_info",               // 006_archive_projection.sql:16 ACCESS EXCLUSIVE
     "ch_owner_targets",               // 007_owner_profiles.sql:16 SHARE
     "ch_generations",                 // 008_problem_passages.sql:1 ACCESS EXCLUSIVE
@@ -86,14 +87,14 @@ private[chronicle] object StartLocks {
     "ch_uploads",                     // 025_uploads.sql:46 SHARE
     "ch_index_checkpoint_refs",       // 027_window_reuse.sql:29 SHARE
     "ch_lineage_segments",            // 028_generation_lineage.sql:34 SHARE
-    "ch_mutations",                   // 030_operate_jobs.sql:6 ACCESS EXCLUSIVE
+    "ch_mutations",                   // 030_operate_jobs.sql:16 ACCESS EXCLUSIVE
     "ch_annotation_attempts",         // 031_annotation_provenance.sql:10 ACCESS EXCLUSIVE
     "ch_security_epoch",              // 032_indexing_eligibility.sql:7 ACCESS EXCLUSIVE
     "ponygirls_indexing_preferences", // 032_indexing_eligibility.sql:20 ACCESS EXCLUSIVE
     "ponygirls_account_sessions",     // AccountSql.initialize SHARE
     "ponygirls_account_tokens",       // AccountSql.initialize SHARE
     "ch_archive_fragments",           // PostgresLifecycle.start, its last transaction SHARE
-    "ch_embedding_spaces")            // 042_text_vectors.sql:31 ACCESS EXCLUSIVE, at its first application alone
+    "ch_embedding_spaces")            // 043_text_vectors.sql:31 ACCESS EXCLUSIVE, at its first application alone
   private val name="[a-z][a-z0-9_]*".r
   /** Those of [[tables]] that `statements` name, in the order in which they name them first: statement after
     * statement, and inside a statement in the order of its text. */
@@ -331,7 +332,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   // named them at `f906b4eb2` (and, where it reads a form, the registry, as the cases above have it). The erasure's
   // own transactions have no order of that release to keep, and name none of the tables that a start locks at every
   // start: the read names the queue alone; a unit asks for its owner's lock while it has named no relation, then
-  // reads the registry of the spaces, which only the first application of migration 042 locks, then names the
+  // reads the registry of the spaces, which only the first application of migration 043 locks, then names the
   // queue and its space's two tables, which a start locks only in the transaction that creates them.
   /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
     * did not retire, a purged session, and an abandoned staged generation. */

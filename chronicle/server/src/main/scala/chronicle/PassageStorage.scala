@@ -392,7 +392,11 @@ object PassageStorage {
     * owner, and a later piece of it refers to that row whatever its own request returned. A batch that inserts a key
     * which another batch of the same owner has inserted and not committed waits there for that batch's end, holding
     * only smaller keys of its own, so no chain of such waits returns to its start; it then inserts nothing for the
-    * key. Batches of two owners have no key in common. Every statement is written to be run again. */
+    * key. Batches of two owners have no key in common. Every statement is written to be run again.
+    *
+    * A vector is stored as the space converts one ([[StoredVector.Text.unit]]: its unit vector, by the conversion
+    * of a query's vector; SV.R4 as the specification's section 17 amends it, A14): the statement is given the text
+    * of that value, and casts it to the stored type. */
   private def writeReferences(c: Connection,claim: Claim,text: StoredVector.Text,pieces: Seq[ProblemRows.Piece],parent: Option[PublicationParent]): Unit = {
     def array(values: Iterable[String]): String = values.mkString("{",",","}")
     val rewritten=pieces.collect { case ProblemRows.Piece(_,_,chunk,ProblemRows.Embedded.Rewritten(from,_),_) => chunk.id -> from }
@@ -408,7 +412,7 @@ object PassageStorage {
       val first=accepted.groupBy(_._2).toList.map((key,of) => key -> of.head._3).sortBy(_._1)
       Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT ?,decode(k.key,'hex'),k.embedding::${text.parameter}
         FROM unnest(?::text[],?::text[]) AS k(key,embedding) ORDER BY decode(k.key,'hex') ON CONFLICT(owner,text_key) DO NOTHING""",
-        claim.owner,array(first.map(_._1)),array(first.map((_,vector) => vector.mkString("\"[",",","]\""))))
+        claim.owner,array(first.map(_._1)),array(first.map((_,vector) => text.unit(vector).mkString("\"[",",","]\""))))
       Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT p.chunk,?,decode(p.key,'hex') FROM unnest(?::uuid[],?::text[]) AS p(chunk,key) ON CONFLICT(chunk) DO NOTHING",
         claim.owner,array(accepted.map(_._1.toString)),array(accepted.map(_._2)))
     }

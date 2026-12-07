@@ -94,12 +94,15 @@ abstract class StreamedPublicationDifferentialCases(form: SpaceForm) extends mun
     * oracle's rows (ProblemsPublication.persist) hold each piece's accepted 4-byte vector, and the fixture's embedder
     * gives every piece another one, also where a text repeats: there the oracle's vector of a piece is that of the
     * first piece of its text in the order of places, the first that the publication stored for the owner's text
-    * (SV.R6, SV.R9), shown as the 2-byte type rounds it. */
+    * (SV.R6, SV.R9), shown as the store converts one (the specification's section 17, A14): its unit vector in
+    * 2-byte floats, here by PostgreSQL's arithmetic of the conversion over the oracle's 4-byte value
+    * (`l2_normalize`, then the cast), where the store converts the 8-byte value that was accepted. The two differ
+    * in a last place of a component where the scaled value lies at a rounding boundary: in none of this fixture's. */
   private def vector(c: java.sql.Connection,prefix: String): String = form match {
     case SpaceForm.Piece => "embedding::text"
     case SpaceForm.Text =>
       val text=StoredVector.of(c,EmbeddingSpaceDescriptor.from(Fixtures.config().embedding).id).collect { case text: StoredVector.Text => text }.getOrElse(fail("the configured space is not of the form text"))
-      if(prefix.isEmpty) s"(SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=ch_chunks.id)" else s"(SELECT first.embedding::${text.parameter}::text FROM ${prefix}ch_chunks first WHERE first.generation=${prefix}ch_chunks.generation AND first.value->>'text'=${prefix}ch_chunks.value->>'text' ORDER BY first.ordinal LIMIT 1)"
+      if(prefix.isEmpty) s"(SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=ch_chunks.id)" else s"(SELECT l2_normalize(first.embedding)::${text.parameter}::text FROM ${prefix}ch_chunks first WHERE first.generation=${prefix}ch_chunks.generation AND first.value->>'text'=${prefix}ch_chunks.value->>'text' ORDER BY first.ordinal LIMIT 1)"
   }
   /** Every generation table's rows of `generation` as text, from tables named `prefix` + the table. */
   private def tables(c: java.sql.Connection,prefix: String,generation: UUID): Map[String,List[String]] = Map(

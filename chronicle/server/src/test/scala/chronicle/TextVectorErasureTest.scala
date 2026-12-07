@@ -162,6 +162,8 @@ final class TextVectorErasureTest extends munit.FunSuite {
     assertEquals(unit(f.db,space,"b",1000,5.seconds),TextVectorErasure.Taken(3,1,2))
     assertEquals((keys(f,space,"b"),queue(f),search(f,"b",4)),(findings(3 until 5),Nil,List(again -> 1.0)))
     // 2,500 queued keys of one owner and a pass whose units take 1,000: three units, the last of 500; one line.
+    // The vectors that the case plants, here and below, are [1,0,0]: a unit vector that a 2-byte float holds, which
+    // the store's conversion leaves as it is (the specification's section 17, A14), cast as a statement is given one.
     f.db.transaction { c =>
       Sql.exec(c,s"INSERT INTO ${space.vectors}(owner,text_key,embedding) SELECT 'c',sha256(convert_to('planted '||i,'UTF8')),'[1,0,0]'::${space.parameter} FROM generate_series(1,2500) i")
       Sql.exec(c,"INSERT INTO ch_text_erasures(space,owner,text_key) SELECT ?,'c',sha256(convert_to('planted '||i,'UTF8')) FROM generate_series(1,2500) i",space.space)

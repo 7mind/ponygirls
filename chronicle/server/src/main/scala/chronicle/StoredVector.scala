@@ -8,7 +8,7 @@ import java.util.UUID
 /** The stored form of an embedding space's vectors, decided in this one place
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R25, which takes the place of U7.R29 of
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md). A space has one form, recorded with its row
-  * for good (`ch_embedding_spaces.vector_form`, migration 042, SV.R1): [[StoredVector.Piece]] for every space that
+  * for good (`ch_embedding_spaces.vector_form`, migration 043, SV.R1): [[StoredVector.Piece]] for every space that
   * was registered without a form, [[StoredVector.Text]] for a space whose row says `text`. A value of this type
   * answers, for one space, what the start and the statements that write, copy, read, test, rank, clear and erase its
   * vectors take from the form.
@@ -21,7 +21,7 @@ import java.util.UUID
   * Where in its transaction (the same section, A10). A start of another process locks tables exclusively at every
   * start, in one transaction and in the order of its migrations, and keeps each to that transaction's end:
   * ch_chunks first (migration 001), ch_generations (008) and the registry's ch_index_profiles (011) among those
-  * after it; the registry's ch_embedding_spaces at the first application of migration 042 alone. A transaction
+  * after it; the registry's ch_embedding_spaces at the first application of migration 043 alone. A transaction
   * that holds one of them and then asks for one that the start locked earlier waits for the start while the start
   * waits for it, and PostgreSQL ends one of the two. So a transaction that the release before the forms had asks
   * for those tables in the order in which it asked for them in that release, on a space of either form. A read of
@@ -36,7 +36,7 @@ sealed trait StoredVector {
 }
 object StoredVector {
   /** The names of the stored forms that this release serves, as the row of an embedding space names the form of the
-    * space's vectors in `ch_embedding_spaces.vector_form` (migration 042): those of [[Piece]] and of [[Text]]. A
+    * space's vectors in `ch_embedding_spaces.vector_form` (migration 043): those of [[Piece]] and of [[Text]]. A
     * start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
     * registered ([[PostgresLifecycle]]; the specification's section 17, A6); a release that serves a further form
     * lists its name here. */
@@ -90,7 +90,7 @@ object StoredVector {
     val pieces = s"ch_text_pieces_$suffix"
     /** The index of the references by the owner and the key. */
     val piecesIndex = s"${pieces}_text"
-    /** The row trigger of the reference table that queues the key of each reference that goes (migration 042's
+    /** The row trigger of the reference table that queues the key of each reference that goes (migration 043's
       * `ch_queue_text_erasure`, SV.R18). */
     val trigger = s"${pieces}_removed"
     /** The type to which a statement casts a vector that it is given as a parameter. */
@@ -103,6 +103,17 @@ object StoredVector {
       * space is this one: a leg's order, an exact ranking, a second ranking of candidates and an Archive operand's
       * relevance. */
     def distance(stored: String): String = s"$stored <=> ?::$parameter"
+    /** The distance that a leg through the space's index gives out, for the readers of the leg's rows: [[distance]]
+      * with pgvector's `+ 0` (its README, "Iterative index scans": "`+ 0` is needed for Postgres 17+"), another
+      * expression than the one that the leg's scan is ordered by, which stays the bare operator, as the index scan
+      * needs it ([[nearest]]). The index's order is approximate: it orders an entry by the inner product of the value
+      * that it holds and the query's, entries that are equal for it come from it in an order that it does not define,
+      * and their stored distances differ. Were the leg's column the expression of its `ORDER BY`, PostgreSQL would
+      * take the leg's rows for sorted by the column (it plans a statement with its parameters' values, and from 17
+      * on hands a materialized relation's order to its readers), and a reader's `ORDER BY distance, …` would be an
+      * incremental sort over the index's order: with a limit, the first rows that arrive, whichever the nearer are.
+      * With another expression a reader sorts the distances themselves. The value is the same. */
+    def output(stored: String): String = s"(${distance(stored)}) + 0"
     /** The source, the order and the limit of a leg through the space's index (SV.R10), for a statement that selects
       * its columns before it (`SELECT … FROM` and this text). The entries of the vector table, `v`, come nearest
       * first to the query's vector ([[distance]]: the statement's last parameter of this text), an entry being one
@@ -164,11 +175,13 @@ object StoredVector {
         (r.getBoolean(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getBoolean(5))).get
     }
     /** The space's five objects for a start that has registered the space, in the start's transaction (SV.R21 as
-      * the specification's section 17 amends it, A2). Where the catalog has none of them, they are made: the tables
+      * the specification's section 17 amends it, A2, and the amendment A15). Where the catalog has none of them and
+      * the space had no row before this start, which registered it (`registers`), they are made: the tables
       * are empty, so nothing is scanned or built over rows. Where it has all five and both indexes are valid,
       * nothing is executed and no lock of them is asked for. Any other state is refused and nothing is made, since
-      * the five are made in one transaction and a state with some of them is a hand's work or a concurrent build
-      * that failed. An index that is missing or invalid while both tables and the trigger are there:
+      * the five are made in one transaction, with the space's row: a state with some of them is a hand's work or a
+      * concurrent build that failed, and a space that had its row before the start and has none of them has lost
+      * them. An index that is missing or invalid while both tables and the trigger are there:
       * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
       * space; a start that built it would do so over a filled table under its own statement timeout. An index of
       * the name on another relation is not the space's, whose own is then missing: refused alike, with the
@@ -176,11 +189,15 @@ object StoredVector {
       * the catalog has none of the five, with the renaming alone, since the start's own statement would find the
       * name taken and the start after it makes the index with its table. The other relation's index is renamed and
       * not dropped: it is that relation's, and where it is a constraint's PostgreSQL does not drop it without the
-      * constraint. A table or the trigger missing while another of the five is there: `internal`; a reference
-      * table given back empty would leave every vector of the space without a reference, and a missing trigger the
-      * erasure's queue without its rows. Before that: a second space of the form `text` whose id begins with the
-      * same digits would be named as this one is, and is refused, `internal`. */
-    def establish(c: Connection): Unit = {
+      * constraint. A table or the trigger missing while another of the five is there, and none of the five for a
+      * space that had its row before this start: `migration-required`, the code whose detail a refused start
+      * prints (Main), with which of the two tables and the trigger the catalog has and the remedy, the database
+      * restored from a backup that has them. A reference table given back empty would leave every vector of the
+      * space without a reference, a missing trigger the erasure's queue without its rows, and both tables given
+      * back empty every published piece of the space without its vector: each silently. Before that: a second
+      * space of the form `text` whose id begins with the same digits would be named as this one is, and is
+      * refused, `internal`. */
+    def establish(c: Connection,registers: Boolean): Unit = {
       Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
         throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
       }
@@ -190,14 +207,15 @@ object StoredVector {
       // What frees a name that an index of another relation has: the new name is the operator's to choose.
       def rename(name: String): String = s"free the name by renaming that index to a new name of the operator's choice, in psql as that relation's owner: ALTER INDEX $name RENAME TO <new name>;"
       // Without its table an index of the space's own is not there: its state is `missing`, or `elsewhere`.
-      if(!vectorTable && !referenceTable && !queueing) {
+      if(registers && !vectorTable && !referenceTable && !queueing) {
         indexes.foreach { (name,_,state,_) =>
           Check(state!="elsewhere","migration-required",s"the name $name of an index of the embedding space $space, which has no table yet, is taken by an index of another relation; before starting this release, ${rename(name)}")
         }
         definitions.foreach(Sql.exec(c,_))
       }
       else {
-        Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
+        def has(there: Boolean): String = if(there) "exists" else "is missing"
+        Check(vectorTable && referenceTable && queueing,"migration-required",s"the embedding space $space of the form text has not all of its two tables and its trigger: the vector table $vectors ${has(vectorTable)}, the reference table $pieces ${has(referenceTable)}, its trigger $trigger ${has(queueing)}; a start makes them together, with their indexes, when it registers a space, and gives none of them back; before starting this release, restore the database from a backup that has them")
         indexes.foreach { (name,table,state,definition) =>
           val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
           Check(state!="elsewhere","migration-required",s"the name $name of an index of $table, the table of the embedding space $space, is taken by an index of another relation; before starting this release, ${rename(name)} then $psql $build;")
@@ -206,22 +224,31 @@ object StoredVector {
         }
       }
     }
-    /** Whether the space stores `vector`, a vector of the space's dimensions that phase W accepted (SV.R4): its
-      * 2-byte form, which the cast to the stored type gives, has a component other than zero and none that is not
-      * finite. The type refuses a component beyond its range, in the middle of a batch; and a vector of norm zero is
-      * one that the index leaves out without an error, so that its pieces would be served by no leg, silently. */
-    def storable(vector: Seq[Double]): Boolean = { val stored=vector.map(half); stored.forall(_.isFinite) && stored.exists(_!=0.0f) }
-    /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
-      * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
-      * `invalid`, [[SearchPolicy.queryVector]]); then the vector scaled to unit length, computed in 8-byte
-      * floats; then each component rounded as the stored type rounds ([[half]]). No component of the result is
-      * beyond the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A
-      * cosine distance is of the two vectors' directions, so the scaling changes no answer. */
-    def query(values: List[Double]): Vector[Float] = {
-      SearchPolicy.queryVector(values,dimensions)
+    /** Whether the space stores `vector`, a vector of the space's dimensions that phase W accepted (SV.R4 as the
+      * specification's section 17 amends it, A14): whether it has a direction, the condition of the conversion
+      * ([[unit]]) and that of the check of a query's vector (SV.R15, [[SearchPolicy.queryVector]]). Every component
+      * is finite as a 4-byte float, and not all are zero as 4-byte floats. Nothing else is refused: a component
+      * beyond the stored type's range, and components that are all below its smallest value, are a direction as
+      * any other, and are stored as the unit vector of it. */
+    def storable(vector: Seq[Double]): Boolean = vector.forall(value => value.isFinite && value.toFloat.isFinite) && vector.exists(_.toFloat!=0.0f)
+    /** The one conversion of the server, of both sides of every distance of the space (SV.R15; SV.R4 as amended,
+      * A14): a vector that a publication stores, and a query's vector. The vector scaled to unit length, computed
+      * in 8-byte floats; then each component rounded as the stored type rounds ([[half]]). Of a vector of the
+      * space's dimensions that has a direction ([[storable]]), which the caller has checked by its own check,
+      * with its own code: else `internal`. So the conversion does not fail: no component of the result is beyond
+      * the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A cosine
+      * distance is of the two vectors' directions, so the scaling changes no answer; and the space's index, which
+      * holds each value scaled to unit length and rounded again, is given one that is of unit length already, as
+      * the index of a space of the form `piece` is (`l2_normalize(embedding)::halfvec`). */
+    def unit(values: Seq[Double]): Vector[Float] = {
+      Check(values.size==dimensions && storable(values),"internal","a vector that an embedding space of the form text converts is of its dimensions and has a direction")
       val norm=math.sqrt(values.map(value => value*value).sum)
       values.map(value => half(value/norm)).toVector
     }
+    /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
+      * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
+      * `invalid`, [[SearchPolicy.queryVector]]); then the conversion ([[unit]]). */
+    def query(values: List[Double]): Vector[Float] = { SearchPolicy.queryVector(values,dimensions); unit(values) }
   }
   object Text {
     val form = "text"

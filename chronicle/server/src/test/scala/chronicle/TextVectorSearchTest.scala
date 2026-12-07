@@ -134,7 +134,9 @@ final class TextVectorSearchTest extends munit.FunSuite {
       val archive=new PostgresArchive(db,store.config)
       val budget=SemanticLegBudget(1,50,10000,64,5000)
       val search=new PostgresSearch(db,archive,store.config,budget,LexicalRanking.production)
-      val many=new PostgresSearch(db,archive,store.config,budget,LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1,SearchPolicy.rankedWindow))
+      // This ranking sends every text to the statement for many matches that reads every matching row, the pinned one,
+      // whatever the session's working memory: the forms through the index of a list's place are withheld.
+      val many=new PostgresSearch(db,archive,store.config,budget,LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1,SearchPolicy.rankedWindow,place=PlaceForms.Withheld))
       val filtered=SearchFilter(Some("main"),None,Some("2000-01-01T00:00:00Z"),None,List("t"))
       def asked(text: String,mode: SearchMode,filter: SearchFilter): SearchQuery = SearchQuery(text,mode,filter,20,0)
       val scope=SessionScope(visible,Nil)
@@ -387,7 +389,8 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }}
 
   test("SV.R10, SV.R15: an Archive operand's distance is the cosine distance between the stored 2-byte vector and the query's vector as the server converts it, through the index and in the exact pass, and its sessions are ranked by it") { text { (store,space) =>
-    // Stored vectors that a 2-byte float holds exactly, each in a session of its own; a query that the rounding moves.
+    // Stored vectors whose direction a 2-byte unit vector holds exactly (A14), each in a session of its own; a query
+    // that the rounding moves.
     val stored=List(List(1.0,0.0,0.0),List(0.5,0.5,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0))
     val sessions=stored.zipWithIndex.map((accepted,index) => publish(store,"a","main",List(s"a text of its own $index" -> accepted)))
     val asked=List(100000.0,33333.0,0.0)
@@ -403,5 +406,29 @@ final class TextVectorSearchTest extends munit.FunSuite {
     // The exact pass of a leg that came back short has the same distances: a budget whose first pass is one entry.
     val exact=new PostgresArchiveIndex(store.db,store.postgres,store.config,SemanticLegBudget(1,50,10000,64,5000))
     assertEquals(exact.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked))).rows.map(_.head.id).toSet,sessions.toSet)
+  }}
+
+  test("SV.R10, a leg's readers: the witnesses of a page's row are the session's pieces nearest by their stored distances, in that order, where the pieces are equal for the index, which returns them in an order that it does not define") { text { (store,space) =>
+    // 120 unit vectors at one angle from the query (a cosine of 0.5625, which a 2-byte float holds), turned about it.
+    // The index orders an entry by the inner product of the value that it holds and the query's, here the first
+    // component alone: all are equal for it. Their stored distances differ, by the rounding of the other two.
+    val count=120; val side=math.sqrt(1-0.5625*0.5625)
+    val sessions=List("first","second","third").map(ring => publish(store,"a","main",List.tabulate(count)(turn => s"a piece of the $ring ring $turn" -> List(0.5625,side*math.cos(turn*2.399),side*math.sin(turn*2.399)))))
+    val asked=List(1.0,0.0,0.0)
+    val compared=space.query(asked).mkString("[",",","]")
+    // By the stored values: every entry is equal for the index; and each session's pieces, sorted here by the
+    // statement's distance, the place and the id, as the contract orders a row's witnesses.
+    val nearest=store.db.transaction { c =>
+      assertEquals(Sql.one(c,s"SELECT count(DISTINCT l2_normalize(v.embedding) <#> ?::${space.parameter}),count(*) FROM ${space.vectors} v",compared)(r => (r.getInt(1),r.getInt(2))),Some((1,3*count)))
+      sessions.map { session =>
+        val rows=Sql.rows(c,s"SELECT v.embedding <=> ?::${space.parameter},sc.ordinal,sc.id::text FROM ch_search_chunks sc${space.referred("sc.id")} WHERE sc.session_id=?",compared,session)(r => (r.getDouble(1),r.getInt(2),r.getString(3)))
+        assertEquals((rows.size,rows.map(_._1).distinct.size>count/2),(count,true),"the pieces of a ring are at many distances")
+        session -> rows.sorted.take(ArchiveSearchPolicy.maximumMatches).map(row => s"m${row._2}")
+      }.toMap
+    }
+    val query=ArchiveQuery("mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,true); val parsed=ArchiveExpression.parse(query.expression)
+    val found=store.archiveIndex.sourceSearch("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked)),ReadBudget.unrestricted)
+    assertEquals(found.page.rows.map(_.head.id).toSet,sessions.toSet)
+    found.page.rows.zip(found.evidence).foreach((row,evidence) => assertEquals(evidence.matches.map(_.span.messageId),nearest(row.head.id),s"the witnesses of ${row.head.id}"))
   }}
 }

@@ -3,37 +3,38 @@ package chronicle
 import java.sql.{Connection,SQLException}
 import scala.util.Using
 
-/** Migration 042 and the start by the form of the configured space
+/** Migration 043 and the start by the form of the configured space
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it, and the
   * negative cases N9 to N11): what the migration makes and what it locks; the gate of the index over the search rows
   * by form; the five objects of a space of the form `text`, made where the catalog has none, found where it has all,
   * and every other state refused. Each case on a database of its own, which nothing but the case starts: the catalog
   * that a case takes back to the release before the migration, or takes an object out of, is no other suite's. A
-  * space of the form `text` is one whose row the case plants before the start: no start registers one yet. */
+  * space of the form `text` is one that a start of the case registers (SV.R1): none is planted, since a start
+  * refuses a space that had its row before it and has not its objects (the specification's amendment A15). */
 final class TextFormStartTest extends munit.FunSuite {
-  private val migration: String = Using.resource(getClass.getResourceAsStream("/042_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  private val migration: String = Using.resource(getClass.getResourceAsStream("/043_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
   private val lockTimeout = "55P03"
   private def execute(c: Connection,sql: String): Unit = Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
   /** A database of the case's own, started once with the fixtures' configuration. */
   private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("text_form")(config => OwnedDatabase.service(config) { db => db.initialize(); run(config,db) })
-  /** The catalog as the release before migration 042 leaves it, on a database that a start has migrated: what the
+  /** The catalog as the release before migration 043 leaves it, on a database that a start has migrated: what the
     * migration makes is taken back, with its row of the ledger. A space that is registered there has no form. */
-  private def before042(c: Connection): Unit = {
+  private def before043(c: Connection): Unit = {
     // The tables of the spaces that a start of this build registered in the form text go first, with their triggers
     // of the migration's function: the release before has none of them.
     TextVectorInvariant.registered(c).foreach(text => List(text.pieces,text.vectors).foreach(table => execute(c,s"DROP TABLE IF EXISTS $table")))
     migrationTakenBack.foreach(execute(c,_))
   }
   /** The index over the search rows of the dimensions of `config`'s space, as a start of the release before the unit
-    * builds it for the space that it registers (U7.R7): what [[before042]] does not give back to a database whose
+    * builds it for the space that it registers (U7.R7): what [[before043]] does not give back to a database whose
     * space this build's first start registered in the form text, which asks for none. */
   private def indexedAsBefore(config: Config): Unit = operator(config,StoredVector.Piece.indexBuild(config.embedding.dimensions))
   private val migrationTakenBack=List(
     "DROP TRIGGER IF EXISTS ch_immutable_source_owner ON ch_sources","DROP FUNCTION IF EXISTS ch_immutable_source_owner()",
     "DROP FUNCTION IF EXISTS ch_queue_text_erasure()","DROP TABLE IF EXISTS ch_text_erasures",
     "ALTER TABLE ch_search_chunks ALTER COLUMN embedding SET NOT NULL","ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form",
-    "DELETE FROM ch_schema_migrations WHERE version=42")
-  /** What migration 042 makes, as the catalog has it: the definitions, each line absent where its object is; and the
+    "DELETE FROM ch_schema_migrations WHERE version=43")
+  /** What migration 043 makes, as the catalog has it: the definitions, each line absent where its object is; and the
     * identities of the objects (the column's number, the queue's relation, the functions, the trigger), by which a
     * second application is seen to have made none of them again. */
   private def made(c: Connection): (List[String],List[String]) = {
@@ -46,7 +47,7 @@ final class TextFormStartTest extends munit.FunSuite {
       lines("SELECT 'queue '||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('ch_text_erasures') AND contype<>'n' ORDER BY 1")++
       lines("SELECT 'function '||proname FROM pg_proc WHERE proname IN('ch_queue_text_erasure','ch_immutable_source_owner') ORDER BY 1")++
       lines("SELECT 'trigger '||pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='ch_sources'::regclass AND tgname='ch_immutable_source_owner'")++
-      lines("SELECT 'ledger '||version FROM ch_schema_migrations WHERE version=42")
+      lines("SELECT 'ledger '||version FROM ch_schema_migrations WHERE version=43")
     val identities=
       lines("SELECT 'form column '||attnum FROM pg_attribute WHERE attrelid='ch_embedding_spaces'::regclass AND attname='vector_form' AND NOT attisdropped")++
       lines("SELECT 'queue '||to_regclass('ch_text_erasures')::oid WHERE to_regclass('ch_text_erasures') IS NOT NULL")++
@@ -63,7 +64,7 @@ final class TextFormStartTest extends munit.FunSuite {
     "queue PRIMARY KEY (space, owner, id)",
     "function ch_immutable_source_owner","function ch_queue_text_erasure",
     "trigger CREATE TRIGGER ch_immutable_source_owner BEFORE UPDATE OF owner ON public.ch_sources FOR EACH ROW EXECUTE FUNCTION ch_immutable_source_owner()",
-    "ledger 42")
+    "ledger 43")
   /** [[made]] of a database of the release before the migration. */
   private val before=(List("search row vector notnull=true"),List.empty[String])
   /** The registered spaces with their forms. */
@@ -83,9 +84,6 @@ final class TextFormStartTest extends munit.FunSuite {
       Sql.rows(c,"SELECT t.tgname||' '||t.oid FROM pg_trigger t WHERE t.tgname=?",text.trigger)(_.getString(1))
   }
   private def text(config: Config): StoredVector.Text = StoredVector.Text(space(config).id,config.embedding.dimensions)
-  /** The row of the embedding space of `config` as a start registers a space of the form `text`. */
-  private def plantedText(db: Database,config: Config): Unit =
-    db.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",space(config).id,space(config).json.noSpaces); () }
   /** The operator's psql session: autocommit, as CREATE INDEX CONCURRENTLY requires. */
   private def operator(config: Config,statements: String*): Unit = OwnedDatabase.connected(config)(c => statements.foreach(execute(c,_)))
   /** The statements that a refusal's text tells the operator to run, in its order. */
@@ -100,16 +98,22 @@ final class TextFormStartTest extends munit.FunSuite {
     assert(detail.contains(lead),detail)
     detail.drop(detail.indexOf(lead)+lead.length).split(';').toList.map(part => part.drop(part.lastIndexOf(": ")+1).trim.replace("<new name>",chosen)).filter(_.nonEmpty)
   }
-  /** A started database of the case's own with a second configuration, of another embedding space, whose row is
-    * planted in the form `text`, and the start under it made: the space's five objects are there. */
+  /** A started database of the case's own with a second configuration, of another embedding space, and the start
+    * under it made, which registered that space in the form `text`: the space's five objects are there. */
   private def textSpace(run: (Config,Database,Config,StoredVector.Text) => Unit): Unit = started { (config,db) =>
     val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-    plantedText(db,next)
     start(next,Database.startupSearchIndexBytes)
     assertEquals(objects(db,text(next)).size,5,objects(db,text(next)).toString)
     run(config,db,next,text(next))
   }
   private def refused(code: String)(body: => Unit): String = { val error=intercept[DomainError](body); assertEquals(error.code,code,error.detail); error.detail }
+  /** The one line that the server prints of a start that `failure` ended (Main.failureLine, the stage `migrate`): the
+    * detail of a refusal is in it only where its code is `migration-required` or `config`. */
+  private def line(failure: Throwable): String = Main.failureLine(ponygirls.runtime.StartFailure.StageFailure("migrate",None,failure))
+  /** The line of a start that is refused because the space `text` has not all of its two tables and its trigger (the
+    * specification's amendment A15), with what the line says of each of the three: `exists` or `is missing`. */
+  private def lost(text: StoredVector.Text,vectors: String,pieces: String,trigger: String): String =
+    s"""chronicle failure stage=migrate code=migration-required error=DomainError message="the embedding space ${text.space} of the form text has not all of its two tables and its trigger: the vector table ${text.vectors} $vectors, the reference table ${text.pieces} $pieces, its trigger ${text.trigger} $trigger; a start makes them together, with their indexes, when it registers a space, and gives none of them back; before starting this release, restore the database from a backup that has them""""
   /** One published session of owner a on the case's database: a chunk and its search row. */
   private def published(config: Config,db: Database): Unit = {
     val store=new PostgresStore(config,IndexProfileCatalog.current(config),db)
@@ -120,9 +124,9 @@ final class TextFormStartTest extends munit.FunSuite {
     } finally store.close()
   }
 
-  test("SV.R21: a start makes what migration 042 makes, on a new database and on one that the release before it left; a second start makes none of it again; the space that the release before registered is of the form piece") { started { (config,db) =>
+  test("SV.R21: a start makes what migration 043 makes, on a new database and on one that the release before it left; a second start makes none of it again; the space that the release before registered is of the form piece") { started { (config,db) =>
     assertEquals(db.transaction(made)._1,migrated,"a new database")
-    db.transaction(before042)
+    db.transaction(before043)
     assertEquals(db.transaction(made),before)
     db.initialize()
     val first=db.transaction(made)
@@ -181,7 +185,7 @@ final class TextFormStartTest extends munit.FunSuite {
   }}
 
   test("SV.R21: a first application of the migration beside an open read of ch_search_chunks waits for it, and at its lock timeout leaves the catalog as it was; once the read has ended it goes through") { started { (config,db) =>
-    db.transaction(before042)
+    db.transaction(before043)
     assertEquals(db.transaction(made),before)
     OwnedDatabase.connected(config) { reader =>
       reader.setAutoCommit(false)
@@ -204,7 +208,7 @@ final class TextFormStartTest extends munit.FunSuite {
 
   test("SV.R21 as amended (A9): a start that applies the migration for the first time and fails after the migration's statements, at its commit, leaves the catalog as the release before the migration had it: no column of forms, the search rows' vector NOT NULL, no trigger on ch_sources, no queue and neither function; the start made again applies the migration") { started { (config,db) =>
     val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-    db.transaction(before042)
+    db.transaction(before043)
     assertEquals(db.transaction(made),before)
     // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
     db.transaction { c =>
@@ -243,7 +247,7 @@ final class TextFormStartTest extends munit.FunSuite {
   test("N10: a start under an unchanged identity on a database of the release before the migration registers no space of the form text and makes no table for the space: it keeps the form piece and its index over the search rows") { started { (config,db) =>
     def relations(): List[String] = db.transaction(c => Sql.rows(c,"SELECT relname FROM pg_class WHERE relname ~ '^ch_text_(vectors|pieces)_' ORDER BY 1")(_.getString(1)))
     def indexed(): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(?)",StoredVector.Piece.index(config.embedding.dimensions))(_.getBoolean(1)))
-    db.transaction(before042); indexedAsBefore(config)
+    db.transaction(before043); indexedAsBefore(config)
     val index=indexed()
     assertEquals(index,Some(true))
     db.initialize()
@@ -265,7 +269,7 @@ final class TextFormStartTest extends munit.FunSuite {
     }
     // A database that the release before left, with its space of the form piece: a space of other dimensions.
     started { (config,db) =>
-      db.transaction(before042); indexedAsBefore(config)
+      db.transaction(before043); indexedAsBefore(config)
       val next=config.copy(embedding=config.embedding.copy(revision="text-form-start",dimensions=7))
       start(next,0L)
       assertEquals((forms(db),objects(db,text(next)).size,pieceIndexed(next,db),textRelations(db).size),(List((space(config).id,"piece"),(space(next).id,"text")).sorted,5,None,2))
@@ -288,7 +292,7 @@ final class TextFormStartTest extends munit.FunSuite {
     // Piece to text, and back: the space of the release before stays as that release wrote it, with its index over
     // the search rows and no table; the new space's tables stay when it is left.
     started { (config,db) =>
-      db.transaction(before042); indexedAsBefore(config)
+      db.transaction(before043); indexedAsBefore(config)
       db.initialize()
       val second=another(config)
       assertEquals((forms(db),textRelations(db),pieceIndexed(config,db)),(List((space(config).id,"piece")),Nil,Some(true)))
@@ -330,7 +334,7 @@ final class TextFormStartTest extends munit.FunSuite {
   }}
 
   test("N7: a space that the release before the unit registered gains nothing of the form text by this build's start and a publication under it: no table of the space, no key in the erasure's queue, and a vector in the row of every chunk and of every search row") { started { (config,db) =>
-    db.transaction(before042); indexedAsBefore(config)
+    db.transaction(before043); indexedAsBefore(config)
     db.initialize()
     published(config,db)
     assertEquals((forms(db),textRelations(db)),(List((space(config).id,"piece")),Nil))
@@ -393,10 +397,9 @@ final class TextFormStartTest extends munit.FunSuite {
     }
   }}
 
-  test("SV.R21 as amended (A2): where none of the space's five objects is there and another table of the schema has an index of the name of one of the space's two, the start, which could not make its own index under the name, is refused, migration-required, with the operator's command, and makes nothing; after it the start makes the five") {
+  test("SV.R21 as amended (A2, A15): where none of the five objects of a space that the start registers is there and another table of the schema has an index of the name of one of the space's two, the start, which could not make its own index under the name, is refused, migration-required, with the operator's command, and makes nothing; after it the start registers the space and makes the five") {
     List[StoredVector.Text => (String,String)](text => (text.index,text.vectors),text => (text.piecesIndex,text.pieces)).foreach { named => started { (config,db) =>
       val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-      plantedText(db,next)
       val (index,own)=named(text(next)); val registered=forms(db)
       def table(): Option[String] = db.transaction(c => Sql.one(c,"SELECT i.indrelid::regclass::text FROM pg_index i WHERE i.indexrelid=to_regclass(?)",index)(_.getString(1)))
       operator(next,s"CREATE INDEX $index ON ch_text_erasures(owner)")
@@ -407,7 +410,7 @@ final class TextFormStartTest extends munit.FunSuite {
       assertEquals((objects(db,text(next)),forms(db)),(left,registered))
       operator(next,printed(taken,"text_form_test_renamed")*)
       start(next,Database.startupSearchIndexBytes)
-      assertEquals((objects(db,text(next)).size,table(),indexed(db,"text_form_test_renamed"),forms(db)),(5,Some(own),Some("ch_text_erasures"),registered))
+      assertEquals((objects(db,text(next)).size,table(),indexed(db,"text_form_test_renamed"),forms(db)),(5,Some(own),Some("ch_text_erasures"),(registered:+(space(next).id,"text")).sorted))
     }}
   }
 
@@ -418,8 +421,10 @@ final class TextFormStartTest extends munit.FunSuite {
   /** A constraint of another table has the name of `index`, an index of the space of `next`, which PostgreSQL lets
     * no one drop without its constraint. The start is refused and makes nothing; the remedy that the refusal prints
     * is carried out as printed, with `chosen` for the name that it leaves to the operator; the start then succeeds,
-    * the index of the name is the space's own, on `own`, and the constraint is there under the chosen name. */
-  private def freedByThePrintedRemedy(db: Database,next: Config,index: String,own: String,chosen: String): Unit = {
+    * the index of the name is the space's own, on `own`, the constraint is there under the chosen name, and the
+    * registry is `remedied`: as it was where the space had its row, and with the space where that start registers
+    * it. */
+  private def freedByThePrintedRemedy(db: Database,next: Config,index: String,own: String,chosen: String,remedied: List[(String,String)]): Unit = {
     val left=objects(db,text(next)); val registered=forms(db)
     assertEquals((indexed(db,index),constrained(db,index)),(Some("ch_text_erasures"),Some("ch_text_erasures UNIQUE (id)")))
     val taken=refused("migration-required")(start(next,Database.startupSearchIndexBytes))
@@ -427,35 +432,45 @@ final class TextFormStartTest extends munit.FunSuite {
     assertEquals((objects(db,text(next)),forms(db)),(left,registered))
     operator(next,printed(taken,chosen)*)
     start(next,Database.startupSearchIndexBytes)
-    assertEquals((objects(db,text(next)).size,indexed(db,index),constrained(db,chosen),forms(db)),(5,Some(own),Some("ch_text_erasures UNIQUE (id)"),registered))
+    assertEquals((objects(db,text(next)).size,indexed(db,index),constrained(db,chosen),forms(db)),(5,Some(own),Some("ch_text_erasures UNIQUE (id)"),remedied))
   }
   private val ownIndexes=List[StoredVector.Text => (String,String)](text => (text.index,text.vectors),text => (text.piecesIndex,text.pieces))
 
   test("SV.R21 as amended (A2): where the space has its two tables and the name of one of its two indexes is that of a constraint of another table, whose index PostgreSQL lets no one drop without the constraint, the start is refused, and after the remedy that the refusal prints, carried out as printed with its build, it succeeds and the constraint is kept") { textSpace { (_,db,next,text) =>
     ownIndexes.map(_(text)).zipWithIndex.foreach { case ((index,own),n) =>
       operator(next,s"DROP INDEX $index",s"ALTER TABLE ch_text_erasures ADD CONSTRAINT $index UNIQUE(id)")
-      freedByThePrintedRemedy(db,next,index,own,s"text_form_test_freed_$n")
+      freedByThePrintedRemedy(db,next,index,own,s"text_form_test_freed_$n",forms(db))
     }
   }}
 
-  test("SV.R21 as amended (A2): where the space has none of its five objects and the name of one of its two indexes is that of a constraint of another table, the start is refused, and after the remedy that the refusal prints, carried out as printed, it makes the five and the constraint is kept") {
+  test("SV.R21 as amended (A2, A15): where a space that the start registers has none of its five objects and the name of one of its two indexes is that of a constraint of another table, the start is refused, and after the remedy that the refusal prints, carried out as printed, it registers the space, makes the five, and the constraint is kept") {
     ownIndexes.foreach { named => started { (config,db) =>
       val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-      plantedText(db,next)
       val (index,own)=named(text(next))
       operator(next,s"ALTER TABLE ch_text_erasures ADD CONSTRAINT $index UNIQUE(id)")
-      freedByThePrintedRemedy(db,next,index,own,"text_form_test_freed")
+      freedByThePrintedRemedy(db,next,index,own,"text_form_test_freed",(forms(db):+(space(next).id,"text")).sorted)
     }}
   }
 
-  test("SV.R21 as amended (A2): a start under a space of the form text one of whose tables, or whose trigger, is missing while another of its five objects is there is refused, internal, and makes nothing: neither an emptied reference table nor a trigger is given back") {
-    val incomplete: StoredVector.Text => String = text => s"the embedding space ${text.space} of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back"
-    List[StoredVector.Text => List[String]](text => List(s"DROP TRIGGER ${text.trigger} ON ${text.pieces}"),text => List(s"DROP TABLE ${text.pieces}"),
-      text => List(s"DROP TABLE ${text.vectors} CASCADE")).foreach { taken => textSpace { (_,db,next,text) =>
+  test("SV.R21 as amended (A15): a start under a registered space of the form text none of whose five objects is there, both tables dropped by a fixture, is refused, migration-required, with the space's id in its line, and makes nothing; a second start is refused alike") { textSpace { (_,db,next,text) =>
+    operator(next,s"DROP TABLE ${text.pieces}",s"DROP TABLE ${text.vectors}")
+    val registered=forms(db)
+    assertEquals((objects(db,text),registered.toMap.get(text.space)),(Nil,Some("text")))
+    List("a start","a second start").foreach { which =>
+      val said=try { start(next,Database.startupSearchIndexBytes); "the start succeeded" } catch { case failure: DomainError => line(failure) }
+      assertEquals((said,objects(db,text),forms(db)),(lost(text,"is missing","is missing","is missing"),Nil,registered),which)
+      assert(said.contains(text.space),said)
+    }
+  }}
+
+  test("SV.R21 as amended (A2, A15): a start under a space of the form text one of whose tables, or whose trigger, is missing while another of its five objects is there is refused, migration-required, with a line that says which of the three the catalog has and the remedy, and makes nothing: neither an emptied reference table nor a trigger is given back") {
+    List[(StoredVector.Text => List[String],StoredVector.Text => String)]((text => List(s"DROP TRIGGER ${text.trigger} ON ${text.pieces}"),lost(_,"exists","exists","is missing")),
+      (text => List(s"DROP TABLE ${text.pieces}"),lost(_,"exists","is missing","is missing")),
+      (text => List(s"DROP TABLE ${text.vectors} CASCADE"),lost(_,"is missing","exists","exists"))).foreach { (taken,said) => textSpace { (_,db,next,text) =>
       operator(next,taken(text)*)
       val left=objects(db,text)
       assert(left.nonEmpty && left.size<5,left.toString)
-      assertEquals(refused("internal")(start(next,Database.startupSearchIndexBytes)),incomplete(text))
+      assertEquals(line(intercept[DomainError](start(next,Database.startupSearchIndexBytes))),said(text))
       assertEquals(objects(db,text),left)
     }}
   }
@@ -466,24 +481,6 @@ final class TextFormStartTest extends munit.FunSuite {
     val found=objects(db,text)
     assertEquals(refused("internal")(start(next,Database.startupSearchIndexBytes)),s"two embedding spaces of the form text whose ids begin with the same 32 digits: ${text.space} and $other")
     assertEquals(objects(db,text),found)
-  }}
-
-  test("a start under a space of the form text that fails at its commit leaves none of the space's five objects, and the space's row as it was; the start made again makes them") { started { (config,db) =>
-    val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-    plantedText(db,next)
-    val registered=forms(db)
-    // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
-    db.transaction { c =>
-      Sql.exec(c,"CREATE FUNCTION text_form_test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted failure at the commit of a start'; END $$")
-      Sql.exec(c,"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON ch_embedding_space_changes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_form_test_fail_commit()")
-    }
-    val failure=try intercept[StorageFailure](start(next,Database.startupSearchIndexBytes)) finally db.transaction { c =>
-      Sql.exec(c,"DROP TRIGGER fail_commit ON ch_embedding_space_changes"); Sql.exec(c,"DROP FUNCTION text_form_test_fail_commit()")
-    }
-    assertEquals(failure.state,Some("P0001"),"the trigger ended the start at its commit")
-    assertEquals((objects(db,text(next)),forms(db)),(Nil,registered))
-    start(next,Database.startupSearchIndexBytes)
-    assertEquals((objects(db,text(next)).size,forms(db)),(5,registered))
   }}
 
   test("SV.R21 as amended (A1): a start whose registration leaves the configured space in another form than the start read before its migrations fails, internal, and leaves nothing") { started { (config,db) =>

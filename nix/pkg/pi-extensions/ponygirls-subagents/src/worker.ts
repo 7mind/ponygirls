@@ -33,7 +33,7 @@ import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExten
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
 import { CHILD_CONTROL_TOOLS, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { MAX_PAYLOAD_BYTES } from "./protocol.ts";
-import { PROTOCOL_VERSION, type InstructionSet } from "./types.ts";
+import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type InstructionSet } from "./types.ts";
 import type { ChannelBinding } from "./protocol.ts";
 import type { DeterministicEntryObserver, InvocationScope } from "./deterministic.ts";
 import { adaptStream, isFacadeLocalCompletion } from "./stream-facade.ts";
@@ -54,6 +54,8 @@ function requestBackendFrame(frame: unknown, gen: GenerationState): Promise<unkn
 }
 
 const PI_VERSION = "1.0.0";
+/** What an error about a part of the SDK that is missing ends with. */
+const SDK_VERIFIED = `(this extension is verified against Pi SDK ${VERIFIED_SDK_VERSION})`;
 const CAPABILITIES = ["proxy-tools", "sequential", "checkpoint", "gate-decision", "control-tools"];
 const TOOL_REQUEST_TIMEOUT_MS = 15 * 60_000;
 const CHECKPOINT_MAX_BYTES = 16 * 1024 * 1024;
@@ -963,7 +965,7 @@ function installOriginalMutateWrapper(session: WorkerSession, mutateRaw: unknown
   const mode: "negative-input" | "drop-totaltokens" = mutateRaw;
   const agent = session.agent;
   if (typeof agent.streamFunction !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const preGuardOriginal: StreamFn = agent.streamFunction;
   let armed = true;
@@ -1013,11 +1015,11 @@ function installOriginalMutateWrapper(session: WorkerSession, mutateRaw: unknown
 async function installOriginalEndBareWrapper(session: WorkerSession): Promise<void> {
   const agent = session.agent;
   if (typeof agent.streamFunction !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const compat = await loadCompat();
   if (typeof compat.createAssistantMessageEventStream !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const createStream = compat.createAssistantMessageEventStream;
   const endBareWrapper: StreamFn = function (
@@ -1081,7 +1083,7 @@ async function installOriginalEndBareWrapper(session: WorkerSession): Promise<vo
 function installOriginalIteratorAccessThrowWrapper(session: WorkerSession): void {
   const agent = session.agent;
   if (typeof agent.streamFunction !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const preGuardOriginal: StreamFn = agent.streamFunction;
   let armed = true;
@@ -1139,11 +1141,11 @@ async function installOriginalEndWithResultWrapper(session: WorkerSession, raw: 
   }
   const agent = session.agent;
   if (typeof agent.streamFunction !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const compat = await loadCompat();
   if (typeof compat.createAssistantMessageEventStream !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const preGuardOriginal: StreamFn = agent.streamFunction;
   let armed = true;
@@ -1205,10 +1207,10 @@ async function installOriginalFaultWrapper(session: WorkerSession): Promise<void
   const mode: "throw-once" | "reject-once" = raw;
   const agent = session.agent;
   if (typeof agent.subscribe !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported subscribe (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported subscribe ${SDK_VERIFIED}`);
   }
   if (typeof agent.streamFunction !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const preGuardOriginal: StreamFn = agent.streamFunction;
   const originalSubscribe = agent.subscribe;
@@ -1235,19 +1237,19 @@ async function installOriginalFaultWrapper(session: WorkerSession): Promise<void
   };
 }
 
-async function decorateProviderGuard(
+export async function decorateProviderGuard(
   session: WorkerSession,
   admitted: { provider: string; id: string; thinkingLevel: string },
   parentProvider: ParentModelProvider | null,
 ): Promise<void> {
   const original: StreamFn = session.agent.streamFunction;
   if (typeof original !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: session agent has no supported streamFunction (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: session agent has no supported streamFunction ${SDK_VERIFIED}`);
   }
   const compat = await loadCompat();
   const createStream = compat.createAssistantMessageEventStream;
   if (typeof createStream !== "function") {
-    throw new Error("MODEL_UNAVAILABLE: pinned SDK has no supported createAssistantMessageEventStream (pinned SDK 1.1.0 required)");
+    throw new Error(`MODEL_UNAVAILABLE: loaded SDK has no supported createAssistantMessageEventStream ${SDK_VERIFIED}`);
   }
   const guard: StreamFn = async function (
     this: unknown,

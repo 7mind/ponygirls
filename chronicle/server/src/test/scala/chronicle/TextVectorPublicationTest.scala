@@ -64,7 +64,18 @@ final class TextVectorPublicationTest extends munit.FunSuite {
   private def references(f: Archive,space: StoredVector.Text): List[(String,String,String)] =
     f.db.transaction(c => Sql.rows(c,s"SELECT ch.value->>'text',r.owner,encode(r.text_key,'hex') FROM ${space.pieces} r JOIN ch_chunks ch ON ch.id=r.chunk ORDER BY ch.generation,ch.ordinal")(r => (r.getString(1),r.getString(2),r.getString(3))))
   private def broken(f: Archive): List[String] = f.db.transaction(TextVectorInvariant.broken)
-  private def rounded(vector: Seq[Double]): Vector[Float] = vector.map(StoredVector.half).toVector
+  /** `value`, below 65,520 in magnitude, rounded to the nearest 2-byte float, a tie to the even one: written out
+    * here and not taken from the server. A 2-byte float below 2^-14, its smallest normal value, is a multiple of
+    * 2^-24; one from there on is a number of eleven significant binary digits. */
+  private def twoBytes(value: Double): Double = { val exponent=math.max(Math.getExponent(value),-14); Math.scalb(Math.rint(Math.scalb(value,10-exponent)),exponent-10) }
+  /** `vector` as a space of the form `text` stores it (SV.R4 as the specification's section 17 amends it, A14), by
+    * the stated rule and not by the server's function: scaled to unit length, computed in 8-byte floats; then each
+    * component rounded as the stored type rounds one, to the nearest 4-byte float and that to the nearest 2-byte
+    * one. */
+  private def unit(vector: Seq[Double]): Vector[Float] = {
+    val norm=math.sqrt(vector.map(value => value*value).sum)
+    vector.map(value => twoBytes((value/norm).toFloat.toDouble).toFloat).toVector
+  }
   /** Messages that are a piece each, with these texts: of the one passage `label`. */
   private def texts(label: String,values: String*): List[Message] = values.toList.zipWithIndex.map((text,position) => message(if(position==0) s"n0-$label" else s"k$position-$label",position,text))
   /** The claim of `owner`'s one queued job and its publication of one problem, each piece with the vector that `of`
@@ -93,10 +104,10 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     }
   }}
 
-  test("SV.R6, SV.R3, SV.R5, SV.R28: a job's pieces of one text store one vector row, the accepted vector rounded to 2-byte floats, and a reference each; a second session of the owner with other summaries and tags finds the rows; another owner's piece of the same text has a row of its own; no row of a piece holds a vector") { text { (f,space) =>
+  test("SV.R6, SV.R3, SV.R5, SV.R28: a job's pieces of one text store one vector row, the accepted vector scaled to unit length and rounded to 2-byte floats (A14), and a reference each; a second session of the owner with other summaries and tags finds the rows; another owner's piece of the same text has a row of its own; no row of a piece holds a vector") { text { (f,space) =>
     val first=f.first("a",texts("alpha","one","two","one","three","two","one")); drain(f.worker)
     val keys=List("one","two","three","four").map(text => text -> StoredVector.key(text)).toMap
-    assertEquals(vectors(f,space),List("one","two","three").map(text => ("a",keys(text),rounded(embedding(text)))).sortBy(_._2))
+    assertEquals(vectors(f,space),List("one","two","three").map(text => ("a",keys(text),unit(embedding(text)))).sortBy(_._2))
     assertEquals(references(f,space),List("one","two","one","three","two","one").map(text => (text,"a",keys(text))))
     assertEquals(broken(f),Nil)
     val second=f.first("a",texts("beta","one","four")); drain(f.worker)
@@ -104,7 +115,7 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     assertEquals(vectors(f,space).map(row => (row._1,row._2)),List("one","two","three","four").map(text => ("a",keys(text))).sortBy(_._2))
     assertEquals(references(f,space).count(_._1=="one"),4)
     f.first("b",texts("alpha","one")); drain(f.worker)
-    assertEquals(vectors(f,space).filter(_._2==keys("one")),List(("a",keys("one"),rounded(embedding("one"))),("b",keys("one"),rounded(embedding("one")))))
+    assertEquals(vectors(f,space).filter(_._2==keys("one")),List(("a",keys("one"),unit(embedding("one"))),("b",keys("one"),unit(embedding("one")))))
     assertEquals(references(f,space).count(_._2=="b"),1)
     assertEquals(broken(f),Nil)
     assertEquals(f.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_chunks WHERE embedding IS NOT NULL")(_.getInt(1))),Some(0))
@@ -117,11 +128,11 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     assert(f.archive.publishProblems(claim,rows))
     val same=StoredVector.key("the same text")
     assertEquals(references(f,space).map(row => (row._1,row._3)),List("the same text" -> same,"the same text" -> same,"another text" -> StoredVector.key("another text")))
-    assertEquals(vectors(f,space).toSet,Set(("a",same,rounded(accepted(0))),("a",StoredVector.key("another text"),rounded(accepted(2)))))
+    assertEquals(vectors(f,space).toSet,Set(("a",same,unit(accepted(0))),("a",StoredVector.key("another text"),unit(accepted(2)))))
     f.archive.ingest("a",ProblemPublicationFixtures.request(List("the same text")))
     val (later,third)=publication(f,"a",_ => List(0.0,0.6,0.8))
     assert(f.archive.publishProblems(later,third))
-    assertEquals(vectors(f,space).filter(_._2==same),List(("a",same,rounded(accepted(0)))))
+    assertEquals(vectors(f,space).filter(_._2==same),List(("a",same,unit(accepted(0)))))
     assertEquals(references(f,space).count(_._3==same),3)
     assertEquals(broken(f),Nil)
   }}
@@ -132,30 +143,64 @@ final class TextVectorPublicationTest extends munit.FunSuite {
     val (claim,rows)=publication(f,"a",ordinal => List(1.0,ordinal.toDouble,0.0))
     assert(f.archive.publishProblems(claim,rows))
     assertEquals((vectors(f,space).size,references(f,space).size),(count-1,count))
-    assertEquals(vectors(f,space).filter(_._2==StoredVector.key("text 0")).map(_._3),List(rounded(List(1.0,0.0,0.0))))
+    assertEquals(vectors(f,space).filter(_._2==StoredVector.key("text 0")).map(_._3),List(unit(List(1.0,0.0,0.0))))
     assertEquals(broken(f),Nil)
   }}
 
-  test("N12, SV.R4: a batch with an accepted vector whose components are all below the smallest 2-byte float, and one with a component of 65,520, are refused as a batch with a vector of other dimensions is, and nothing of the batch is stored") { text { (f,space) =>
+  test("SV.R4 as amended (A14): a batch with a vector whose components are all 1e-30, and one with a component of 100,000, are stored as the unit vector of their direction: the value that the case computes itself, rounded by the stated rule, not from the function") { text { (f,space) =>
     f.archive.ingest("a",ProblemPublicationFixtures.request(List("a text","another text")))
     val claim=ArchiveStateFixtures.claim(f.store,"a")
     val built=ProblemPublicationFixtures.oneProblem(claim)
+    // Each is finite and not all zero as 4-byte floats: what phase W accepts. As it was given, the 2-byte type
+    // holds neither: the first would be all zero, and the second has a component beyond the type's range.
+    val (small,large)=(List(1e-30,1e-30,1e-30),List(100000.0,-75000.0,0.0))
+    val rows=ProblemsPublication.rows(new ProblemsPublication(List(built.chunks(0).copy(vector=small),built.chunks(1).copy(vector=large)),built.passages,built.spans,built.links,built.context))
+    assert(f.archive.publishProblems(claim,rows))
+    assertEquals(vectors(f,space).map(row => row._2 -> row._3).toMap,Map(StoredVector.key("a text") -> unit(small),StoredVector.key("another text") -> unit(large)))
+    // The rule by hand. The directions are 1/√3 three times, and 0.8, -0.6 and 0; a 2-byte float from 0.5 to 1 is a
+    // multiple of 1/2048: the nearest to 0.57735… is 1182/2048, to 0.8 it is 1638/2048, and to 0.6 it is 1229/2048.
+    assertEquals((unit(small),unit(large)),(Vector.fill(3)(0.5771484375f),Vector(0.7998046875f,-0.60009765625f,0.0f)))
+    assertEquals((references(f,space).size,broken(f)),(2,Nil))
+  }}
+
+  test("N12, SV.R4 as amended (A14): a batch with a vector that has a component which is not finite as a 4-byte float, and one whose components are all zero as 4-byte floats, fail the job at its publication stage as a vector of other dimensions does, and store nothing of the batch; nothing else is refused") { text { (f,space) =>
+    f.archive.ingest("a",ProblemPublicationFixtures.request(List("a text","another text")))
+    val claim=ArchiveStateFixtures.claim(f.store,"a")
+    val built=ProblemPublicationFixtures.oneProblem(claim)
+    def batch(second: List[Double]): ProblemRows = ProblemsPublication.rows(new ProblemsPublication(List(built.chunks(0),built.chunks(1).copy(vector=second)),built.passages,built.spans,built.links,built.context))
     def refused(second: List[Double]): (String,String) = {
-      val rows=ProblemsPublication.rows(new ProblemsPublication(List(built.chunks(0),built.chunks(1).copy(vector=second)),built.passages,built.spans,built.links,built.context))
-      val error=intercept[DomainError](f.archive.publishProblems(claim,rows))
+      val error=intercept[DomainError](f.archive.publishProblems(claim,batch(second)))
       assertEquals((stored(f),vectors(f,space),references(f,space)),((0,0),Nil,Nil),second.toString)
       (error.code,error.detail)
     }
     val dimensions=refused(List(1.0,0.0))
     assertEquals(dimensions,("invalid","publication embedding"))
-    // Each is finite and not zero as 4-byte floats: what phase W accepts.
-    assertEquals(refused(List(1e-10,-1e-10,1e-10)),dimensions)
-    assertEquals(refused(List(1.0,65520.0,0.0)),dimensions)
-    assertEquals(refused(List(1.0,-70000.0,0.0)),dimensions)
-    // The largest component that the type takes, and the smallest that it does not round to zero.
-    val edge=ProblemsPublication.rows(new ProblemsPublication(List(built.chunks(0).copy(vector=List(65519.99,0.0,0.0)),built.chunks(1).copy(vector=List(0.0,0.0,5.9604645E-8))),built.passages,built.spans,built.links,built.context))
-    assert(f.archive.publishProblems(claim,edge))
-    assertEquals(vectors(f,space).map(_._3).toSet,Set(Vector(65504.0f,0.0f,0.0f),Vector(0.0f,0.0f,5.9604645E-8f)))
+    // Not finite as a 4-byte float: 1e39 is finite as an 8-byte one.
+    List(List(1.0,1e39,0.0),List(1.0,-1e39,0.0),List(1.0,Double.NaN,0.0),List(Double.NegativeInfinity,0.0,0.0)).foreach(vector => assertEquals(refused(vector),dimensions,vector.toString))
+    // All zero as 4-byte floats: 1e-46 is not zero as an 8-byte one.
+    List(List(1e-46,-1e-46,1e-46),List(0.0,0.0,0.0)).foreach(vector => assertEquals(refused(vector),dimensions,vector.toString))
+    // Nothing else is refused: the smallest 4-byte float as the one component other than zero is a direction.
+    val least=List(0.0,java.lang.Float.MIN_VALUE.toDouble,0.0)
+    assert(f.archive.publishProblems(claim,batch(least)))
+    assertEquals(vectors(f,space).filter(_._2==StoredVector.key("another text")).map(_._3),List(Vector(0.0f,1.0f,0.0f)))
+    assertEquals(broken(f),Nil)
+  }}
+
+  test("SV.R4 as amended (A14): a stored vector read back equals the accepted one scaled to unit length and rounded to 2-byte floats") { text { (f,space) =>
+    val random=new scala.util.Random(20261207L)
+    // Of many lengths, each with components that the 2-byte type takes as they are, and rounds to zero only a zero.
+    val accepted=Vector(List(3.0,4.0,0.0),List(1.0,0.5,0.25),List(-0.001,0.002,0.003))++Vector.fill(60)(List.fill(3)((if(random.nextBoolean()) 1.0 else -1.0)*(0.1+random.nextDouble())*math.pow(10,random.between(-3,4).toDouble)))
+    assert(accepted.flatten.forall(value => math.abs(value)<65520 && (value==0.0 || math.abs(value)>1e-5)))
+    f.archive.ingest("a",ProblemPublicationFixtures.request(accepted.indices.toList.map(place => s"text $place")))
+    val (claim,rows)=publication(f,"a",accepted)
+    assert(f.archive.publishProblems(claim,rows))
+    val read=vectors(f,space).map(row => row._2 -> row._3).toMap
+    accepted.indices.foreach(place => assertEquals(read.get(StoredVector.key(s"text $place")),Some(unit(accepted(place))),accepted(place).toString))
+    assertEquals(read.size,accepted.size)
+    // The rule by hand, of 3, 4, 0: 0.6 and 0.8 as 2-byte floats, 1229/2048 and 1638/2048.
+    assertEquals(unit(accepted(0)),Vector(0.60009765625f,0.7998046875f,0.0f))
+    // Every vector of the case is one that the cast alone would store as another value.
+    assert(accepted.forall(vector => unit(vector)!=vector.map(value => twoBytes(value.toFloat.toDouble).toFloat)))
     assertEquals(broken(f),Nil)
   }}
 

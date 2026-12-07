@@ -11,21 +11,22 @@ import { RECALL_TOOL } from '../src/tool.ts';
 import { RECALL_FIRST_LINE } from '../src/answer.ts';
 import { EXTENSION_NAMES, archivableHistory, archive, journalOf, realSession } from './fixtures.mjs';
 
-// No call here names its sources: each is put to every source of the list, and a session of these tests has no MCP server and no Blabber extension.
+// No call here names its sources: each is put to every source of the list, and a session of these tests has no MCP server, no Blabber extension and no session index.
 const recallCall = (id, args) => ({ id, name: RECALL_TOOL, arguments: args });
 const unregistered = (server, tool) => `its tool mcp__${server}__${tool} is not registered in this session: no MCP server ${server} is configured, or it has not connected in this session (/mcp shows which)`;
-/** The four remote sources as a session without their servers and without Blabber's extension has them, in the order of the list. */
+/** The sources that a session without the MCP servers, Blabber's extension and the session index does not have, in the order of the list. */
 const REMOTE_SILENT = [
   { id: 'haystack', title: 'Haystack', status: 'not-installed', reason: unregistered('haystack', 'retrieve') },
+  { id: 'sessions', title: 'Session index', status: 'not-installed', reason: 'its tool session_recall is not registered in this session' },
   { id: 'chronicle', title: 'Chronicle', status: 'not-installed', reason: unregistered('chronicle', 'search_sessions') },
   { id: 'manure', title: 'Manure', status: 'not-installed', reason: unregistered('manure', 'search') },
   // A tool that is no MCP server's is not registered, and no more is said.
   { id: 'blabber', title: 'Blabber', status: 'not-installed', reason: 'its tool blabber is not registered in this session' },
 ];
 const silentLine = ({ id, title, reason }) => `- ${title} (${id}): not installed; ${reason}\n`;
-const [HAYSTACK_SILENT, CHRONICLE_SILENT, MANURE_SILENT, BLABBER_SILENT] = REMOTE_SILENT;
+const [HAYSTACK_SILENT, SESSIONS_SILENT, CHRONICLE_SILENT, MANURE_SILENT, BLABBER_SILENT] = REMOTE_SILENT;
 /** The sources without hits of a call, in the order of the list: the remote ones with the local ones in their places. */
-const silentWith = ({ historian = [], archive = [] }) => [HAYSTACK_SILENT, ...historian, CHRONICLE_SILENT, ...archive, MANURE_SILENT, BLABBER_SILENT];
+const silentWith = ({ historian = [], archive = [] }) => [HAYSTACK_SILENT, ...historian, SESSIONS_SILENT, CHRONICLE_SILENT, ...archive, MANURE_SILENT, BLABBER_SILENT];
 const journalWithAnEpisode = t => (agentDir, cwd) => journalOf(t, agentDir, cwd).begin('an-earlier-session', 'Gateway restart', ['The KESTREL gateway was restarted at noon', 'The restart cleared the queue']);
 
 test('real Pi: one recall reaches the Historian and the context archive, and a tool_call handler sees the nested calls with their parent', { timeout: 60000 }, async t => {
@@ -51,7 +52,7 @@ test('real Pi: one recall reaches the Historian and the context archive, and a t
   // What the model is told of the tool.
   const declared = f.declared.at(-1).find(tool => tool.name === RECALL_TOOL);
   assert.ok(declared.description.startsWith('Search the records of earlier work with one query, put at once to those of these sources that this session has: haystack ('));
-  assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
+  assert.deepEqual(Object.keys(declared.parameters.properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
   assert.deepEqual(f.errors, []);
 });
 
@@ -63,7 +64,7 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   assert.deepEqual(withdrawn.details.groups.map(group => group.id), ['archive'], 'the archive still answers');
   assert.deepEqual(withdrawn.details.silent, silentWith({ historian: [{ id: 'historian', title: 'Historian', status: 'unavailable',
     reason: "its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode" }] }));
-  assert.ok(withdrawn.content[0].text.endsWith(`\nSources without hits:\n${silentLine(HAYSTACK_SILENT)}- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode\n${silentLine(CHRONICLE_SILENT)}${silentLine(MANURE_SILENT)}${silentLine(BLABBER_SILENT)}`));
+  assert.ok(withdrawn.content[0].text.endsWith(`\nSources without hits:\n${silentLine(HAYSTACK_SILENT)}- Historian (historian): unavailable; its tool historian_recall is withdrawn: the Historian offers it while it is on for this session or this project's journal has an episode\n${silentLine(SESSIONS_SILENT)}${silentLine(CHRONICLE_SILENT)}${silentLine(MANURE_SILENT)}${silentLine(BLABBER_SILENT)}`));
   assert.deepEqual(f.seen.filter(call => call.parent === 'withdrawn').map(call => call.tool), [ARCHIVE_TOOL]);
   assert.deepEqual(f.errors, []);
 
@@ -74,7 +75,7 @@ test('real Pi: a source whose tool is withdrawn is unavailable with the reason, 
   assert.equal(nothing.isError, false, 'a call that reaches no source is still an answer');
   assert.equal(nothing.content[0].text, `${RECALL_FIRST_LINE}\n\nSources without hits:\n${silentLine(HAYSTACK_SILENT)}` +
     // A tool that is no MCP server's is not registered, and no more is said.
-    `- Historian (historian): not installed; its tool historian_recall is not registered in this session\n${silentLine(CHRONICLE_SILENT)}` +
+    `- Historian (historian): not installed; its tool historian_recall is not registered in this session\n${silentLine(SESSIONS_SILENT)}${silentLine(CHRONICLE_SILENT)}` +
     `- Context archive (archive): unavailable; its tool context_recall is withdrawn: the context archive offers it while it is on for this session or this branch has archives\n${silentLine(MANURE_SILENT)}${silentLine(BLABBER_SILENT)}`);
   assert.deepEqual(bare.seen.filter(call => call.parent !== undefined), [], 'nothing was called');
   assert.equal(nothing.nestedCalls, undefined);

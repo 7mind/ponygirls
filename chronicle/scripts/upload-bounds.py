@@ -1123,6 +1123,30 @@ class IndexWatch:
         return time.monotonic()
 
 
+def embedding_space(embedding):
+    """The embedding space of a server whose configuration has the block `embedding`, as the server derives it
+    (ponygirls.retrieval.EmbeddingSpace): its id, the SHA-256 of its descriptor, and the descriptor."""
+    descriptor = json.dumps(['embedding-space-v2', embedding['model'], embedding['revision'], embedding['dimensions'], embedding['sendDimensions'],
+                             embedding['queryPrefix'], embedding['documentPrefix'], 'cosine'], separators=(',', ':'))
+    return hashlib.sha256(descriptor.encode()).hexdigest(), descriptor
+
+
+def plant_piece(embedding):
+    """The row of the embedding space of `embedding`, written before a run's first start on its new database as the
+    release before the stored forms registered a space (Harness.piece has the reasons)."""
+    space, descriptor = embedding_space(embedding)
+    sql("CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL); "
+        "INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'arg0',:'arg1'::jsonb) ON CONFLICT DO NOTHING", space, descriptor)
+
+
+def piece_registered(label, embedding):
+    """After a start: the embedding space of `embedding` is the one registered, of the form `piece`, with the vector
+    index over the search rows of its dimensions."""
+    rows = sql(f"SELECT id, vector_form, to_regclass('ch_search_hnsw_d{embedding['dimensions']}') IS NOT NULL FROM ch_embedding_spaces")
+    check(f'{label}: the run\'s embedding space is the one registered and of the form piece, with the vector index over the search rows',
+          rows == [[embedding_space(embedding)[0], 'piece', 't']], rows)
+
+
 class Harness:
     """One run's server side at the default bounds (spec §9): the default heap and indexing budget, the deployment limits."""
     def __init__(self, root, run):
@@ -1199,6 +1223,31 @@ class Harness:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read())
+
+    # --- the stored form of the embedding space's vectors
+
+    def space(self):
+        """The embedding space of the run's server as the server derives it from its `embedding` block
+        (ponygirls.retrieval.EmbeddingSpace): its id, the SHA-256 of its descriptor, and the descriptor."""
+        return embedding_space(json.loads(self.config.read_text())['embedding'])
+
+    def piece(self):
+        """The form `piece` of the run's embedding space (StoredVector.scala: a vector in the rows of each chunk and of
+        each search row, the vector index over the search rows), planted before the run's first start on its new
+        database. The space's row is written as the release before the stored forms registered a space: into that
+        release's registry (migration 007's table, which has no column of forms), by its statement, which names no form
+        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 043 gives the
+        row the form `piece`: the form of every deployed archive until its first model change. Without the row a start
+        registers the space in the form `text` (no vector in a row, no index over the search rows). For the legs whose
+        own SQL reads and counts the vectors of rows, B and H; and for the legs that start the server of a release
+        before the stored forms, A and E (plant_piece): no such release is started on a database on which a space of
+        the form `text` is registered (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R23)."""
+        plant_piece(json.loads(self.config.read_text())['embedding'])
+
+    def piece_registered(self, label):
+        """After a start: the run's embedding space is the one registered, of the form `piece`, with the vector index
+        over the search rows of its dimensions."""
+        piece_registered(label, json.loads(self.config.read_text())['embedding'])
 
     # --- state
 
@@ -1680,7 +1729,11 @@ def wal_per_raw_byte(phase_name, raw_bytes):
 def run_a(root):
     """A′ (1 GiB): replacement of 1,000,000,000 raw bytes, +5 % append (incremental with L2), the maxFileBytes boundary,
     a 16 MiB session that indexes, the head's indexing verdict, reads with the L3 search target, the L1 downloads; then the
-    S2 -> S1 rollback (down-025, the S1 binary with workers) and the same verdicts."""
+    S2 -> S1 rollback (down-025, the S1 binary with workers) and the same verdicts.
+    On an embedding space of the form `piece`, planted before the first start (Harness.piece): the S1 binary is a
+    release before the stored forms, which is started on no database with a space of the form `text`
+    (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R23), so the rollback that this leg makes is of a
+    database without one."""
     s1 = Path(os.environ['CHRONICLE_S1_SERVER']).resolve(strict=True)
     h = Harness(root, 'A')
     big = Fixture(h.collector.sessions('--u8-a--') / 'big.jsonl', 'u8-a-big')
@@ -1690,7 +1743,9 @@ def run_a(root):
     note(f'fixture big {json.dumps(big.summary())} in {time.monotonic() - started:.1f} s')
     # Stage l5: the uploads go to a server without workers, so revision 1's job is superseded by the append before any
     # lane claims it (a running job would index revision 1 whole, then revision 2 again).
+    h.piece()
     h.start('A-S2-uploads' if STAGE == 'l5' else 'A-S2', mode='serve-standby' if STAGE == 'l5' else 'serve')
+    h.piece_registered('A')
     with Phase('A1 replacement upload of the 1 GB session'):
         h.uploaded('A1', h.collector.once('A1 replacement'), 1, 1)
         session, first = h.stored('A1', big, 1, False)
@@ -1789,7 +1844,9 @@ def run_b(root):
     """B′ (≥ 4 GiB): 4,400,000,000 raw bytes with records of 9-20 MiB (large parts), appended to, the collector direct
     (U8 finding 1); pages holding the large records through the CLI; downloads ≥ 4 GiB byte-exact; the L3 search target
     and its spread against an A run (UPLOAD_BOUNDS_COMPARE_A); the head's indexing verdict while other sessions index;
-    stage l5: then a ≈ 1 % append to the indexed head and its incremental publication (incremental_append)."""
+    stage l5: then a ≈ 1 % append to the indexed head and its incremental publication (incremental_append).
+    On an embedding space of the form `piece`, planted before the first start (Harness.piece): the append's accounting
+    is of that form."""
     h = Harness(root, 'B')
     if RESUME:
         return resume_b(h)
@@ -1807,7 +1864,9 @@ def run_b(root):
         fixture.write(int(3 * MiB * max(SCALE, 0.1)))
     note(f'fixture big {json.dumps(big.summary())} in {time.monotonic() - started:.1f} s')
     # Stage l5: the uploads go to a server without workers (as in A), then a server with workers indexes the head.
+    h.piece()
     h.start('B-S2-uploads' if STAGE == 'l5' else 'B-S2', mode='serve-standby' if STAGE == 'l5' else 'serve')
+    h.piece_registered('B')
     with Phase('B1 replacement upload of the 4.4 GB session and four small sessions'):
         h.uploaded('B1', h.collector.once('B1 replacement'), 5, 5)
         session, first = h.stored('B1', big, 1, False)
@@ -1952,6 +2011,7 @@ def resume_b(h):
     check(f'resume: the restored head is revision 2 published with the file\'s {big.bytes:,} bytes and digest',
           head['revision'] == 2 and head['rawBytes'] == big.bytes and head['digest'] == big.sha256() and h.published(session) == 2, head)
     h.start('B-S2-append')
+    h.piece_registered('resume')
     b6 = incremental_append(h, big, session, head)
     s2 = h.stop()
     h.stub.stop()
@@ -2003,7 +2063,9 @@ def incremental_append(h, big, session, previous):
     at the new end equals the new generation's last pieces; the prefix (chunk pages below window K, a rare literal's hits)
     unchanged; semantic and hybrid search, CLI and MCP, find the session first by a chunk the append wrote and by one of the
     first index. Recorded: segment rows, retired search rows, the HNSW index's growth, the lag from the commit to the logged
-    switch, the peak heap, semantic probes while it published (none unavailable)."""
+    switch, the peak heap, semantic probes while it published (none unavailable).
+    Of the form `piece` (Harness.piece): the chunk updates that it bounds are of vectors in rows, which the retirement of
+    a `text` space does not make (it deletes a reference), and the index it measures is the one over the search rows."""
     parent = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
     names = ['lineage', 'version', 'parent', 'pieces', 'lastWindow', 'cutFirstOrdinal', 'cutOpenPassagePieces', 'cutWindows', 'cutBytes']
 
@@ -2196,7 +2258,11 @@ def run_d(root):
 
 def run_e(root):
     """Gate O (test-main-collector.sh, unchanged) against this tree's server: the server at the default heap, -XX:+PrintGC and
-    probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc."""
+    probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc.
+    On an embedding space of the form `piece`, planted before gate O's start of the server, the leg's first
+    (plant_piece): test-raw-compat.sh then starts the base server, a release before the stored forms, which is started
+    on no database with a space of the form `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md,
+    SV.R23), so the way back that it makes is of a database without one."""
     node, entry = packaged(os.environ['MAIN_COLLECTOR'])
     assert shutil.which('git') is not None, 'git on PATH (the collector reads repositories)'
     server_log, probe, probe_stop, collector_log = root / 'server-E.log', root / 'probe-E.txt', root / 'probe-E.stop', root / 'collector-E.log'
@@ -2223,12 +2289,17 @@ exit "${{PIPESTATUS[0]}}"
 """)
     for wrapper in (server_wrapper, collector_wrapper):
         wrapper.chmod(0o700)
+    # The space of the servers that the two scripts start: each writes the example configuration's `embedding` block
+    # with 3 dimensions (test-main-collector.sh, test-raw-compat.sh).
+    embedding = dict(json.loads(Path('chronicle/config.example.json').read_text())['embedding'], dimensions=3)
+    plant_piece(embedding)
     started = time.monotonic()
     result = subprocess.run(['bash', 'chronicle/scripts/test-main-collector.sh'], env=dict(os.environ, CHRONICLE_SERVER=str(server_wrapper), MAIN_COLLECTOR=str(collector_wrapper),
                             CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
     print(result.stdout, result.stderr[-4000:], sep='\n', flush=True)
     passed = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     check('E: gate O passes against the S2 server', result.returncode == 0 and passed and passed[-1]['status'] == 'passed', result.returncode)
+    piece_registered('E', embedding)
     # The probe runs in its own session, so gate O's stop of the server does not end it. The server's measured interval
     # runs from the probe's first 200 to gate O's stop request (SIGTERM, recorded by the wrapper in wall-clock time and
     # placed on the probe's monotonic clock through the last sample before it); the probe must outlive it.
@@ -2677,14 +2748,21 @@ def run_h(root):
     (2) equal exact nearest-neighbour semantic and hybrid answers (exact_answer), (4) equal lexical answers, chunk
     and passage pages and session; (3) every ANN difference is a tie or an approximation (scores shown) and the incremental
     head's ANN recall is not below the two roots'. The stub's annotations make E1X's bounded passages (a passage ends before
-    about every H_PASSAGE_WINDOWS-th window; an open passage's summary changes in every window)."""
+    about every H_PASSAGE_WINDOWS-th window; an open passage's summary changes in every window).
+    On an embedding space of the form `piece`, planted before the first start (Harness.piece): the write accounting
+    (append_bounds: a chunk update for each superseded piece, where a `text` space deletes a reference), the stored
+    content, the exact answers and the ANN leg (stored_content, EXACT_SQL, ANN_LEG_SQL) are of vectors in rows and of the
+    index over the search rows. The `text` form of this leg is not built: it is owed before a rollout that changes into
+    a `text` space (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A4)."""
     h = Harness(root, 'H')
     h.stub.shape(f'bounded {H_PASSAGE_WINDOWS}')
     fixture = Fixture(h.collector.sessions('--acc-h--') / 'session.jsonl', 'acc-h')
     started = time.monotonic()
     fixture.write(int(GiB * SCALE), RARE)
     note(f'fixture {json.dumps(fixture.summary())} in {time.monotonic() - started:.1f} s; stub shape {h.stub.shape_file.read_text()}')
+    h.piece()
     h.start('H-S2-upload', mode='serve-standby')
+    h.piece_registered('H')
     with Phase('H1 root upload'):
         h.uploaded('H1', h.collector.once('H1 root upload'), 1, 1)
         session, head = h.stored('H1', fixture, 1, False)

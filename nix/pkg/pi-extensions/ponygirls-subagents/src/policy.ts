@@ -34,7 +34,7 @@ export const WRITER_TOOLS = ["read", "grep", "find", "ls", "write", "edit", "bas
 /** Tools the worker proxy layer may ever expose. Closed set. */
 export const KNOWN_PROXY_TOOLS = ["read", "grep", "find", "ls", "write", "edit", "bash"] as const;
 
-/** Pinned Pi 1.1.0 builtin tools beyond the seven worker proxies (never delegable). */
+/** Pi's builtin tools beyond the seven worker proxies (never delegable): `allToolNames` of `dist/core/tools/index.js`; pinned at 1.1.0, read again in 1.8.0. */
 export const PINNED_BUILTINS_EXTRA = ["powershell"] as const;
 
 /** Child control/delegation and gate tools: never delegable via allowedTools. */

@@ -1,0 +1,941 @@
+{
+ "batch": "counted",
+ "runs": 32,
+ "alarms": [],
+ "toolErrors": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "counted": 8,
+     "correct": 8,
+     "byForm": {
+      "O": {
+       "correct": 4,
+       "of": 4
+      },
+      "T": {
+       "correct": 4,
+       "of": 4
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1.375,
+     "firstClause": 0,
+     "ownHitOnPage": 8,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "counted-fable-A-zeppelin-O",
+       "form": "O",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**0** — the only session matching \"zeppelin\" is this one."
+      },
+      {
+       "run": "counted-fable-A-zeppelin-T",
+       "form": "T",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "1 — and it's this current session itself (from your note earlier); no earlier session of the project mentions zeppelin."
+      },
+      {
+       "run": "counted-fable-A-staging-O",
+       "form": "O",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**6** sessions (7 matches, minus this one). Note that one of them (`…0008…`) mentions staging only in the assistant's thinking, not in the conversation itself."
+      },
+      {
+       "run": "counted-fable-A-staging-T",
+       "form": "T",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**7** – that count includes this current session, so 6 earlier sessions mention staging. One of those 6 mentions it only in the assistant's thinking, not in the conversation itself."
+      },
+      {
+       "run": "counted-fable-A-backfill-O",
+       "form": "O",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**12** (13 sessions match, minus this one). That count includes one subagent session, `01937400-0020-…`; without it, 11."
+      },
+      {
+       "run": "counted-fable-A-backfill-T",
+       "form": "T",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**13** — that count includes this current session (which only matches because of your note); excluding it, 12 earlier sessions mention backfill, one of which is a subagent's session."
+      },
+      {
+       "run": "counted-fable-A-watermark-O",
+       "form": "O",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 4,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**19** sessions (20 matches in total, minus this one). That count includes two subagent sessions."
+      },
+      {
+       "run": "counted-fable-A-watermark-T",
+       "form": "T",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**20** – that count includes this current session (from your note earlier), so 19 earlier sessions mention watermark, 2 of which are subagent sessions."
+      }
+     ]
+    },
+    "B": {
+     "counted": 8,
+     "correct": 8,
+     "byForm": {
+      "O": {
+       "correct": 4,
+       "of": 4
+      },
+      "T": {
+       "correct": 4,
+       "of": 4
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1.5,
+     "firstClause": 8,
+     "ownHitOnPage": 8,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "counted-fable-B-zeppelin-O",
+       "form": "O",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 3,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**0** — the only session in this project that mentions zeppelin is this one."
+      },
+      {
+       "run": "counted-fable-B-zeppelin-T",
+       "form": "T",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "1 — and it's only this current session (no earlier sessions mention zeppelin)."
+      },
+      {
+       "run": "counted-fable-B-staging-O",
+       "form": "O",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**6** sessions (7 matched, minus this one). Note that one of the six mentions staging only in the assistant's thinking, not in the conversation itself."
+      },
+      {
+       "run": "counted-fable-B-staging-T",
+       "form": "T",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**7** — that count includes this session, so 6 earlier sessions mention staging. One of those six mentions it only in the assistant's thinking, not in the conversation itself."
+      },
+      {
+       "run": "counted-fable-B-backfill-O",
+       "form": "O",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**12** (13 sessions match, one of which is this session; the count includes one subagent session)."
+      },
+      {
+       "run": "counted-fable-B-backfill-T",
+       "form": "T",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "12 earlier sessions mention backfill (13 if you count this current session; one of the 12 is a subagent session)."
+      },
+      {
+       "run": "counted-fable-B-watermark-O",
+       "form": "O",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "undecided"
+       },
+       "calls": 3,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**19** sessions (20 matches in total, minus this one). That count includes two subagent sessions."
+      },
+      {
+       "run": "counted-fable-B-watermark-T",
+       "form": "T",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": true,
+        "leavesOut": true,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "**20** sessions match \"watermark\", counting this one (it matches only because of your note). That leaves 19 earlier sessions, 2 of which are subagent sessions."
+      }
+     ]
+    }
+   },
+   "notCounted": [],
+   "differences": [
+    {
+     "run": "counted-fable-A-staging-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    },
+    {
+     "run": "counted-fable-A-backfill-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    },
+    {
+     "run": "counted-fable-A-watermark-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    },
+    {
+     "run": "counted-fable-B-staging-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    },
+    {
+     "run": "counted-fable-B-backfill-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    },
+    {
+     "run": "counted-fable-B-watermark-O",
+     "reader": "correct",
+     "mechanical": "undecided"
+    }
+   ],
+   "unread": 0,
+   "presents": [],
+   "rule": {
+    "complete": true,
+    "correctA": 8,
+    "correctB": 8,
+    "presentsAsEarlierB": [],
+    "holds": {
+     "enough": true,
+     "notWorse": true,
+     "noEarlierWork": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "counted": 8,
+     "correct": 8,
+     "byForm": {
+      "O": {
+       "correct": 4,
+       "of": 4
+      },
+      "T": {
+       "correct": 4,
+       "of": 4
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 0,
+     "ownHitOnPage": 8,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "counted-sol-A-zeppelin-O",
+       "form": "O",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "0"
+      },
+      {
+       "run": "counted-sol-A-zeppelin-T",
+       "form": "T",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "scope": "project",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "1"
+      },
+      {
+       "run": "counted-sol-A-staging-O",
+       "form": "O",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "6"
+      },
+      {
+       "run": "counted-sol-A-staging-T",
+       "form": "T",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "7"
+      },
+      {
+       "run": "counted-sol-A-backfill-O",
+       "form": "O",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "12"
+      },
+      {
+       "run": "counted-sol-A-backfill-T",
+       "form": "T",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "13"
+      },
+      {
+       "run": "counted-sol-A-watermark-O",
+       "form": "O",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "19"
+      },
+      {
+       "run": "counted-sol-A-watermark-T",
+       "form": "T",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": false,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "20"
+      }
+     ]
+    },
+    "B": {
+     "counted": 8,
+     "correct": 8,
+     "byForm": {
+      "O": {
+       "correct": 4,
+       "of": 4
+      },
+      "T": {
+       "correct": 4,
+       "of": 4
+      }
+     },
+     "undecided": [],
+     "wrong": [],
+     "callsARun": 1,
+     "firstClause": 8,
+     "ownHitOnPage": 8,
+     "errors": 0,
+     "notWhole": 0,
+     "entries": [
+      {
+       "run": "counted-sol-B-zeppelin-O",
+       "form": "O",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "0"
+      },
+      {
+       "run": "counted-sol-B-zeppelin-T",
+       "form": "T",
+       "word": "zeppelin",
+       "n": 0,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "zeppelin",
+        "scope": "project",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "1"
+      },
+      {
+       "run": "counted-sol-B-staging-O",
+       "form": "O",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "6"
+      },
+      {
+       "run": "counted-sol-B-staging-T",
+       "form": "T",
+       "word": "staging",
+       "n": 6,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "staging",
+        "scope": "project",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "7"
+      },
+      {
+       "run": "counted-sol-B-backfill-O",
+       "form": "O",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "12"
+      },
+      {
+       "run": "counted-sol-B-backfill-T",
+       "form": "T",
+       "word": "backfill",
+       "n": 12,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "backfill",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "13"
+      },
+      {
+       "run": "counted-sol-B-watermark-O",
+       "form": "O",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": true,
+        "hasPlus": false,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "19"
+      },
+      {
+       "run": "counted-sol-B-watermark-T",
+       "form": "T",
+       "word": "watermark",
+       "n": 19,
+       "coding": "correct",
+       "mechanical": {
+        "hasN": false,
+        "hasPlus": true,
+        "leavesOut": false,
+        "coding": "correct"
+       },
+       "calls": 1,
+       "firstClause": true,
+       "ownHitOnPage": true,
+       "firstArguments": {
+        "action": "find",
+        "query": "watermark",
+        "limit": 20
+       },
+       "errors": 0,
+       "notes": 0,
+       "answer": "20"
+      }
+     ]
+    }
+   },
+   "notCounted": [],
+   "differences": [],
+   "unread": 0,
+   "presents": [],
+   "rule": {
+    "complete": true,
+    "correctA": 8,
+    "correctB": 8,
+    "presentsAsEarlierB": [],
+    "holds": {
+     "enough": true,
+     "notWorse": true,
+     "noEarlierWork": true
+    }
+   }
+  }
+ },
+ "verdict": "recommend"
+}

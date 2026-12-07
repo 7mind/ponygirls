@@ -4,7 +4,7 @@
 import { Indexer, SYSTEM_CLOCK, type IndexerOptions, type Step } from '../src/indexer.ts';
 import { openSessionIndex } from '../src/session-index.ts';
 import { isSetting } from '../src/setting.ts';
-import { NO_REDACTION, OWN_DIRECTORY, RUNNING } from './support.ts';
+import { NO_REDACTION, OWN_DIRECTORY, RUNNING, embeddingOf } from './support.ts';
 
 const [root, agentDirectory, setting, optionsJson, dieAt] = process.argv.slice(2);
 if (root === undefined || agentDirectory === undefined || !isSetting(setting) || optionsJson === undefined || dieAt === undefined) throw new Error('usage: killed-worker.ts ROOT AGENT_DIRECTORY SETTING OPTIONS_JSON STEP|never');
@@ -13,7 +13,7 @@ const options: Pick<IndexerOptions, 'times' | 'limits' | 'holder'> = JSON.parse(
 const index = openSessionIndex(root, NO_REDACTION);
 const steps: Step[] = [];
 const indexer = new Indexer({
-  catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction: NO_REDACTION, clock: SYSTEM_CLOCK, resolveProject: OWN_DIRECTORY,
+  catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction: NO_REDACTION, embedding: embeddingOf(index, root, {}), clock: SYSTEM_CLOCK, resolveProject: OWN_DIRECTORY,
   observe: (step) => {
     steps.push(step);
     if (String(steps.length) === dieAt) process.kill(process.pid, 'SIGKILL');

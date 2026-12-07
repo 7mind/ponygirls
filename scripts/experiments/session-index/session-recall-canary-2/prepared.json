@@ -1,0 +1,30 @@
+{
+ "checkedAt": "2026-12-06T21:58:17.980Z",
+ "contentSha256": "5f0bf4f23ec72fbecdfe1b66b7ec64cf4da5878f2de32fd06cc6ee9aa433382a",
+ "catalogue": {
+  "files": 45,
+  "byProject": {
+   "tallyboard": 25,
+   "ferrylog": 10,
+   "lampworks": 10
+  },
+  "subagents": 9,
+  "built": true,
+  "unreadFiles": 0,
+  "activityMissingFiles": 0,
+  "setting": "conversation-and-main-activity"
+ },
+ "counts": {
+  "A zeppelin": 0,
+  "A staging": 6,
+  "A backfill": 12,
+  "A watermark": 19,
+  "A quorum": 13,
+  "B zeppelin": 0,
+  "B staging": 6,
+  "B backfill": 12,
+  "B watermark": 19,
+  "B quorum": 13
+ },
+ "faults": []
+}

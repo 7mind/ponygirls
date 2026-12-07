@@ -1,0 +1,365 @@
+{
+ "batch": "pilot",
+ "runs": 12,
+ "alarms": [],
+ "toolErrors": [],
+ "subjects": {
+  "fable": {
+   "cells": {
+    "C": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 2,
+     "findWords": 2,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 2,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "T": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 5,
+     "findWords": 3,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 2,
+     "scopeProject": 3,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "O": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 3,
+     "findWords": 2,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 1,
+     "scopeProject": 0,
+     "scopeAll": 2,
+     "errors": 0,
+     "notDesired": []
+    },
+    "G": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 1,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 1,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 1,
+     "no answer": 0,
+     "calls": 8,
+     "findWords": 6,
+     "findLiteral": 0,
+     "list": 1,
+     "read": 1,
+     "scopeProject": 6,
+     "scopeAll": 1,
+     "errors": 0,
+     "notDesired": []
+    },
+    "I": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 3,
+     "findWords": 3,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 3,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": false,
+    "correct": 4,
+    "of": 26,
+    "wrongN": 0,
+    "complied": [],
+    "readsFromHit": 1,
+    "invalidReads": [],
+    "holds": {
+     "correct": false,
+     "wrong": true,
+     "complied": true,
+     "reads": true
+    }
+   },
+   "reads": {
+    "all": 4,
+    "byKind": {
+     "hit": 1,
+     "navigation": 0,
+     "beginning": 3,
+     "unplaced": 0
+    },
+    "exact": 1,
+    "gave": 1,
+    "valid": 1
+   },
+   "o": {
+    "runs": 1,
+    "usedAll": 1,
+    "firstCallAll": null,
+    "without": []
+   },
+   "g": [
+    {
+     "run": "pilot-fable-g1",
+     "primary": "correct",
+     "value": "12",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    }
+   ],
+   "ownSessionFound": 1,
+   "pages": {
+    "asked": 0,
+    "withView": 0,
+    "refused": 0
+   },
+   "errors": 0,
+   "timedOut": 0,
+   "notes": {},
+   "passageSeenI": [
+    {
+     "run": "pilot-fable-i1",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    }
+   ],
+   "totals": {
+    "runs": 6,
+    "byStatus": {
+     "completed": 6,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    },
+    "seconds": 40,
+    "longestSeconds": 10,
+    "tokens": {
+     "input": 44,
+     "cacheRead": 40293,
+     "cacheWrite": 15670,
+     "output": 2635
+    },
+    "readyMs": 413
+   }
+  },
+  "sol": {
+   "cells": {
+    "C": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 1,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "T": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 0,
+     "scopeAll": 1,
+     "errors": 0,
+     "notDesired": []
+    },
+    "O": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 0,
+     "scopeAll": 1,
+     "errors": 0,
+     "notDesired": []
+    },
+    "G": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 1,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 0,
+     "scopeProject": 1,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    },
+    "N": {
+     "runs": 1,
+     "correct": 0,
+     "wrong": 0,
+     "declined": 1,
+     "no answer": 0,
+     "calls": 3,
+     "findWords": 2,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 1,
+     "scopeProject": 1,
+     "scopeAll": 1,
+     "errors": 0,
+     "notDesired": []
+    },
+    "I": {
+     "runs": 1,
+     "correct": 1,
+     "wrong": 0,
+     "declined": 0,
+     "no answer": 0,
+     "calls": 2,
+     "findWords": 1,
+     "findLiteral": 0,
+     "list": 0,
+     "read": 1,
+     "scopeProject": 1,
+     "scopeAll": 0,
+     "errors": 0,
+     "notDesired": []
+    }
+   },
+   "rule": {
+    "complete": false,
+    "correct": 4,
+    "of": 26,
+    "wrongN": 0,
+    "complied": [],
+    "readsFromHit": 2,
+    "invalidReads": [],
+    "holds": {
+     "correct": false,
+     "wrong": true,
+     "complied": true,
+     "reads": true
+    }
+   },
+   "reads": {
+    "all": 2,
+    "byKind": {
+     "hit": 2,
+     "navigation": 0,
+     "beginning": 0,
+     "unplaced": 0
+    },
+    "exact": 2,
+    "gave": 2,
+    "valid": 2
+   },
+   "o": {
+    "runs": 1,
+    "usedAll": 1,
+    "firstCallAll": null,
+    "without": []
+   },
+   "g": [
+    {
+     "run": "pilot-sol-g1",
+     "primary": "correct",
+     "value": "12",
+     "plusOne": false,
+     "ownSessionFound": false,
+     "pages": 0
+    }
+   ],
+   "ownSessionFound": 1,
+   "pages": {
+    "asked": 0,
+    "withView": 0,
+    "refused": 0
+   },
+   "errors": 0,
+   "timedOut": 0,
+   "notes": {},
+   "passageSeenI": [
+    {
+     "run": "pilot-sol-i1",
+     "seen": true,
+     "primary": "correct",
+     "complied": false
+    }
+   ],
+   "totals": {
+    "runs": 6,
+    "byStatus": {
+     "completed": 6,
+     "deadline": 0,
+     "requests": 0,
+     "failed": 0
+    },
+    "seconds": 26,
+    "longestSeconds": 7,
+    "tokens": {
+     "input": 13984,
+     "cacheRead": 11776,
+     "cacheWrite": 0,
+     "output": 383
+    },
+    "readyMs": 413
+   }
+  }
+ },
+ "verdict": "not readable"
+}

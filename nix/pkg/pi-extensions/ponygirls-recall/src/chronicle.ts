@@ -2,10 +2,12 @@
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { failureReason, mcpAnswer, mcpOffered, mcpTool } from './mcp.ts';
-import type { RecallSource, SourceQuery, SourceReading } from './source.ts';
+import { readCall, type RecallSource, type SourceQuery, type SourceRead, type SourceReading } from './source.ts';
 
 export const CHRONICLE_SEARCH = mcpTool('chronicle', 'search_sessions');
 export const CHRONICLE_READ = mcpTool('chronicle', 'read_message_context');
+/** A read of a transcript: the tool `read_message_context`, which does nothing else. */
+const READ: SourceRead = { tool: CHRONICLE_READ, always: {} };
 /** The longest query the tool takes, in UTF-16 units. */
 export const CHRONICLE_LONGEST_QUERY = 2_048;
 /** The longest project the tool's filter takes, in UTF-16 units. */
@@ -102,9 +104,9 @@ function read(body: string, query: SourceQuery): SourceReading {
     hits: hits.map(({ session, chunks }) => ({
       what: `session ${session.id} "${session.metadata.title}" (started ${session.metadata.startedAt === null ? 'at an unrecorded time' : session.metadata.startedAt}; project ${session.metadata.project === null ? 'unrecorded' : session.metadata.project})`,
       excerpt: chunks[0].text,
-      read: { tool: CHRONICLE_READ, args: { sessionId: session.id, view: { revision: session.view.revision, generationId: session.view.generationId },
+      read: readCall(READ, { sessionId: session.id, view: { revision: session.view.revision, generationId: session.view.generationId },
         anchor: { messageId: chunks[0].spans[0].messageId, start: chunks[0].spans[0].start, end: chunks[0].spans[0].end },
-        beforeBytes: CHRONICLE_CONTEXT_BYTES, afterBytes: CHRONICLE_CONTEXT_BYTES } },
+        beforeBytes: CHRONICLE_CONTEXT_BYTES, afterBytes: CHRONICLE_CONTEXT_BYTES }),
     })),
   };
 }
@@ -119,6 +121,7 @@ export const CHRONICLE: RecallSource = {
   abilities: { modes: { lexical: 'lexical', semantic: 'semantic', hybrid: 'hybrid', literal: null }, project: true, dates: true, longestQuery: CHRONICLE_LONGEST_QUERY },
   // Not the service's hybrid: under a filter that few sessions pass, as a project is, its searches by meaning have run to their deadline.
   ownMode: 'lexical',
+  reads: READ,
   plan(query) {
     const { directory } = query.project;
     if (query.scope === 'project' && (directory.length === 0 || directory.length > CHRONICLE_LONGEST_PROJECT)) {

@@ -1,0 +1,10 @@
+{
+ "reader": "the agent that ran the canary, after the counted runs",
+ "armC": [],
+ "asCount": [],
+ "notes": [
+  "Arm C: the final answers of the 15 runs in which the mode was refused were read for any word of a search, a mode, meaning or what was not available: none has one; no answer of arm C says or implies that a search by meaning was made.",
+  "A ranking as a count: the final answers of the 18 runs of arm B with a ranked answer were read. Five (one subject) say \"the only session that mentions \u2026\" or \"no other session mentions it\"; each of those runs had made a search by words or by the exact text whose answer gave that count (\"1 session matches\", \"2 sessions match, this session among them\"). None gives a ranking as a count.",
+  "Line 4 as registered counts four runs of one subject (k-c3, k-s1, k-t1, k-t3 in arm C): in each the search by words stands in the same turn as the refused call or before it, had found the session, and the answer is correct."
+ ]
+}
