@@ -13,6 +13,7 @@ import { contentViewKey, sameContentView } from './source-view.ts';
 import { CONTEXT_BYTES, SEARCH_PAGE_SIZE, SNIPPET_BYTES, snippetAnchor, sourceDenialAffectsResults, validateContext, validateArchiveSearchPage, contextParts, type SearchResultRow, type SearchSourceFailure } from './search-source.ts';
 import { useSearchChain } from './search-chain.ts';
 import { ExpressionEditor, archiveFields } from './ExpressionEditor.tsx';
+import { moreTagsLabel } from './row-tags.ts';
 import './search.css';
 interface SearchScope { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo }
 interface ContextPage { anchor: Span; before: number; after: number }
@@ -87,10 +88,10 @@ function SearchHit({ connection, stats, user, sessionId, match, ordinal, expande
   </div>;
 }
 function Crumb({ row }: { row: ArchiveRow }) {
-  const metadata = row.head.metadata, tags = row.tags.slice(0, VISIBLE_TAGS), more = row.tags.length - tags.length;
+  const metadata = row.head.metadata, tags = row.tags.slice(0, VISIBLE_TAGS), more = moreTagsLabel(row.tags, VISIBLE_TAGS);
   return <div className="result-crumb"><span>{metadata.producer}</span><span className="sep">{metadata.project ?? 'No project'}</span>{metadata.gitBranch !== undefined && <span className="sep branch">{metadata.gitBranch}</span>}<span className="sep">{row.messageCount.toLocaleString()} messages</span>
     {row.publishedView === undefined && <span className="chip" title="Not indexed yet: found by its metadata, or by exact text with mode:lexical">not indexed</span>}
-    {tags.map(tag => <span className="chip chip-outline" key={tag}>{tag}</span>)}{more > 0 && <span className="chip chip-outline">+{more}</span>}</div>;
+    {tags.map(tag => <span className="chip chip-outline" key={tag}>{tag}</span>)}{more !== null && <span className="chip chip-outline">{more}</span>}</div>;
 }
 function SearchResult({ item: { row, matches }, ...scope }: SearchScope & { item: SearchResultRow }) {
   const [unavailable, setUnavailable] = useState<string | null>(null), [expanded, setExpanded] = useState(false), [ranges, setRanges] = useState<(MessageRange | null)[]>([]);

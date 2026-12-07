@@ -342,6 +342,35 @@ try {
     await context.close();
   });
 
+  await run('a row at the bound of 32 tags says "or more" and that its tags are the first 32; a row below it is rendered as before', async () => {
+    // The first row carries 32 tags (the bound: its conversation may have more), the second 31, the third one.
+    const numbered = count => Array.from({ length: count }, (_, index) => `tag-${String(index).padStart(2, '0')}`), bound = numbered(32), below = numbered(31);
+    const note = 'The first 32 tags in alphabetical order; this conversation may have more.';
+    const { context, page, fixture } = await sceneAt(WIDE, 'light', fixture => { fixture.archiveRows = [fixture.archiveAt(0).with({ tags: bound }), fixture.archiveAt(1).with({ tags: below }), fixture.archiveAt(2)]; });
+    await rows(page).first().waitFor(); await idle(page);
+    const preview = index => rows(page).nth(index).locator('td[data-column-id="Title"] .row-tags'), chipTexts = locator => locator.locator('.chip').evaluateAll(items => items.map(item => [item.className, item.textContent]));
+    // The line under the title: the first three tags, then the count of the carried ones, "or more" at the bound.
+    assert.deepEqual(await chipTexts(preview(0)), [...bound.slice(0, 3).map(tag => ['chip', tag]), ['chip chip-outline', '+29 or more']]);
+    assert.equal(await preview(0).getAttribute('title'), `${bound.join(', ')}\n${note} tag:"name" finds it by any of its tags.`);
+    // Below the bound: the markup and the tooltip the view had before a row's tags were bounded.
+    const producer = index => fixture.archiveRows[index].head.metadata.producer, chip = tag => `<span class="chip">${tag}</span>`;
+    assert.equal(await preview(1).evaluate(element => element.innerHTML), `${below.slice(0, 3).map(chip).join('')}<span class="chip chip-outline">+28</span><span class="cell-sep">${producer(1)}</span>`);
+    assert.equal(await preview(1).getAttribute('title'), below.join(', '));
+    assert.equal(await preview(2).evaluate(element => element.innerHTML), `${chip('tag-2')}<span class="cell-sep">${producer(2)}</span>`);
+    assert.equal(await preview(2).getAttribute('title'), 'tag-2');
+    // The Tags column: every carried tag, and at the bound a last element that is no tag and no control.
+    await chooseTableOption(page, 'Show all columns');
+    const cell = index => rows(page).nth(index).locator('td[data-column-id="Tags"]');
+    assert.deepEqual(await chipTexts(cell(0)), [...bound.map(tag => ['chip', tag]), ['chip chip-outline', 'more…']]);
+    assert.equal(await cell(0).getAttribute('title'), `${bound.join(', ')}\n${note} tag:"name" finds it by any of its tags.`);
+    const more = cell(0).locator('.chip-outline');
+    assert.deepEqual(await more.evaluate(element => [element.tagName, element.getAttribute('title'), element.getAttribute('role'), element.tabIndex, element.closest('a,button') === null]), ['SPAN', note, null, -1, true]);
+    assert.equal(await cell(1).evaluate(element => element.innerHTML), `<span class="cell-chips">${below.map(chip).join('')}</span>`);
+    assert.equal(await cell(1).getAttribute('title'), below.join(', '));
+    assert.equal(await main(page).getByText(/\bof \d+ tags|\ball tags\b|\d+ tags in total/i).count(), 0, 'no total');
+    await context.close();
+  });
+
   await run('the table options menu is keyboard operable, closes on Escape or focus elsewhere and reads nothing', async () => {
     const { context, page, fixture } = await scene(fixture => { fixture.archiveRowCount = 3; });
     const trigger = button(page, 'Conversations table options'), menu = page.getByRole('menu', { name: 'Conversations table options', exact: true }), before = fixture.calls.length;

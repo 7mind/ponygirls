@@ -258,6 +258,19 @@ try {
     assert.equal(await input(page).inputValue(), ''); await barText(page, 'Query edited · Enter to update'); assert.equal(await rows(page).count(), FIRST_BATCH, 'the cleared query keeps its results, dimmed');
     assert.equal(calls(fixture, api.Operation_ArchiveSearch).length, 1); await context.close();
   });
+  await group('a result card at the bound of 32 tags says "or more" after its count; a card below it shows the count as before', async () => {
+    // The first card's row carries 32 tags (the bound: its conversation may have more), the second 31, the third 3.
+    const numbered = count => Array.from({ length: count }, (_, index) => `tag-${String(index).padStart(2, '0')}`), counts = [32, 31, 3];
+    const { page, context } = await scene(f => { f.archiveSearchTransform = result => result.with({ page: result.page.with({ rows: result.page.rows.map((row, index) => index < counts.length ? row.with({ tags: numbered(counts[index]) }) : row) }) }); });
+    await submit(page); await ready(page);
+    const crumb = index => rows(page).nth(index).locator('.result-crumb .chip').evaluateAll(items => items.map(item => [item.className, item.textContent]));
+    const first = numbered(3).map(tag => ['chip chip-outline', tag]);
+    assert.deepEqual(await crumb(0), [...first, ['chip chip-outline', '+29 or more']]);
+    assert.deepEqual(await crumb(1), [...first, ['chip chip-outline', '+28']]);
+    assert.deepEqual(await crumb(2), first);
+    assert.equal(await rows(page).nth(1).locator('.result-crumb').evaluate(element => [...element.querySelectorAll('.chip')].map(item => item.outerHTML).join('')), `${numbered(3).map(tag => `<span class="chip chip-outline">${tag}</span>`).join('')}<span class="chip chip-outline">+28</span>`, 'below the bound: the markup of before');
+    await context.close();
+  });
   await group('metadata and negative criteria keep unindexed rows without fabricated snippets and link the explicit HEAD revision', async () => {
     const { page, fixture, context } = await scene(f => {
       f.archiveSearchScope = api.ArchiveTextScope.ExactLexical; f.archiveSearchRelevance = false;

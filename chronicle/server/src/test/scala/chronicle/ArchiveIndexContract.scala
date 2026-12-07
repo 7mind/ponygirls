@@ -472,6 +472,8 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
   }
   test("a row carries the first 32 of its session's tags in the port's order, on a page of the list and of a search; tag: selects a session by any of its tags, also one its row does not show, and the order by Tags is by the session's first tag") { withStore { s =>
     assertEquals(ArchiveRows.shownTags,32,"the port's number, of every store")
+    // The web's bound (web/src/row-tags.ts) is held to the same file by web/tests/row-tags.test.ts.
+    assertEquals(Wire.parse(java.nio.file.Files.readString(java.nio.file.Path.of("tests/archive-row-tags.json"))).hcursor.get[Int]("shownTags"),Right(ArchiveRows.shownTags),"the bound the web is held to")
     def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
     // Forty tags: three of the metadata and thirty-seven generated ones, given to the pieces from the last to the first.
     // In the port's order: Kiwi-00, kiwi-00, kiwi-01 to kiwi-37, zulu. The row shows the first 32, up to kiwi-30.

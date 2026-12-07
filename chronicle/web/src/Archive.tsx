@@ -6,6 +6,7 @@ import { SettledChainCache, useSettledInfiniteResource } from './infinite.ts';
 import type { ArchiveReadLane } from './archive-requests.ts';
 import { archiveRefreshWait } from './archive-refresh.ts';
 import { incompleteExpression } from './expression.ts';
+import { MORE_TAGS, TAG_BOUND_NOTE, atTagBound, moreTagsLabel, tagsTooltip } from './row-tags.ts';
 import { useInfiniteSentinel } from './InfiniteTrigger.tsx';
 import { ScrollAnchor } from './ScrollAnchor.tsx';
 import { QueryBar, SyntaxHelp, archiveFields, conversationPresets } from './ExpressionEditor.tsx';
@@ -60,16 +61,19 @@ const JOB_STATUS: Readonly<Record<JobState, { label: string; variant: string }>>
 };
 const UNSCHEDULED = { label: 'Unscheduled', variant: 'status status-idle' };
 const jobStatus = (row: ArchiveRow) => row.headJob === undefined ? UNSCHEDULED : JOB_STATUS[row.headJob.state];
-// The sub-line shows the first tags; the cell tooltip lists all of them.
+// The sub-line shows the first tags; the cell tooltip lists the ones the row carries (row-tags.ts: not all of a conversation's, for a row at the bound).
 const SUBLINE_TAGS = 3;
 const chips = (tags: readonly string[]) => tags.map(tag => <span className="chip" key={tag}>{tag}</span>);
-const tagPreview = (tags: readonly string[]) => tags.length === 0 ? <span>No tags</span> : <>{chips(tags.slice(0, SUBLINE_TAGS))}{tags.length > SUBLINE_TAGS && <span className="chip chip-outline">+{tags.length - SUBLINE_TAGS}</span>}</>;
+function tagPreview(tags: readonly string[]) {
+  const more = moreTagsLabel(tags, SUBLINE_TAGS);
+  return tags.length === 0 ? <span>No tags</span> : <>{chips(tags.slice(0, SUBLINE_TAGS))}{more !== null && <span className="chip chip-outline">{more}</span>}</>;
+}
 interface ArchiveColumn { sort: ArchiveSort; label: string; cell: string | undefined; title(row: ArchiveRow): string | undefined; render(row: ArchiveRow, now: number, open: (row: ArchiveRow) => void): ReactNode }
 const columns: readonly ArchiveColumn[] = [
   { sort: ArchiveSort.LastTimestamp, label: 'Last activity', cell: undefined, title: row => row.lastTimestamp, render: (row, now) => { const time = when(row.lastTimestamp, now); return time === null ? 'Not recorded' : <><time dateTime={row.lastTimestamp}>{time.absolute}</time><span className="when-rel">{time.relative}</span></>; } },
   { sort: ArchiveSort.Title, label: 'Conversation', cell: 'col-pin', title: row => `${row.head.metadata.title}\nHEAD r${row.head.revision} · ${row.publishedView === undefined ? 'Not indexed' : `published r${row.publishedView.revision}`}`, render: (row, _now, open) => <>
     <a className="cell-title table-title" href={formatRoute(sessionOf(row))} onClick={event => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); open(row); }}>{row.head.metadata.title || 'Untitled conversation'}</a>
-    <div className="cell-sub row-tags" title={row.tags.join(', ')}>{tagPreview(row.tags)}<span className="cell-sep">{row.head.metadata.producer}</span></div>
+    <div className="cell-sub row-tags" title={tagsTooltip(row.tags)}>{tagPreview(row.tags)}<span className="cell-sep">{row.head.metadata.producer}</span></div>
   </> },
   { sort: ArchiveSort.Owner, label: 'User', cell: undefined, title: row => row.head.ownerId, render: row => row.head.ownerId },
   { sort: ArchiveSort.Project, label: 'Project', cell: undefined, title: row => row.head.metadata.project, render: row => row.head.metadata.project ?? '—' },
@@ -79,7 +83,7 @@ const columns: readonly ArchiveColumn[] = [
   { sort: ArchiveSort.Model, label: 'Model', cell: undefined, title: row => row.head.metadata.model, render: row => row.head.metadata.model ?? '—' },
   { sort: ArchiveSort.Status, label: 'Index status', cell: undefined, title: row => jobStatus(row).label, render: row => { const status = jobStatus(row); return <span className={status.variant}>{status.label}</span>; } },
   { sort: ArchiveSort.MessageCount, label: 'Messages', cell: 'col-num', title: row => row.messageCount.toLocaleString(), render: row => row.messageCount.toLocaleString() },
-  { sort: ArchiveSort.Tags, label: 'Tags', cell: undefined, title: row => row.tags.join(', '), render: row => <span className="cell-chips">{chips(row.tags)}</span> },
+  { sort: ArchiveSort.Tags, label: 'Tags', cell: undefined, title: row => tagsTooltip(row.tags), render: row => <span className="cell-chips">{chips(row.tags)}{atTagBound(row.tags) && <span className="chip chip-outline" title={TAG_BOUND_NOTE}>{MORE_TAGS}</span>}</span> },
 ];
 // Widths include the cell padding; Conversation takes the remaining width (spec §3.1: six default columns of the eleven).
 const COLUMN_WIDTHS: Readonly<Partial<Record<ArchiveSort, { min: number; ideal: number; max: number }>>> = {
