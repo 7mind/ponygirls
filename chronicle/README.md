@@ -1166,7 +1166,10 @@ removal of the embedding parts of ended runs by the archive's and the maintenanc
 store retires the lineage alone until a slice of its own builds the removal. Or it needs a second registered
 embedding space of an annotation identity (`StorePart.SecondSpace`: two registrations of `IndexCheckpointsContract`,
 one of them for one of the two values it is written over, whose other case runs): this store refuses a window's
-decision there until slice A3-4. A
+decision there until slice A3-4. Or it is a case of the stored form of an embedding space's vectors
+(`StorePart.StoredForm`: four registrations of `SearchIndexContract` and four of `StorageMaintenanceContract`): this
+store keeps a vector for each piece and has no form, and the specification of the forms builds nothing here
+(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R24). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 

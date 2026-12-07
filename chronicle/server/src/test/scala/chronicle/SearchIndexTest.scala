@@ -929,7 +929,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   /** The session order of equal scores: the ids' texts. */
   private def byId(sessions: UUID*): List[UUID] = sessions.toList.sortBy(_.toString)
 
-  test("N16, SV.R9: two pieces of one text of one owner that were published with two vectors have, in a space of the form text, one vector, the first that was stored for the owner's text, and so one distance; in a space of the form piece each its own") { withStore { s =>
+  on(searched++List(StorePart.StoredForm)*)("N16, SV.R9: two pieces of one text of one owner that were published with two vectors have, in a space of the form text, one vector, the first that was stored for the owner's text, and so one distance; in a space of the form piece each its own") { withStore { s =>
     // Vectors that a 2-byte float holds exactly: a stored one is the accepted one in both forms.
     val (first,second,between)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
     val diagonal=cosine(between,first)
@@ -954,7 +954,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertScored(scoped,if(s.form==SpaceForm.Text) byId(one,two).map(_ -> 0.0) else List(two -> 1.0,one -> 0.0),"under a scope")
   }}
 
-  test("N17, SV.R28: a piece is ranked by its own owner's vector of its text: of one text that two owners published privately with two vectors, each owner's piece has that owner's, under a scope and through the index") { withStore { s =>
+  on(searched++List(StorePart.Accounts,StorePart.StoredForm)*)("N17, SV.R28: a piece is ranked by its own owner's vector of its text: of one text that two owners published privately with two vectors, each owner's piece has that owner's, under a scope and through the index") { withStore { s =>
     val (east,north)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0))
     val (first,_)=published(s,"a",List("a text of two owners"),List(east))
     val (second,_)=published(s,"b",List("a text of two owners"),List(north))
@@ -982,7 +982,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
   }}
 
-  test("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>
+  on(searched++List(StorePart.StoredForm)*)("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>
     val east=List(1.0,0.0,0.0)
     val (kept,_)=published(s,"a",List("one text in three sessions"),List(east),_.copy(project=Some("kept")))
     val (left,_)=published(s,"a",List("one text in three sessions"),List(east),_.copy(project=Some("left")))
@@ -997,7 +997,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("N21, SV.R15: a query's vector with a component of 100,000 is answered as the unit vector of its direction is, and in a space of the form text so is one whose components are all far below the smallest 2-byte float: the scores are those of that unit vector, rounded to 2-byte floats, and the stored vectors; a vector that is not finite or is all zero as 4-byte floats is refused invalid") { withStore { s =>
+  on(searched++List(StorePart.StoredForm)*)("N21, SV.R15: a query's vector with a component of 100,000 is answered as the unit vector of its direction is, and in a space of the form text so is one whose components are all far below the smallest 2-byte float: the scores are those of that unit vector, rounded to 2-byte floats, and the stored vectors; a vector that is not finite or is all zero as 4-byte floats is refused invalid") { withStore { s =>
     // Stored vectors that a 2-byte float holds exactly.
     val stored=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
     val sessions=stored.zipWithIndex.map((vector,index) => published(s,"a",List(s"a text of its own $index"),List(vector))._1)

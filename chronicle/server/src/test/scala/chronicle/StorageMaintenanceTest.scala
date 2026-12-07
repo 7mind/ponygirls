@@ -435,7 +435,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
   private def nearest(s: ContractStore,reader: String,vector: List[Double]): List[(UUID,Double)] =
     s.search.search(reader,SearchQuery("",SearchMode.Semantic,everything,100,0),Some(vector)).hits.map(hit => hit.session.id -> math.rint(hit.score*1e6)/1e6)
 
-  test("SV.R20, N4, N18: an owner's purge leaves, after one pass, no vector of the texts that only the purged session had among that owner's, and leaves the vector of a text that another session of the owner has and another owner's vector of the same text; the purge itself and the steps between erase nothing, and deletePurged and retire each do") { store { s =>
+  on(worked++List(StorePart.Accounts,StorePart.Search,StorePart.StoredForm)*)("SV.R20, N4, N18: an owner's purge leaves, after one pass, no vector of the texts that only the purged session had among that owner's, and leaves the vector of a text that another session of the owner has and another owner's vector of the same text; the purge itself and the steps between erase nothing, and deletePurged and retire each do") { store { s =>
     val one=embedded(s,"a",fresh(),0,List("a text of both sessions" -> east,"a text of the first alone" -> north))
     val two=embedded(s,"a",fresh(),0,List("a text of both sessions" -> north,"a text of the second alone" -> up))
     val other=embedded(s,"b",fresh(),0,List("a text of both sessions" -> up))
@@ -462,7 +462,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertStored(s,"after a second pass",pair("b","a text of both sessions"))
   }}
 
-  test("N4, SV.R20: a text whose last piece is purged and which the same owner publishes again before the pass keeps its vector, and the new piece is ranked by it; purged in turn, the next pass erases it") { store { s =>
+  on(worked++List(StorePart.Accounts,StorePart.Search,StorePart.StoredForm)*)("N4, SV.R20: a text whose last piece is purged and which the same owner publishes again before the pass keeps its vector, and the new piece is ranked by it; purged in turn, the next pass erases it") { store { s =>
     val first=embedded(s,"a",fresh(),0,List("a text published twice" -> east))
     s.purge(first)
     val again=embedded(s,"a",fresh(),0,List("a text published twice" -> north))
@@ -479,7 +479,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals(nearest(s,"a",up),List(third -> 1.0))
   }}
 
-  test("SV.R17: between a purge's commit and the next pass no search of any mode and no Archive read by a reader who could read the session has a hit of it, and an exact ranking over a scope that held it neither ranks nor counts its pieces") { store { s =>
+  on(worked++List(StorePart.Accounts,StorePart.Search,StorePart.Archive,StorePart.StoredForm)*)("SV.R17: between a purge's commit and the next pass no search of any mode and no Archive read by a reader who could read the session has a hit of it, and an exact ranking over a scope that held it neither ranks nor counts its pieces") { store { s =>
     s.share("a","c")
     val purged=embedded(s,"a",fresh(),0,List("a purged finding" -> east))
     val kept=embedded(s,"a",fresh(),0,List("a kept finding" -> north))
@@ -503,7 +503,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals(nearest(s,"c",north),List(kept -> 1.0))
   }}
 
-  test("SV.R20: a replaced generation's retirement and the removal of an abandoned staged generation leave, after the pass that makes them, no vector of the texts that only they had, and every vector that a served piece of the owner refers to") { store { s =>
+  if(adapter.lastPhase) on(worked++List(StorePart.Search,StorePart.StoredForm)*)("SV.R20: a replaced generation's retirement and the removal of an abandoned staged generation leave, after the pass that makes them, no vector of the texts that only they had, and every vector that a served piece of the owner refers to") { store { s =>
     val replacedSource=fresh()
     val session=embedded(s,"a",replacedSource,0,List("a replaced text" -> east,"a text of both revisions" -> north))
     // The next revision replaces the content; its publication switches, and nothing retires what it replaced.

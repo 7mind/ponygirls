@@ -411,6 +411,12 @@ enum StorePart {
     * window's decision where a second space is registered, until a slice of its own builds the rule of that state
     * there (A3-4). */
   case SecondSpace
+  /** The stored form of the vectors of an embedding space
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R24): `ContractStore.form` and
+    * `ContractStore.textVectors`, and what a store does by the form, a vector for each piece or one for each distinct
+    * text of an owner. A case of a space of the form `text` needs it. The in-memory and the PostgreSQL store have
+    * it; the store on ClickHouse has none, and that specification builds nothing there (SV.R24). */
+  case StoredForm
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
