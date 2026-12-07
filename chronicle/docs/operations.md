@@ -2766,8 +2766,12 @@ alone.
 - **The way back is the backup** (precondition 2). No undo exists, and none is specified. The repository has no
   command of a restore: it is made with the deployment's own tool ("Failure recovery" below), with every process of
   the deployment stopped. For a return to the release before, what is restored is the backup of the order's step 1,
-  taken before this release was installed (a backup taken later serves the release before only if the statement
-  above returned no row on it). Three things hold before the release before is started on the restored database.
+  taken before this release was installed (a backup taken later serves the release before only if it passes two tests,
+  each made on the restored database before that release is started on it: the statement above returns no row; and the
+  statement that tells a space of the form `text`, `SELECT id FROM ch_embedding_spaces WHERE vector_form='text';`
+  ("The one-way step" under "Vectors of a `text` space" below), returns no row, or fails because the column is missing
+  (`ERROR:  column "vector_form" does not exist`), as it does where no start of the release of migration 043 has run).
+  Three things hold before the release before is started on the restored database.
   The deployment's configuration names that database. The service's role is admitted to it and holds its privileges
   there, those on the database itself among them: the rehearsal restored into a database that it had made, and had
   to give the role `CONNECT` and `TEMPORARY` on it. And the embedding identity is the one of the backup's manifest:
@@ -2779,18 +2783,21 @@ alone.
   statement above returns what it returned when the backup was taken (no row, where the installation was not itself
   past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
   search answers.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **The gate of the stored form.** From the release of `main` that brought the gate and migration 041 together on, a
   start is refused on a database in which an embedding space is registered whose vectors are stored in a form that the
   release does not know: `serve`, `serve-standby` and `migrate` end before the start has changed anything, with the
   one line `chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an
   embedding space whose vectors are stored in a form that this release does not know (text); start the release that
   registered it, or a later one"`, which names in its brackets the forms that it found (here `text`; `no form
-  recorded` for a space whose row names none) and says what to start instead. A release built from `main` before that
-  one has no such check. The release of migration 043 registers every new space in the form `text`, which a release
-  that has the gate and not that migration does not know, and knows `piece` and `text` itself: its own gate stays for
-  a form of a later release. So the start that registers a `text` space is a second one-way step: "Vectors of a `text`
-  space" below has its rule, what a release with the gate and a release without it do after it, and the order of a
-  rollout.
+  recorded` for a space whose row names none, which the column of migration 043 does not admit: a run saw the line so
+  only with such a row planted) and says what to start instead. A release built from `main` before that one has no
+  such check. The release of migration 043 registers every new space in the form `text`, which a release that has the
+  gate and not that migration does not know, and knows `piece` and `text` itself: its own gate stays for a form of a
+  later release. So the start that registers a `text` space is a second one-way step: "Vectors of a `text` space"
+  below has its rule, what a release with the gate and a release without it do after it, and the order of a rollout.
 
 Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
 is. It has no Models view either ("The Models view" below).
@@ -2837,10 +2844,14 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   ```
 
   It returns a row for each registered space: its id, which for the space of the configuration is the id of the
-  start's line `embedding manifest adopted id=…` or `embedding manifest kept id=…`, and `piece` or `text`. On a
-  database on which no start of this release has run the column is missing and the statement fails (`ERROR:  column
-  "vector_form" does not exist`); `SELECT version FROM ch_schema_migrations WHERE version=43;` returns a row once a
-  start has applied the migration.
+  start's line of its manifest, and `piece` or `text`. That line is one of three ("What a start does" under "The
+  embedding identity" above): `embedding manifest adopted id=…`; `embedding manifest kept id=…`; or `embedding
+  manifest unverified id=…`, where the block is a reported one whose server could not be asked and the database has a
+  manifest saved, with which the start goes on. A start with the embedding server stopped logged `embedding manifest
+  unverified id=<id> code=model-transport: the saved manifest stays bound` and ended with status 0, and `<id>` was the
+  id of the registry's row. On a database on which no start of this release has run the column is missing and the
+  statement fails (`ERROR:  column "vector_form" does not exist`); `SELECT version FROM ch_schema_migrations WHERE
+  version=43;` returns a row once a start has applied the migration.
 - **The tables of a `text` space.** The start that registers the space makes them, in its first transaction:
 
   | Object | What it is |
@@ -2900,42 +2911,69 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
 
   Each of the three is `exists` or `is missing` as the catalogue has it. Where the trigger alone had been dropped
   the line had `exists`, `exists`, `is missing`; where both tables had been dropped and none of the five was left it
-  had `is missing` three times, at a first start and at a second, and neither start made anything. What the
-  catalogue has of a space's five is read with two statements:
+  had `is missing` three times, at a first start and at a second, and neither start made anything. What the catalogue
+  has of a space's five is read with two statements, which test what a start tests: the schema where the service's
+  sessions make their relations (`current_schema()`), the table that an index is on, and the table that the trigger is
+  on. They are sent in a session of that schema (the run sent them after `SET ROLE` to the service's role; `SELECT
+  current_schema();` says which schema a session has):
 
   ```sql
-  SELECT c.relname, c.relkind, i.indisvalid FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid=c.oid WHERE c.relname IN ('ch_text_vectors_<s>','ch_text_vectors_<s>_hnsw','ch_text_pieces_<s>','ch_text_pieces_<s>_text') ORDER BY 1;
-  SELECT tgname FROM pg_trigger WHERE tgname='ch_text_pieces_<s>_removed' AND NOT tgisinternal;
+  SELECT c.relname, c.relkind, i.indisvalid, i.indrelid::regclass AS on_table FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_index i ON i.indexrelid=c.oid WHERE n.nspname=current_schema() AND c.relname IN ('ch_text_vectors_<s>','ch_text_vectors_<s>_hnsw','ch_text_pieces_<s>','ch_text_pieces_<s>_text') ORDER BY 1;
+  SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='ch_text_pieces_<s>' AND t.tgname='ch_text_pieces_<s>_removed' AND NOT t.tgisinternal;
   ```
 
-  The first returns a row for each of the four relations that is there (`r` for a table, `i` for an index, with `t`
-  where the index is valid), the second the trigger's name where it is there. For a space that has its five they
-  return four rows and one. After the reference table was dropped they returned the vector table and its index,
-  and no trigger; after both tables were dropped, no row.
+  The first returns a row for each of the four names that the schema has (`r` for a table, `i` for an index, with `t`
+  where the index is valid and, as `on_table`, the table that the index is on); the second returns the trigger's name
+  where the reference table has it. An index is the space's own only on the space's table: `on_table` is
+  `ch_text_vectors_<s>` for `ch_text_vectors_<s>_hnsw` and `ch_text_pieces_<s>` for `ch_text_pieces_<s>_text`. What
+  the two returned in a run, on copies of one database:
+
+  | The state | The first statement | The second |
+  |---|---|---|
+  | the space has its five | four rows: the two tables `r`; the two indexes `i`, `t`, each with its own table as `on_table` | the trigger's name |
+  | the trigger dropped | the same four rows | no row |
+  | the reference table dropped (its index and its trigger went with it) | two rows: the vector table and its index | no row |
+  | both tables dropped | no row | no row |
+  | the vector index dropped, and an index of its name made on another table | four rows: the row of `ch_text_vectors_<s>_hnsw` has `i`, `t` and that other table as `on_table` | the trigger's name |
+  | both tables dropped, and the five names made in another schema | no row | no row |
+
+  A start on each state after the first was refused: on the fifth with the refusal of a name that an index of another
+  relation has taken, on the others with the line of the two tables and the trigger.
 
   A second `text` space whose id begins with the same 32 digits as a registered one's is refused `internal` at
   every start under it; a start's line carries the text of a `migration-required` or a `config` refusal only, so
   that line has the code alone.
 - **The tables are not dropped by hand.** Nothing of the service drops a table or an index of a `text` space, and
-  nothing of this release gives a dropped table back: the next start is refused (the table above), `migrate` and
-  `serve` alike, and the remedy that its line names is the only one. What runs on scratch databases showed after a
-  hand's `DROP TABLE` beside a serving process, before any start was made (the vector table cannot go alone:
-  PostgreSQL refuses the statement while the reference table's foreign key names it):
+  nothing of this release gives a dropped table back: the next start under that space is refused (the table above),
+  `migrate` and `serve` alike, and the remedy that its line names is the only one. A start under another space is no
+  test of it. Of the registry a start reads the forms alone, and it looks for the objects of its configuration's space
+  and of no other: it is not refused for the damaged space, which stays registered and damaged, and it repairs
+  nothing. A queued key of that space still fails the erasure, and a queued retirement of search rows of one of its
+  generations still fails, as below. (In a run a start under another embedding identity ended with status 0 and
+  registered its own space. The session that was left was then embedded again and found by meaning; the worker that
+  replaced its generation logged `retirement left to maintenance` with the SQLSTATE `42P01`, and each pass failed with
+  the line below.) What runs on scratch databases showed after a hand's `DROP TABLE` beside a serving process, before
+  any start was made (the vector table cannot go alone: PostgreSQL refuses the statement while the reference table's
+  foreign key names it):
   - Every statement that names a dropped table fails. A reader's search by meaning (the MCP tool `search_sessions`
     in the semantic and the hybrid mode) was answered `unavailable`, "operation failed"; word search answered. A
     text operand of the archive search in the Semantic and the Hybrid mode sends a statement of the same tables
     (read in the code, not run in that state).
   - A publication into the space fails at its batch: its job was `Failed` with the error `worker-fault` at the
     failure stage `Publication`, its five attempts spent.
-  - A maintenance pass fails at its first step that reads the tables, while the erasure's queue or a queued retirement
-    names the space; and a pass ends at its first step that fails, so no pass runs the steps after it, pass after
-    pass, for as long as that lasts. With a key of the space queued, the first erasing unit names the vector table, in
-    `deletePurged`, the pass's second step: each pass that the run waited for failed and logged `epoch maintenance
-    pass failed, next pass in interval=60 seconds: error=ponygirls.runtime.JdbcFailure: database-unavailable`. The
-    stored content of purged sessions is then not deleted, no upload is swept, the pending list of the fragments'
-    index is not merged, no staged generation is removed and nothing is retired. A queued retirement of a generation
-    of the space names the reference table in `retire`, the pass's last step (read in the code, not run). A pass that
-    reached no such statement did not fail.
+  - A maintenance pass fails at its first step that reads the tables, while the erasure's queue or a queued
+    retirement of search rows names the space; and a pass ends at its first step that fails, so no pass runs the steps
+    after it, pass after pass, for as long as that lasts. With a key of the space queued, the first erasing unit names
+    the vector table, in `deletePurged`, the pass's second step: each pass that the run waited for failed and logged
+    `epoch maintenance pass failed, next pass in interval=60 seconds: error=ponygirls.runtime.JdbcFailure:
+    database-unavailable`, and no line of the erasure. The stored content of purged sessions is deleted all the same:
+    the step deletes it whether or not its erasure failed, and fails after that with the erasure's failure. In the run
+    the purged session's epoch and its rows of messages, raw bytes, records and fragments were gone after the first
+    failed pass, and its three keys stayed queued. The steps after `deletePurged` are not run: no upload is swept, the
+    pending list of the fragments' index is not merged, no staged generation is removed (the run's one stayed through
+    both failed passes) and nothing is retired. A queued retirement of search rows of a generation of the space names
+    the reference table in `retire`, the pass's last step (read in the code, not run). A pass that reached no such
+    statement did not fail.
   - With the reference table alone gone, nothing queues a key while the process serves: a purge deleted a
     session's pieces and queued nothing, so the vectors of its texts stay.
 
@@ -2961,6 +2999,11 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   of the batch is stored. These are the conditions of the check of a query's vector. Nothing else is refused: a vector
   with a component beyond the 2-byte type's range, and one whose components are all below its smallest value, are
   stored as the unit vector of their direction.
+  This refusal is named from the code, and the suite's case holds it; no run showed it. The service's embedding client
+  refuses an answer with such a vector first, by the same two conditions: in a run a job one of whose texts was
+  answered with a component of 1e39, and a job one of whose texts was answered 1e-46 in every component, were `Failed`
+  with the error `model-output` at the failure stage `Embedding`, their five attempts spent, and nothing of them was
+  stored.
 - **The erasure.** A vector belongs to an owner's text and to no piece, so it does not go with a piece. Every
   deletion of a reference, by whatever statement (a retirement's unit, a purge's cascade, the removal of a staged
   generation, a row deleted by hand), leaves the reference's space, owner and key in the queue `ch_text_erasures`,
@@ -2983,8 +3026,10 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     ```
 
     `owners`: the owners whose queued keys the call took up, the passed-over ones among them. `erased`: the vectors
-    deleted. `referred`: the distinct keys taken off the queue whose vector a reference names. `passedOver`: the
-    owners whose lock the call was not granted. A pass has the two calls, so it can log two lines for a space.
+    deleted. `referred`: the keys taken off the queue whose vector a reference names. Each unit counts its distinct
+    keys, and the line has the sum over its call's units: a key that two units take, which stands in the queue more
+    than once, is counted twice. `passedOver`: the owners whose lock the call was not granted. A pass has the two
+    calls, so it can log two lines for a space.
   - *What is promised.* A vector whose last reference a commit removed is erased by the next maintenance pass that
     reaches its owner's queued keys, is granted the owner's lock and whose unit succeeds, if no reference names it
     when that unit decides. **No time is promised.** A pass begins 60 s after the one before it has ended, the
@@ -3009,16 +3054,20 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   - *A pass on a database whose spaces are all `piece`* reads the queue twice, one statement in a transaction of
     its own at each of the two places, finds it empty and runs no erasing unit: nothing but a reference table's
     trigger writes the queue. That is all that this release adds to a pass there.
-  - *A unit that fails* fails its step, and a pass ends at its first step that fails: after a failure in
-    `deletePurged` no purged session's stored content is deleted in that pass. A queued key of a space that is not
-    registered as `text` is such a failure, `internal`, at every pass.
+  - *A unit that fails* fails its step, and a pass ends at its first step that fails. In `deletePurged` the purged
+    sessions' stored content is deleted all the same before the step fails with the unit's failure, and the steps
+    after it are not run in that pass. A queued key of a space that is not registered as `text` is such a failure,
+    `internal`, at every pass.
 - **The owner's lock.** For a space and an owner, a publication's batch and an erasing unit exclude each other by one
   advisory lock of a transaction, on `hashtextextended('text-vectors:<id>:<owner>', 0)`. A batch that writes pieces of
   a `text` space takes it shared before it reads or writes a vector or a reference and holds it to the end of its
   transaction: one batch of at most 500 pieces or 8 MiB, not a publication. An erasing unit takes it exclusively,
   before it reads a row, and waits for it at most 5 s (`TextVectorErasure.vectorLockWait`), never more than a quarter
   of its session's lock timeout and never more than half of its session's statement timeout, in whole milliseconds and
-  at least one: 5 s under the service module's defaults of 35 s and 30 s. So while a batch lasts no vector of its
+  at least one: 5 s under the service module's defaults of 35 s and 30 s. A timeout that is not set (0) is no bound.
+  At the floor of one millisecond the two other bounds are not kept: with a lock timeout below 4 ms the unit waits 1
+  ms, which is more than a quarter of it, and with a statement timeout of 1 or 2 ms the statement timeout can end the
+  request first, which is a cancellation and no pass-over (`57014`, below). So while a batch lasts no vector of its
   owner is erased, and while a unit decides no reference of its owner is being written. No batch of another owner or
   of another space waits for the lock, and a purge, a retirement and a search take none.
   - *A unit whose wait runs out is passed over.* It has changed nothing, its owner's keys stay queued, and the
@@ -3034,8 +3083,9 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
 
     Where the batches of an owner in flight outlast the wait at every request, the unit is passed over pass after
     pass, for as long as that lasts: the promise above then says no more than its words.
-  - *A request that is cancelled* (SQLSTATE `57014`: an operator's `pg_cancel_backend`) is no pass-over: it fails
-    the unit, and with it the step and the pass.
+  - *A request that is cancelled* (SQLSTATE `57014`: an operator's `pg_cancel_backend`, or the session's statement
+    timeout where it is so short that it ends the request before the lock's wait has run out) is no pass-over: it
+    fails the unit, and with it the step and the pass.
   - *A batch that arrives while a unit waits* for the same owner's lock is served after that unit. This and the
     order of the three requests are held by the suite's cases; no run of this text showed them.
 - **The first start of this release.** Migration 043 is run by every start and is DDL alone: it writes no row of
@@ -3052,11 +3102,14 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   (under the service module's defaults the statement timeout, 30 s, which is below its lock timeout). Beside another
   serving process the wait can be a cycle: the start holds the tables that its earlier migrations lock at every start,
   and a transaction that has read the registry and then asks for one of those tables, as a worker's claim does, waits
-  for the start while the start waits for it. PostgreSQL then ends one of the two (`deadlock detected`). A start that
-  is ended so, like one that times out, has changed nothing and is started again. So the first start of this release
-  on a database is made while no other process of the deployment serves, where that can be arranged. A repeated
-  application of the migration reads the catalogue and asks for none of the three locks (seen in the same way), so no
-  later start asks for the registry's lock.
+  for the start while the start waits for it. PostgreSQL then ends one of the two (`deadlock detected`). That was seen
+  with two sessions of psql, and not with a start beside a serving process: one session read the registry as a claim
+  does, the other applied migration 009's file and then this migration's for the first time, and the first then asked
+  for `ch_users` as a claim does next. PostgreSQL ended the second with `ERROR:  deadlock detected`; it had changed
+  nothing, and the first went on. A start that is ended so, like one that times out, has changed nothing and is
+  started again. So the first start of this release on a database is made while no other process of the deployment
+  serves, where that can be arranged. A repeated application of the migration reads the catalogue and asks for none of
+  the three locks (seen in the same way), so no later start asks for the registry's lock.
   - *A start that applies migration 042 for the first time as well*: an installation that goes from a release before
     "The place index of the word lists (migration 042)" to this one. Both migrations are applied in the start's first
     transaction, 043 directly after 041 and 042 later, after the word lists' step. So the three locks above are taken
@@ -3119,9 +3172,17 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   - **The rule for a rollout.** A release that has the gate is rolled out, and started on the database, before a
     release that has this one's stored form. A rollback from this release then meets a release that refuses to
     start. Where this release follows a release without the gate, nothing but this text keeps that release from
-    being started on the database after a `text` space is registered, and the way back from such a start is the
-    backup that a change of the model requires before every start that retargets (precondition 2 above); a new
-    database has none.
+    being started on the database after a `text` space is registered, and the way back from such a start is a backup
+    of the whole database taken before the start that registers the first space of the form `text`, whether or not
+    that start retargets anybody. A start registers the space of its configuration where the registry has no row of it
+    ("Which form a space has" above): the first start under an embedding space that the database does not have. Where
+    such a start retargets, the backup is the one that a change of the model requires before every start that
+    retargets (precondition 2 of "A change of the embedding model" above). Where it retargets nobody, that
+    precondition asks for a backup before the installation alone, so this rule asks for the one before the start
+    itself. A start retargets nobody where no owner's target is a registered profile of the deployment's annotation
+    identity on another embedding space ("Who is retargeted" there): as on a database that has no user yet, and where
+    the annotation identity is changed for the same start, so that every owner's target is of another annotation
+    identity. A new database, whose first start registers such a space, has nothing before that start to go back to.
   - **Every way back to an earlier release is closed by it, whether or not the place that gives it says so.** Every
     instruction of this document, of `chronicle/README.md` and of the contract (`chronicle/CONTRACT.md`) that ends in
     the start, or the deployment, of a release before this one is closed on a database on which a space of the form
@@ -3131,7 +3192,8 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038 and 039 and under "Session
     start times and the time filters of search"), "Rollback past OPS" (migration 030), "Rollback to a release before
     the tables" under "The shared account tables, before the credential store moves", "The way back" under "The place
-    index of the word lists" (migration 042), "Switching it off" under "Provider back-off" (rolling back the image)
+    index of the word lists" (migration 042), "The way back is the backup" under "A change of the embedding model"
+    (a restored backup and the release before), "Switching it off" under "Provider back-off" (rolling back the image)
     and "Where it is kept, and for how long" under "The Models view" (migration 041 has no rollback script). In the
     README and the contract: a clause at each rollback that they give. A place that names an earlier release without
     sending an operator to one has no such sentence, as where a section says that an earlier release ignores what its
