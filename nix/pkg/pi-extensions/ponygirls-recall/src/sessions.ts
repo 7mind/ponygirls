@@ -207,8 +207,9 @@ function rankedNoteOf(answer: Ranked): string | null {
     said.push(`the conversation is not all embedded, so some passages rank by words alone: ${embedding.unembedded === null || embedding.countedAgo === null ? 'they are not counted yet'
       : `${embedding.unembedded} had no vector ${ageText(embedding.countedAgo)} ago`}`);
   } else if (embedding.unembedded !== null && embedding.unembedded > 0) {
-    // Complete, and passages without a vector: those have none to come.
-    said.push(`${many(embedding.unembedded, 'passage', 'passages')} cannot be embedded and rank by words alone${embedding.countedAgo === null ? '' : ` (counted ${ageText(embedding.countedAgo)} ago)`}`);
+    // Complete, and passages without a vector: those have none to come. The count is of the whole conversation, of
+    // every session, as the tool says of it, and not of the sessions asked about.
+    said.push(`${many(embedding.unembedded, 'passage', 'passages')} of the whole conversation cannot be embedded and rank by words alone${embedding.countedAgo === null ? '' : ` (counted ${ageText(embedding.countedAgo)} ago)`}`);
   }
   if (answer.notRanked > 0) said.push(`the ranking by meaning was made without ${many(answer.notRanked, 'embedded passage', 'embedded passages')} of the sessions asked about, not in the saved graph yet`);
   if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);
