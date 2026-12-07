@@ -20,8 +20,6 @@ export type SemanticRefusalReason =
   | { readonly kind: 'embedding-failed'; readonly failure: EmbeddingFailure }
   /** The word leg of a hybrid search refuses the query. */
   | { readonly kind: 'words-refused'; readonly refusal: Refusal }
-  /** The search by meaning is not narrowed to groups: a scope of groups is refused, not ignored. */
-  | { readonly kind: 'scope-of-groups' }
   | { readonly kind: 'blank-query' }
   | { readonly kind: 'query-too-long'; readonly units: number; readonly limit: number }
   | { readonly kind: 'limit-out-of-range'; readonly limit: number; readonly minimum: number; readonly maximum: number }
@@ -30,6 +28,7 @@ export type SemanticRefusalReason =
   | { readonly kind: 'beyond-window'; readonly offset: number; readonly limit: number; readonly window: number }
   | { readonly kind: 'offset-beyond-ranked'; readonly offset: number; readonly ranked: number }
   | { readonly kind: 'budget-out-of-range'; readonly vectors: number; readonly milliseconds: number }
+  | { readonly kind: 'save-policy-out-of-range'; readonly afterVectors: number; readonly intervalMilliseconds: number }
   /** A step was asked for while another one of this object was running. */
   | { readonly kind: 'step-running' }
   | { readonly kind: 'cancelled' }
@@ -51,7 +50,6 @@ function describe(reason: SemanticRefusalReason): string {
     case 'held': return reason.hold.kind === 'another-identity' ? 'the embedding service answers under another identity than the adopted one' : 'the index has adopted another manifest since';
     case 'embedding-failed': return `the query could not be embedded (${reason.failure.kind})`;
     case 'words-refused': return `the word search refuses the query (${reason.refusal.kind})`;
-    case 'scope-of-groups': return 'the search by meaning is not narrowed to groups';
     case 'blank-query': return 'the query is blank';
     case 'query-too-long': return `the query has ${reason.units} UTF-16 units, above the limit of ${reason.limit}`;
     case 'limit-out-of-range': return `the limit ${reason.limit} is not a whole number from ${reason.minimum} to ${reason.maximum}`;
@@ -59,6 +57,7 @@ function describe(reason: SemanticRefusalReason): string {
     case 'beyond-window': return `a page of ${reason.limit} from ${reason.offset} does not lie within the best ${reason.window} of a leg`;
     case 'offset-beyond-ranked': return `the offset ${reason.offset} is beyond the ${reason.ranked} ranked chunks`;
     case 'budget-out-of-range': return `a budget of ${reason.vectors} vectors and ${reason.milliseconds} milliseconds is not a whole number of vectors from 1 and a time above 0`;
+    case 'save-policy-out-of-range': return `a graph saved after ${reason.afterVectors} vectors and ${reason.intervalMilliseconds} milliseconds is not a whole number of vectors from 1 and a time from 0`;
     case 'step-running': return 'a step of this object is running';
     case 'cancelled': return 'the call was cancelled';
     case 'closed': return 'the semantic search is closed';

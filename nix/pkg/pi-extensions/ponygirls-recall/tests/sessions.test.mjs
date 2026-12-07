@@ -70,13 +70,11 @@ test('the mapping: no mode and lexical are the tool\'s words, literal its litera
       }
     }
   }
-  // It matches words and exact text only: a search by meaning is not asked of it, and no other mode is put in its place.
-  for (const mode of ['semantic', 'hybrid']) {
-    const { result, calls } = await asked({ mode });
-    assert.deepEqual([result.status, result.reason, calls], ['not-applicable', `it cannot search in mode ${mode}; it has lexical, literal`, []], mode);
-  }
+  // It has no ranking by meaning alone: recall's mode semantic is not asked of it, and no other mode is put in its place.
+  const meaning = await asked({ mode: 'semantic' });
+  assert.deepEqual([meaning.result.status, meaning.result.reason, meaning.calls], ['not-applicable', 'it cannot search in mode semantic; it has lexical, hybrid, literal', []]);
   assert.deepEqual([SESSIONS.abilities.modes, SESSIONS.ownMode, SESSIONS.abilities.project, SESSIONS.abilities.dates],
-    [{ lexical: 'words', literal: 'literal', semantic: null, hybrid: null }, 'words', true, true]);
+    [{ lexical: 'words', literal: 'literal', semantic: null, hybrid: 'hybrid' }, 'words', true, true]);
   // What the heading says was searched: the scope, and the dates as what the tool was asked for.
   const searched = async overrides => (await asked(overrides)).result.searched;
   assert.equal(await searched({}), "the indexed Pi sessions of this session's project, subagents' sessions included");
@@ -460,7 +458,7 @@ test('the texts a model reads name the session index where the other sources are
   assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, sessions, chronicle, manure); every heading says what was searched');
   assert.equal(properties.after.description, 'Only records from this date on: YYYY-MM-DD, or a date and time with its zone. A source that cannot apply a date is not searched; those that can: sessions, chronicle');
   assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, sessions, chronicle, archive, manure, blabber), semantic (by meaning; haystack, chronicle, manure, blabber), ' +
-    "hybrid (by words and meaning; haystack, historian, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
+    "hybrid (by words and meaning; haystack, historian, sessions, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['sessions'] }), [SESSIONS_TOOL]);
 });
 
@@ -529,8 +527,14 @@ test('real Pi, the session index switched on: one recall has its group with hits
   assert.equal(every.details.groups[0].total, 5);
   const before = f.seen.length;
   const meaning = await recallOf(f, 'meaning', { mode: 'semantic' });
-  assert.deepEqual(meaning.details.silent, [{ id: 'sessions', title: 'Session index', status: 'not-applicable', reason: 'it cannot search in mode semantic; it has lexical, literal' }]);
+  assert.deepEqual(meaning.details.silent, [{ id: 'sessions', title: 'Session index', status: 'not-applicable', reason: 'it cannot search in mode semantic; it has lexical, hybrid, literal' }]);
   assert.deepEqual(f.seen.slice(before).map(call => call.tool), [RECALL_TOOL], 'no nested call');
+  // The tool's ranking by meaning and words, in an account that names no embedding service: the real tool refuses, and
+  // the source could not be searched, with the tool's reason; the hits that the same words have in mode words are not shown.
+  const ranked = await recallOf(f, 'ranked', { mode: 'hybrid' });
+  assert.deepEqual(f.seen.filter(call => call.parent === ranked.toolCallId).map(call => [call.tool, call.input]), [[SESSIONS_TOOL, { action: 'find', query: 'kestrel gateway', mode: 'hybrid', scope: 'project', limit: 10 }]]);
+  assert.equal(ranked.content[0].text, `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): failed; Not answered: mode "hybrid" is not available: no embedding service is configured in this account's search settings; modes "words" and "literal" need no embedding service.\n`);
+  assert.deepEqual([ranked.isError, ranked.details.groups], [false, []]);
   // The pane's row of this source, and the same as text: one more row, by the pane's own model.
   const model = recallPaneModel(SOURCES, toolsNow(api), SOURCES.map(source => ({ id: source.id, calls: NO_CALLS, hits: 0, last: null })), 0);
   assert.deepEqual(model.sources.map(row => row.title), ['Haystack', 'Historian', 'Session index', 'Chronicle', 'Context archive', 'Manure', 'Blabber']);

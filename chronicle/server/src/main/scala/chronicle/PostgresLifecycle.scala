@@ -10,7 +10,8 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
   * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
   * builds the index of the embedding parts on; `startupSearchIndexBytes` is the largest table of search rows a start
-  * builds the vector index of the configured dimensions on. `identity` is the embedding identity the process is built
+  * builds the vector index of the configured dimensions on; `startupPlaceIndexBytes` is the largest heap of word lists
+  * a start builds the index of a list's place on. `identity` is the embedding identity the process is built
   * under, and `told` receives what the start settled about it with the ledger of adopted manifests (below).
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
@@ -35,6 +36,12 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * docs/drafts/20261204-2000-chronicle-word-search-spec.md, R25 to R29) and, on an archive within `startupWordRows` and
   * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
   * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them.
+  *
+  * The first phase also makes the index of a list's place (migration 042, `placeIndex`) on a table of lists within
+  * `startupPlaceIndexBytes`, and leaves its expression without planner statistics: where it finds the index with
+  * another statistics target, or with statistics that an `ANALYZE` stored, it sets the target and removes the
+  * statistics, and `report` receives a line for each once the whole start succeeded, as it receives the start's
+  * other progress lines. An earlier release serves unchanged on a database that has the index.
   *
   * The first phase runs at READ COMMITTED, which it sets itself before it takes the start lock: what it reads after the
   * lock is what the starts before it committed, under any default level of the database or the role.
@@ -65,7 +72,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
   * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
   * retargeted and then failed in a later phase is told by the next start that succeeds. */
-final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) extends ArchiveLifecycle {
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,startupSearchIndexBytes,Database.startupPlaceIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
@@ -270,6 +279,67 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       val rows=PostgresLifecycle.notCarriableRows.findFirstMatchIn(String.valueOf(refused.getMessage)).map(_.group(1)).getOrElse(throw refused)
       throw DomainError("migration-required",PostgresLifecycle.tokensRefused(rows))
     }
+  /** Migration 042 builds [[Database.placeIndex]] inside the start's transaction only on a heap of at most
+    * `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an invalid one (an
+    * interrupted concurrent build) at any size, refuse the start with the operator's psql commands, which are the
+    * build and the statistics target of the index's expression ([[Database.placeIndexUnmeasured]]). The table is
+    * migration 036's: before a start has made it the gate measures no byte and finds no index. Asked where
+    * [[placeIndex]] says. */
+  private def requirePlaceIndex(c: Connection,inlineBytes: Long): Unit = {
+    val (index,bytes)=indexAndHeap(c,Database.placeIndex,"ch_search_words")
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    val build=s"${Database.placeIndexBuild}; ${Database.placeIndexUnmeasured};"
+    Check(index!="invalid","migration-required",s"index ${Database.placeIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.placeIndex}; $build")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_words has $bytes bytes, more than the $inlineBytes a start builds index ${Database.placeIndex} on; before starting this release, $psql $build")
+  }
+  /** The index of a list's place (migration 042) and the state the statements that read through it need of it: no
+    * planner statistics of its expression, now and after any `ANALYZE`. Returns the lines of what it corrected.
+    *
+    * The gate ([[requirePlaceIndex]]) was asked once before the start's first migration; it is asked here again, for
+    * what is there now. Then:
+    *
+    *  - The index is valid, the statistics target of its expression is 0 and no statistics of it are stored: the
+    *    migration file finds the index and records itself; nothing is locked and nothing changes.
+    *  - Anything else that the gate admits (no index on a table within the bound; an index that the operator built
+    *    without the second command, or with an `ANALYZE` between the two): the table is locked in `SHARE` mode to
+    *    the end of the start's transaction and the gate is asked a third time, so that what that ask finds the build
+    *    finds: under the lock no other transaction builds or drops an index of the table, writes a list or analyzes
+    *    it. The migration file builds a missing index and sets its target in this transaction. An index that was
+    *    there with another target gets the target 0 by this start's own statement
+    *    ([[Database.placeIndexUnmeasured]]), and statistics that are stored of the expression are removed
+    *    (`pg_clear_attribute_stats`, PostgreSQL 18), each with a line.
+    *
+    * What was established on PostgreSQL 18.7: with the target 0 `ANALYZE` stores no row for the expression; a row
+    * that an `ANALYZE` stored before the target was set stays, through the `ALTER INDEX`, through every later
+    * `ANALYZE` (which neither replaces nor removes it) and through `REINDEX`; `pg_clear_attribute_stats` removes it,
+    * for the table's owner, inside the transaction. A start corrects rather than refuses: both corrections are
+    * catalog statements that read no row of the table, an automatic `ANALYZE` between the operator's two commands is
+    * nobody's error, and a refusal would cost a round trip to the operator for a state that the start can end itself.
+    * A role that may not correct (it does not own the table) fails the start with the statement's failure. The
+    * statistics are looked for in `pg_stats`, where the table's owner sees them; `pg_statistic` itself is not the
+    * service's to read. */
+  private def placeIndex(c: Connection): List[String] = {
+    val own="(SELECT r.oid FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema())"
+    /** Whether the index is valid; the statistics target of its expression (none: the default); how many statistics of it are stored. */
+    def state(): (Boolean,Option[Int],Int) = Sql.one(c,s"SELECT coalesce((SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid=$own),false),(SELECT a.attstattarget FROM pg_attribute a WHERE a.attrelid=$own AND a.attnum=1),(SELECT count(*) FROM pg_stats st WHERE st.schemaname=current_schema() AND st.tablename=?)",
+      Database.placeIndex,Database.placeIndex,Database.placeIndex)(r => (r.getBoolean(1),Option(r.getObject(2)).map(_ => r.getInt(2)),r.getInt(3))).get
+    requirePlaceIndex(c,startupPlaceIndexBytes)
+    if(state()==(true,Some(0),0)) { migrate(c,"042_search_words_place.sql"); Nil } else {
+      Sql.exec(c,"LOCK TABLE ch_search_words IN SHARE MODE")
+      requirePlaceIndex(c,startupPlaceIndexBytes)
+      migrate(c,"042_search_words_place.sql")
+      val (_,target,stored)=state()
+      val retargeted=if(target.contains(0)) Nil else {
+        Sql.exec(c,Database.placeIndexUnmeasured)
+        List(s"index ${Database.placeIndex}: the statistics target of its expression set to 0 (it was ${target.fold("the default")(_.toString)})")
+      }
+      val removed=if(stored==0) Nil else {
+        Sql.exec(c,s"SELECT pg_clear_attribute_stats(current_schema()::text,?,a.attname::text,false) FROM pg_attribute a WHERE a.attrelid=$own AND a.attnum=1",Database.placeIndex,Database.placeIndex)
+        List(s"index ${Database.placeIndex}: the planner statistics of its expression removed")
+      }
+      retargeted++removed
+    }
+  }
   /** The projection of the directory into `ch_users`, written inside the library's installation (its `installing`, at
     * every start: also at one that finds every fingerprint current, since the master switch changes the projection
     * and no fingerprint): every user the store knows is disabled, then each declared user is written with its login,
@@ -294,6 +364,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     var settled=Option.empty[EmbeddingLedger.Settled]
     var changed=Option.empty[EmbeddingSpaceChange.Record]
     var bound=Option.empty[ponygirls.retrieval.AdoptedManifest]
+    var placed=List.empty[String]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -307,6 +378,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     val dimensions=SearchPolicy.dimensions(config)
     requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+    requirePlaceIndex(c,startupPlaceIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -380,6 +452,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       }).install(c,accountsEnabled,directory,directory.users,Some(managed))
     } catch { case failure: AccountFailure => throw DomainError(failure.code,PostgresLifecycle.installationRefused) }
     wordLists(c)
+    // The lists' table is there now: the index of a list's place, and its expression without statistics. Reported once the start succeeded.
+    placed=placeIndex(c)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     // Every user having a target now: the owners of the preferred profile's annotation identity on another embedding
     // space move to it, with their jobs. Then the record that the database holds of the latest retargeting, this
@@ -407,6 +481,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       migrate(c,"017_head_literal_candidates.sql")
     }
     filled.foreach(report)
+    placed.foreach(report)
     settled.foreach(_.lines.foreach(told))
     changed.foreach(record => told(record.line))
     handed.set(bound)

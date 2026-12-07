@@ -100,6 +100,24 @@ object Database {
     * a passage, the metadata lists of 50,000 heads about 7 s at 0.14 ms. */
   val startupWordRows: Int = 10000
   val startupWordHeads: Int = 50000
+  /** The index of migration 042 on a list's place: its session, as the bytes `uuid_send` gives the id, and its
+    * ordinal. The statements for many matches of the MCP search read through it ([[PostgresSearch.statement]],
+    * [[Ranked.Placed]]). It is on the expression and not on `session_id` so that no statement of a release before it
+    * can use it: the operator builds it beside the serving release, and an index on the column itself changed the
+    * plans of that release's statements (docs/drafts/20261204-2000-chronicle-word-search-spec.md, R22). Its
+    * expression has no planner statistics ([[placeIndexUnmeasured]]), as `words` has none: the planner then has one
+    * fixed estimate for it, which grows with the table as its estimate of a word does. */
+  val placeIndex = "ch_search_words_place"
+  /** The operator's build of [[placeIndex]] beside a serving release (psql, autocommit); [[placeIndexUnmeasured]]
+    * follows it. */
+  val placeIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $placeIndex ON ch_search_words(uuid_send(session_id),ordinal)"
+  /** The statistics target 0 of the expression of [[placeIndex]]: `ANALYZE` then stores no statistics of it. It
+    * removes no statistics that an `ANALYZE` stored before it; a start removes those ([[PostgresLifecycle]]). */
+  val placeIndexUnmeasured = s"ALTER INDEX $placeIndex ALTER COLUMN 1 SET STATISTICS 0"
+  /** The largest ch_search_words heap a start builds [[placeIndex]] on, inside its transaction, by the rule of
+    * [[startupCandidateIndexBytes]]. The build reads the table's main heap; the lists are out of line unless they
+    * are short. A threshold of cost. */
+  val startupPlaceIndexBytes: Long = 1024L*1024*1024
   /** Startup diagnostics of imperative accounts: the active ones, which are suspended while the master switch
     * is off, and the rows whose TOTP secret was sealed with a key other than `keyId`. */
   def activeImperativeAccounts(c: Connection): Int = Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")(_.getInt(1)).getOrElse(0)

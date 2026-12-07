@@ -1,0 +1,167 @@
+{
+ "batch": "pilot",
+ "runs": 6,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 5,
+      "tokens": 17070.5,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": null,
+      "tokens": null,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": null,
+      "tokens": null,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 1,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 1,
+      "none": 0,
+      "calls": 10,
+      "tokens": 38119,
+      "notDesired": []
+     },
+     "runs": 3,
+     "hybrid": {
+      "asked": 0,
+      "runs": 0,
+      "byTool": {},
+      "byClass": {},
+      "byAnswer": {},
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 3,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "session_recall": 19,
+      "recall": 1
+     }
+    }
+   },
+   "rule": null
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 2,
+      "correct": 2,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 3,
+      "tokens": 7342,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": null,
+      "tokens": null,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 0,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": null,
+      "tokens": null,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 1,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 1,
+      "none": 0,
+      "calls": 2,
+      "tokens": 7301,
+      "notDesired": []
+     },
+     "runs": 3,
+     "hybrid": {
+      "asked": 0,
+      "runs": 0,
+      "byTool": {},
+      "byClass": {},
+      "byAnswer": {},
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 2,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "session_recall": 7,
+      "recall": 1
+     }
+    }
+   },
+   "rule": null
+  }
+ },
+ "findings": [
+  {
+   "key": "A | session_recall | not whole |    matches in the conversation; assistant: \"All pending migrations apply cleanly on a copy of the staging database.\"",
+   "count": 1,
+   "example": "pilot-fable-A-pilot-k-t5"
+  }
+ ],
+ "verdict": "not readable"
+}

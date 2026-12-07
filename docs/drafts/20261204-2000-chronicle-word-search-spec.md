@@ -466,6 +466,31 @@ planner the other bad plan (every list of every session of the corpus); the MCP 
 lexical leg, which starts from the word index. The empty lexical query has no word to start from, and does not read
 the lists at all (R65).
 
+*Amended with U10 (R80; section 14).* Since migration 042 the lists have a second index, and it is not on `session_id`:
+`ch_search_words_place` on `ch_search_words(uuid_send(session_id),ordinal)`, a list's place: its session, as the bytes
+`uuid_send` gives the id, and its ordinal. The MCP search's statements for many matches read the lists of a reader's
+sessions through it (R81, R85). Both rules of this requirement hold for it.
+- *No statement that does not name the expression can use it,* so it offers no existing statement another plan. A plain
+  index on `(session_id, ordinal)` is ruled out by measurement (probe 3 of section 14: a local copy of production's
+  size, 6.16 million lists of 12,746 sessions, the statements of the release before the index; the seconds are that
+  copy's). Merely present, it changed the plan of 21 of the 33 kinds of statement and scope run: of every scoped
+  statement of the MCP search, and of the statement for many matches under a `project` filter. In the statement for many
+  matches, under a scope and under that filter, the read of the matching rows became a loop over the sessions that
+  builds the word's whole bitmap once a session: the three frequent words tried were cancelled at 60 s under the
+  `project` filter without a scope and under a scope of 1,000 sessions, and the two most frequent of them under a scope
+  of 300, where they had taken 1.0 to 5.3 s; under a scope of 30 they were 3.5 to 5.1 times slower. The operator builds
+  the index beside a serving earlier release (R80), so such an index would do this to the release in service. With the
+  index on the expression no plan changed in 157 planned cases, before and after an `ANALYZE`, and 85 of 87 timed cases
+  kept their time within the spread; the other two are the count for two rare words (0.7 against 0.3 ms and 5.5 against
+  3.8 ms, one plan on both sides), which the probe takes for the order of its runs.
+- *No statistics of the expression,* as none of `words`: its statistics target is 0, so `ANALYZE` stores nothing of it
+  and the planner keeps one fixed estimate for it, which grows with the table as its estimate of a word does. With
+  statistics of the expression the planner left the intersection of the two indexes in the first step of R81 at about
+  ten times the copy's sessions and took the index of the place alone, the word tested on every list it returns: the
+  plan this requirement exists to prevent. That is from plans made without execution under statistics enlarged inside a
+  transaction, not from a larger table: without statistics of the expression the two forms without a scope that the
+  probe derived were one intersection a step in each of 216 such plans, where with them 104 of the same 216 were not.
+
 **R23. Cost of the trigger and of the foreign key.** The trigger computes the list where the search row is inserted:
 the two statements that inserted 60,720 search rows took 28.8 s and 24.3 s with it, 0.8 to 0.95 ms a row **[O
 `E/10b-trigger.txt`]**. The server writes search rows 500 a statement, each statement committed **[F6;
@@ -1317,10 +1342,12 @@ and each phrase operator is read as AND, so the count is an upper bound of the m
 without reading a list (a phrase's own query has every list that holds its words read, to compare the words' places).
 The replacement works on the tree's text and cannot meet a lexeme: the bound text is R62's, whose words are of letters
 and digits alone. A text without an indexable part (a negation only) has the tree `T`, may match any list and is not
-counted.
-- *At most 200,000 lists:* R65's statement, byte for byte as before this unit. The count applies no authorization, no
-  filter and no scope (a scope has no index on the lists): it decides which statement runs and never what a search
-  returns, and every matching piece of every reader is among the lists counted.
+counted. Since U10 the statement returns a second column beside the count, whether the text has a phrase (R82); the
+count itself, its limit and its plan are as they were.
+- *At most 200,000 lists:* R65's statement, byte for byte as before this unit (since U10 with another scope clause where
+  the search has a scope: R86). The count applies no authorization, no filter and no scope (a scope had no index on the
+  lists then, and U10 leaves the count as it was): it decides which statement runs and never what a search returns, and
+  every matching piece of every reader is among the lists counted.
 - *More, or no count:* the statement for many matches. `corpus` is the reader's sessions as the facets have them
   (readable, the owner's indexing on, a published generation, the filter, the scope). `picked` is the list rows of
   those sessions that match the text and are pieces of the session's published generation (`GenerationRows.piece`; in
@@ -1328,7 +1355,9 @@ counted.
   first 8 of each session in the tie-break's order. How the statement finds them is R79 (since U9; before it every
   matching piece was tested, sorted and numbered). Only the picked pieces' lists are read, by key, and ranked; from
   there the statement is R65's. So a phrase or a negation whose words stand together in more than 200,000 lists while
-  at most 200,000 pieces match has every piece ranked, by this statement.
+  at most 200,000 pieces match has every piece ranked, by this statement. Since U10 the statement for many matches has
+  two forms, of which R82 says which a text takes: R79's, and the one that reads the lists through the index of a list's
+  place (R81 without a scope, R85 under one). Both pick the same pieces.
 - *The reader's access* is decided once a session here and once a piece in R65's statement. They admit the same
   pieces: the access test of a piece reads the metadata of the piece's own revision where the piece is the published
   generation's own row, and the corpus that of the generation's revision, which is the same revision in every row a
@@ -1364,7 +1393,7 @@ production's parameters, read-only; the reader who owns all 12,818 sessions of t
   as well, because the count knows no scope: for a scope of three sessions lexical mode took 2.3 to 2.4 s after the
   count, where R65's scoped statement took 2.5 to 2.6 s, and hybrid mode 3.6 to 3.7 s, where it took 2.3 to 2.9 s.
   Before and after the unit a scoped search reads every matching list row of every owner: a scope has no index on the
-  lists.
+  lists. (So until U10: R85 and R86.)
 - *Since U9* (R79; measured on 2026-12-06 with 6.2 million lists in 13,100 sessions, old and new statement in
   alternating rounds without `EXPLAIN`; section 14, "Measured on production for U9"). The statement for many matches
   took 7.0 to 10.4 s for the most frequent word tried (4.59 million matching pieces, 74 % of all lists) where the
@@ -1380,6 +1409,12 @@ production's parameters, read-only; the reader who owns all 12,818 sessions of t
   the window (1.3 s) and the ranking of 8 lists a session (1.6 s). The deadline is 2.9 to 4.3 times that word's time
   away, where it was 1.8 to 2.6 times away in the same rounds. The other limits above stand: a scope, the phrase, a
   negation alone.
+- *Since U10* (R80 to R88). Nothing of this requirement was measured again on production: the index that the new forms
+  read through does not exist there yet. A text with a phrase without a scope and a text without an indexable part keep
+  the statement of "Since U9", with its times and its limits. What the forms through the index cost was measured on a
+  local copy of production's size, whose seconds are not production's (section 14, "Measured on the large local copy for
+  U10"); under a scope the two statements were measured on production only before the unit (section 14, "Measured on
+  production for U10").
 
 **R77. Texts.** `CONTRACT.md`: the paragraph on lexical search and the one on Hybrid's lexical candidates each have a
 sentence of R74 with the two numbers, "counted inside the scope where the search has one". The tool description of
@@ -1403,7 +1438,9 @@ as wired. `McpSearchGuidanceTest`: R77.
 
 **R79. The statement for many matches finds a session's first pieces in two steps** (unit U9; the owner's decision
 Q89; section 14). R74's rule and every answer are unchanged, at every value of the numbers; what changes is the work.
-Before U9 the statement tested, sorted and numbered every matching piece to keep 8 a session. Now, after `corpus`:
+(Since U10 this is one of the two forms of the statement for many matches, below "R79's statement" or "the statement
+that reads every matching row"; R82 says which texts take it.) Before U9 the statement tested, sorted and numbered every
+matching piece to keep 8 a session. Now, after `corpus`:
 - `matched` is the list rows of the reader's sessions that match the text (in hybrid of a compatible profile; the
   compatible profiles are selected once a statement). It is the one scan of the lists' index and the one join with
   `corpus`; the rows are taken without their lists and untested. A row has `own`: whether it is a row of its session's
@@ -1452,6 +1489,288 @@ lineage (held, superseded, staged and retired pieces, another owner's, hundreds 
 and over 12,000 sessions of three owners, with and without a filter, in both modes. `TimingDefaultsTest`: 64 as
 wired.
 
+**R80. The index of a list's place, and the start's rule for it** (unit U10; the owner's decisions Q93 and Q99; section
+14). Migration 042 (`chronicle/migrations/042_search_words_place.sql`) makes the index of R22's amendment where it is
+missing, `CREATE INDEX ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal)`, and sets the statistics
+target of its expression to 0 in the transaction of the build (`ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET
+STATISTICS 0`); an index that is there already it leaves as it is. It runs at every start, records ledger row 42 and has
+no down-script. Nothing else of the schema changes: no column, no table, no trigger, no other index.
+- *A start builds the index itself only on a small table,* by the rule of the other indexes that a start builds
+  (`requireCandidateIndex`): inside its first transaction, on a table whose main heap measures at most 1 GiB
+  (`Database.startupPlaceIndexBytes`; `pg_relation_size`, the rows without their out-of-line lists). Above the bound a
+  missing index, and at any size an invalid one (an interrupted concurrent build), refuse the start `migration-required`
+  with the operator's psql commands, complete and in their order: `SET statement_timeout=0; SET lock_timeout=0;`, for an
+  invalid index `DROP INDEX CONCURRENTLY ch_search_words_place;`, then `Database.placeIndexBuild` (`CREATE INDEX
+  CONCURRENTLY IF NOT EXISTS ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal);`) and
+  `Database.placeIndexUnmeasured` (`ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 0;`).
+- *Asked three times* (`PostgresLifecycle.requirePlaceIndex`). Before the start's first migration, where a table that
+  migration 036 has not made yet measures no byte and has no index, so that the ask passes; again once the lists' table
+  is there (`PostgresLifecycle.placeIndex`, after the word lists' step); and, only where something is to build or to
+  correct, a third time under the table's `SHARE` lock, which the start then holds to the end of that transaction, so
+  that what the ask finds the build finds. A start that finds the index valid, the target 0 and no statistics stored
+  takes no lock for it and changes nothing.
+- *No statistics of the expression, by construction and by correction.* Established by the unit's author on PostgreSQL
+  18.7: with the target 0 `ANALYZE` stores no row for the expression; a row that an `ANALYZE` stored before the target
+  was set (between the operator's two commands) stays through the `ALTER INDEX`, through every later `ANALYZE` and
+  through `REINDEX`; `pg_clear_attribute_stats` (PostgreSQL 18) removes it, for the table's owner. So a start that finds
+  another target sets it to 0, and one that finds stored statistics removes them, both under the lock, each with a line
+  of the start's report once the whole start has succeeded (`index ch_search_words_place: the statistics target of its
+  expression set to 0 (it was the default)`, or the number it was; `index ch_search_words_place: the planner statistics
+  of its expression removed`). It corrects rather than refuses: both are catalog statements that read no row of the
+  table, and an automatic `ANALYZE` between the two commands is nobody's error.
+- *Beside an earlier release.* No statement of a release before U10 names the expression, so none can use the index
+  (R22). Such a release keeps the index with every list it writes (in probe 3, 10,000 lists written through the trigger
+  in 100 statements took 12.0 s with the index and 14.5 s without, medians of three runs inside each other's spread)
+  and, by the reviewer's reading, reads the ledger rows 6, 33 and 36 alone. So the operator builds the index beside the
+  serving release before the upgrade, and the earlier release starts and serves on a database that has it. The
+  down-script of migration 036 drops the table and with it this index and leaves ledger row 42; the next start of this
+  release builds both again within its bounds, whatever the ledger says. The build script of 036 does not build this
+  index.
+- *Known and not closed* (review 1, its finding R1; PostgreSQL's part of it inferred, not run). The start decides
+  "nothing to correct" from a read of the catalog without the table's lock. An `ANALYZE` of the lists that began before
+  the operator's `ALTER INDEX` can store its row after a start has passed that check; the release then serves with
+  statistics of the expression until its next start removes them. No answer changes; the consequence is the planner risk
+  of R22. The operations text tells the operator to start no release while such an `ANALYZE` runs.
+
+**R81. The statement through the index, without a scope** (unit U10; decision Q99; section 14). For the texts R82 names,
+the statement for many matches without a scope is the form `Ranked.Placed` of `PostgresSearch.statement`. It picks the
+pieces R79's statement picks, and reads the lists of the reader's sessions through `ch_search_words_place`, intersected
+with the word index. After `corpus` (R75):
+- `asked` holds the text's query, computed once and where the planner cannot see it: `query`, what the text asks;
+  `together`, what the word index is asked; `plain`, whether the two are one. For a text without a phrase they are one:
+  the index is asked the query itself and answers it exactly, negated words included, without reading a list.
+- *A fence* (`reached`) is a subquery closed by `OFFSET 0` that reads nothing but the lists: the list rows whose
+  `uuid_send(session_id)` is one of an array that a subquery makes of the ids of a relation of sessions (`=
+  ANY(ARRAY(SELECT uuid_send(x.id) FROM … x))`), within a range of ordinals, whose words match `(SELECT together FROM
+  asked)`, in hybrid of a compatible profile; where the text is not `plain`, also the query itself. The rows leave the
+  fence without their lists and are given their session's row of `corpus` (`own`, the lineage and its version, as R79's
+  `matched` has them) by a full join of which the pairs alone are kept (`FULL JOIN corpus c ON c.id=ch.session_id WHERE
+  CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END`).
+- *Step 1.* `below` is the fence over the sessions of `corpus` at an ordinal below W (R79's window, 64). `win` is the
+  pieces among its rows, `head` each session's first K of them and `unfinished` the sessions of `corpus` with fewer than
+  K in `head`, as in R79.
+- *Step 2.* `beyond` is the fence over the unfinished sessions from W on, and `rest` the pieces among its rows.
+- *The count.* `win` and `rest` are pieces of the reader, so their number is a lower bound of the reader's matching
+  pieces. More of them than `rankedPieces` (`bounded`): the reader has more, and no other row of the lists is read;
+  `matched` stands under a gate that a scalar subquery of `bounded` decides as the statement runs, and is never
+  executed. Otherwise `matched`, `whole` and `many` run as in R79 and decide exactly. Whenever the answer is "more",
+  `picked` is each session's first K of `head` and `rest` numbered together; else it is `whole`.
+- *What it reads when the steps do not decide:* both steps and then every matching row, the word index asked three
+  times. That is more than R79's statement reads; R83 and R84 bound when it happens, and section 13 says where it still
+  does.
+- From `picked` on the statement is R75's: only the picked pieces' lists are read, by key, and ranked.
+
+*Why this form* (probe 3 on its local copy, section 14; the seconds are the copy's). The array of sessions comes from a
+subquery because the planner then knows no length of it: with the sessions as an array bound by the client, whose 12,746
+elements it knew, it left the intersection for a text of two words, which was cancelled at 60 s (run with the plain
+index of R22). The query stands where the planner cannot see it because with the query visible inside the step it
+estimated a text of three or four frequent words at under one list and took the word index alone, the array a filter on
+every matching row: cancelled at 60 s (27 to 34 s with the plain index) where the form built took 5.1 to 5.8 s. Both
+steps go through the index because with one of them still reading every matching row the statement was as slow as the
+one before, or slower. Step 2 is no join of the lists with the unfinished sessions and no `IN`: both were cancelled at
+60 s for the densest word. The join with `corpus` is written as a full join (the coordinator's ruling 2) because
+PostgreSQL executes a full join by hashing or by merging, never by a loop, and an inner join could be planned as a loop
+wherever the planner takes both sides for a few rows: it takes a fence for a few always, and `corpus` under a filter (9
+sessions estimated where 5,731 passed). The answer does not depend on it: by its `WHERE` it is the inner join. With the
+inner join put back, once, by the author, step 1 became a nested loop on the suite's fixture and three cases failed;
+should a later PostgreSQL reduce the full join all the same, no answer changes and those cases fail.
+
+*Nothing of the plan is forced,* and no planner setting is added: that each step is one intersection of the two indexes,
+and not the index of the place alone with the words tested on every list of the reader's sessions, is the planner's
+choice among fixed estimates (R22). It is held by the plan cases of R88 at the size of a suite's fixture and was
+measured on the copy: in the first run each of 124 steps in 77 executed plans was one intersection, and each of the 124
+joins a hash full join with `corpus` as the hashed side (at most 1,174 kB in one batch), also under the filter for which
+`corpus` was estimated at 9 sessions, under a forced generic plan and in hybrid mode.
+
+**R82. Which texts take which statement** (unit U10; decision Q99; the coordinator's ruling 1). `PostgresSearch.taken`
+chooses once a search, with the count of R75, whose statement returns a second column since U10: whether the text has a
+phrase (`PostgresSearch.phrased`: the text of `websearch_to_tsquery('english',?)` holds a phrase operator, `~
+'<(-|[0-9]+)>'`). That is PostgreSQL's reading of the bound text, learned without a further round trip: a quoted term of
+several lexemes is a phrase, and so is a run that R62 quotes (`gateway_deploy.py`), also inside a negated part; a quoted
+term of which stemming and the stop words leave one lexeme is none.
+- *At most 200,000 lists hold the words together:* R65's statement (`Ranked.Every`), as R75 says.
+- *More; the text has an indexable part and no phrase; no scope:* R81 (`Ranked.Placed`).
+- *More; the text has an indexable part; a scope:* R85 (`Ranked.Placed`), with a phrase or without.
+- *More, or no count: a text with a phrase without a scope, and a text without an indexable part with a scope or
+  without:* R79's statement (`Ranked.Many`), to the character as before U10; cases pin its text by digests taken from
+  the base's builder. A phrase's lists must be read to compare the places of its words, by the steps and then again by
+  `matched`: on the probe's copy a phrase of two frequent words took 13.0 s through the form with the count where R79's
+  statement took 6.5 s. For a text without an indexable part the word index answers nothing; such a text keeps the cost
+  it had (R76: a negated word alone reads every list; on the copy 46.2 s without a scope and 27.1 s under a scope of 30
+  for one negated word, single runs). That it could read a scope's lists through the index of the place alone is a new
+  ability and was not built (ruling 1).
+- *A hybrid search whose session has less than 64 MB of `work_mem`* is sent R79's statement also where the second and
+  the third item name a form through the index (R87).
+- `LexicalRanking.place` (`PlaceForms.Sent` or `Withheld`) says whether the forms through the index are sent at all. The
+  product sends them (`LexicalRanking.production`; nothing of a configuration or of a request sets it); a suite
+  withholds them, so that every such search takes R79's statement, and compares the answers. It switches that choice and
+  nothing else: not the count, not R86's clause, not R87's memory.
+
+**R83. The gate after step 1: the second step is made for a dense text alone** (unit U10, its correction round; the
+owner's decision Q103; section 14). In R81's statement the rows of `below` are counted against the sessions of `corpus`
+(`density`): a text is *dense* when the rows number more than `SearchPolicy.rankedDensity` = 8 times the sessions
+(`LexicalRanking.dense`; strictly more; compared as `numeric`, so that no value overflows). This 8 is another number
+than K, which is 8 as well.
+- *Dense:* R81 as it stands.
+- *Not dense:* `win` and `rest` are gated and empty, so `beyond`, which `rest` alone reads, is never executed: the index
+  of the place is asked no second time. The two steps decide nothing; `matched` is read, once, and the answer is formed
+  from it as R79 forms it: `many` has R79's expressions, and R79's two steps over `matched` and `whole` stand in the
+  statement a second time under the names `read_win`, `read_head`, `read_unfinished` and `read_rest`, made by the one
+  builder that makes them for R79's statement. No row is tested twice and nothing joins after the read. Such a text pays
+  step 1 before R79's statement.
+- *No answer depends on the gate:* the statement returns the same rows whichever way it goes (the equality cases run it
+  at 0, at the product's number and at the largest number).
+
+*Why, and why 8* (the first and the second run on the copy, section 14; the copy's figures). As first built the
+statement went on to step 2 for every text, and answered some texts slower than R79's statement: for a text with few
+matches below the window in most sessions step 2 asks the index of the place for most of the reader's lists to find a
+few rows (for the word in 0.47 million lists, 5.1 million entries for 150,000 rows), and where the two steps then do not
+decide, `matched` is read as well. The whole request against the request before, medians of four rounds: that word 1.23;
+a word in 201,455 lists and one in 310,976, which the steps did not decide, 1.68 each; the word in 0.47 million lists
+under the `project` filter 1.51. By the plans the rows of step 1 for each session of the corpus separate the texts:
+45.9, 33.2, 14.6 and 11.1 for the four that were faster or even (0.64, 0.73, 0.92 and 1.02 of the request before), 6.8,
+3.1 and 2.0 for the three slower ones, and alike under both filters. 8 lies between the two groups; it was chosen from
+this one measurement on one copy and is a heuristic of speed. With the gate (the second run) the eight cases of a text
+that is not dense took 1.13 to 1.22 times the request before, which is the acceptance of decision Q103 ("dense texts as
+built, the others about 1.2 times today's"). A separate statement that asks the density before the choice was measured
+and rejected: it builds both bitmaps a further time (0.35 to 1.05 s on the copy), which by arithmetic on the measured
+medians takes 0.09 to 0.16 of the request before from every dense text and turns two even texts into slower ones (0.92
+to 1.05; 1.02 to 1.18).
+
+**R84. The line before step 1: a corpus too small for the window makes no step through the index** (unit U10, its
+correction round; the owner's decision Q104; section 14). `density` asks whether the text is dense only of a corpus
+whose sessions times W number more than `rankedPieces` (strictly; as `numeric`): with the product's 64 and 200,000, of
+more than 3,125 sessions. A smaller corpus is not dense whatever its rows, and `below`, which the gate's count and `win`
+alone read, is never executed: neither index is asked for a step, and the statement is R79's read of every matching row
+with the count of `corpus` before it. The two numbers are those the statement carries already. No answer depends on the
+line. The scoped form (R85) has neither the gate nor the line.
+
+*Why* (the second and the third run on the copy). Under a filter that leaves few sessions the two steps seldom find more
+pieces than are ranked whole, and a dense text then paid both steps and the read of every matching row as well: 1.21,
+1.29 and 1.44 times the request before for three dense texts under a time filter that leaves 3,549 of the copy's 12,746
+sessions, and 1.19 for the densest word under one that leaves 520. With the line, in each of the 12 executed plans of a
+corpus under it (filters that leave 520, 2,210 and 3,125 sessions; two of the plans generic, one hybrid) `below` and
+step 2 are never executed, the index of the place is asked nowhere and the word index once, and the whole plan reads the
+buffers of the plan before (none more in six cases, 32 more in one, 48 more in the hybrid one); a filter that leaves
+3,125 sessions is under the line and one that leaves 3,126 over it, by one executed plan each. The times under the line
+rest on two rounds: 0.88 to 1.08 of the request before for three texts; for the densest word 1.27 in the first round
+under both filters and 1.01 and 1.09 in the second, which establishes nothing for that word (section 13).
+
+*The band that stays,* accepted by decision Q104 ("skip both steps for at most 3,125 conversations; the band above it
+stays at 1.2 to 1.44 for dense texts"): a dense text over the line that the two steps do not decide pays both steps and
+then R79's read. On the copy that is a filter that leaves between 3,125 and about 4,200 to 5,500 of the reader's
+sessions, by arithmetic on the rows the steps find for the three dense texts run; measured are the 1.21 to 1.44 above,
+on one filter. *Not taken:* the stricter rule, step 2 only where step 1 alone has proved the count. By arithmetic on
+step 1 timed alone it lowers the worst case from 1.44 to about 1.23 and raises four texts that are even or faster as
+built (0.89 to 1.07) to 1.18 to 1.22.
+
+**R85. Under a scope the statement for many matches reads the scope's lists through the index** (unit U10; decision
+Q99). The scope stands in `corpus` (R75). For every text with an indexable part, with a phrase or without, `matched` is
+the fence of R81 over the sessions of `corpus` at every ordinal (`Ranked.Placed` under a scope); from `whole` on the
+statement is R79's to the character. For a text with a phrase the fence asks the word index for the words together and
+tests the phrase on the lists of the rows that both indexes return, inside the fence: the lists of the scope's rows that
+hold the words, not of every such row of the archive. Before U10 a scoped search of a frequent word read every matching
+row of every reader's sessions (R76).
+
+*Measured on the copy* (the first run; the page statement alone, medians of four rounds; the densest word, the word in
+0.47 million lists and a phrase of two frequent words under five scopes of 3 to 1,000 sessions): 0.06 to 0.68 of R79's
+statement, the form the faster one in every round of each of the 15 cases. *More work than before* is possible where the
+scope's sessions hold many lists and the text few of them, because the scope's index entries then cost more than the
+word's rows (review 1, its finding R3). Probe 3 has it for a rare word forced through the form, 25 against 105 ms under
+1,000 sessions, a word for which the product sends R65's statement; for a text the product sends here no such case was
+measured.
+
+**R86. The scoped statement for few matches evaluates its scope once a statement** (unit U10; decision Q99; the
+coordinator's ruling 1). *The defect.* Since the scoped search exists (commit `2b6a69473` of 2026-12-02, another
+campaign's), R65's statement under a scope carried the scope as `ch.session_id=ANY(?::uuid[])` on every list row the
+word index returns. The driver binds the scope's literal as a string, the cast of a string is no constant to the
+planner, and the literal was cast again for every row. Measured on production (2026-12-06, read-only, the deployed
+release's statement; section 14, "Measured on production for U10"): 0.45 ms a row under a scope of 1,000 sessions, so
+1,500 ms for a word in 3,311 lists, where the same statement with the parameter typed `uuid[]` took 59 ms and the search
+without a scope 196 ms; 4,322 ms for a word in 9,603 lists. By arithmetic, not run: 90 s at the statement's bound of
+200,000 rows under 1,000 sessions.
+
+*The rule.* The scope's clause on a list row is `PostgresSearch.among`: `AND CASE WHEN ch.session_id IN (SELECT named.id
+FROM unnest(?::uuid[]) named(id)) THEN true END`, in the lexical statement and in hybrid's lexical leg, with the same
+bound literal. The set of the scope's ids is made once a statement, by one cast, and hashed; a row is tested in constant
+time, before its access is decided. The membership stands inside a `CASE`, which is never made a join, so the form
+depends neither on a value the planner sees nor on its estimates: a cached generic plan is the same plan. The rows are
+reached through the word index alone, as before; the clause elsewhere (`within`: in the corpus, and on the search rows
+where a statement reads those) is unchanged. Not through the index of the place, by the coordinator's choice (decision
+Q75): there the worst plan, the word tested on every list of the scope's sessions, would cost more than this statement
+can ever cost without it. On the copy the statement took 15 ms where the one before took 1,662 ms, for a word in 3,010
+lists under 1,000 sessions (medians of four rounds). The corrected statement was not measured on production.
+
+**R87. Working memory** (unit U10; decision Q99; the coordinator's ruling 1 and the correction round). The statements
+that read the lists build the bitmap of every list that holds a word, and the forms through the index intersect it with
+the bitmap of the reader's sessions. A bitmap that does not fit `work_mem` keeps whole pages, and every list on such a
+page is read and tested again.
+- *A lexical search with a text* gives its transaction at least `SearchPolicy.minimumListWorkMemory` = 64 MB of
+  `work_mem` before the count, its first statement that reads the lists (`SearchPolicy.configureLists`: `SELECT
+  set_config('work_mem',greatest(pg_size_bytes(current_setting('work_mem')),pg_size_bytes(?))::text||'B',true)`). It
+  holds to the end of that transaction and for it alone; a session that has more keeps what it has. On the copy a
+  session of 4 MB with this statement sent first ran as one of 64 MB; without it the statement through the index was
+  cancelled at 60 s for both words tried, and in probe 3 so was the statement of the release before for its three
+  frequent words, which took 39.3 s under 16 MB for the densest of them; with 32 MB all ran as with 64 MB.
+- *A hybrid search sets nothing* (the coordinator's choice, decision Q75): there `work_mem` is also what the vector
+  scan's memory is a multiple of (`SearchPolicy.scanMemoryMultiplier`), another campaign's budget, which a floor would
+  raise from 16 MB to 256 MB in every deployment whose sessions have PostgreSQL's default of 4 MB (ruling 1). Instead a
+  hybrid search takes a form through the index only where its session's `work_mem` is at least 64 MB: `taken` reads the
+  setting by one statement of its own (`SELECT pg_size_bytes(current_setting('work_mem'))>=pg_size_bytes(?)`), which
+  reads no table, changes nothing and is sent only where a form through the index would be taken. With less the search
+  is sent R79's statement, with a scope and without, to the character. R86's clause stands in every case; it needs no
+  memory.
+- *Why the rule for hybrid* (review 1, its finding R2; the first run on the copy, single runs under `EXPLAIN ANALYZE`):
+  under 16 MB the hybrid statement through the index took 25.9 s where the statement before took 3.7 s (the word in
+  201,455 lists), and did not end within 60 s where the statement before took 11.8 s and 30.8 s (the word in
+  0.47 million lists and the densest). As first built that was a `deadline` where the release before answered. With
+  32 MB and with 64 MB it ran as measured otherwise.
+- 64 MB is what the measured deployment gives the service's role in its database; a threshold of cost, on which no
+  answer depends.
+
+**R88. What the statements through the index must not do** (unit U10; the brief's R-H; ruling 1). Each line is held by a
+case that reads an executed plan; the statements the unit changes are planned with their values and also under
+`plan_cache_mode = force_generic_plan`, as prepared statements with the driver's parameter types. The cases run on an
+archive that the suite builds by SQL (28,896 lists in 96 sessions of two owners, 8,760 of them with the word). The
+statements must not:
+- test the words' condition as a filter on rows found by `ch_search_words_place` alone, in any step, at any scope;
+- ask the word index more than once a step, or build its bitmap once a session;
+- join a fence's rows with `corpus` otherwise than by one hash join, also under a filter that the planner estimates at
+  one session;
+- read `matched` where the two steps decide;
+- execute a node of step 2 for a text that is not dense, or a node of either step for a corpus under the line; join
+  anything after the read of `matched` there;
+- read a list for a piece that is not picked;
+- ask `ch_search_words_place` in a statement the unit does not change (the statements for few matches, R79's statement,
+  the count, the archive's search).
+
+*Generic plans.* By a run of the author's with the product's driver settings on one connection, a text is sent unnamed
+and planned with its values four times, from its fifth use as a named statement, and PostgreSQL may keep a generic plan
+from the tenth. Nothing the forms rest on changes with it: the sessions and the query come from subqueries either way,
+the branches are gated as the statement runs, and the scope is a hashed set. *What a suite cannot hold:* the planner's
+choice at production's size. The runs on the copy stand for it (R81), and production is not measured (section 13).
+
+*Tests of R80 to R88.* `SearchManyMatchesTest`, 19 further cases (49 in all). "The statement through the index answers
+as the statement without it": over three generated archives, with texts of one, two and three words, each way of
+deciding the count met in lexical and in hybrid mode apart, the gate at 0, at the product's number and at the largest, a
+corpus under and over the line, with a filter and without; and over the suites' fixtures in the states a reader's corpus
+distinguishes; the other side is the search from which the forms are withheld. Fixed values for each way the count is
+decided and for the scope. Which texts take which statement (a quoted pair, a run that the word rule cuts, a pair with a
+stop word, a "phrase" of one lexeme, a text without an indexable part), with the digests of the statements that stay to
+the character. R86: the reproduction, which failed first on the filter that casts the literal, and the same rows from
+the statement before, which the test keeps and runs. R87: the value inside the transaction and after it; a hybrid search
+at 4 MB, 16 MB and 65,535 kB against 64 MB, 65,536 kB and 128 MB. The boundaries of the gate and of the line on fixed
+fixtures, both ways on executed plans. The plan cases of R88. A piece of a profile that is not compatible, from the
+window on of a session that step 1 does not finish, is no candidate of hybrid's leg (added after the run of deliberate
+faults, section 14). No case compares the rows that a scan of the word index returned while an entry of that index is
+pending: the fixtures of such cases end with a flush and assert that a second flush finds nothing (section 14).
+`SearchWordsMigrationTest`, 3 further cases: a start builds the index with the target 0 and an `ANALYZE` stores nothing
+of its expression, also after the index was dropped with its ledger row present; above the bound a missing index, and an
+invalid one at any size, refuse with the commands, which are run as printed and let the next start pass; another target
+and stored statistics, each and both, are corrected and reported. `TimingDefaultsTest`: the forms sent, 64 MB, 1 GiB and
+the density 8 as wired. `NativeResourcesTest`: the migration among the native image's resources. Five assertions of
+earlier cases were edited, each because the unit changes its expected value by its purpose (section 14, U10-K).
+
 *Tests.* `WordRuleTest`: `websearch` on fixed values (R62). `WordRulePostgresTest`, "specified: the rewritten query
 keeps the query's operators": the property of R63 over generated texts, and the precedence cases as fixed values.
 `SearchRulesPostgresTest` and `IndexedSearchTest`: their lexical cases with the new rule; new cases "specified: a
@@ -1488,11 +1807,16 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
 
 **Units added after this plan** (each in section 14): U2b (step 2 of the script under the start lock), U2c (a batch of
-the script reads only the lists of its range), U6 (R73), U7 (R74 to R77), U8 (R78) and U9 (R79). The owner ordered U6
-and U7 after the measurement on production (decisions Q81 and Q82), and both precede the deployment. U8 follows it:
-the deployed release refused most pages whose rows show two places, and the owner chose the correction (decision
-Q87). U9 is the owner's choice among the measured options for very frequent words in the MCP search (decision Q89).
-U5 keeps its gate.
+the script reads only the lists of its range), U6 (R73), U7 (R74 to R77), U8 (R78), U9 (R79) and U10 (R80 to R88, with
+R22 amended). The owner ordered U6 and U7 after the measurement on production (decisions Q81 and Q82), and both precede
+the deployment. U8 follows it: the deployed release refused most pages whose rows show two places, and the owner chose
+the correction (decision Q87). U9 is the owner's choice among the measured options for very frequent words in the MCP
+search (decision Q89). U10 is design C of the second proposal on those words, ordered by the owner (decisions Q93 and
+Q99): one index on a word list's place and the MCP search's statements that read through it. It owns migration 042 with
+the start's rule for the index (`migrations/042_search_words_place.sql`, `PostgresLifecycle.scala`, `Database.scala`,
+one entry of `native-image.properties`), the statements of `Search.scala`, and its cases in `SearchManyMatchesTest`,
+`SearchWordsMigrationTest` and `TimingDefaultsTest`; it changes no answer of any read, not `CONTRACT.md`, no tool
+description and nothing of `shared/`; the operations text has a section for the index. U5 keeps its gate.
 
 **Fixtures and harness scripts that write rows by SQL [C, read, not run].** From U2 on the trigger gives every inserted
 search row the list of its chunk JSON, and fails the insert when that JSON is outside the domain (R68). From U3
@@ -1615,8 +1939,30 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
   memory, 58 MB for that word: under a smaller `work_mem`, or in a larger archive, it sorts on disk. Not built:
   reading only the rows below the window and those of the unfinished sessions through an index on session and ordinal,
   and a record of each word's first pieces a session; both were measured on synthetic data and are with the owner as a
-  second proposal. Not measured: a filter, more than one word in hybrid mode, a generic plan of a prepared statement,
-  a cold cache, concurrent searches.
+  second proposal. Not measured: a filter, more than one word in hybrid mode, a generic plan of a prepared statement, a
+  cold cache, concurrent searches. Since U10 (the next item) the first of the two designs is built and a scope reads its
+  lists through that index; this item stands as it is for the texts that keep R79's statement (R82).
+- **The index of a list's place and the statements through it (U10, R80 to R88).** *Not covered.* A text with a phrase
+  without a scope, a text without an indexable part, and a hybrid search whose session has less than 64 MB of `work_mem`
+  read every matching row as after U9, with the limits of the item above. Slower than before the unit, by the
+  measurement on the local copy (section 14; ratios of the whole request, the copy's): a text that is not dense, 1.13 to
+  1.22, which pays step 1 before the read; a dense text under a filter that leaves the reader more than 3,125 sessions
+  and so few that the two steps do not decide, 1.21 to 1.44, which pays both steps before the read. A text that is rare
+  inside a large scope can cost more than before (R85). A release can serve with planner statistics of the index's
+  expression until its next start, where an `ANALYZE` of the lists was running when the operator set the target (R80).
+  Not built: a record of each word's first pieces a session (design D, which decision Q93 orders after this unit). *Not
+  verified:* the new statements on production (no time and no plan there: the index does not exist on production yet);
+  hybrid mode at production's size beyond the copy's cases (the copy has vectors for 40 sessions); a cold cache;
+  searches beside each other; the densest word under a filter that leaves at most 3,125 sessions (two rounds on the
+  copy: 1.27 of the request before in the first, 1.01 and 1.09 in the second, with the plan and the buffers of the
+  statement before); the band between 3,125 and about 4,200 to 5,500 filtered sessions (1.21 to 1.44 measured for dense
+  texts, on one filter); production's estimate of the reader's corpus, which is an input of every hash join of the
+  forms; the request through the service; the operator's commands on a database of production's size (on the copy the
+  build took 5 to 8 s, a local disk's seconds, with no other session writing) and beside writers; a start beside writers
+  of lists or beside a running `ANALYZE`, and a start under a role that does not own the table; the planner's choice in
+  a larger archive as an execution (R22's horizon is from plans under enlarged statistics); equal rows under a forced
+  generic plan (plans alone were read there); every plan table and the memory table of the copy beyond one `EXPLAIN
+  ANALYZE` a case.
 - **Two costs this specification did not state** were measured on production after the rebuild (section 14, "Measured
   on production"): the semantic part of the archive statement scanned the reader's whole corpus for each of its 1,000
   candidates an operand, and the MCP search ranked every matching piece, so that one very frequent word ran into the
@@ -2125,3 +2471,179 @@ Four sentences of this section were corrected on 2026-12-06 after an agent had r
 their sources: the first version said "in both orders" of every search, "four runs were refused by the guard", "the
 set cannot be built" as if it had been run, and nothing of the fourth way of the count or of the two words that the
 product answers with its other statement.
+
+**The MCP search reads a reader's lists through an index of their place (U10, 2026-12-06 and 07).** After U9 the search
+for a very frequent word still read the row of every matching piece, and its time grew with the archive (section 13).
+The owner chose from the second proposal on durable headroom (decision Q93, option 3): build design C, an index on a
+list's session and ordinal with the statements that read through it, then design D for the frequent words. A probe on a
+local copy of production's size fixed design C's shape (probe 3: `…/campaign/durable-headroom/probe-3/REPORT.md`), and
+the owner answered "Build C as described" (decision Q99): the index on an expression that no existing statement can use,
+without planner statistics; the two-step statement through it for phrase-free texts above the number; texts with a
+phrase keep unit U9's statement; the scoped statements through the index; the scope evaluated once; a floor of working
+memory. The coordinator's brief fixed the requirements before any code (`…/campaign/unit-U10-place-index.md`, R-A to
+R-I; R-A: no answer changes). Two rulings answered the author while he built (`…/campaign/rulings/U10-ruling-1.md`,
+`U10-ruling-2.md`), and one correction round followed the review and the first runs on the copy (`U10-corrections-1.md`:
+the gate R-J, the line R-K, hybrid's memory, and the items F.1 and F.2). An independent reader passed the unit with five
+recorded findings and none that blocks, and passed the tree prepared for the landing in the one check after the round,
+with one comment recorded (`…/campaign/review-u10/REVIEW-1.md`, `CHECK-2-result.md`). Another agent ran the unit's own
+statements three times on the local copy ("Measured on the large local copy for U10" below). The unit's tests were run
+against a list of deliberate faults that the coordinator had fixed before the code existed, on the unit's first tree
+and again on the tree of the reader's check (U10-O). No requirement was renumbered: R22 is amended and R80 to R88 are
+new. The texts of this unit, here and in the operations text, were written by an agent from the sources named, on the
+coordinator's brief, and had not been reviewed when they were committed. The coordinator read them afterwards against
+the code and the reports and added, in a commit of its own: the next paragraph, the second run in U10-O, U10-R, the
+last paragraph of "Measured on production for U10", and one sentence of the operations text on an `ANALYZE` beside the
+operator's build.
+
+*The tree that lands is not the tree the reader checked.* The reader's check and the second run of deliberate faults saw
+the first landing branch (`751021ef1`); the first run had been made on the unit's first tree, before its correction
+round. Minutes after the check another campaign landed on the main line and took the migration's number (U10-J), and the
+branch was made again on 2026-12-07: thirteen of its commits picked onto the newer main line, three small conflicts
+resolved with both sides kept (a test file, the start, the resource line), one commit that gives the migration the
+number 042, the correction of U10-R, these texts, and one comment of the count (it said that a scope has no index on the
+lists). No reader saw that tree. The coordinator read the resolutions and the renumbering, and compared the unit's added
+and removed lines on both branches: 1,633 of the first branch's 1,637 stand unchanged among the 1,635 of the picks, and
+the others are the pinned ledger's line, which the main line had changed already, and the resource line, which holds the
+other campaign's entry beside the unit's. One run of all the backend's suites passed on the picked tree (273 suites,
+3,174 cases), and the repository's verification is run on the tree that lands, as for every unit
+(`…/campaign/landing/u10/PREP-REPORT-2.md`, `resolution-2.diff`, `range-diff-2.txt`).
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U10-A | Design C as built: one index, `ch_search_words_place` on `(uuid_send(session_id), ordinal)`, on an expression that no statement of an earlier release can use and without planner statistics; the two-step statement through it for a text without a phrase above the number; a text with a phrase keeps U9's statement; under a scope the statement for many matches reads the scope's lists through it; the scope of the scoped statement for few matches is evaluated once; a floor of working memory. No answer of any read changes; `CONTRACT.md`, the tool descriptions and the API model are untouched. The author's departures from the brief's notes, accepted: for a text without a phrase the fence asks the query itself, so that a negated word is answered by the index; the phrase's test and hybrid's profile test stand inside the fence, which returns no list; `win` and `rest` are materialized; the hook that withholds the forms is a value of `LexicalRanking`, since the plugin is not the unit's to edit | R22, R80 to R82, R85 | decisions Q93 (option 3) and Q99; the brief; probe 3; the author's report |
+| U10-B | The gate after step 1 (R-J of the correction round): the second step through the index is made for a dense text alone, any other reads every matching row once after step 1. As first built, texts with few matches below the window in most sessions were 1.23 to 1.68 times the request before on the copy. The owner, decision Q103: "Go on with the gate: dense texts as built, the others about 1.2 times today's." Measured after it: 1.13 to 1.22 | R83 | the first and the second run on the copy; `U10-corrections-1.md`, section B; decision Q103 |
+| U10-C | A separate statement that asks the density before the product chooses was measured and rejected by the coordinator: it builds both bitmaps a further time, and by arithmetic on the measured medians leaves only the densest word, also under either filter, and three frequent words faster than before. The gate inside the statement knows the density after step 1 at no further read | R83 | `…/campaign/u10-large-copy/density/REPORT.md`; `…/campaign/review-u10/LARGE-COPY-RESULT-2.md` |
+| U10-D | The line before step 1 (R-K): a corpus whose sessions times the window are no more than the pieces ranked whole makes no step through the index. Found by the second run on the copy, which the first run and the coordinator's ruling had both missed: a dense text under a filter that leaves few sessions paid both steps and the read, 1.19 to 1.44. The owner, decision Q104: "Go on as described: skip both steps for at most 3,125 conversations; the band above it stays at 1.2 to 1.44 for dense texts." | R84, section 13 | the second run, section 6; `U10-corrections-1.md`, section B2; the third run; decision Q104 |
+| U10-E | The stricter rule (step 2 only when step 1 alone proved the count) was measured, by arithmetic on step 1 timed alone, and not taken: the worst case falls from 1.44 to about 1.23, and four texts that are even or faster as built go to 1.18 to 1.22. The coordinator's choice; decision Q104 confirms it | R84 | `…/campaign/u10-large-copy/round-2/gate-n/REPORT.md`; `U10-corrections-1.md`, section B2 |
+| U10-F | The coordinator's choice under decision Q75: the floor of working memory is set for a lexical search alone, because in hybrid the same setting sizes the vector scan, another campaign's budget; a hybrid search takes a form through the index only where its session has at least the floor's memory, and is sent U9's statement otherwise. The first half is ruling 1; the second was added in the correction round after the reviewer's finding R2 and the first run on the copy (under 16 MB the hybrid form took 25.9 s where the statement before took 3.7 s, and did not end within 60 s for two more frequent words): without it a role with less memory would have got a `deadline` where the release before answered | R87 | ruling 1, section 3; review 1, R2; `U10-corrections-1.md`, section C; the first run, section 5 |
+| U10-G | The coordinator's choice under decision Q75: the scoped statement for few matches is corrected without going through the new index. The rows are reached through the word index alone and tested against a hashed set of the scope's sessions. Through the index of the place its worst plan, the word tested on every list of the scope's sessions, would cost more than this statement can ever cost without it. The form must not depend on the planner seeing the scope's value (a generic plan) | R86 | the brief, R-F; ruling 1, sections 4 and 5; `…/campaign/measure-scope/RESULTS.md` |
+| U10-H | The coordinator's choice under decision Q75: a fence's rows meet `corpus` in a full join of which the pairs are kept, the author's proposal, accepted with three conditions (the answer never depends on it; a plan case holds it under a filter of few estimated sessions; its cost is known). The comment that said which side is hashed was corrected in the round to what the copy showed: `corpus` in 124 of 124 joins, at most 1,174 kB; the fence as the hashed side, about 100 bytes a row, is what a table of the author's showed | R81 | ruling 2, section 3; the first run, section 2; `U10-corrections-1.md`, D.1 |
+| U10-I | The coordinator's rulings on the choice of the statement: a text without an indexable part keeps U9's statement at every scope (reading a scope's lists through the index alone would be a new ability); the count's statement gains a second column, and its first column, its limit and its plan stay; the hook that withholds the forms switches that one choice and is reachable neither from the configuration nor from a request | R82 | ruling 1, sections 2 and 3 |
+| U10-J | The coordinator's choices under decision Q75. The migration's number: 041 as built, the next free number at the unit's base, and 042 as landed, because another campaign's migration 041 (`041_model_readings.sql`) landed on `main` on 2026-12-06 while the unit was reviewed; the brief, the rulings, the reports and the commits of the author's branch say 041 of this migration. The native image's resource line: the start reads its migration files as resources, and the native executable holds those that `native-image.properties` names; the file is outside the brief's list, the one entry was accepted, and `NativeResourcesTest` had failed without it | R80 | the author's report; `…/campaign/landing/u10/PREP-REPORT.md`, `PREP-TASK-2.md` |
+| U10-K | Five assertions of earlier cases whose expected value the unit changes by its purpose were edited, each minimally, in a commit that holds nothing else (line numbers of the unit's base `b92ed2132`). `SearchManyMatchesTest.scala:444`: under a scope the statement for few matches is the kept text with the scope clause replaced, and both return the same rows. `:451`, `:477`: a text without a phrase above the number is sent the form through the index, a phrase and a text without an indexable part beside it the statement as it was. `SearchWordsMigrationTest.scala:180`: the script of 036 builds what a start builds apart from the index of a list's place, named by its definition. `:642`: the schema after the down-script of 036 is the one before, minus what 036 made, minus that index. In the correction round one case of the unit's own, the fixed fixture of the count, was changed twice, as the rulings expect | tests of R80 to R88 | rulings 1 and 2; the author's reports |
+| U10-L | The landing's one commit for another campaign's case: `SharedTokensMigrationTest`, "the ledger after a start", pins the whole of `ch_schema_migrations`, and a start now writes the unit's row. The landing adds the row to the expected list, as `42cef846f` did for migration 40; without it the case was seen to fail on the picked tree (30 cases, 1 failed, the one number the whole difference). On the first landing branch that was row 41; on the main line as it stood when the landing was made again (2026-12-07) the row is 42 | R80 | `…/campaign/landing/u10/PREP-REPORT.md`, section 3; `PREP-TASK-2.md` |
+| U10-M | Review 1 passed the unit's first tree with five recorded findings. R1 (an `ANALYZE` in flight at a start): left for these texts, as R80's last item, section 13 and a sentence of the operations text. R2 (hybrid without the memory): corrected in the round (U10-F); the reviewer had not blocked because ruling 1 had decided it, and the coordinator read it as a refusal where the base answers. R3 (two more cases of more work: a text rare inside a large scope; rows of other generations tested by the steps and again by `whole`): recorded (U10-P). R4 (that hybrid met each way of the count was not asserted): corrected in the round, asserted for each mode. R5 (only the inner join had been run as a fault against the plan cases): recorded; the run of deliberate faults answers it (U10-O) | R80, R85, R87 | `…/campaign/review-u10/REVIEW-1.md` with the coordinator's reading |
+| U10-N | The reviewer's one check after the round passed the tree prepared for the landing; the reviewer ran nothing. Recorded, not corrected: the comment of one first-round case (`SearchManyMatchesTest.scala:1561-1566` of that tree) describes steps that its iteration with a window of 1 no longer makes, since 7 sessions times 1 are under the line of R84; there it holds the answer only, and the wide window still reaches the steps. Inferred by the reviewer and put into the operations text: the build script of 036 run again beside a start that builds or corrects the index would have PostgreSQL end one of the two | R84; the operations text | `…/campaign/review-u10/CHECK-2-result.md` |
+| U10-O | The run of deliberate faults on the unit's first tree, the coordinator's list: a control and 44 faults, 45 entries: 26 noticed by a compared answer (the control and 25 faults), 11 by a plan or count assertion alone, 5 only by a comparison of a text, 3 survived. Each entry is counted by its main form (six entries also had a second form, which is not counted); for two entries the fault as listed could not be applied and its nearest applicable form was run. The three survivors: hybrid's profile test missing on step 2's rows, for which a case was added (F.1: no case had, in a session that step 1 does not finish, a matching row from the window on of a profile that is not compatible; the new fixed case and three generated ones failed with the test taken out, tried once and restored); one that changes no answer as the statement is built (recorded); one on the order of two steps inside the start (recorded). The run also showed an assertion of the unit that failed at random, in 2 of 44 runs of the suite (F.2): a plan case compares the rows the word index's scan returned with the fixture's 8,760 lists and obtained 9,428 and 9,381. The cause, reproduced by the author outside the suite on PostgreSQL 18.7: the index takes new entries into a pending list, and a scan that read an entry there and meets it again in the index, moved there by a flush meanwhile, counts it twice (9,000 rows for 8,760 lists in 26 of 30 rounds with a flush during the scans, never without); that the suite's flusher was an autovacuum worker is inferred. Corrected at the fixtures, no assertion touched: three fixtures (this unit's, U9's and U7's) flush the list and assert that a second flush finds nothing. No plan case took another plan afterwards. *The second run, on the first landing branch* (2026-12-06 23:38 to 2026-12-07 02:10 UTC; the list with 18 entries added for the correction round: a control and 62 faults, 63 entries, in three agents' shares): 31 noticed by a compared answer, 6 by which statement a search was sent, 22 by a plan or count assertion alone, 1 only by a refusal's text, 3 survived. The survivors: the two recorded ones of the first run (the one that changes no answer; the order of two steps inside the start), and a read of the session's memory sent for a lexical search as well, which changes no answer and no statement that is sent, while its form that does is noticed. The first run's third survivor, hybrid's profile test on step 2's rows, is noticed by answers. The control, the first step made empty, is noticed by plan and count assertions alone and by no answer: with the gate an empty first step makes the text not dense, and the answer comes from the read of every matching row; the faults of single steps stand for the answers there. The assertion that had failed at random failed in none of the 67 runs of the suite | tests of R80 to R88 | `U10-corrections-1.md`, section F; the author's report of the round; the coordinator (the second run: its report is with the campaign's fault lists, which no author is shown) |
+| U10-P | Recorded, not corrected: where the forms do more work than U9's statement. A dense text over the line that the two steps do not decide: both steps, then every matching row, and the rows of another generation that the steps tested are tested again by `whole`. A text that is not dense: step 1 before the read. A search that takes a step through the index builds the word's bitmap twice, and three times when a dense text is not decided. A text that is rare inside a large scope. Every publication writes one more index entry a list (no cost outside the spread in probe 3) | R81, R83 to R85, section 13 | the author's report, (a); review 1, R3; the author's report of the round |
+| U10-Q | Not verified by this unit: section 13's list for it. Above all: no statement of the unit has run on production, where the index does not exist yet; the operator's two commands precede the first deployment of the release | section 13 | the reports of the three runs; `…/campaign/landing/u10/PREP-REPORT.md` |
+| U10-R | A case of unit U3, corrected at its fixture; it lands with this unit (the coordinator's addition). `ArchiveIndexTest`, "specified: Hybrid membership by a word of a published piece is unbounded beyond ANN1000", ran past its 30 s bound in two full runs of the backend's suites on 2026-12-06 (34.8 s and 36.7 s; about 1.2 s alone), one of them the first landing branch's. An agent found a cause and reproduced it with a transaction held open: an autovacuum pass that reads `ch_sources` and `ch_revision_info` while the fixture's seeding transaction is open records each as holding no row; the planner then expects one row from each and joins the suite's 1,105 heads by nested loops, seconds a statement, until the next pass a minute later. That the two runs were in that state is inferred: their clusters are gone, and they lasted about 35 s where the reproductions lasted 60 s and more. The fixture now runs `ANALYZE` after its seeding has committed (five lines; no assertion, no bound and no product code changed): a record made after the commit is the last one. Not corrected: other suites that fill their tables in one transaction and search at once have the same exposure, and switching autovacuum off in the shared test script would change every suite's statistics. Inferred, not tested: a table that a migration fills in one transaction is in the fixture's position on production until the first pass after its commit; production's lists were filled batch by batch | `ArchiveIndexTest.scala`, `seed` | `…/campaign/archive-index-timeout/REPORT.md` |
+
+**Measured on the large local copy for U10 (2026-12-06, 18:47 to 22:28 UTC).** *What the copy is.* Probe 3's local
+PostgreSQL 18.7 cluster: the product's schema with synthetic rows modelled on production's sizes, 6.18 million lists of
+12,746 sessions that one reader owns, with marker words in 4.5 million lists (A, the densest), 1.5 million (B) and
+0.47 million (C), production's planner settings as the campaign had read them and 64 MB of `work_mem` for the role.
+*What it is not:* production's lists (its word index is 1.40 times production's bytes a row, and 615 lexemes stand in
+more than 200,000 lists where production has about 850), other readers or groups, a cold cache, or searches beside each
+other; it has vectors for 40 sessions, so a hybrid statement shows there its part over the lists and nothing else; the
+host was shared and loaded. Every time below is the copy's and none is production's. The local database was removed
+after the third run.
+
+*How.* An agent without access to production extracted, at each tree, the statements the product sends from the
+product's own calls, and ran each search in one read-only transaction at repeatable read as the unit sends it and with
+the forms withheld, which is the statement of the release before, byte for byte the probe's extraction of it; "before"
+below is that side. *Three runs:* from 18:47 to 19:58 UTC on the unit's first tree, `12992813e`; from 20:56 to 21:35 UTC
+on `41d8e1bb3`, with the gate of R83 and hybrid's rule of R87; from 22:11 to 22:28 UTC on `928093b9e`, with the line of
+R84, stopped early by the campaign's rule on the host's free disk with one round of times complete and the second in
+part. The ids are the author's branch's; the unit's two later commits change a test file alone, and the landing
+renumbers the migration and changes no statement.
+
+*The same rows.* The page, the picked rows and the score of every ranked session were equal in 101 of 101 cases of the
+first run (each class of text, both filters, five scopes, hybrid with both passes), in 44 of 44 of the second (the gate
+both ways and both answers of the count, in each mode) and in 16 of 16 of the third (a corpus under and over the line).
+Rows under a forced generic plan were not compared. In hybrid the page is weak evidence, since 40 sessions have vectors;
+the picked rows are compared before that join.
+
+*The plans* (one `EXPLAIN ANALYZE` a case). First run: in 77 executed plans of the forms through the index each of 124
+steps is one intersection of the two indexes, and in none are the words a filter on rows of the index of the place
+alone; each of the 124 joins with `corpus` is a hash full join with `corpus` as the hashed side (at most 1,174 kB, one
+batch), also where a fence returned 584,537 rows and where `corpus` was estimated at 9 sessions for 5,731; `matched` was
+not executed in 38 of 38 cases that the steps decided; the 54 executed plans of statements the unit does not change, and
+the count's, never use the index; 14 plans of the forms under a forced generic plan show the same. Second run: for a
+text that is not dense, in 12 of 12 plans step 2 is never executed, the word index is asked twice, and from `matched` on
+the executed nodes and their rows are those of the plan before. Third run: the 12 plans of R84.
+
+*Times of the whole request* (the count and the page statement, in lexical mode with the statement that sets the memory
+before them; wall clock, no `EXPLAIN`; medians of four rounds, in two of which the unit ran first; the second run; ms):
+
+| Text on the copy | The gate, the two steps | Before | U10 | U10 : before (range of the four rounds) | The first run, before the gate |
+|---|---|---|---|---|---|
+| A, the densest word | dense, decided | 7,526 | 4,789 | 0.64 (0.61 to 0.66) | 0.64 |
+| three frequent words | dense, decided | 7,953 | 5,306 | 0.67 (0.66 to 0.69) | 0.73 |
+| B | dense, decided | 4,507 | 4,287 | 0.95 (0.92 to 1.00) | 0.92 |
+| two words, A and B | dense, decided | 4,095 | 4,373 | 1.07 (1.06 to 1.10) | 1.02 |
+| A under a `project` filter that leaves 5,731 sessions | dense, decided | 4,799 | 2,879 | 0.60 (0.57 to 0.70) | 0.60 |
+| A in hybrid mode | dense, decided | 8,539 | 5,495 | 0.64 (0.61 to 0.71) | 0.59, the page statement alone |
+| C | not dense | 2,216 | 2,694 | 1.22 (1.07 to 1.26) | 1.23 |
+| a word in 201,455 lists | not dense | 1,713 | 1,965 | 1.15 (1.10 to 1.16) | 1.68 |
+| C under the `project` filter | not dense | 1,529 | 1,798 | 1.18 (1.15 to 1.22) | 1.51 |
+| C in hybrid mode | not dense | 2,551 | 2,953 | 1.16 (1.11 to 1.20) | 1.28, the page statement alone |
+| A under a time filter that leaves 3,549 sessions | dense, not decided | 3,892 | 4,704 | 1.21 (1.18 to 1.24) | not run |
+| B under that filter | dense, not decided | 2,258 | 3,251 | 1.44 (1.34 to 1.44) | not run |
+| three frequent words under that filter | dense, not decided | 4,746 | 6,146 | 1.29 (1.26 to 1.32) | not run |
+
+*What the gate changed:* the eight cases of a text that is not dense are at 1.13 to 1.22 where the six of them that the
+first run timed as whole requests were at 1.23 to 1.68; the dense texts that the steps decide stayed inside their first
+ranges but two, which moved in opposite directions (two words 1.02 to 1.07, three words 0.73 to 0.67) with plans that do
+the first run's work and the gate's count. *What the line changed:* under a filter that leaves at most 3,125 sessions
+the plan is the one before with the count of the corpus added (R84); the densest word under 520 sessions, 1.19 before
+the line, has two rounds after it, 1.27 and 1.01. *The band that stays:* the last three rows of the table, on one
+filter; in the third run they have one round each (1.12, 1.49, 1.24). *What rests on one or two rounds:* every time of
+the third run (under the line 0.88 to 1.08 for B, C and three words, and 1.27 then 1.01 and 1.09 for A; over it A and C
+stayed inside the second run's ranges, and B and the word in 201,455 lists had one of their two rounds just outside),
+and every figure of a plan.
+
+*Under a scope* (the first run; the page statement alone, medians of four rounds): the statement for many matches took
+0.06 to 0.68 of the one before in 15 cases (A, C and a phrase under five scopes of 3 to 1,000 sessions; A under 1,000:
+1,374 against 2,493 ms), faster in every round of each; the scoped statement for few matches 15.0 against 1,662 ms for a
+word in 3,010 lists under 1,000 sessions. *Memory* (single runs under `EXPLAIN ANALYZE`): a lexical search in a session
+of 4 MB runs as with 64 MB when the product's statement that sets the memory is sent first, and was cancelled at 60 s
+for A and for C without it; a hybrid search through the index under 16 MB is R87's figures, and since the correction
+round it is sent the statement before there, byte for byte. *Against the decision's text:* decision Q99's text gave the
+probe's series with the largest gain for the densest word, 12.8 against 5.2 s; the four rounds of the first run have
+8.25 against 5.08 s for the page statement alone. Why the time of the statement before differs between the series is not
+established.
+
+Not run on the copy: the archive's search; other readers; a cold cache; a larger archive or other statistics; hybrid's
+semantic leg at size; filters other than `project` and the time filter; a scope given by producer session ids; more than
+four words. Reports: `…/campaign/u10-large-copy/REPORT.md`, `density/REPORT.md`, `round-2/REPORT.md`,
+`round-2/gate-n/REPORT.md`, `round-3/REPORT.md`, and the agent's messages with the coordinator's readings in
+`…/campaign/review-u10/LARGE-COPY-RESULT-1.md` to `-4.md`.
+
+**Measured on production for U10 (2026-12-06, 16:42 to 16:48 UTC).** Only the defect of R86, before the unit was built.
+Nothing of the unit's statements has run on production: the index does not exist there. Read-only, through the guarded
+wrapper, planned without execution first: the scoped statement for few matches of the deployed release, as the probe
+extracted it at the deployed commit, in two forms that differ in the type of the scope's parameter alone: as the
+product's driver declares it (a string, cast again for every row), and as `uuid[]`, with which nothing is cast a row.
+The scope is the first n published sessions in a fixed pseudo-random order; `work_mem` 64 MB, as the service's role has
+it. The plan is the one the probe saw on its copy: the scope is a filter on every row the word index returns, evaluated
+before the visibility subplan.
+
+| Word (rows the word index returns) | Scope | As the product sends it | Without a cast a row | No scope |
+|---|---|---|---|---|
+| `tsvector` (3,311) | 1,000 sessions | 1,500 ms under `EXPLAIN ANALYZE`, of them the heap scan with its filter 1,499 ms; plain, three alternating rounds: 1,486, 1,493, 1,504 ms | 59 ms; plain: 70, 59, 58 ms | 196 ms |
+| `tsvector` | 300 | 431 ms | | |
+| `tsvector` | 30 | 55 ms | | |
+| `tsvector` | 3 | 42 ms | | |
+| `virtiofs` (9,603) | 1,000 | 4,322 ms, of them the heap scan 4,319 ms | 108 ms | 422 ms |
+
+0.45 ms for every row the word index returns under a scope of 1,000 ids, 0.13 ms under 300; the copy gave 0.55 ms. The
+page is the same in all six plain runs. By arithmetic, not run: at the statement's bound of 200,000 rows a scope of
+1,000 ids costs 90 s, one of 300 ids 26 s, and the 30 s deadline is passed where rows times ids exceed about 67 million.
+Not measured: the request through the service, hybrid mode, a scope given by producer session ids, concurrent load, and
+the corrected statement; every figure outside the three rounds is one run. The clause is as old as the scoped search
+(commit `2b6a69473` of 2026-12-02, another campaign's), so the cost a row is no regression of this campaign's units
+(`…/campaign/measure-scope/RESULTS.md`).
+
+*Through the service, before the unit (2026-12-07, 01:01 to 01:09 UTC; the coordinator's addition).* Fifteen real MCP
+searches against the deployed release (the build of `3ff457ff8`), one at a time, in lexical mode, under a scope of 74
+producer session ids that 76 archived sessions carry, 63 of them published; the page asked lies beyond every result, so
+that an answer is its total alone. The times are the service's own, from its record of operations of a second or more.
+The scoped statement for few matches: 1,373 ms, no line in the record (so under 1,000 ms) and 1,102 ms for a word in
+35,603 lists; 3,150, 2,194 and 2,296 ms for one in 91,618; 3,903, 3,080 and 3,118 ms for one in 134,202. By the
+arithmetic above the cast alone costs 1.0, 2.6 and 3.8 s for 63 sessions and 1.2, 3.1 and 4.6 s for 76; how many the
+service binds was not read. The scoped statement for many matches, whose scope stands on the sessions and not on every
+list row: 4,997, 3,432 and 4,247 ms, and 3,679, 3,430 and 2,699 ms, for two words in far more than 200,000 lists. The
+record's lines were assigned to the requests by their order; the record as read does not name the client, so a search
+of another session in those minutes is not excluded. The same requests are to be sent after the deployment
+(`…/campaign/measure-scope/BASELINE-SERVICE.md`).

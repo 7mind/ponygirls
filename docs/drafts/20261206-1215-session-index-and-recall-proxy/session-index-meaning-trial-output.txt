@@ -1,0 +1,175 @@
+The trial of the session index's search by meaning on this host's own session files, 6 to 7 December 2026.
+Script: scripts/experiments/session-index/meaning-trial.mjs, run as
+  nice -n 19 node meaning-trial.mjs --extensions BUNDLE --deadline-minutes 170
+with the extension at commit 051385100 of unit X5 and the engine at its commit aed09f1bd (before its final form).
+Two things of this run are not the script's doing and are told here:
+- The worker of that commit never recorded that the embedding was complete: its steps had 250 ms, less than the
+  engine takes to read the chunks without a vector once few are left, so from 4,159 s on each step planned
+  nothing and said that there was more (the results say what was changed). After 4,317 s "complete" was written
+  into this run's private catalogue by hand, so that the script went on to its measurements. The time and the
+  rate of line "2." therefore include 329 s of that stall: by the lines above it, 344,394 chunks were embedded
+  between 936.5 s and 4,159.4 s, which is 3,223 s and 106.9 chunks a second. "The worker at rest" is that stall.
+- At the end the worker was stopped by a signal from outside while the script was held, so that the index could
+  be kept for the second script (meaning-rest.mjs): the 181.0 s of line "8." are that holding, not a stop.
+
+setting conversation-only; deadline 170 min; load at the start 71.4 83.0 72.0
+
+1. the conversation indexed: 13448 session files; 936.5 s; index directory 501.9 MB; worker peak resident 428.5 MB, processor 1065 s; unread then 0 files; load 56.6 53.1 57.6
+   947.5 s: 2208 of 344974 chunks have a vector; worker resident 394.3 MB; saved graph 1024 vectors; the worker's last count 344848 without a vector; load 53.2 52.4 57.4
+   978.3 s: 6704 of 344974 chunks have a vector; worker resident 397.8 MB; saved graph 1024 vectors; the worker's last count 344848 without a vector; load 47.0 51.0 56.7
+   1009.2 s: 11168 of 344976 chunks have a vector; worker resident 400.9 MB; saved graph 9760 vectors; the worker's last count 336288 without a vector; load 40.7 49.1 55.9
+   1040.1 s: 15456 of 344978 chunks have a vector; worker resident 406.9 MB; saved graph 9760 vectors; the worker's last count 336288 without a vector; load 52.4 50.8 56.2
+   1070.9 s: 19312 of 344982 chunks have a vector; worker resident 411.9 MB; saved graph 17872 vectors; the worker's last count 327942 without a vector; load 49.3 50.1 55.8
+   1101.8 s: 23328 of 344982 chunks have a vector; worker resident 412.6 MB; saved graph 17872 vectors; the worker's last count 327942 without a vector; load 44.6 48.9 55.2
+   1132.7 s: 27056 of 344982 chunks have a vector; worker resident 423.6 MB; saved graph 25552 vectors; the worker's last count 320310 without a vector; load 45.9 49.1 55.1
+   1163.7 s: 30560 of 344982 chunks have a vector; worker resident 425.0 MB; saved graph 25552 vectors; the worker's last count 320310 without a vector; load 60.9 52.9 56.2
+   1194.6 s: 34224 of 344982 chunks have a vector; worker resident 432.3 MB; saved graph 32608 vectors; the worker's last count 313302 without a vector; load 53.3 51.8 55.8
+   1225.5 s: 38080 of 344983 chunks have a vector; worker resident 434.0 MB; saved graph 32608 vectors; the worker's last count 313302 without a vector; load 45.3 50.1 55.0
+   1256.4 s: 41744 of 344984 chunks have a vector; worker resident 438.5 MB; saved graph 39952 vectors; the worker's last count 306007 without a vector; load 41.7 48.6 54.4
+   1287.4 s: 44896 of 344988 chunks have a vector; worker resident 449.1 MB; saved graph 39952 vectors; the worker's last count 306007 without a vector; load 48.2 49.6 54.5
+   1318.4 s: 48416 of 344988 chunks have a vector; worker resident 450.0 MB; saved graph 46512 vectors; the worker's last count 299452 without a vector; load 48.1 49.3 54.3
+   1349.3 s: 52000 of 345003 chunks have a vector; worker resident 471.0 MB; saved graph 46512 vectors; the worker's last count 299452 without a vector; load 51.5 50.3 54.4
+   1380.3 s: 55328 of 345003 chunks have a vector; worker resident 477.4 MB; saved graph 53312 vectors; the worker's last count 292635 without a vector; load 47.5 49.4 54.0
+   1411.3 s: 58688 of 345006 chunks have a vector; worker resident 485.5 MB; saved graph 53312 vectors; the worker's last count 292635 without a vector; load 51.5 50.1 54.1
+   1442.2 s: 61696 of 345013 chunks have a vector; worker resident 479.3 MB; saved graph 59600 vectors; the worker's last count 286142 without a vector; load 56.5 51.6 54.5
+   1473.2 s: 64752 of 345013 chunks have a vector; worker resident 489.6 MB; saved graph 59600 vectors; the worker's last count 286142 without a vector; load 67.4 54.6 55.4
+   1504.2 s: 67952 of 345013 chunks have a vector; worker resident 486.3 MB; saved graph 65520 vectors; the worker's last count 280261 without a vector; load 71.2 57.0 56.1
+   1535.2 s: 71136 of 345047 chunks have a vector; worker resident 486.1 MB; saved graph 65520 vectors; the worker's last count 274103 without a vector; load 72.2 58.7 56.7
+   1566.2 s: 74896 of 345051 chunks have a vector; worker resident 483.8 MB; saved graph 71984 vectors; the worker's last count 274103 without a vector; load 63.5 58.1 56.6
+   1597.2 s: 78320 of 345052 chunks have a vector; worker resident 501.6 MB; saved graph 71984 vectors; the worker's last count 267116 without a vector; load 56.1 56.8 56.2
+   1628.3 s: 81472 of 345056 chunks have a vector; worker resident 506.5 MB; saved graph 78880 vectors; the worker's last count 267116 without a vector; load 76.8 61.4 57.8
+   1659.3 s: 84752 of 345074 chunks have a vector; worker resident 520.4 MB; saved graph 78880 vectors; the worker's last count 260991 without a vector; load 67.1 60.6 57.6
+   1690.3 s: 88320 of 345074 chunks have a vector; worker resident 526.8 MB; saved graph 85216 vectors; the worker's last count 260991 without a vector; load 55.2 58.4 57.0
+   1721.3 s: 91632 of 345079 chunks have a vector; worker resident 529.8 MB; saved graph 85216 vectors; the worker's last count 254215 without a vector; load 65.8 60.5 57.7
+   1752.3 s: 95280 of 345080 chunks have a vector; worker resident 534.7 MB; saved graph 91904 vectors; the worker's last count 254215 without a vector; load 55.9 58.6 57.2
+   1783.7 s: 98752 of 345080 chunks have a vector; worker resident 537.7 MB; saved graph 91904 vectors; the worker's last count 247384 without a vector; load 66.9 60.6 57.9
+   1814.7 s: 101968 of 345080 chunks have a vector; worker resident 545.9 MB; saved graph 98768 vectors; the worker's last count 247384 without a vector; load 59.9 59.6 57.6
+   1845.7 s: 105104 of 345088 chunks have a vector; worker resident 548.9 MB; saved graph 105040 vectors; the worker's last count 241192 without a vector; load 53.5 58.0 57.2
+   1877.1 s: 107520 of 345090 chunks have a vector; worker resident 551.9 MB; saved graph 105040 vectors; the worker's last count 241192 without a vector; load 76.5 62.5 58.7
+   1908.2 s: 109632 of 345101 chunks have a vector; worker resident 558.6 MB; saved graph 109424 vectors; the worker's last count 236648 without a vector; load 96.3 69.2 61.0
+   1939.2 s: 112528 of 345103 chunks have a vector; worker resident 561.7 MB; saved graph 109424 vectors; the worker's last count 236648 without a vector; load 100.2 72.0 62.2
+   1970.3 s: 115680 of 345104 chunks have a vector; worker resident 566.9 MB; saved graph 115248 vectors; the worker's last count 231055 without a vector; load 84.2 71.1 62.2
+   2001.3 s: 119200 of 345109 chunks have a vector; worker resident 578.4 MB; saved graph 115248 vectors; the worker's last count 231055 without a vector; load 68.0 68.3 61.6
+   2032.4 s: 122880 of 345120 chunks have a vector; worker resident 582.4 MB; saved graph 122128 vectors; the worker's last count 224438 without a vector; load 64.3 67.6 61.6
+   2063.4 s: 126960 of 345126 chunks have a vector; worker resident 590.2 MB; saved graph 122128 vectors; the worker's last count 224438 without a vector; load 54.0 64.6 60.8
+   2094.4 s: 130544 of 345126 chunks have a vector; worker resident 591.8 MB; saved graph 129696 vectors; the worker's last count 216822 without a vector; load 50.3 62.8 60.3
+   2125.5 s: 133808 of 345130 chunks have a vector; worker resident 605.2 MB; saved graph 129696 vectors; the worker's last count 216822 without a vector; load 47.0 60.7 59.7
+   2156.6 s: 136688 of 345130 chunks have a vector; worker resident 606.1 MB; saved graph 135872 vectors; the worker's last count 210458 without a vector; load 56.3 61.3 59.9
+   2187.7 s: 139856 of 345134 chunks have a vector; worker resident 612.5 MB; saved graph 135872 vectors; the worker's last count 210458 without a vector; load 49.7 59.3 59.3
+   2219.0 s: 142640 of 345138 chunks have a vector; worker resident 620.9 MB; saved graph 141712 vectors; the worker's last count 204623 without a vector; load 53.2 59.1 59.2
+   2250.2 s: 145696 of 345138 chunks have a vector; worker resident 621.1 MB; saved graph 141712 vectors; the worker's last count 204623 without a vector; load 55.9 59.2 59.3
+   2281.4 s: 148448 of 345138 chunks have a vector; worker resident 628.8 MB; saved graph 147376 vectors; the worker's last count 199074 without a vector; load 72.6 62.8 60.4
+   2312.5 s: 151824 of 345140 chunks have a vector; worker resident 633.8 MB; saved graph 147376 vectors; the worker's last count 199074 without a vector; load 60.8 61.1 59.9
+   2343.5 s: 155088 of 345140 chunks have a vector; worker resident 634.1 MB; saved graph 153648 vectors; the worker's last count 193108 without a vector; load 48.7 58.1 59.0
+   2374.6 s: 158656 of 345144 chunks have a vector; worker resident 640.9 MB; saved graph 153648 vectors; the worker's last count 193108 without a vector; load 56.1 58.7 59.1
+   2405.7 s: 162160 of 345149 chunks have a vector; worker resident 651.9 MB; saved graph 160416 vectors; the worker's last count 186488 without a vector; load 52.6 57.4 58.7
+   2436.9 s: 165488 of 345152 chunks have a vector; worker resident 660.7 MB; saved graph 160416 vectors; the worker's last count 179808 without a vector; load 45.3 55.0 57.8
+   2468.2 s: 168768 of 345153 chunks have a vector; worker resident 669.1 MB; saved graph 166960 vectors; the worker's last count 179808 without a vector; load 60.3 58.2 58.8
+   2499.4 s: 172128 of 345158 chunks have a vector; worker resident 674.6 MB; saved graph 166960 vectors; the worker's last count 173414 without a vector; load 50.5 56.0 58.1
+   2530.6 s: 175184 of 345158 chunks have a vector; worker resident 674.2 MB; saved graph 173360 vectors; the worker's last count 173414 without a vector; load 53.2 56.1 58.0
+   2561.8 s: 178256 of 345160 chunks have a vector; worker resident 688.9 MB; saved graph 173360 vectors; the worker's last count 167448 without a vector; load 53.5 55.8 57.9
+   2593.0 s: 181472 of 345160 chunks have a vector; worker resident 688.9 MB; saved graph 179424 vectors; the worker's last count 167448 without a vector; load 50.0 54.7 57.4
+   2624.1 s: 184736 of 345163 chunks have a vector; worker resident 697.6 MB; saved graph 179424 vectors; the worker's last count 161322 without a vector; load 43.6 52.7 56.7
+   2655.3 s: 187888 of 345171 chunks have a vector; worker resident 708.9 MB; saved graph 185696 vectors; the worker's last count 161322 without a vector; load 39.8 50.9 56.0
+   2686.4 s: 191232 of 345178 chunks have a vector; worker resident 717.2 MB; saved graph 185696 vectors; the worker's last count 155098 without a vector; load 37.0 49.2 55.2
+   2717.6 s: 194832 of 345185 chunks have a vector; worker resident 719.8 MB; saved graph 192064 vectors; the worker's last count 155098 without a vector; load 36.8 48.0 54.6
+   2748.9 s: 197072 of 345196 chunks have a vector; worker resident 728.6 MB; saved graph 192064 vectors; the worker's last count 149025 without a vector; load 177.3 79.8 64.9
+   2780.4 s: 200832 of 345198 chunks have a vector; worker resident 729.3 MB; saved graph 197824 vectors; the worker's last count 149025 without a vector; load 120.7 75.4 63.9
+   2811.6 s: 204192 of 345205 chunks have a vector; worker resident 733.1 MB; saved graph 197824 vectors; the worker's last count 142771 without a vector; load 98.2 74.7 64.1
+   2842.8 s: 208000 of 345211 chunks have a vector; worker resident 741.7 MB; saved graph 204640 vectors; the worker's last count 142771 without a vector; load 70.3 70.2 62.9
+   2874.1 s: 211536 of 345211 chunks have a vector; worker resident 748.2 MB; saved graph 204640 vectors; the worker's last count 135755 without a vector; load 55.4 66.6 62.0
+   2905.3 s: 215328 of 345214 chunks have a vector; worker resident 748.2 MB; saved graph 211856 vectors; the worker's last count 135755 without a vector; load 45.4 63.1 61.0
+   2936.6 s: 219104 of 345216 chunks have a vector; worker resident 760.8 MB; saved graph 211856 vectors; the worker's last count 128576 without a vector; load 39.4 59.6 59.9
+   2967.8 s: 222448 of 345217 chunks have a vector; worker resident 763.2 MB; saved graph 219168 vectors; the worker's last count 128576 without a vector; load 39.8 57.7 59.2
+   2999.0 s: 226144 of 345228 chunks have a vector; worker resident 767.9 MB; saved graph 226144 vectors; the worker's last count 121745 without a vector; load 38.2 55.7 58.5
+   3030.2 s: 230128 of 345228 chunks have a vector; worker resident 777.9 MB; saved graph 226144 vectors; the worker's last count 121745 without a vector; load 36.5 53.5 57.7
+   3061.5 s: 233680 of 345229 chunks have a vector; worker resident 784.5 MB; saved graph 233440 vectors; the worker's last count 114461 without a vector; load 39.5 52.4 57.2
+   3092.7 s: 237392 of 345255 chunks have a vector; worker resident 792.5 MB; saved graph 233440 vectors; the worker's last count 114461 without a vector; load 44.4 52.6 57.1
+   3123.9 s: 240624 of 345255 chunks have a vector; worker resident 799.9 MB; saved graph 240272 vectors; the worker's last count 107527 without a vector; load 37.9 50.3 56.2
+   3155.2 s: 244064 of 345255 chunks have a vector; worker resident 807.4 MB; saved graph 240272 vectors; the worker's last count 107527 without a vector; load 36.1 48.7 55.5
+   3186.5 s: 246992 of 345256 chunks have a vector; worker resident 816.4 MB; saved graph 246512 vectors; the worker's last count 101111 without a vector; load 43.1 48.9 55.3
+   3217.8 s: 250240 of 345259 chunks have a vector; worker resident 819.3 MB; saved graph 246512 vectors; the worker's last count 95098 without a vector; load 50.8 50.0 55.4
+   3249.1 s: 253408 of 345268 chunks have a vector; worker resident 824.1 MB; saved graph 252768 vectors; the worker's last count 95098 without a vector; load 45.0 48.6 54.8
+   3280.5 s: 256656 of 345272 chunks have a vector; worker resident 836.2 MB; saved graph 252768 vectors; the worker's last count 88984 without a vector; load 47.8 49.3 54.8
+   3312.0 s: 259584 of 345274 chunks have a vector; worker resident 834.2 MB; saved graph 258848 vectors; the worker's last count 88984 without a vector; load 48.5 49.2 54.6
+   3343.3 s: 262784 of 345281 chunks have a vector; worker resident 851.6 MB; saved graph 258848 vectors; the worker's last count 83039 without a vector; load 53.4 50.6 54.9
+   3374.6 s: 265696 of 345290 chunks have a vector; worker resident 865.4 MB; saved graph 264720 vectors; the worker's last count 83039 without a vector; load 52.8 50.8 54.8
+   3406.0 s: 268768 of 345294 chunks have a vector; worker resident 870.4 MB; saved graph 264720 vectors; the worker's last count 77306 without a vector; load 48.4 49.9 54.4
+   3437.3 s: 271712 of 345303 chunks have a vector; worker resident 870.4 MB; saved graph 270640 vectors; the worker's last count 77306 without a vector; load 49.7 50.1 54.3
+   3468.6 s: 274640 of 345303 chunks have a vector; worker resident 870.2 MB; saved graph 270640 vectors; the worker's last count 71719 without a vector; load 49.7 50.1 54.2
+   3499.9 s: 277392 of 345303 chunks have a vector; worker resident 884.8 MB; saved graph 276240 vectors; the worker's last count 71719 without a vector; load 62.2 52.7 54.9
+   3531.3 s: 280240 of 345323 chunks have a vector; worker resident 889.9 MB; saved graph 276240 vectors; the worker's last count 66377 without a vector; load 55.0 51.7 54.5
+   3562.8 s: 283088 of 345323 chunks have a vector; worker resident 894.8 MB; saved graph 281712 vectors; the worker's last count 66377 without a vector; load 59.7 53.3 54.9
+   3594.2 s: 286048 of 345324 chunks have a vector; worker resident 904.1 MB; saved graph 281712 vectors; the worker's last count 60731 without a vector; load 55.8 52.8 54.7
+   3625.6 s: 289296 of 345324 chunks have a vector; worker resident 909.0 MB; saved graph 287600 vectors; the worker's last count 60731 without a vector; load 48.5 51.4 54.2
+   3657.0 s: 292288 of 345325 chunks have a vector; worker resident 912.8 MB; saved graph 287600 vectors; the worker's last count 55004 without a vector; load 58.2 53.4 54.7
+   3688.4 s: 295536 of 345326 chunks have a vector; worker resident 916.0 MB; saved graph 293520 vectors; the worker's last count 55004 without a vector; load 46.6 51.0 53.9
+   3719.8 s: 298912 of 345326 chunks have a vector; worker resident 921.8 MB; saved graph 293520 vectors; the worker's last count 48830 without a vector; load 41.3 49.3 53.2
+   3751.1 s: 302048 of 345328 chunks have a vector; worker resident 927.9 MB; saved graph 300112 vectors; the worker's last count 48830 without a vector; load 39.2 48.0 52.6
+   3782.5 s: 305424 of 345333 chunks have a vector; worker resident 939.3 MB; saved graph 300112 vectors; the worker's last count 42676 without a vector; load 35.7 46.1 51.9
+   3813.9 s: 308864 of 345334 chunks have a vector; worker resident 939.3 MB; saved graph 306432 vectors; the worker's last count 42676 without a vector; load 42.9 46.9 52.0
+   3845.4 s: 312304 of 345339 chunks have a vector; worker resident 945.8 MB; saved graph 306432 vectors; the worker's last count 36166 without a vector; load 38.7 45.5 51.3
+   3876.7 s: 315936 of 345343 chunks have a vector; worker resident 950.4 MB; saved graph 313296 vectors; the worker's last count 36166 without a vector; load 37.8 44.5 50.8
+   3908.1 s: 319216 of 345363 chunks have a vector; worker resident 961.3 MB; saved graph 313296 vectors; the worker's last count 29391 without a vector; load 46.6 46.3 51.2
+   3939.5 s: 322416 of 345369 chunks have a vector; worker resident 966.3 MB; saved graph 319904 vectors; the worker's last count 23145 without a vector; load 48.8 47.0 51.3
+   3970.9 s: 326048 of 345372 chunks have a vector; worker resident 973.7 MB; saved graph 319904 vectors; the worker's last count 23145 without a vector; load 43.0 45.8 50.7
+   4002.3 s: 329360 of 345373 chunks have a vector; worker resident 980.4 MB; saved graph 326640 vectors; the worker's last count 16541 without a vector; load 49.0 47.1 51.0
+   4033.7 s: 332464 of 345380 chunks have a vector; worker resident 991.7 MB; saved graph 326640 vectors; the worker's last count 16541 without a vector; load 52.7 48.4 51.3
+   4065.1 s: 335600 of 345380 chunks have a vector; worker resident 993.0 MB; saved graph 332816 vectors; the worker's last count 10548 without a vector; load 43.5 46.6 50.6
+   4096.5 s: 339040 of 345388 chunks have a vector; worker resident 995.8 MB; saved graph 332816 vectors; the worker's last count 10548 without a vector; load 37.6 44.7 49.8
+   4128.0 s: 341936 of 345392 chunks have a vector; worker resident 1002.2 MB; saved graph 339232 vectors; the worker's last count 4496 without a vector; load 43.0 45.2 49.8
+   4159.4 s: 345130 of 345405 chunks have a vector; worker resident 1009.9 MB; saved graph 339232 vectors; the worker's last count 4496 without a vector; load 41.0 44.6 49.5
+   4190.9 s: 345130 of 345407 chunks have a vector; worker resident 1031.9 MB; saved graph 345129 vectors; the worker's last count 277 without a vector; load 45.7 45.3 49.5
+   4222.6 s: 345130 of 345407 chunks have a vector; worker resident 1033.5 MB; saved graph 345129 vectors; the worker's last count 277 without a vector; load 43.3 44.9 49.3
+   4254.1 s: 345130 of 345410 chunks have a vector; worker resident 1034.5 MB; saved graph 345129 vectors; the worker's last count 277 without a vector; load 42.0 44.4 49.0
+   4285.6 s: 345130 of 345438 chunks have a vector; worker resident 1034.1 MB; saved graph 345129 vectors; the worker's last count 277 without a vector; load 37.9 43.2 48.4
+   4317.0 s: 345130 of 345439 chunks have a vector; worker resident 1038.3 MB; saved graph 345129 vectors; the worker's last count 308 without a vector; load 51.8 46.2 49.2
+   4348.6 s: 345130 of 345439 chunks have a vector; worker resident 1036.9 MB; saved graph 345129 vectors; the worker's last count 308 without a vector; load 60.5 48.5 49.9
+   4380.0 s: 345130 of 345439 chunks have a vector; worker resident 1035.3 MB; saved graph 345129 vectors; the worker's last count 309 without a vector; load 71.0 52.3 51.1
+   4411.6 s: 345130 of 345440 chunks have a vector; worker resident 1037.3 MB; saved graph 345129 vectors; the worker's last count 309 without a vector; load 57.3 50.9 50.7
+   4443.1 s: 345130 of 345463 chunks have a vector; worker resident 1037.9 MB; saved graph 345129 vectors; the worker's last count 310 without a vector; load 56.3 51.5 50.9
+   4474.6 s: 345130 of 345512 chunks have a vector; worker resident 1037.4 MB; saved graph 345129 vectors; the worker's last count 310 without a vector; load 63.9 54.0 51.8
+
+2. the conversation embedded: 345130 of 345512 chunks have a vector (382 have none); model of 768 dimensions
+   344394 chunks in 3552 s (59.2 min): 97.0 chunks a second; load 57.9 53.1 51.5
+   on disk: the conversation index 1231.7 MB, of which 729.8 MB came with the vectors; the saved graph 625.5 MB (345129 vectors, 625.5 MB); 1 vectors newer than it
+   the worker: resident while it embedded median 719.8 MB, largest 1038.4 MB, peak 1039.3 MB; processor 2760 s
+   what the worker recorded: complete true, 382 chunks without a vector at its last count, a failure of embedding none
+   the process that hosts the worker, from the start to here: event loop late by ms median 1.1, p99 1.2, longest 1133.5; processor 217.6 s (with this trial's polling); resident 360.1 MB
+   the worker at rest: resident 1038.4 MB; processor 100.7 % of one over 30 s
+
+3. samples (seed 20261206): 44 session files have a name, 44 of them a name and an id of their own; 44 taken, the second half of them held out
+   128986 conversation parts in the catalogue; 200 quotes of 8 consecutive words, each of a part drawn evenly (294 draws: a part of fewer words, or of a session id that two files have, was drawn again)
+
+4. a question through the tool's own process (bound 4000 ms), 22 names that are not held out, first page of 10; load 58.7 50.6 49.3
+   hybrid, scope project: ms median 653, longest 1164; answered 22, refused 0, ended at the bound 0, failed 0
+   hybrid, scope all: ms median 730, longest 844; answered 22, refused 0, ended at the bound 0, failed 0
+   words, scope project: ms median 379, longest 571; answered 22, refused 0, ended at the bound 0, failed 0
+   words, scope all: ms median 478, longest 1035; answered 22, refused 0, ended at the bound 0, failed 0
+
+5. names, held out: 22 questions; load 69.6 54.4 50.7
+   scope all, n 22, target among the first 3 sessions: words 36.4 % (19.7 to 57.0); hybrid 63.6 % (43.0 to 80.3); hybrid less words 27.3 points (8.7 to 45.9); only hybrid 6, only words 0
+   scope all, n 22, target among the first 10 sessions: words 59.1 % (38.7 to 76.7); hybrid 81.8 % (61.5 to 92.7); hybrid less words 22.7 points (5.2 to 40.2); only hybrid 5, only words 0
+   scope all: refused words 0, hybrid 0
+   scope project, n 22, target among the first 3 sessions: words 45.5 % (26.9 to 65.3); hybrid 68.2 % (47.3 to 83.6); hybrid less words 22.7 points (5.2 to 40.2); only hybrid 5, only words 0
+   scope project, n 22, target among the first 10 sessions: words 59.1 % (38.7 to 76.7); hybrid 86.4 % (66.7 to 95.3); hybrid less words 27.3 points (8.7 to 45.9); only hybrid 6, only words 0
+   scope project: refused words 0, hybrid 0
+
+6. names, not held out: 22 questions; load 59.1 53.0 50.3
+   scope all, n 22, target among the first 3 sessions: words 13.6 % (4.7 to 33.3); hybrid 27.3 % (13.2 to 48.2); hybrid less words 13.6 points (-0.7 to 28.0); only hybrid 3, only words 0
+   scope all, n 22, target among the first 10 sessions: words 18.2 % (7.3 to 38.5); hybrid 45.5 % (26.9 to 65.3); hybrid less words 27.3 points (8.7 to 45.9); only hybrid 6, only words 0
+   scope all: refused words 0, hybrid 0
+   scope project, n 22, target among the first 3 sessions: words 22.7 % (10.1 to 43.4); hybrid 40.9 % (23.3 to 61.3); hybrid less words 18.2 points (-2.3 to 38.6); only hybrid 5, only words 1
+   scope project, n 22, target among the first 10 sessions: words 31.8 % (16.4 to 52.7); hybrid 68.2 % (47.3 to 83.6); hybrid less words 36.4 points (16.3 to 56.5); only hybrid 8, only words 0
+   scope project: refused words 0, hybrid 0
+
+7. quotes: 200 questions; load 58.3 53.1 50.4
+   scope all, n 200, target among the first 3 sessions: words 96.0 % (92.3 to 98.0); hybrid 91.0 % (86.2 to 94.2); hybrid less words -5.0 points (-8.0 to -2.0); only hybrid 0, only words 10
+   scope all, n 200, target among the first 10 sessions: words 97.0 % (93.6 to 98.6); hybrid 96.5 % (93.0 to 98.3); hybrid less words -0.5 points (-1.5 to 0.5); only hybrid 0, only words 1
+   scope all: refused words 0, hybrid 0
+   scope project, n 200, target among the first 3 sessions: words 97.0 % (93.6 to 98.6); hybrid 92.5 % (88.0 to 95.4); hybrid less words -4.5 points (-7.4 to -1.6); only hybrid 0, only words 9
+   scope project, n 200, target among the first 10 sessions: words 97.5 % (94.3 to 98.9); hybrid 97.5 % (94.3 to 98.9); hybrid less words 0.0 points (-1.4 to 1.4); only hybrid 1, only words 1
+   scope project: refused words 0, hybrid 0
+
+8. the worker told to stop: ended after 181.0 s with code 0; the saved graph then 625.8 MB
+the trial took 5776.8 s; load at the end 42.6 43.8 46.9

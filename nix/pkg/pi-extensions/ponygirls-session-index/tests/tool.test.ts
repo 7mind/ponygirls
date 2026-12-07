@@ -37,7 +37,7 @@ test('a bound of time is read as recall reads it, and keeps what a text says bey
 
 test('the parameters of a call: what is read, the defaults, and what is refused', () => {
   const asker = { setting: 'everything', ownFile: '/sessions/own.jsonl' } as const;
-  const read = (params: object) => requestOf(params as RecallParameters, asker);
+  const read = (params: object) => requestOf(params as RecallParameters, asker, '/agent');
   const all = { project: null, session: null, after: null, before: null };
   assert.deepEqual(read({ action: 'find', query: 'a b' }), { question: { kind: 'find', query: 'a b', mode: 'words', filter: all, limit: 10, offset: 0, view: null, ...asker }, scope: 'project', offset: 0 });
   assert.deepEqual(read({ action: 'find', query: 'a b', mode: 'literal', scope: 'all', session: 's', after: '2026-12-01', before: '2026-12-02T00:00:00Z', limit: 20, offset: 40, view: 'abc', place: 'ignored', direction: 'ignored' }),
@@ -110,7 +110,7 @@ test('a call hands the question its session\'s file and, for the scope "project"
   const asked: Asking[] = [];
   let root: string | null = '/root-of-the-index';
   const listed: Listed = { kind: 'listed', sessions: [], total: 0, ownAmong: false, view: 'e3b0c44298fc1c14', state: WHOLE };
-  const tool = recallTool({ root: () => root, setting: () => 'conversation-only', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
+  const tool = recallTool({ root: () => root, agentDirectory: '/agent', setting: () => 'conversation-only', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
   const context = (file: string | null) => ({ cwd: '/work/here', sessionManager: { getSessionFile: () => file === null ? undefined : file } }) as unknown as Parameters<typeof tool.execute>[4];
   const call = (params: object, file: string | null = '/sessions/own.jsonl') => tool.execute('id', params as RecallParameters, undefined, undefined, context(file));
 
@@ -134,7 +134,7 @@ test('a call hands the question its session\'s file and, for the scope "project"
 test('the tool asks every question under the production bound and by the wall clock', async () => {
   const asked: Asking[] = [];
   const listed: Listed = { kind: 'listed', sessions: [], total: 0, ownAmong: false, view: 'e3b0c44298fc1c14', state: WHOLE };
-  const tool = recallTool({ root: () => '/root-of-the-index', setting: () => 'everything', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
+  const tool = recallTool({ root: () => '/root-of-the-index', agentDirectory: '/agent', setting: () => 'everything', thread: QUESTION_THREAD, ask: (asking) => { asked.push(asking); return Promise.resolve({ kind: 'answered', answer: listed }); } });
   const context = { cwd: '/work/here', sessionManager: { getSessionFile: () => undefined } } as unknown as Parameters<typeof tool.execute>[4];
   for (const params of [{ action: 'find', query: 'a' }, { action: 'find', query: 'abc', mode: 'literal', scope: 'all' }, { action: 'list' }, { action: 'read', session: 's' }]) await tool.execute('id', params as RecallParameters, undefined, undefined, context);
   assert.equal(asked.length, 4);

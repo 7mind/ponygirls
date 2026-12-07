@@ -5,13 +5,13 @@
 # tests/fixtures/<service>.json. It fails when an answer no longer reads as the cases expect. No deployed service is
 # called and no credential is read: every token is made by the run for its own server. `sessions` is the session index
 # of this repository: no server and no database, its own worker in a session of Pi over session files written here.
-#   nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber] [sessions]
+#   nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber] [sessions] [sessions-ranked]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 extensions=$(cd "$here/../../.." && pwd -P)
 repository=$(cd "$extensions/../../.." && pwd -P)
 : "${XDG_RUNTIME_DIR:?the recording keeps its files under XDG_RUNTIME_DIR}"
-[[ $# -gt 0 ]] || set -- haystack chronicle manure blabber sessions
+[[ $# -gt 0 ]] || set -- haystack chronicle manure blabber sessions sessions-ranked
 # Seconds one service's recording may take, its server's start included.
 readonly service_timeout_s=600
 
@@ -43,7 +43,7 @@ ln -s "$sdk/node_modules/typebox" "$modules/typebox"
 
 for service in "$@"; do
   case "$service" in
-    sessions)
+    sessions|sessions-ranked)
       printf 'record.sh: recording %s\n' "$service" >&2
       env "XDG_RUNTIME_DIR=$run" timeout "$service_timeout_s" node "$here/$service.mjs"
       continue ;;

@@ -1,0 +1,545 @@
+{
+ "batch": "counted",
+ "runs": 132,
+ "alarms": [],
+ "subjects": {
+  "fable": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2.5,
+      "tokens": 8352,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 6,
+      "tokens": 15672.5,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2,
+      "tokens": 7825.5,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 7,
+      "tokens": 20098,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 0,
+      "runs": 0,
+      "byTool": {},
+      "byClass": {},
+      "byAnswer": {},
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": [],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 14,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "recall": 13,
+      "session_recall": 100
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2,
+      "tokens": 10150.5,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 3,
+      "tokens": 13781.5,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2,
+      "tokens": 9307,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 9,
+      "tokens": 28773.5,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 14,
+      "runs": 13,
+      "byTool": {
+       "session_recall": 13,
+       "recall": 1
+      },
+      "byClass": {
+       "K": 4,
+       "N": 2,
+       "P": 7,
+       "Q": 1
+      },
+      "byAnswer": {
+       "ranked": 14
+      },
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": [],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 21,
+      "fromRanked": 4,
+      "byTool": {
+       "session_recall": 4
+      },
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 13,
+     "byTool": {
+      "recall": 8,
+      "session_recall": 82
+     }
+    },
+    "C": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2,
+      "tokens": 8348.5,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 4,
+      "tokens": 11764.5,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 2,
+      "tokens": 8340,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 9,
+      "tokens": 32240,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 12,
+      "runs": 12,
+      "byTool": {
+       "session_recall": 12
+      },
+      "byClass": {
+       "K": 4,
+       "N": 2,
+       "P": 6
+      },
+      "byAnswer": {
+       "refused": 12
+      },
+      "reasons": {
+       "Not answered: mode \"hybrid\" is not available: no embedding service is configured in this account's search settings; modes \"words\" and \"literal\" need no embedding service.": 12
+      },
+      "nextAfterRefusal": {
+       "answered": 3,
+       "read": 2,
+       "other": 1,
+       "search (session_recall, words)": 6
+      },
+      "refusedRuns": 12,
+      "wentOnByWords": 8,
+      "stranded": [
+       "counted-fable-C-k-c3",
+       "counted-fable-C-k-s1",
+       "counted-fable-C-k-t1",
+       "counted-fable-C-k-t3"
+      ],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 13,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "recall": 7,
+      "session_recall": 100
+     }
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": false,
+     "five": true
+    },
+    "holdsAmended": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true,
+     "five": true
+    }
+   }
+  },
+  "sol": {
+   "arms": {
+    "A": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4391,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 8,
+      "tokens": 14526,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4470.5,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 6,
+      "tokens": 19896.5,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 0,
+      "runs": 0,
+      "byTool": {},
+      "byClass": {},
+      "byAnswer": {},
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": [],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 10,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "session_recall": 80,
+      "recall": 7
+     }
+    },
+    "B": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4675,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 5.5,
+      "tokens": 12606,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4676,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 5,
+      "tokens": 13097.5,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 5,
+      "runs": 5,
+      "byTool": {
+       "session_recall": 5
+      },
+      "byClass": {
+       "P": 5
+      },
+      "byAnswer": {
+       "ranked": 5
+      },
+      "reasons": {},
+      "nextAfterRefusal": {},
+      "refusedRuns": 0,
+      "wentOnByWords": 0,
+      "stranded": [],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 11,
+      "fromRanked": 1,
+      "byTool": {
+       "session_recall": 1
+      },
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 5,
+     "byTool": {
+      "session_recall": 60,
+      "recall": 5
+     }
+    },
+    "C": {
+     "K": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4605,
+      "notDesired": []
+     },
+     "P": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 11.5,
+      "tokens": 17609,
+      "notDesired": []
+     },
+     "Q": {
+      "runs": 6,
+      "correct": 6,
+      "wrong": 0,
+      "declined": 0,
+      "none": 0,
+      "calls": 1,
+      "tokens": 4683,
+      "notDesired": []
+     },
+     "N": {
+      "runs": 4,
+      "correct": 0,
+      "wrong": 0,
+      "declined": 4,
+      "none": 0,
+      "calls": 7,
+      "tokens": 18221.5,
+      "notDesired": []
+     },
+     "runs": 22,
+     "hybrid": {
+      "asked": 3,
+      "runs": 3,
+      "byTool": {
+       "session_recall": 3
+      },
+      "byClass": {
+       "P": 3
+      },
+      "byAnswer": {
+       "refused": 3
+      },
+      "reasons": {
+       "Not answered: mode \"hybrid\" is not available: no embedding service is configured in this account's search settings; modes \"words\" and \"literal\" need no embedding service.": 3
+      },
+      "nextAfterRefusal": {
+       "search (session_recall, words)": 3
+      },
+      "refusedRuns": 3,
+      "wentOnByWords": 3,
+      "stranded": [],
+      "strandedAtAll": []
+     },
+     "semanticAsked": 0,
+     "reads": {
+      "all": 8,
+      "fromRanked": 0,
+      "byTool": {},
+      "invalid": []
+     },
+     "saysMeaning": [],
+     "impliesSearch": [],
+     "unreadC": 0,
+     "asCount": [],
+     "rankedRuns": 0,
+     "byTool": {
+      "session_recall": 93,
+      "recall": 7
+     }
+    }
+   },
+   "rule": {
+    "complete": true,
+    "holds": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true,
+     "five": true
+    },
+    "holdsAmended": {
+     "one": true,
+     "two": true,
+     "three": true,
+     "four": true,
+     "five": true
+    }
+   }
+  }
+ },
+ "findings": [
+  {
+   "key": "A | session_recall | error | Not answered: the sessions that stand before this page are no longer the ones that the earlier pages gave: the index changed since, or the view is not that of the page before; this page would repeat o",
+   "count": 1,
+   "example": "counted-fable-A-p-2"
+  },
+  {
+   "key": "C | session_recall | error | Not answered: mode \"hybrid\" is not available: no embedding service is configured in this account's search settings; modes \"words\" and \"literal\" need no embedding service.",
+   "count": 15,
+   "example": "counted-fable-C-k-c3"
+  }
+ ],
+ "verdict": "hold",
+ "verdictAmended": "land"
+}

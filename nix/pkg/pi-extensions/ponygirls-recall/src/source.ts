@@ -103,8 +103,10 @@ export type SourceReading =
    * `total`: how many the source says match; null where it says only that there are more than it returned.
    * `partial`: the source's own statement that it did not search everything, or null.
    * `mode`: the mode the source says it answered in, where that is more than the mode it was asked for (its own default).
+   * `ranking`: where the hits are the first of a ranking and not of a count of matches, what they are the first
+   *   of, in the source's figures: "7 sessions, those of the best 41 passages". The heading then says that, and no count.
    */
-  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string }
+  | { readonly kind: 'hits'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly mode?: string; readonly ranking?: string }
   | { readonly kind: 'failed'; readonly reason: string }
   /** The tool ended the search at a bound of its own and gave nothing of a result. */
   | { readonly kind: 'timed-out'; readonly reason: string }

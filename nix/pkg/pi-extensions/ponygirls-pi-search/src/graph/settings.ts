@@ -29,3 +29,13 @@ export const STALE_KEYS_SHARE = 0.25;
 /** `advance` reads this many vectors at a time: few enough that a time budget which ends inside a page wastes
  *  little reading. */
 export const ADVANCE_PAGE_VECTORS = 64;
+
+/** The version of a saved graph: the addon's file of a graph built under the settings above, and the row of the
+ *  store that names it. A file of another version is not mapped and not resumed from. */
+export const GRAPH_FILE_FORMAT = 1;
+/** How many live vectors newer than its file a reader ranks exactly in one answer; what is beyond them it counts
+ *  as lacking. Four times the candidates that a search of the graph weighs. */
+export const TAIL_EXACT_VECTORS = 4 * GRAPH_EXPANSION_SEARCH;
+/** How often a reader outside a transaction reads the store's row again when the file it names is gone: a writer
+ *  that saved meanwhile has named another one. */
+export const MAP_ATTEMPTS = 3;
