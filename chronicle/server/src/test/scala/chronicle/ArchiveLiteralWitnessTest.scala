@@ -116,7 +116,7 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
       lexical(triple) -> Map(s.epoch -> List("m10","m20"),s.legacy -> List("m0","m1")),
       lexical(rare,triple) -> Map(s.epoch -> List("m1999","m10"),s.legacy -> List("m0","m1")),
       // The parser bounds a literal to 512 bytes, and so to 512 folded scalars.
-      ParsedArchiveExpression(ArchiveExpression.Text(long),SearchMode.Lexical,List(long),ArchiveExpression.True) -> Map(s.epoch -> List("m30")))
+      ParsedArchiveExpression(ArchiveExpression.Text(long),SearchMode.Lexical,List(TextTerm.single(long)),ArchiveExpression.True) -> Map(s.epoch -> List("m30")))
     cases.foreach { (parsed,expected) =>
       val result=s.index.sourceSearch("a",query(parsed),parsed,Nil,ReadBudget.unrestricted)
       assertEquals(result.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.span.messageId)).toMap,expected,parsed.textOperands)
@@ -135,7 +135,7 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
     val view=s.archive.session("b",published).view
     val head=s.archive.ingest("b",snapshot(List("quokka zephyr and archive index, not published"))).sessionId
     def search(mode: SearchMode,operand: String): ArchiveSearchResult = {
-      val parsed=ParsedArchiveExpression(ArchiveExpression.Text(operand),mode,List(operand),ArchiveExpression.True)
+      val parsed=ParsedArchiveExpression(ArchiveExpression.Text(operand),mode,List(TextTerm.single(operand)),ArchiveExpression.True)
       s.index.sourceSearch("b",query(parsed),parsed,if(mode==SearchMode.Lexical) Nil else List(ArchiveVector(operand,List(1.0,0.0,0.0))),ReadBudget.unrestricted)
     }
     def marked(found: ArchiveSourceMatch): String = new String(text.getBytes(UTF_8).slice(found.span.start,found.span.end),UTF_8)

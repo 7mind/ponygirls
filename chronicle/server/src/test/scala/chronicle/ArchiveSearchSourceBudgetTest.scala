@@ -80,7 +80,7 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     assert(s.postgres.publish(claim,pieces))
     Session(id,s.postgres.session("a",id).view)
   }
-  private val expression=s"$first $second"
+  private val expression=s"$first AND $second"
   private val parsed=ArchiveExpression.parse(expression)
   /** The web client's default search: the newest first unless relevance orders, ten rows a page. */
   private def query(cursor: Option[String]): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)

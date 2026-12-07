@@ -961,7 +961,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     * builds the parsed expression itself, as here. */
   private def lexical(operand: String): (ArchiveQuery,ParsedArchiveExpression) = {
     val expression="mode:lexical "+Json.fromString(operand).noSpaces
-    val parsed=if(utf8(operand)<=512) ArchiveExpression.parse(expression) else ParsedArchiveExpression(ArchiveExpression.Text(operand),SearchMode.Lexical,List(operand),ArchiveExpression.True)
+    val parsed=if(utf8(operand)<=512) ArchiveExpression.parse(expression) else ParsedArchiveExpression(ArchiveExpression.Text(operand),SearchMode.Lexical,List(TextTerm.single(operand)),ArchiveExpression.True)
     (ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed)
   }
   /** Each fragment of a folded field by its first code point and the one after its last, counted in the fold. */

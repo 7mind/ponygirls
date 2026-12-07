@@ -48,7 +48,7 @@ class ArchiveExpressionTest extends munit.FunSuite {
 
   test("BA: adjacency and explicit AND bind more tightly than OR and less tightly than NOT") {
     val expression=Or(Text("a"),And(And(Text("b"),Not(Text("c"))),Text("d")))
-    assertEquals(parsed("a oR b AnD nOt c d").expression,expression)
+    assertEquals(parsed("a OR b AND NOT c d").expression,expression)
     assertEquals(parsed("NOT NOT a").expression,Not(Not(Text("a"))))
     assertEquals(parsed("candy OR orbit AND notable").expression,Or(Text("candy"),And(Text("orbit"),Text("notable"))))
   }
@@ -60,8 +60,8 @@ class ArchiveExpressionTest extends munit.FunSuite {
   }
 
   test("BA: quoted and escaped operators and separators are literal text") {
-    assertEquals(parsed("\"AND\" \\OR N\\OT").textOperands,List("AND","OR","NOT"))
-    assertEquals(parsed("a\\ b c\\:d e\\(f\\) g\\{h\\} i\\\"j k\\\\l").textOperands,List("a b","c:d","e(f)","g{h}","i\"j","k\\l"))
+    assertEquals(parsed("\"AND\" \\OR N\\OT").terms.map(_.items.map(_.text)),List(List("AND","OR","NOT")))
+    assertEquals(parsed("a\\ b c\\:d e\\(f\\) g\\{h\\} i\\\"j k\\\\l").terms.map(_.items.map(_.text)),List(List("a b","c:d","e(f)","g{h}","i\"j","k\\l")))
     assertEquals(parsed("\"user:a OR b\"").expression,Text("user:a OR b"))
     assertEquals(parsed("project:\"a:b (c) OR d\"").expression,Field(ArchivePredicate.Project("a:b (c) OR d")))
   }
@@ -75,7 +75,7 @@ class ArchiveExpressionTest extends munit.FunSuite {
   }
 
   test("BA: text operand sets deduplicate decoded identical literals in stable occurrence order including negative text") {
-    val query=parsed("NOT foo \"\\u0066oo\" bar foo NOT \"bar\" FOO")
+    val query=parsed("NOT foo AND \"\\u0066oo\" AND bar AND foo AND NOT \"bar\" AND FOO")
     assertEquals(query.textOperands,List("foo","bar","FOO"))
     assertEquals(query.expression,And(And(And(And(And(Not(Text("foo")),Text("foo")),Text("bar")),Text("foo")),Not(Text("bar"))),Text("FOO")))
   }
@@ -176,7 +176,8 @@ class ArchiveExpressionTest extends munit.FunSuite {
     List('\u000b','\f','\u001c','\u0085').foreach { control =>
       invalidAt("a" + control + "b",1)
     }
-    assertEquals(parsed("a\tb\nc\rd").textOperands,List("a","b","c","d"))
+    assertEquals(parsed("a\tb\nc\rd").terms.map(_.items.map(_.text)),List(List("a","b","c","d")))
+    assertEquals(parsed("a\tb\nc\rd").textOperands,List("a b c d"))
   }
 
   test("BA: raw controls NUL and non-scalar Unicode are invalid at scalar character locations") {
@@ -193,9 +194,9 @@ class ArchiveExpressionTest extends munit.FunSuite {
   }
 
   test("BA: expression size is bounded by UTF8 bytes at the exact boundary") {
-    val expression=List.fill(8)("x" * 511).mkString(" ") + " "
+    val expression=List.fill(8)("x" * 507).mkString(" AND ") + " " * 5
     assertEquals(expression.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,4096)
-    assertEquals(parsed(expression).textOperands,List("x" * 511))
+    assertEquals(parsed(expression).textOperands,List("x" * 507))
     invalidAt(expression+" ",4096)
     val unicode="　" * 1365 + " "
     assertEquals(unicode.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,4096)
@@ -215,13 +216,13 @@ class ArchiveExpressionTest extends munit.FunSuite {
 
   test("BA: distinct decoded text operands are bounded at sixteen including negative operands") {
     val inputs=(1.to(16)).map(i => s"t$i")
-    assertEquals(parsed(inputs.mkString(" ")).textOperands,inputs.toList)
-    assertEquals(parsed((inputs :+ "\"\\u00741\"").mkString(" ")).textOperands,inputs.toList)
-    invalid((inputs :+ "NOT extra").mkString(" "))
+    assertEquals(parsed(inputs.mkString(" AND ")).textOperands,inputs.toList)
+    assertEquals(parsed((inputs :+ "\"\\u00741\"").mkString(" AND ")).textOperands,inputs.toList)
+    invalid((inputs :+ "NOT extra").mkString(" AND "))
   }
 
   test("BA: AST node count is bounded at sixty-four without counting parentheses or removed mode directives") {
-    val expression=List.fill(32)("x").mkString(" ")
+    val expression=List.fill(32)("x").mkString(" AND ")
     assertEquals(parsed("NOT " + expression).textOperands,List("x"))
     assertEquals(parsed("mode:lexical NOT " + expression).textOperands,List("x"))
     assert(invalid("NOT NOT " + expression).detail.contains("node"))

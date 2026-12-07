@@ -162,7 +162,7 @@ class ExpressionHintContextTest extends munit.FunSuite {
   }
   test("BG specified: parser byte/token/node/depth/distinct-literal bounds apply without requiring complete Boolean syntax") {
     val service=index(Nil)
-    val invalid=List(" "*4097,"🙂"*1025,"project:"+"a"*513,"project:\""+"\\u0061"*513+"\"","project:"+"x:"*256+"x","x "*33,"("*17,(1 to 17).map(n => "text"+n).mkString(" "),"x "*129,"bad\u0000","bad"+0xd800.toChar,"bad\u0001")
+    val invalid=List(" "*4097,"🙂"*1025,"project:"+"a"*513,"project:\""+"\\u0061"*513+"\"","project:"+"x:"*256+"x","x AND "*32+"x","("*17,(1 to 17).map(n => "text"+n).mkString(" AND "),"x "*129,"bad\u0000","bad"+0xd800.toChar,"bad\u0001")
     invalid.foreach { expression => assertEquals(intercept[DomainError](service.hints("a",ExpressionHintQuery(archive,expression,expression.length,20))).code,"invalid") }
     List(0,21,-1).foreach(limit => assertEquals(intercept[DomainError](service.hints("a",ExpressionHintQuery(archive,"",0,limit))).code,"invalid"))
     List("(","NOT ","project:\"unfinished","project:\\").foreach { expression => service.hints("a",ExpressionHintQuery(archive,expression,expression.length,20)) }

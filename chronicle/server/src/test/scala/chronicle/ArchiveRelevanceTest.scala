@@ -12,7 +12,7 @@ import java.util.{Base64,UUID}
   * Database and Auth until slice F5 and so has no in-memory leg. And most assert PostgreSQL's ranking, which the port
   * leaves to a backend (owner decision Q254): the order of rows that text operands selected (operand coverage, the
   * nearest vector, a word match with a semantic match), and the reciprocal ranks as numeric text in a cursor that names
-  * the rule, `postgres-words-1`.
+  * the rule, `postgres-terms-1`.
   * What the port fixes of a relevance-ordered page runs on both stores in ArchiveIndexContract: its rows, count and
   * provenance are the column-ordered page's in every mode, its pages repeat and skip nothing, a preference without a
   * text operand that is not negated changes nothing, and its cursor names its rule and is refused by any other order or
@@ -155,7 +155,7 @@ class ArchiveRelevanceTest extends munit.FunSuite {
     assertEquals(call(f,q.copy(limit=1,cursor=second.nextCursor),"a").rows.map(_.head.id),List(nearest))
   }}
   test("specified: a relevance cursor names its rule") { database { f =>
-    assertEquals((f.index.ranking.name,f.index.ranking.cursorVersion),(Some("postgres-words-1"),ArchiveRanking.namedCursorVersion))
+    assertEquals((f.index.ranking.name,f.index.ranking.cursorVersion),(Some("postgres-terms-1"),ArchiveRanking.namedCursorVersion))
     publish(f,"a",List("one"),List(List(1.0,0.0,0.0)),None,"one"); publish(f,"a",List("two"),List(List(0.0,1.0,0.0)),None,"two")
     (0 until 2).foreach(index => f.archive.ingest("a",snapshot(List("needle"),Some("2026-01-01T00:00:00Z"),s"needle $index")))
     // In every mode a relevance cursor is version 4 and names the rule; the cursor without a name, which the release
@@ -163,7 +163,7 @@ class ArchiveRelevanceTest extends munit.FunSuite {
     List("mode:lexical needle","needle").foreach { expression =>
       val q=query(expression).copy(limit=1)
       val cursor=call(f,q,"a").nextCursor.get
-      assertEquals((cursorJson(cursor).hcursor.get[Int]("version"),cursorJson(cursor).hcursor.get[String]("ranking")),(Right(4),Right("postgres-words-1")),expression)
+      assertEquals((cursorJson(cursor).hcursor.get[Int]("version"),cursorJson(cursor).hcursor.get[String]("ranking")),(Right(4),Right("postgres-terms-1")),expression)
       assertEquals(call(f,q.copy(cursor=Some(cursor)),"a").rows.size,1,expression)
       val unnamed=changeCursor(cursor)(_.mapObject(_.remove("ranking").add("version",Json.fromInt(ArchiveRanking.unnamed.cursorVersion))))
       val refused=intercept[DomainError](call(f,q.copy(cursor=Some(unnamed)),"a"))
