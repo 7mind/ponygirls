@@ -2995,8 +2995,19 @@ step" below), beside the one of a change of the model. The specification is
 hexadecimal digits of a space's id and `<s>` for the first 32 of them. *The native run* below is one run, made once on
 2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: this release's, that of
 the release before it, which has the gate of "The one-way step", and that of one build without the gate. What it
-showed is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. A sentence below
-that says "the run" or "a run" without that name is of an earlier run.
+showed is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed
+rehearsal* below is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's
+code as it stood that day, before the old search columns stopped being written (migration 043). It ran on a sample
+that is a third of the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct
+texts, at 768 dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's
+mean width in the old `document` column, once into a `piece` space that a release before the stored forms had
+registered and once into a `text` space that the measured server's start registered; each space's vector index was
+built at once over the loaded rows, and both databases were read into memory. The service's role had 64 MB of
+`work_mem` and a statement timeout of 30 s; one search ran at a time, its query's vector given at once by a stub;
+other work shared the host throughout. The searches ran in two rounds, the forms in the opposite order in the second:
+a pair of figures below is of the first round and of the second. What it showed is in
+`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS-two.md`. A sentence below that says "the
+run" or "a run" without one of the two names is of an earlier run.
 
 - **The two forms.** `ch_embedding_spaces.vector_form` says how a space's vectors are stored. No statement of the
   service changes it once the space is registered.
