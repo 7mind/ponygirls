@@ -17,8 +17,14 @@ import scala.util.control.NonFatal
   * also compare with that of `ch_search_chunks`), and compute `halfDistance` by the expression of that form's vector
   * index. A piece of a space of the form `text` has no vector in its rows. The two statements of the service that it
   * captures ([[PostgresSearch.legacyStatement]], [[PostgresSearch.statement]]), both of a query that ranks by meaning,
-  * are built for that form, which the tool states and does not read from the registry: on a database whose
-  * configured space is of the form `text` they are not the statements that the service sends. */
+  * are built for that form, which the tool states: on a database whose configured space is of the form `text` they
+  * are not the statements that the service sends. So the tool reads the form of the configured space at its start
+  * and refuses another form than `piece`, by a code that names the form (`diagnostic-space-form-text`), before it
+  * reads anything else or creates its output (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md,
+  * section 17, A22). Without the refusal no check of its own ends such a run: over rows that hold no vector the
+  * count of invalid corpus vectors and the comparison of a search row's vector with its chunk's count nothing (a
+  * comparison with NULL is no difference), and it writes a capture in which every row of the oracle has a null
+  * distance and a null score. */
 object SearchDiagnostics {
   private val dimensions = 768
   private val maximumInputBytes = 16L * 1024 * 1024
@@ -179,6 +185,9 @@ object SearchDiagnostics {
     Check(config.embedding.dimensions == dimensions, "diagnostic-input", "768-dimensional embedding configuration required")
     input.cases.foreach(r => SearchPolicy.vector(r.vector, config))
     val db = new Database(config, IndexProfileCatalog.current(config))
+    // Of the stored form `piece` alone (the head of this file). A space without a row is left to each case's own check.
+    db.transaction(c => StoredVector.of(c, EmbeddingSpaceDescriptor.from(config.embedding).id)).filter(_ != StoredVector.Piece)
+      .foreach(stored => throw DomainError(s"diagnostic-space-form-${stored.form}", "the diagnostics are of an embedding space of the stored form piece"))
     val archive = new PostgresArchive(db, config)
     val search = new PostgresSearch(db, archive, config)
     Using.resource(Files.newByteChannel(Path.of(args(2)), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) { output =>
