@@ -194,16 +194,19 @@ object PostgresAdapter extends StoreAdapter {
   /** A registration as a start makes one, for a case that registers a catalog by itself beside its store
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21): the registry's rows
     * (IndexProfileCatalog.register) and, of each of its spaces that is of the form `text`, the space's two tables
-    * with their indexes and its trigger, by the start's own function for a space that it registers. The tables of a
+    * with their indexes and its trigger, by the start's own function: made for a space that this registration
+    * registers, refused for one that had its row before it and has not all of them (the specification's amendment
+    * A15). The tables of a
     * registered space of the form `text` exist for as long as its row does, and the fixture's oracle of I1T names a
     * space that is without them. A space of `catalog` that has no row is registered in `form`, as [[planting]]
     * registers one: of the form `piece` by the statement of the release before the unit. In the caller's
     * transaction; refused on a connection of a database that the runner's marker does not name. */
   def registered(c: java.sql.Connection,catalog: IndexProfileCatalog,form: SpaceForm): Unit = {
     admit(own,c.getMetaData.getURL)
+    val registers=catalog.profiles.map(_.embedding.id).distinct.filter(id => StoredVector.of(c,id).isEmpty).toSet
     catalog.profiles.map(_.embedding).distinct.foreach(space => if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form))
     catalog.register(c)
-    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,true) })
+    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,registers(text.space)) })
   }
   /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
     * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more
@@ -456,13 +459,15 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     db.transaction(TextVectorInvariant.watch)
     process
   }
-  /** ContractStore.register. As a start that registers the space, it makes the tables of a registered space that is
-    * of the form `text` (StoredVector.Text.establish, the start's own function). */
+  /** ContractStore.register. As a start, it makes the tables of a space of the form `text` that it registers and
+    * refuses one that had its row before it and has not all of them (StoredVector.Text.establish, the start's own
+    * function; the specification's amendment A15). */
   def register(declared: Config): Unit = db.transaction { c =>
     val declaring=IndexProfileCatalog.current(declared)
+    val registers=declaring.profiles.map(_.embedding.id).distinct.filter(id => StoredVector.of(c,id).isEmpty).toSet
     shared.stated.foreach(PostgresAdapter.planting(c,declared,_))
     declaring.register(c)
-    declaring.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,true) })
+    declaring.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,registers(text.space)) })
     TextVectorInvariant.watch(c)
   }
   def run(job: UUID): UUID = db.transaction(c => Sql.one(c,"SELECT run_id FROM ch_jobs WHERE id=?",job)(_.getObject(1,classOf[UUID])).get)

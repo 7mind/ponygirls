@@ -102,10 +102,9 @@ final class TextVectorTablesTest extends munit.FunSuite {
   }}}
 
   test("N14, SV.R18: a reference that is deleted by hand, and one that goes with its chunk, leave their keys in the queue under their space and owner, in each of two spaces of the form text; the queue takes a key twice") { text { (store,first) =>
-    // A second space of the form text: its row as a start registers one, its tables by the fixture's registration.
+    // A second space of the form text, registered with its tables by the fixture's registration, as a start registers one.
     val next=store.config.copy(embedding=store.config.embedding.copy(revision="text-vector-tables"))
     val descriptor=EmbeddingSpaceDescriptor.from(next.embedding)
-    store.db.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",descriptor.id,descriptor.json.noSpaces); () }
     store.register(next)
     val second=StoredVector.Text(descriptor.id,next.embedding.dimensions)
     assertNotEquals(first.pieces,second.pieces)
