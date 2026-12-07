@@ -17,17 +17,18 @@ import scala.concurrent.duration.*
   * is typed together without a written operator is one term, embedded once (ArchiveOneTermTest).
   *
   * The fixture is the page that was refused, at production's sizes: eleven published sessions (a page and its
-  * lookahead) with the tag counts of production's eleven sessions of the most pieces (ArchiveRowTagsTest: 2,761 down
-  * to 563 generated tags of 13 characters), each of whose first passage is the median stored piece of production as
-  * the budget charges it, 2,659 bytes (ArchiveSearchSourceBudgetTest: a summary of 420 bytes and eight tags), and holds
-  * the sentence's words. The other pieces carry sixteen tags each (ProblemPassages.maximumTags) and a short text.
+  * lookahead) with the tag counts of production's eleven sessions of the largest page rows (ArchiveRowTagsTest:
+  * 2,761 down to 563 generated tags of 13 characters), each of whose first passage is the median stored piece of
+  * production as the budget charges it, 2,659 bytes (ArchiveSearchSourceBudgetTest: a summary of 420 bytes and eight
+  * tags), and holds the sentence's words. The other pieces carry sixteen tags each (ProblemPassages.maximumTags) and a
+  * short text.
   *
   * Through `Application`, with a browser session: the embedding requests and the search's budgets are the product's.
   * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]). */
 final class ArchiveSentenceSearchTest extends munit.FunSuite {
   override val munitTimeout=5.minutes
   private val sentence="which sessions worked on code quality reviews through lenses and subagents"
-  /** The tags of the eleven sessions with the most pieces of production. */
+  /** The tags of the eleven sessions with the largest page rows of production. */
   private val productionTags=List(2761,1359,1066,901,822,801,765,755,726,709,563)
   /** The tags a row carries (ArchiveIndexContract holds the number). */
   private val carried=32
@@ -87,7 +88,7 @@ final class ArchiveSentenceSearchTest extends munit.FunSuite {
     def sourceBytes: Long = charges.sum
   }
 
-  test("regression: the owner's sentence, as the web's Search sends it, over a page of production's longest tag lists and median first passages is answered: one embedding request, ten rows of 32 tags with the place of the term, within the source and the result budgets; in mode:semantic and mode:lexical too") { database { s =>
+  test("regression: the owner's sentence, as the web's Search sends it, over a page of the tag lists of production's largest rows and median first passages is answered: one embedding request, ten rows of 32 tags with the place of the term, within the source and the result budgets; in mode:semantic and mode:lexical too") { database { s =>
     val embedder=new CountingEmbedder; val db=s.db; val archive=s.postgres; val config=s.config
     val auth=new Auth(db,config)
     val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))

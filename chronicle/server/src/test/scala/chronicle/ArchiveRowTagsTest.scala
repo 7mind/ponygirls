@@ -8,9 +8,9 @@ import scala.concurrent.duration.*
 /** The tags of a page row against the tag lists production stores (owner decision Q111: a row carries a bounded number
   * of its session's tags, and a search's page is charged for them once).
   *
-  * The sizes, measured on production on 2026-12-07 over 17,257 published sessions: the eleven sessions with the most
-  * pieces have 2,761, 1,359, 1,066, 901, 822, 801, 765, 755, 726, 709 and 563 tags, generated ones of about 13
-  * characters; a row that carried all of them twice was charged 20 to 86 KB, the eleven together about 335 KB, against
+  * The sizes, measured on production on 2026-12-07 over 17,257 published sessions: the eleven sessions with the largest
+  * page rows have 2,761, 1,359, 1,066, 901, 822, 801, 765, 755, 726, 709 and 563 tags, generated ones of about 13
+  * characters; a row that carried all of them twice was charged 23 to 86 KB, the eleven together about 386 KB, against
   * the 256 KiB of a search ([[ArchiveSearchPolicy.maximumSourceBytes]]): a search whose page they were was refused.
   *
   * The fixture is those eleven sessions for reader a, each published with a piece for every sixteen of its tags (what a
@@ -18,13 +18,13 @@ import scala.concurrent.duration.*
   * row of b differs from the row of a in the tags alone, so what a page of a is charged for its rows' tags is what it
   * is charged more than the page of b. The fixture's sizes are not production's: its tags are all 13 characters, so on
   * the tree before the unit its rows were charged 20,850 to 95,584 bytes and 400,544 together (the reviewer's run of
-  * this fixture), against production's 20 to 86 KB and about 335 KB.
+  * this fixture), against production's 23 to 86 KB and about 386 KB.
   *
   * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]). What a row
   * carries on both stores is ArchiveIndexContract's. */
 final class ArchiveRowTagsTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
-  /** The tags of the eleven sessions with the most pieces of production. */
+  /** The tags of the eleven sessions with the largest page rows of production. */
   private val productionTags=List(2761,1359,1066,901,822,801,765,755,726,709,563)
   /** The tags a row carries ([[ArchiveRows.shownTags]], whose value ArchiveIndexContract holds). */
   private val carried=32
@@ -92,7 +92,7 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
   private def tagBytes(rows: Iterable[List[String]]): Long = rows.map(tags => ReadBudget.bytes(Json.arr(tags.map(Json.fromString)*))-ReadBudget.bytes(Json.arr())).sum
   private def shown(rows: List[ArchiveRow]): Map[UUID,List[String]] = rows.map(row => row.head.id -> row.tags).toMap
 
-  test("regression: a search whose page is the eleven sessions of production's longest tag lists (2,761 to 563 tags) is answered; every row carries the first 32 of its session's tags, and the page is charged for those once") { database { s =>
+  test("regression: a search whose page is the eleven sessions of production's largest rows (2,761 to 563 tags) is answered; every row carries the first 32 of its session's tags, and the page is charged for those once") { database { s =>
     assertEquals((parsed.mode,parsed.textOperands),(SearchMode.Hybrid,List(word)))
     val stored=fixture(s,"a",productionTags,true)
     val control=fixture(s,"b",productionTags,false)
