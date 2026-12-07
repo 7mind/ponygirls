@@ -478,11 +478,22 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       // (word-search specification R24) its rows, most of the visible ones, are shorter than the rows this fixture
       // gives one. Visible rows then lay among the hidden ones, and the index built over that order left visible rows
       // out of reach of any scan.
-      Sql.exec(c,s"CREATE INDEX ch_test_nearest ON ch_search_chunks((embedding <=> '${hiddenVector.mkString("[",",","]")}'::vector))")
-      Sql.exec(c,"CLUSTER ch_search_chunks USING ch_test_nearest")
-      Sql.exec(c,"DROP INDEX ch_test_nearest")
-      assertEquals(Sql.one(c,"SELECT (SELECT max(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE m.hidden)<(SELECT min(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE NOT m.hidden)")(_.getBoolean(1)),
-        Some(true),"the hidden rows lie before the visible ones")
+      stored match {
+        case StoredVector.Piece =>
+          Sql.exec(c,s"CREATE INDEX ch_test_nearest ON ch_search_chunks((embedding <=> '${hiddenVector.mkString("[",",","]")}'::vector))")
+          Sql.exec(c,"CLUSTER ch_search_chunks USING ch_test_nearest")
+          Sql.exec(c,"DROP INDEX ch_test_nearest")
+          assertEquals(Sql.one(c,"SELECT (SELECT max(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE m.hidden)<(SELECT min(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE NOT m.hidden)")(_.getBoolean(1)),
+            Some(true),"the hidden rows lie before the visible ones")
+        // Of the form `text` the index that is rebuilt (below) is over the space's vector table, and a search row
+        // holds no vector to order the search rows by. The same is asserted of that table: its rows, which are of
+        // one length and were inserted above in the order of their distance from the query into pages that hold
+        // only the rows deleted before them, lie in that order, the entries all of whose pieces are hidden first.
+        case text: StoredVector.Text =>
+          assertEquals(Sql.one(c,s"""SELECT (SELECT max(v.ctid) FROM ${text.vectors} v JOIN entries e ON e.owner=v.owner AND e.text_key=v.text_key WHERE e.hidden)
+            <(SELECT min(v.ctid) FROM ${text.vectors} v JOIN entries e ON e.owner=v.owner AND e.text_key=v.text_key WHERE NOT e.hidden)""")(_.getBoolean(1)),
+            Some(true),"the entries all of whose pieces are hidden lie before the others")
+      }
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }
