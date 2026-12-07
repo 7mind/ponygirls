@@ -58,7 +58,8 @@ export interface RecallQuery {
 /** What was asked of a source that was called. `modeChosen` is false where the mode is the source's own. */
 interface Asked { readonly mode: string; readonly modeChosen: boolean; readonly searched: string; readonly durationMs: number }
 type AskedOutcome =
-  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null }
+  // `ranking` is there only where the source's reading had it: the hits are the first of a ranking, which it names.
+  | { readonly status: 'answered'; readonly hits: readonly RecallHit[]; readonly total: number | null; readonly partial: string | null; readonly ranking?: string }
   | { readonly status: 'empty'; readonly partial: string | null }
   | { readonly status: 'failed' | 'timed-out'; readonly reason: string };
 type UnaskedOutcome = { readonly status: 'unavailable' | 'not-installed' | 'not-applicable'; readonly reason: string };
@@ -171,7 +172,7 @@ function ask(source: RecallSource, planned: Planned, host: ToolHost, timers: Rec
       else if (reading.kind === 'unreadable') failed(`its answer could not be read; it begins: ${beginning(outcome.text, UNREADABLE_BEGINNING_CHARS)}`);
       else if (reading.hits.length === 0) settle({ status: 'empty', partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
       // A source that returns more than was asked for is cut to what was asked.
-      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial }, reading.mode === undefined ? asked : reading.mode);
+      else settle({ status: 'answered', hits: reading.hits.slice(0, planned.query.limit), total: reading.total, partial: reading.partial, ...(reading.ranking === undefined ? {} : { ranking: reading.ranking }) }, reading.mode === undefined ? asked : reading.mode);
     }).catch((error: unknown) => { if (!settled && !overdue()) failed(error instanceof Error ? error.message : String(error)); });
   });
 }
