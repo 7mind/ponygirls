@@ -10,7 +10,8 @@ import { collectPonyEntries } from '@ponygirls/pi-ui';
 import { WALL_CLOCK, inProcess } from '../src/asking.ts';
 import { LEASE_EXPIRY_MILLISECONDS } from '../src/indexer.ts';
 import { COMMAND, PANE_READ_BOUND_MILLISECONDS, PANE_THREAD, readInProcess } from '../src/pane-command.ts';
-import { readIndex } from '../src/pane-reading.ts';
+import { readMeaning } from '../src/meaning-state.ts';
+import { readPane } from '../src/pane-reading.ts';
 import { INDEXED_FILE, SWITCH_FILE } from '../src/settings.ts';
 import { Corpus, append, bench, entries, header, holdingBench, lineOf, Random, user, withScratch, write } from './support.ts';
 import { DAY, NARROW, WIDE, corpusOf, diskOf, ended, factsOf, harness, listing, size, sizeOf, sum, textOf } from './pane-support.mjs';
@@ -184,6 +185,7 @@ test('first build: while no pass has begun, and while no file was settled; then 
         Indexes: 'the conversation of every session · the activity of main sessions',
         Indexed: '0 of 255 session files in full · 0 B of text counted for this setting',
         Waiting: `255 session files · ${size(sum(registered.map(file => sizeOf(file) - file.headerBytes)))} of session files to read · activity of 200 session files to add (${size(sum(mains.map(file => file.headerBytes)))} to read again)`,
+        Meaning: 'off · no embedding service in the search settings',
         Worker: `this session's worker holds the lease (pid ${process.pid}) · first build · lease renewed 2s ago`,
         Index: `${h.root} · ${size(diskOf(h.root))} on disk`,
       });
@@ -233,12 +235,14 @@ test('up to date: every figure against a count of the files; whose worker holds 
         Indexes: 'the conversation of every session · the activity of main sessions',
         Indexed: `7 of 7 session files in full · ${size(text[MAIN])} of text counted for this setting`,
         Waiting: 'nothing',
+        Meaning: 'off · no embedding service in the search settings',
         Worker: `this session's worker holds the lease (pid ${process.pid}) · idle · lease renewed 2s ago`,
         Index: `${h.root} · ${size(diskOf(h.root))} on disk`,
       });
       assert.ok(text[NONE] > 0 && text[NONE] < text[MAIN] && text[MAIN] < text[EVERY], 'the three values index different text of the fixture');
       assert.equal(idle.details[1], 'Session index: on · global');
-      assert.equal(idle.details[6], `Worker: this session's worker holds the lease (pid ${process.pid}) · idle · lease renewed 2s ago`);
+      assert.equal(idle.details[6], 'Meaning: off · no embedding service in the search settings');
+      assert.equal(idle.details[7], `Worker: this session's worker holds the lease (pid ${process.pid}) · idle · lease renewed 2s ago`);
       // The same catalogue in a session whose worker is another process, and in one that runs none.
       h.state.half = { ...h.state.half, worker: process.pid + 1 };
       assert.equal((await facts(h)).facts.Worker, `another session's worker holds the lease (pid ${process.pid}) · idle · lease renewed 2s ago`);
@@ -440,7 +444,7 @@ test('a reading that is late or fails stands in place of the facts, in both pane
     await first.status();
     assert.equal(first.readings.length, 1);
     const { asked, thread, bound, clock, signal } = first.readings[0];
-    assert.deepEqual(asked, { root: first.root, setting: MAIN });
+    assert.deepEqual(asked, { root: first.root, setting: MAIN, agentDirectory: first.agentDir });
     assert.equal(thread, PANE_THREAD);
     assert.equal(bound, PANE_READ_BOUND_MILLISECONDS);
     assert.equal(PANE_READ_BOUND_MILLISECONDS, 2_000);
@@ -496,17 +500,18 @@ test('the reading\'s own process reads what the reader reads, of a catalogue tha
     try {
       assert.equal(made.indexer.acquire(), true);
       await made.pass(MAIN);
-      const outcome = await inOwnProcess({ root: h.root, setting: EVERY }, new AbortController().signal);
+      const outcome = await inOwnProcess({ root: h.root, setting: EVERY, agentDirectory: h.agentDir }, new AbortController().signal);
       assert.equal(outcome.kind, 'answered');
       const { at: _at, leaseExpired: _expired, ...read } = outcome.answer.reading;
-      const { at: _other, leaseExpired: _stale, ...direct } = readIndex({ root: h.root, setting: EVERY }, { now: () => 0 }).reading;
+      const { at: _other, leaseExpired: _stale, ...direct } = (await readPane({ root: h.root, setting: EVERY, agentDirectory: h.agentDir }, { now: () => 0 }, readMeaning)).reading;
+      assert.deepEqual(direct.meaning.state.service, false, 'the process read the state of the search by meaning too');
       assert.deepEqual(read, direct);
       assert.equal(read.files, 4);
       assert.equal(read.progress.activityMissing.files, 2, 'under the asked setting the two subagents\' sessions lack their activity');
       await settled('the process of the reading is gone', () => children() === NO_READING);
       // A reading whose asker gives up is ended with its process.
       const abort = new AbortController();
-      const cancelled = inProcess({ root: h.root, setting: MAIN }, SLOW_THREAD, PANE_READ_BOUND_MILLISECONDS, movedClock().clock, abort.signal);
+      const cancelled = inProcess({ root: h.root, setting: MAIN, agentDirectory: h.agentDir }, SLOW_THREAD, PANE_READ_BOUND_MILLISECONDS, movedClock().clock, abort.signal);
       abort.abort();
       assert.deepEqual(await cancelled, { kind: 'failed', reason: 'the call was cancelled' });
       await settled('the process of the cancelled reading is gone', () => children() === NO_READING);
@@ -768,7 +773,7 @@ test('the account\'s file of the setting is faulty and the session has not been 
     const kept = await facts(h);
     assert.equal(kept.facts.State, 'on (global setting) · session_recall is offered');
     assert.equal(kept.facts.Indexes, `the conversation of every session · the activity of every session · ${INDEXED_FILE} is faulty: ${reason}`);
-    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY }, 'what waits is asked under the value this session last gave its worker');
+    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY, agentDirectory: h.agentDir }, 'what waits is asked under the value this session last gave its worker');
     // With the file in order the promise stands: the session follows at the end of its next turn.
     rmSync(join(corpus.agentDirectory, INDEXED_FILE));
     h.state.half = { ...h.state.half, offered: false, setting: MAIN };
