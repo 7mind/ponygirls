@@ -34,8 +34,7 @@ test('without a service, with settings that cannot be read, with nothing embedde
     assert.equal(reasonOf(await ranked(scene, 'alpha', ALL, FIRST)), `mode "hybrid" has nothing to rank with yet: nothing of the conversation is embedded so far${NOT_YET}`);
 
     // Three steps: the model is adopted and two requests of passages are stored. No graph is saved yet.
-    let steps = 0;
-    await scene.bench.indexer.embed({ stopped: () => (steps += 1) > 3 });
+    await scene.bench.embedSteps(3);
     assert.equal(service.documents().length, 32);
     assert.equal(reasonOf(await ranked(scene, 'alpha', ALL, FIRST)), `mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet${NOT_YET}`);
     assert.deepEqual(service.asked.map((made) => made.kind), ['manifest', 'documents', 'documents'], 'no question asked the service anything');
@@ -46,8 +45,7 @@ test('without a service, with settings that cannot be read, with nothing embedde
 test('while passages have no vector, hybrid ranks those that have one by meaning and the others by their words only, and says that the embedding is not complete with the worker\'s last count and its age', async () => {
   await withScene(async (scene) => {
     const { service, bench, files } = scene;
-    let steps = 0;
-    await bench.indexer.embed({ stopped: () => (steps += 1) > 4 });
+    await bench.embedSteps(4);
     bench.embedding.save();
     const parts = conversationParts(bench.index, files, NO_REDACTION);
     // The engine embeds in the order of the keys.
