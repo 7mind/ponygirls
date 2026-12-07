@@ -629,9 +629,9 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   `before_agent_start`). The selection is snapshotted at spawn (128 KiB
   ceiling) and survives reloads. With all discovery off, no new AGENTS.md is
   added automatically, even for existing children. Previously delivered
-  snapshots remain with the child. The optional Context junkie extension’s master switch defaults to on.
-  When enabled, checkout rules at startup, nested rules on file access, the direct parent’s loaded
-  project rules, and the user’s global rule default to on and can be toggled independently in `/context-junkie`. Omitting `context_files` does
+  snapshots remain with the child. The Context junkie master switch and all sources default to off.
+  Enable the master switch in `/context-junkie`, then choose sources independently: checkout rules at startup,
+  nested rules on file access, the direct parent’s loaded project rules, or the user’s global rule. Omitting `context_files` does
   not suppress enabled discovery. See [Skills and context files](../README.md#skills-and-context-files).
   Children do not discover SYSTEM.md, skills, extensions, or settings packages. The governing session's other prompt
   additions (appended system prompts, extension prompt sections) are not

@@ -17,7 +17,6 @@ const sub = fileURLToPath(new URL("../../ponygirls-subagents", import.meta.url))
 test("reloading either optional extension revokes the previous session's command and bridge bindings", async t => {
   const root = mkdtempSync(join(tmpdir(), "context-junkie-reload-")); t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, "cwd"), agentDir = join(root, "agent"); mkdirSync(cwd); mkdirSync(agentDir);
-  writeFileSync(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: false }));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(() => { if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; });
@@ -106,10 +105,10 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
     assert.notEqual(bridge.read(binding)?.grants.parent, true);
     assert.notEqual(bridge.read(binding)?.grants.global, true);
   };
-  assert.equal(badge().render(80)[0].trim(), "🗑️");
+  assertDisabled();
   await session.prompt("/context-junkie");
-  assert.match(views.at(-1)!, /Context junkie enabled\s+inherit\s+on · default/);
-  writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: false }));
+  assert.match(views.at(-1)!, /Context junkie enabled\s+inherit\s+off · default/);
+  writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: false, nested: true, worktree: true, parent: true, global: true }));
   await session.reload();
   assertDisabled();
   await session.prompt("/context-junkie");

@@ -101,6 +101,7 @@ test("normal root spawn explicitly selects a held main snapshot while discovery 
   writeFileSync(join(cwd, "AGENTS.md"), "PROJECT_AUTO_RULE");
   const write = (path: string, data: unknown) => writeFileSync(join(agent, path), JSON.stringify(data));
   write("settings.json", { defaultProjectTrust: "never", retry: { enabled: false }, quietStartup: true });
+  write("context-junkie.json", { version: 1, enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true });
   const tool = (id: string, name: string, args: unknown) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
   const spawn = (name: string, path: string) => tool(name, "spawn_agent", { task_name: name, message: "Report.", profile: "reader", isolation: "none", context_files: [path] });
   const script = [

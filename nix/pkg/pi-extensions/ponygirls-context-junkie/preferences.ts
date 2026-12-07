@@ -9,7 +9,6 @@ import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "../context-rules/
 const KEYS = ["enabled", "mainNested", ...DISCOVERY_KEYS] as const;
 type Preferences = Discovery & { enabled: boolean; mainNested: boolean };
 const ALL_OFF: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: false, ...DISCOVERY_OFF });
-const DEFAULTS: Readonly<Preferences> = Object.freeze({ enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true });
 const FILE = "context-junkie.json";
 const MANAGED_FILE = "context-junkie-defaults.json";
 const EMPTY = Object.freeze({ version: 1 });
@@ -96,7 +95,7 @@ export class InstructionPreferences {
     const projectTrusted = ctx.isProjectTrusted() === true && new ProjectTrustStore(this.agentDir).get(ctx.cwd) === true;
     const session = decode(sessionDocument(targets.session, ctx.sessionManager.getEntries()));
     const target = projectTrusted ? projectScope(ctx.cwd, this.agentDir) : null;
-    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, MANAGED_FILE), decode), global: read(targets.global, decode),
+    return { targets, defaults: ALL_OFF, managed: read(join(this.agentDir, MANAGED_FILE), decode), global: read(targets.global, decode),
       project: target ? readProject(ctx.cwd, this.agentDir, target, decode) : {}, projectTrusted, session };
   }
 
@@ -115,9 +114,9 @@ export class InstructionPreferences {
       active = enabled(raw);
       if (active !== undefined) break;
     }
-    if (!(active ?? DEFAULTS.enabled)) return { ...ALL_OFF };
+    if (!active) return { ...ALL_OFF };
     const [session, project, global, managed] = layers.map((layer, i) => decode(i < reached.length ? reached[i] : layer()));
-    return { ...DEFAULTS, ...managed, ...global, ...project, ...session };
+    return { ...ALL_OFF, ...managed, ...global, ...project, ...session };
   }
 
   private automaticProject(ctx: Context): unknown {

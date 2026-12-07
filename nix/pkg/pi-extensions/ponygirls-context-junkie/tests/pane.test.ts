@@ -13,7 +13,7 @@ const explorer: InventoryRow = { agentId: "01234567-explorer", parentId: null, l
 const docs: InventoryRow = { agentId: "01234567-docs", parentId: explorer.agentId, label: "docs", state: "closed", paths: ["/shared", "/nested", "/deeper"], complete: true };
 const fieldOrder = ["enabled", "mainNested", "nested", "worktree", "parent", "global"] as const;
 
-const defaults = { enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true };
+const defaults = { enabled: false, mainNested: false, nested: false, worktree: false, parent: false, global: false };
 
 function fixture(rows: InventoryRow[] | undefined, bindings: KeybindingsConfig = {}) {
   let data: PaneInventory = { mainPaths: ["/main", "/main"], subagents: rows };
@@ -37,7 +37,7 @@ test("the pane combines the master switch, five scoped controls, current main an
   const f = fixture([docs, explorer]);
   const text = f.frame().join("\n");
   for (const label of ["Context junkie enabled", "Main: auto-discover nested AGENTS.md", "Subagents: auto-discover nested AGENTS.md", "Subagents: worktree AGENTS.md", "Subagents: project AGENTS.md", "Subagents: global AGENTS.md"]) assert.ok(text.includes(label), label);
-  assert.match(text, /▌ Context junkie enabled\s+inherit\s+on · default\n  Main: auto-discover nested AGENTS.md\s+inherit\s+on · default/);
+  assert.match(text, /▌ Context junkie enabled\s+inherit\s+off · default\n  Main: auto-discover nested AGENTS.md\s+inherit\s+off · default/);
   assert.match(text, /Main — current context files \(1\)\n\s+\/main/);
   assert.match(text, /Subagents: files received in this session \(4 unique\)/);
   assert.equal(text.match(/\/shared/g)?.length, 1);
@@ -60,10 +60,10 @@ test("a path opens its recipient; full IDs keep nested focus across refresh, and
   f.input("z");
   text = f.frame().join("\n");
   assert.match(text, /▌ +\/deeper/);
-  assert.match(text, /Main: auto-discover nested AGENTS.md\s+off \*\s+off · session/);
+  assert.match(text, /Main: auto-discover nested AGENTS.md\s+on \*\s+on · session/);
   f.input(SAVE);
   await f.applied[0].run(new AbortController().signal);
-  assert.deepEqual(f.saved().session, { mainNested: false });
+  assert.deepEqual(f.saved().session, { mainNested: true });
 });
 
 test("unavailable preferences cannot be staged, inherited or saved; the master and main controls still save sparsely", async () => {
@@ -78,7 +78,7 @@ test("unavailable preferences cannot be staged, inherited or saved; the master a
   assert.doesNotMatch(f.frame().join("\n"), /Context junkie ›/);
   f.input("\x1b[H", " ", DOWN, " ", SAVE);
   await f.applied[0].run(new AbortController().signal);
-  assert.deepEqual(f.saved().session, { enabled: false, mainNested: false });
+  assert.deepEqual(f.saved().session, { enabled: true, mainNested: true });
 });
 
 test("losing the peer with a pending subagent edit does not save that scope", () => {
@@ -164,12 +164,12 @@ test("the selected scope saves independently; inherit removes only its override"
   assert.match(f.frame().join("\n"), /Project settings require a trusted project/);
   assert.equal(f.applied.length, 0);
   f.input("\x1b[C", " "); await save();
-  assert.deepEqual(f.saved().global, { nested: false });
+  assert.deepEqual(f.saved().global, { nested: true });
   assert.deepEqual(f.saved().project, {});
   assert.deepEqual(f.saved().session, {});
   f.input("\x1b[C", " "); await save();
-  assert.deepEqual(f.saved().session, { mainNested: false, nested: true });
+  assert.deepEqual(f.saved().session, { mainNested: true, nested: false });
   f.input("r"); await save();
-  assert.deepEqual(f.saved().session, { mainNested: false });
-  assert.match(f.frame().join("\n"), /Subagents: auto-discover nested AGENTS.md\s+inherit\s+off · global/);
+  assert.deepEqual(f.saved().session, { mainNested: true });
+  assert.match(f.frame().join("\n"), /Subagents: auto-discover nested AGENTS.md\s+inherit\s+on · global/);
 });

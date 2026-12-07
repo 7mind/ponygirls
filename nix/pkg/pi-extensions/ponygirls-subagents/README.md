@@ -148,7 +148,7 @@ that category. They never enumerate a child workspace. Explicit selections
 work even when all discovery is off.
 
 With [Context junkie](../ponygirls-context-junkie) loaded, `/context-junkie` controls four independent AGENTS.md sources for **new**
-ordinary children. The master switch and all four sources are on by default:
+ordinary children. The master switch and all four sources are off by default. Enable the master switch and the sources you want:
 
 | Setting | What the child receives |
 | --- | --- |

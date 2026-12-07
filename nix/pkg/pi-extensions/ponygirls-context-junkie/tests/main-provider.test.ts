@@ -32,7 +32,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   const code = mode.startsWith("codemode");
   write(join(agent, "settings.json"), { codemode: { mode: mode.endsWith("error") ? "on" : "only" }, retry: { enabled: false } });
   const enabledMidTurn = mode === "enabled-mid-response" || mode === "codemode-enabled-mid-script";
-  if (mode === "disabled" || enabledMidTurn) write(join(agent, "context-junkie.json"), { version: 1, enabled: false });
+  write(join(agent, "context-junkie.json"), { version: 1, enabled: mode !== "disabled" && !enabledMidTurn, mainNested: true });
   if (mode === "codemode-enabled-mid-script") write(join(cwd, "unused/probe"), { number: 73 });
   if (mode.endsWith("-replaced")) write(join(cwd, "other/probe"), { number: 73 });
   const hook = join(root, "late.ts");
@@ -204,6 +204,8 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(() => { if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir; });
   mkdirSync(agentDir);
+  const optedIn = { version: 1, enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true };
+  writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify(optedIn));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 10 }, retry: { enabled: false } }));
   const names = ["section", "other", "unvisited"];
   const instructions = names.map(name => ({ path: join(cwd, name, "AGENTS.md"), content: `${name.toUpperCase()}_RULE` }));
@@ -405,8 +407,8 @@ for (const restriction of ["held lock", "read-only directory", "closed unsaved p
     writeFileSync(join(project, "context-junkie.json"), JSON.stringify({ version: 1, enabled: false }));
   }
   let baseline: unknown;
-  for (const profile of ["unloaded", "managed off", "explicit off"] as const) {
-    if (profile !== "unloaded") writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: profile !== "managed off" }));
+  for (const profile of ["unloaded", "built-in off", "managed off", "explicit off"] as const) {
+    if (profile === "managed off" || profile === "explicit off") writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: profile !== "managed off" }));
     if (profile === "explicit off") writeFileSync(preferences, JSON.stringify({ version: 1, enabled: false }));
     const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
     let projectTrusted: boolean | undefined;

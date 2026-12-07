@@ -7,7 +7,6 @@ import { ProjectTrustStore, SessionManager, type ExtensionContext } from "@earen
 import { InstructionPreferences } from "../preferences.ts";
 
 const ALL_OFF = { enabled: false, mainNested: false, nested: false, worktree: false, parent: false, global: false };
-const DEFAULTS = { enabled: true, mainNested: true, nested: true, worktree: true, parent: true, global: true };
 
 test("each AGENTS.md preference resolves independently; trust, inherit and session identity survive reopening", t => {
   const dir = mkdtempSync(join(tmpdir(), "agents-md-prefs-"));
@@ -18,11 +17,14 @@ test("each AGENTS.md preference resolves independently; trust, inherit and sessi
   let trusted = false;
   const context = { cwd: project, sessionManager, isProjectTrusted: () => trusted };
   const pi = { appendEntry: (type: string, data?: unknown) => { sessionManager.appendCustomEntry(type, data); } };
-  assert.deepEqual(pref.effective(context), DEFAULTS);
-  assert.deepEqual(pref.snapshot(context).defaults, DEFAULTS);
+  assert.deepEqual(pref.effective(context), ALL_OFF);
+  assert.deepEqual(pref.snapshot(context).defaults, ALL_OFF);
+  pref.apply(pi, context, "session", [{ key: "enabled", op: "set", value: true }]);
+  assert.deepEqual(pref.effective(context), { ...ALL_OFF, enabled: true });
+  pref.apply(pi, context, "session", [{ key: "enabled", op: "inherit" }]);
   const file = join(project, ".pi", "context-junkie.json");
   writeFileSync(file, "untrusted invalid file");
-  writeFileSync(join(agent, "context-junkie-defaults.json"), JSON.stringify({ version: 1, mainNested: false, parent: true, nested: true, worktree: false, global: false }));
+  writeFileSync(join(agent, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: true, mainNested: false, parent: true, nested: true, worktree: false, global: false }));
   pref.apply(pi, context, "global", [{ key: "nested", op: "set", value: false }]);
   assert.deepEqual(pref.effective(context), { ...ALL_OFF, enabled: true, parent: true });
   assert.throws(() => pref.apply(pi, context, "project", [{ key: "parent", op: "set", value: false }]), /trusted/);
@@ -100,7 +102,7 @@ test("removing subagents rejects a pending subagent save without blocking main-o
   main.select(1); main.toggleSelected();
   const apply = main.beginApply(); assert.ok(apply); await apply.run(new AbortController().signal);
   assert.equal(saved, 1);
-  assert.deepEqual(prefs.effective(ctx), { ...DEFAULTS, enabled: true, mainNested: false }); main.dispose();
+  assert.deepEqual(prefs.effective(ctx), { ...ALL_OFF, enabled: true, mainNested: true }); main.dispose();
 });
 
 for (const scope of ["session", "project", "global", "managed"] as const) test(`automatic off ignores unused values below ${scope} without relaxing editor validation`, t => {
@@ -131,6 +133,7 @@ test("automatic preferences reject corrupt needed activation and validate the ac
   const file = join(cwd, "context-junkie.json");
   const ctx = { cwd, sessionManager: SessionManager.inMemory(cwd), isProjectTrusted: () => false };
   const pref = new InstructionPreferences(cwd);
+  writeFileSync(join(cwd, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: true }));
   for (const raw of [{ enabled: "off" }, { enabled: true, global: "invalid" }, { global: "invalid" }]) {
     writeFileSync(file, JSON.stringify({ version: 1, ...raw }));
     assert.throws(() => pref.effective(ctx), /Context junkie/);

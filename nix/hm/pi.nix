@@ -747,7 +747,7 @@ in
 
     smind.hm.dev.llm.pi.contextJunkie = lib.mapAttrs (_: description: lib.mkOption {
       type = lib.types.bool;
-      default = true;
+      default = false;
       inherit description;
     }) {
       enabled = "Enable Context junkie automatic instruction discovery and its editor badge.";

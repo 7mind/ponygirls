@@ -139,7 +139,7 @@ let
   # limits trip the ordering assertion.
   limitsDefault = evalWorktree { };
   latestModelsOptOut = evalWorktree { subagentsAllowAllModels = false; subagentsLatestModelsOnly = false; };
-  contextJunkieDefaults = { enabled = true; mainNested = true; nested = true; worktree = true; parent = true; global = true; };
+  contextJunkieDefaults = { enabled = false; mainNested = false; nested = false; worktree = false; parent = false; global = false; };
   contextJunkieFile = cfg: builtins.fromJSON cfg.home.file."/home/alice/.pi/agent/context-junkie-defaults.json".text;
   contextJunkieLoads = cfg: nixpkgs.lib.count (path: builtins.baseNameOf path == "ponygirls-context-junkie") cfg.programs.pi.settings.extensions;
   observerExtensions = builtins.filter (name: builtins.elem name [ "ponygirls-subagents" "ponygirls-historian" ])
@@ -237,8 +237,8 @@ assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json"
 assert limitsDefault.smind.hm.dev.llm.pi.contextJunkie == contextJunkieDefaults;
 assert contextJunkieFile limitsDefault == contextJunkieDefaults // { version = 1; };
 assert contextJunkieLoads limitsDefault == 1;
-assert builtins.all (key: let cfg = evalWorktree { contextJunkie.${key} = false; }; in
-  contextJunkieLoads cfg == 1 && contextJunkieFile cfg == contextJunkieDefaults // { version = 1; ${key} = false; }
+assert builtins.all (key: let cfg = evalWorktree { contextJunkie.${key} = true; }; in
+  contextJunkieLoads cfg == 1 && contextJunkieFile cfg == contextJunkieDefaults // { version = 1; ${key} = true; }
 ) (builtins.attrNames contextJunkieDefaults);
 assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 # The default tool grant differs from the extension's empty default: with
