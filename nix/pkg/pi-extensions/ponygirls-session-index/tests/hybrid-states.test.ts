@@ -80,19 +80,37 @@ test('while passages have no vector, hybrid ranks those that have one by meaning
 
     // Text is put, and the worker ends before a step: from before the put, the catalogue says "not complete".
     const complete: boolean[] = [];
-    bench.indexer.release();
-    const again = holdingBench({ root: scene.root, agentDirectory: scene.corpus.agentDirectory, holder: 'again', observe: (step) => { if (step === 'conversation-put') complete.push(again.index.catalogue.embedding().complete); } });
-    try {
-      append(files[0]!.path, [user(200, 'hotel golf of the latecomer')]);
-      await again.pass('everything');
-      assert.deepEqual(complete, [false], 'the state was written before the text was put');
-    } finally {
-      again.close();
-    }
+    scene.hooks.observe = (step) => { if (step === 'conversation-put') complete.push(bench.index.catalogue.embedding().complete); };
+    append(files[0]!.path, [user(200, 'hotel golf of the latecomer')]);
+    await bench.pass('everything');
+    assert.deepEqual(complete, [false], 'the state was written before the text was put');
     const after = await ranked(late, 'latecomer', ALL, FIRST);
     assert.ok(after.kind === 'ranked' && after.hits.slice(0, 2).some((hit) => hit.excerpt === 'hotel golf of the latecomer'), 'the passage that has no vector is found by its words');
     assert.deepEqual(after.embedding, { complete: false, unembedded: 0, countedAgo: 95_000 });
     assert.ok(linesOf(after).includes('The embedding of the conversation is not complete: 0 passages of the whole conversation, of every session and not only of those asked about, had no vector 95 s ago. A passage without a vector is ranked by its words only.'));
+
+    // A worker of a version that does not embed takes the lease, by the statement that every version takes it by:
+    // whatever it puts has no vector and it will not say so, and the catalogue says "not complete" from its taking.
+    await bench.embed();
+    assert.equal(bench.index.catalogue.embedding().complete, true);
+    bench.indexer.release();
+    assert.equal(bench.index.catalogue.embedding().complete, true, 'giving the lease back changes nothing');
+    const older = holdingBench({ root: scene.root, agentDirectory: scene.corpus.agentDirectory, holder: 'a-worker-that-does-not-embed' });
+    try {
+      assert.equal(older.index.catalogue.embedding().complete, false);
+      append(files[1]!.path, [user(201, 'charlie of the older worker')]);
+      await older.pass('everything');
+      older.indexer.release();
+    } finally {
+      older.close();
+    }
+    const mixed = await ranked(late, 'charlie', ALL, FIRST);
+    assert.ok(mixed.kind === 'ranked' && mixed.embedding.complete === false && linesOf(mixed).some((line) => line.startsWith('The embedding of the conversation is not complete')));
+    // The worker that had found it complete takes the lease back: it is complete only once it has embedded what the other put.
+    assert.equal(bench.indexer.acquire(), true);
+    assert.equal(bench.index.catalogue.embedding().complete, false);
+    await bench.embed();
+    assert.deepEqual([bench.index.catalogue.embedding().complete, service.documents().includes('charlie of the older worker')], [true, true]);
   });
 });
 

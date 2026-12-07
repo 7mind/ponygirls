@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { LEG_WINDOW, nodeGraphFiles, type EmbeddingConfiguration } from '@ponygirls/pi-search';
 import { groupOf } from '../src/keys.ts';
+import type { Step } from '../src/indexer.ts';
 import type { Filter, Ranked, RankedHit, Refused } from '../src/question.ts';
 import { rank, type Meaning } from '../src/ranked.ts';
 import type { SessionIndex } from '../src/session-index.ts';
@@ -20,6 +21,8 @@ export const NEVER = new AbortController().signal;
 export interface Scene {
   readonly scratch: string; readonly corpus: Corpus; readonly files: Fixture[]; readonly service: ScriptedService; readonly configuration: EmbeddingConfiguration;
   readonly root: string; readonly bench: Bench; readonly meaning: Meaning;
+  /** Called after each step of the scene's worker: a test puts its own in. */
+  readonly hooks: { observe: (step: Step) => void };
 }
 
 /** Sessions of one more project, with more conversation parts than a ranking holds. */
@@ -49,10 +52,11 @@ export async function withScene(body: (scene: Scene) => Promise<void>): Promise<
       const configuration = configurationOf(service, scratch);
       const root = join(scratch, 'index');
       const sources = { configured: () => Promise.resolve(configuration), service: clientOf };
-      const bench = holdingBench({ root, agentDirectory: corpus.agentDirectory, embedding: sources });
+      const hooks = { observe: (_step: Step): void => {} };
+      const bench = holdingBench({ root, agentDirectory: corpus.agentDirectory, embedding: sources, observe: (step) => hooks.observe(step) });
       try {
         await bench.pass('everything');
-        await body({ scratch, corpus, files, service, configuration, root, bench, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 0 } });
+        await body({ scratch, corpus, files, service, configuration, root, bench, hooks, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 0 } });
       } finally {
         bench.close();
       }
