@@ -93,8 +93,9 @@ and could not look at the pictures.
 The owner confirmed the mockup with the label `Meaning`, the worker's last count with its age, and no words of
 its own for a change of model. The fact is built in `src/panes.ts` of the session index (`meaningFact`), read by
 `readPane` of `src/pane-reading.ts`. Evidence of the real pane in a fixture account, at both widths, with the
-print run's text and the reading's cost: Manure artifact `e6e9d26bee888d1ace295e9d61f410df` (public; it
-supersedes `312aa7b5527878acf6085d660a4632e2`, made before the review's corrections; made by
+print run's text and the reading's cost: Manure artifact `599f71a38765a7878586e835bc28d72a` (public; it
+supersedes `e6e9d26bee888d1ace295e9d61f410df` and `312aa7b5527878acf6085d660a4632e2`, made before the reviews'
+corrections; made by
 `session-index-meaning-evidence.sh` and `session-index-meaning-page.py` of
 `20261206-1300-recall-and-session-index-panes/`).
 
@@ -173,7 +174,7 @@ without a vector is not called. `status()` counts the vectors newer than the map
 
 On the evidence's fixture (10,800 passages, 31 MiB on disk, a graph of 1,024 vectors mapped and 9,776 vectors
 newer than it), 20 openings: the session's own process busy 1.2 ms (median; 4.7 ms longest); the facts after
-245 ms (255 ms longest), the reading's process included; the same reading inside one process 24 ms (34 ms
+239 ms (256 ms longest), the reading's process included; the same reading inside one process 24 ms (36 ms
 longest), against 1.3 ms for the catalogue alone. The reading on the owner's index is the coordinator's to
 measure: `session-index-trial.mjs measure` reads the search by meaning only with `--account` naming an agent
 directory whose search settings name the embedding service.
