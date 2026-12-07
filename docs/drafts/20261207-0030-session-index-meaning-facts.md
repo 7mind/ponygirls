@@ -7,8 +7,8 @@ mode `hybrid`). It has no switch of its own. This note proposes what the status 
 `Meaning`, after `Waiting`. The settings pane does not change, and the pane gains no key and no tab.
 
 The mockup is the Manure artifact `d8bd6f9fd509d94412e51f30c1e46613` (public, no expiry; tags `mockup` and
-`series=session-index-meaning-facts`; `manure info d8bd6f9fd509d94412e51f30c1e46613` prints its address). It shows the whole pane in six
-states at 100 and 60 columns, each also as text.
+`series=session-index-meaning-facts`; `manure info d8bd6f9fd509d94412e51f30c1e46613` prints its address). It
+shows the whole pane in six states at 100 and 60 columns, each also as text.
 
 ## What each state shows, and from which datum
 
