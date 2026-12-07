@@ -49,7 +49,7 @@ start" is the October stage-1 student. Values of measures are points of the 0 to
   could move, from a comparison that printed counts and spreads and no figure of an arm. The pair's second answer
   has a grade (section 9; plan 12.7).
 - **Nothing was cut.** 28.4 GPU-hours so far (section 11). The unit stops here; stage 3 is by the coordinator's
-  word, not before 2026-12-08T01:00:00Z.
+  word, not before 2026-12-08T01:00:00Z (amended: 12.10).
 
 ## 2. The training data
 
@@ -661,14 +661,14 @@ Stage 0 took 15:10 to 15:57 UTC (no GPU), stage 1 16:08 to 18:05, stage 2 18:05 
 
 ## 12. What stage 3 does, and what it still needs
 
-One run, by the coordinator's word, not before 2026-12-08T01:00:00Z (plan 6 and 12; A3, A4, A6, A7, A10, A11;
-12.7 and 12.8, which say which command holds which sentence). Its launcher is one list of jobs
+One run, by the coordinator's word, not before 2026-12-08T01:00:00Z (amended: 12.10) (plan 6 and 12; A3, A4, A6, A7,
+A10, A11; 12.7 and 12.8, which say which command holds which sentence). Its launcher is one list of jobs
 (`student-env/stage3_jobs.py`, run by `student-env/gpu_queue.py`); the operator starts it and commits nothing
 between the manifest and the scoring (`student-env/README.md`). The steps:
 
-1. A new scan of the transcripts with `--until 2026-12-08T01:00:00Z`, begun after that instant. `final_prepare.py
-   queries` refuses a scan that began or ended before the window's end, that is incomplete or that has another
-   limit, and takes everything of the transcripts from the scan's own outputs **[R]** (its tests).
+1. A new scan of the transcripts with `--until 2026-12-08T01:00:00Z` (amended: 12.10), begun after that instant.
+   `final_prepare.py queries` refuses a scan that began or ended before the window's end, that is incomplete or that
+   has another limit, and takes everything of the transcripts from the scan's own outputs **[R]** (its tests).
 2. `final_prepare.py queries`: the held-out queries and the queries of calls from 2026-12-05T01:00:00Z to the
    window's end; the campaign's own calls leave both cohorts before equal texts are made one (5 held-out queries
    leave with them, 1 of Chronicle and 4 of Haystack; plan 12.2); a query equal to a tuning query, a query of S

@@ -15,7 +15,7 @@ gpu_queue.py claims a list while it runs it: one list and one queue a run.
 The steps, in the order the jobs' dependencies fix:
 
  1. the scan of the transcripts with the window's end as its limit (final_prepare.py scan: it takes no limit and,
-    while the host's clock is before 2026-12-08T01:00:00Z, lists and opens nothing; the list of the final test is
+    while the host's clock is before 2026-12-06T21:58:09Z, lists and opens nothing; the list of the final test is
     started after that instant and by the coordinator's word); a rehearsal makes up its transcripts in its own
     directory and its driver scans those, and no others;
  2. the queries of the whole run; the draw of the two written slices; the slice S2; the reserved run (R, T and H
