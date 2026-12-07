@@ -49,6 +49,20 @@
 #      content (visible indexed rows) and the exact nearest-neighbour answers (index scans disabled) are equal, lexical
 #      answers and pages too; the incremental head's ANN recall (semantic and hybrid) is not below the roots'; each
 #      head's database is kept as a dump under the data root (not removed). ≤ 9 h, ≤ 60 GB (the dumps not counted).
+#      In the stored form of the embedding space's vectors that UPLOAD_BOUNDS_FORM names, which has no default
+#      (chronicle/server/src/main/scala/chronicle/StoredVector.scala), with the same assertions in both, each over that
+#      form's rows:
+#        piece  a vector in each chunk's row and in each search row, the vector index over the search rows. The space's
+#               row is written before the first start as the release before the forms registered one: the form of every
+#               deployed archive until its first model change. A retirement clears the vector of each superseded piece.
+#        text   one 2-byte vector for each distinct text of an owner in the space's own table, which the space's own
+#               index is over, and a reference for each piece: the space as a start registers it (nothing is written
+#               before the first start). The stored content compares each piece's reference and the stored vector of
+#               its text; the exact answers and the ANN leg take the query's vector as the server converts it. The
+#               accounting has the space's two tables and the queue of the keys to erase beside the generation tables;
+#               after each append's retirement, and before a head is measured, the leg waits until the server's upkeep
+#               (a pass a minute) has taken the queued keys, and no vector is erased or updated; the three heads have
+#               the same vector rows.
 #   G  the 1 GiB session grows by 20 appends of +0.5 % (each incremental; collector CPU per append), then a same-length
 #      in-place edit of a line in the middle plus an append: a replacement (source-prefix-changed) whose archive equals the
 #      file. The initial 1 GiB upload ≤ 30 min, the growth with the edit ≤ 30 min, the run ≤ 1 h; ≤ 25 GB.
@@ -75,7 +89,9 @@
 #       nice -n 10 bash chronicle/scripts/test-upload-bounds.sh A|B|D|E|G|H'
 #
 # CHRONICLE_S1_SERVER is needed by A only, MAIN_COLLECTOR, BASE_SERVER and BASE_CLI by E only, CHRONICLE_COLLECTOR by A, B, D, G and H; without
-# CHRONICLE_WEB_ROOT and CHRONICLE_CHROMIUM the dashboard download of A and B is `not run`. UPLOAD_BOUNDS_STAGE=prefix
+# CHRONICLE_WEB_ROOT and CHRONICLE_CHROMIUM the dashboard download of A and B is `not run`. UPLOAD_BOUNDS_FORM=piece|text is
+# H's stored form (above; required, no default); A, B and E are of the form piece and refuse text, D and G state no form
+# and refuse any; the form is in the run's summary. UPLOAD_BOUNDS_STAGE=prefix
 # (default; L4, L1, L3, L6, L2) or l5 (streamed indexing as well) selects the stage the run accepts: a run of stage l5
 # reports the L5 legs whose assertions are not written yet as `not run` (incomplete), a prefix run lists them as outside it.
 # UPLOAD_BOUNDS_EVIDENCE=DIR keeps the server logs, probe samples, collector output and Chromium's log;
@@ -93,6 +109,7 @@ case $1 in
   E) : "${MAIN_COLLECTOR:?set MAIN_COLLECTOR to the chronicle-collector executable built from main 0aedcfa8}"
      : "${BASE_SERVER:?set BASE_SERVER to the server executable built from 66fce48e (test-raw-compat.sh)}"
      : "${BASE_CLI:?set BASE_CLI to the chronicle CLI built from 66fce48e (test-raw-compat.sh)}" ;;
+  H) : "${UPLOAD_BOUNDS_FORM:?set UPLOAD_BOUNDS_FORM to piece or text, the stored form of the embedding space that the leg runs in (no default)}" ;;
 esac
 [[ $1 == E ]] || : "${CHRONICLE_COLLECTOR:?set CHRONICLE_COLLECTOR to the chronicle-collector package built from this tree}"
 cd "$(dirname "$0")/../.."
