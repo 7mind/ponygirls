@@ -50,10 +50,12 @@ WEB_ROOT = Path(os.environ['CHRONICLE_WEB_ROOT']).resolve(strict=True) if os.env
 CHROMIUM = Path(os.environ['CHRONICLE_CHROMIUM']).resolve(strict=True) if os.environ.get('CHRONICLE_CHROMIUM') else None
 
 # Production values (spec §9): the server at the 8 GiB container's native default heap (80 %) with the default indexing
-# budget (2^31 - 1, no configuration key); PostgreSQL with production's current settings (reports/deploy4/PREP.md).
+# budget (2^31 - 1, no configuration key); PostgreSQL with production's current settings (reports/deploy4/PREP.md; the
+# role's work_mem is the team deployment's 64 MB, by its chart since 2026-11-26 and the operations text, "Memory": it
+# was 4 MB here until 2026-12-07, which is the default of the repository's PostgreSQL module).
 PRODUCTION_HEAP = 6871947673
 PRODUCTION_BUDGET = 2147483647
-PRODUCTION_ROLE_SETTINGS = dict(statement_timeout='30s', lock_timeout='35s', idle_in_transaction_session_timeout='1min', work_mem='4MB')
+PRODUCTION_ROLE_SETTINGS = dict(statement_timeout='30s', lock_timeout='35s', idle_in_transaction_session_timeout='1min', work_mem='64MB')
 PRODUCTION_MAX_WAL_SIZE = '1GB'
 BODY_BYTES = 268435456
 DEPLOYMENT_FILE_BYTES = 8 * GiB

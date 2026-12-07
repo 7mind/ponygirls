@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Semantic legs crowded by invisible index entries at production scale, on an embedding space of one stored form of
-vectors, the script's argument: see chronicle/scripts/test-ann-budget.sh, which runs it for each form."""
+vectors, under one `work_mem` of the service's role: the script's two arguments. See
+chronicle/scripts/test-ann-budget.sh, which runs it for each form under each of two regimes of that memory."""
 import base64, hashlib, json, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,11 +12,17 @@ from pathlib import Path
 # distinct text of an owner in a table of the space's own, which that space's index is over, and a reference for each
 # piece; the form of every space that a start registers.
 FORMS = ('piece', 'text')
-assert len(sys.argv) == 2 and sys.argv[1] in FORMS, f'usage: ann-budget.py {"|".join(FORMS)}'
+assert len(sys.argv) == 3 and sys.argv[1] in FORMS and re.fullmatch(r'[1-9][0-9]*(kB|MB|GB)', sys.argv[2]), \
+    f'usage: ann-budget.py {"|".join(FORMS)} <work_mem of the service\'s role: 64MB, 4MB>'
 FORM = sys.argv[1]
+# The `work_mem` that the service's role has in its database, which the run gives it. No default: it decides which of
+# its two bounds ends a leg's first pass. The scan's memory is hnsw.scan_mem_multiplier (4,
+# CandidatePolicy.scanMemoryMultiplier) times it: 16 MB under 4MB, which ends the walk of the vector index before
+# hnsw.max_scan_tuples (200,000) can; 256 MB under 64MB, where the 200,000 entries end it.
+WORK_MEM = sys.argv[2]
 SERVER = Path(os.environ['CHRONICLE_SERVER'])
 PG = Path(os.environ['POSTGRES_HOME']) / 'bin'
-DATA = Path(os.environ['ANN_DATA_DIR']) / FORM
+DATA = Path(os.environ['ANN_DATA_DIR']) / f'{FORM}-{WORK_MEM}'
 SOCKETS = Path(os.environ.get('TMPDIR', '/tmp'))
 INVISIBLE = int(os.environ.get('ANN_INVISIBLE_ROWS', '220000'))
 HOLDERS = 8                  # open transactions holding the invisible rows (concurrent HNSW insertion)
@@ -41,12 +48,12 @@ TEXT_KEY = "sha256(convert_to(ch.value->>'text','UTF8'))"
 INDEX, INDEX_DEFINITION = {
     'piece': (f'ch_search_hnsw_d{DIMENSIONS}', f'ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec({DIMENSIONS})) halfvec_cosine_ops) WHERE vector_dims(embedding)={DIMENSIONS}'),
     'text': (f'{VECTORS}_hnsw', f'ON {VECTORS} USING hnsw (embedding halfvec_cosine_ops)')}[FORM]
-checks, summary = [], {'form': FORM, 'invisibleRows': INVISIBLE, 'phases': {}}
+checks, summary = [], {'form': FORM, 'workMem': WORK_MEM, 'invisibleRows': INVISIBLE, 'phases': {}}
 
 
 def check(label, ok, detail=''):
     checks.append((label, ok))
-    print(('ok - ' if ok else 'not ok - ') + f'{FORM}, ' + label + (f' ({detail})' if detail else ''), flush=True)
+    print(('ok - ' if ok else 'not ok - ') + f'{FORM}, work_mem {WORK_MEM}, ' + label + (f' ({detail})' if detail else ''), flush=True)
 
 
 # ---------------------------------------------------------------- synthetic embeddings (loopback stub model)
@@ -129,10 +136,11 @@ def cluster():
     (DATA / 'database-password').write_text(password + '\n'); (DATA / 'database-password').chmod(0o600)
     subprocess.run([str(PG / 'psql'), '-X', '-h', str(SOCKETS), '-p', str(PORT), '-U', 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-q', '-v', f'pw={password}'],
                    input="CREATE ROLE chronicle LOGIN PASSWORD :'pw';\nCREATE DATABASE chronicle OWNER chronicle;\n", text=True, check=True, capture_output=True)
-    # The production role settings (deploy4 evidence 15): the second pass's 5 s deadline sits under them.
+    # The role settings of a deployment: production's timeouts (deploy4 evidence 15; the second pass's 5 s deadline
+    # sits under them), and the run's work_mem.
     psql("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;"
          "ALTER ROLE chronicle IN DATABASE chronicle SET statement_timeout='30s'; ALTER ROLE chronicle IN DATABASE chronicle SET lock_timeout='35s';"
-         "ALTER ROLE chronicle IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE chronicle IN DATABASE chronicle SET work_mem='4MB';")
+         f"ALTER ROLE chronicle IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE chronicle IN DATABASE chronicle SET work_mem='{WORK_MEM}';")
     if FORM == 'piece':
         # Before the server's first start, the space's row as the release before the forms registered a space: in that
         # release's registry (migration 007's table, which has no column of forms), by its statement, which names no
@@ -141,6 +149,15 @@ def cluster():
         # the space in the form text.
         psql("CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);"
              f"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES('{SPACE}','{SPACE_DESCRIPTOR}'::jsonb) ON CONFLICT DO NOTHING;", user='chronicle')
+
+
+def role_memory():
+    """Before the first phase and the server's first start: a new session of the service's role in its database has
+    the run's work_mem. The run ends here where it has another."""
+    seen, same = psql(f"SELECT current_setting('work_mem'),pg_size_bytes(current_setting('work_mem'))=pg_size_bytes('{WORK_MEM}')", user='chronicle')[0]
+    summary['workMemRead'] = seen
+    check('a new session of the service\'s role has that work_mem', same == 't', seen)
+    assert same == 't', f'a new session of the role chronicle has work_mem {seen}, not {WORK_MEM}'
 
 
 def registered():
@@ -422,7 +439,9 @@ def exact(project=None):
 
 
 def first_pass_rows():
-    """The leg's first pass alone (production budget), as role chronicle: rows of {LEG} and milliseconds. The leg of
+    """The leg's first pass alone (production budget), as role chronicle, whose sessions in this database have the
+    run's work_mem as the server's have: it sizes the scan's memory. The statement's own session reads it back, and
+    the run ends where it is another. Rows of {LEG}, milliseconds, and the work_mem read. The leg of
     the form: of piece the search rows through the index over them (Search.scala, LegPass.Index); of text the entries
     of the space's vector table through its index, each giving the search rows of the pieces that refer to it and pass
     the leg's filter, the limit counting pieces (StoredVector.Text.nearest)."""
@@ -435,12 +454,15 @@ def first_pass_rows():
   ORDER BY ch.session_id,ch.ordinal,ch.id OFFSET 0) ch
   ORDER BY v.embedding <=> {unit(q)}"""}[FORM]
     rows = psql(f"""BEGIN ISOLATION LEVEL REPEATABLE READ; {PRODUCTION_FIRST_PASS}
+SELECT current_setting('work_mem'),pg_size_bytes(current_setting('work_mem'))=pg_size_bytes('{WORK_MEM}');
 \\timing on
 SELECT count(*) FROM (SELECT ch.id FROM {leg} LIMIT {LEG}) leg;
 COMMIT;""", user='chronicle')
-    values = [r[0] for r in rows]
+    memory, same = rows[0]
+    assert same == 't', f'the session of the first pass alone has work_mem {memory}, not {WORK_MEM}'
+    values = [r[0] for r in rows[1:]]
     count = next(v for v in values if not v.startswith('Time:'))
-    return int(count), float(values[values.index(count) + 1].split()[1])
+    return int(count), float(values[values.index(count) + 1].split()[1]), memory
 
 
 def measure(label, server):
@@ -459,7 +481,7 @@ def measure(label, server):
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
     record['archive'] = dict(seconds=seconds, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
     summary['phases'][label] = record
-    print(json.dumps({'form': FORM, label: record}), flush=True)
+    print(json.dumps({'form': FORM, 'workMem': WORK_MEM, label: record}), flush=True)
 
     def answered(value, complete):
         return 'failure' in value and value['failure'].get('code') == 'unavailable' or 'failure' not in value and complete(value)
@@ -478,6 +500,7 @@ def main():
     stub_origin = f'http://127.0.0.1:{stub.server_address[1]}'
     cluster(); server = None; holders = []
     try:
+        role_memory()
         server = Server(stub_origin, 'template'); registered(); template = ingest_template(server); server.stop()
         t0 = time.monotonic(); background(template); summary['backgroundSeconds'] = round(time.monotonic() - t0, 1)
         summary['searchRows'] = int(psql('SELECT count(*) FROM ch_search_chunks')[0][0])

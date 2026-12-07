@@ -130,7 +130,9 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
   }
   /** The executed plan of the statement under the page transaction's settings: planned with its arguments (`custom`),
     * or the plan a connection caches once the statement is prepared on it, in which no argument is a constant. The
-    * memory budget is production's, pinned (the role's work_mem of 4 MB; hash_mem_multiplier at its default). */
+    * memory budget is pinned: a work_mem of 4 MB, the default of the repository's PostgreSQL module, and
+    * hash_mem_multiplier at its default. The team deployment's role has 64 MB, under which these plans are pinned
+    * by no suite. */
   private def executed(s: PostgresStore,parsed: ParsedArchiveExpression,sql: ArchiveSql,generic: Boolean): Json = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,"SET LOCAL work_mem='4MB'"); Sql.exec(c,"SET LOCAL hash_mem_multiplier=2")
     configure(c,parsed)
