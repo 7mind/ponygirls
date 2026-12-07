@@ -146,6 +146,9 @@ owned_only(Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OW
 JDBC = re.fullmatch(r'jdbc:postgresql://(127\.0\.0\.1):(\d+)/([A-Za-z0-9_]+)', DATABASE['jdbcUrl'])
 owned_only(JDBC is not None, 'the database\'s URL is not jdbc:postgresql://127.0.0.1:<port>/<name>, a loopback one')
 READY_SECONDS, REFUSAL_SECONDS = 60, 60
+# The script's own HTTP goes to the server that it started, on the loopback: through an opener without proxies, so that a
+# proxy of the caller's environment gets neither the readiness probe nor the ingest with its bearer token.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CLIENTS = {'previous': PREVIOUS_CLI, 'this': THIS_CLI}
 # A migration of the difference: its way back, whether the previous release cannot start without it, and the section of
 # docs/operations.md that says so. One line a migration; the releases before migration 034 have none (not covered).
@@ -351,7 +354,7 @@ class Server:
             if self.process.poll() is not None:
                 return 'exited'
             try:
-                with urllib.request.urlopen(self.origin + '/api/versions', timeout=1) as response:
+                with DIRECT.open(self.origin + '/api/versions', timeout=1) as response:
                     if response.status == 200:
                         return 'ready'
             except OSError:
@@ -386,7 +389,7 @@ def post(origin, path, token, body):
     request = urllib.request.Request(origin + path, method='POST', data=json.dumps(body).encode(),
                                      headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with DIRECT.open(request, timeout=30) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as failure:
         return failure.code, failure.read()
