@@ -597,6 +597,11 @@ def main():
                 record('step 2: the keys in which this server\'s declared embedding identity is another than the previous server\'s',
                        [key for key in DECLARED_IDENTITY if declared[0].get(key) != declared[1].get(key)])
                 change_records(2)
+            else:
+                # same-model: no start retargets. The check below reads the record only where 040 is of the difference.
+                retargetings = psql('-At', '-c', RETARGETINGS)
+                record('step 2: how many retargetings the database records (the rows of ch_embedding_space_changes)',
+                       retargetings.stdout.strip() if retargetings.returncode == 0 else retargetings.stderr.strip()[:300])
             text_spaces = sql(TEXT_SPACE) if 43 in difference else []
             closed = [f'an embedding space of the form text is registered: {row}' for row in text_spaces]
             if 40 in difference:
