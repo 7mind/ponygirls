@@ -127,7 +127,7 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
     fact reads as embedding under the adopted one, with nothing to rank with until a graph is saved under it;
   - `graph of N vectors saved 40s ago`, by the time of the saved graph's file, and `M not in it yet`: the
     vectors newer than the saved graph. A question ranks up to 4,096 of them one by one and is made without
-    the rest (above, the search by meaning); the fact does not say how many those are.
+    the rest (below, the search by meaning); the fact does not say how many those are.
   The two ages of this fact have one unit from an hour on (`2h ago`), which keeps the count to one line of 60
   columns. With the mockup's figures the fact is two lines at 100 columns; a model's name of over 21
   characters with a width of four digits, or counts of a million and more, make it three.
@@ -447,24 +447,23 @@ worker that waits for the lease has no writer open.
   writer on the file that was saved. Nothing is lost by either: the vectors are in the store.
 
 **The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request:
-whether a service is configured, the model that the index adopted and when, the chunks
-of the conversation now, what the saved graph holds (generation, vectors, bytes) and when its file was last
-written, how many vectors are newer than it and how many of those a question would not rank, and what the
-worker recorded (complete, its last count of the chunks without a vector and when, its last failure). It
-counts nothing itself: the engine's count of the chunks without a vector is a join over every vector (0.7 s at
-this host's size), which the worker pays when it counts and no reading does. The record is read after the
-chunks are counted: the worker says "not complete" before it puts text. The reader's `status()` counts the
-vectors newer than the mapped graph, which is every vector while no graph is mapped (none saved yet, or one
-that cannot be used): in those states a reading costs about what the engine's count would. The engine names the file of a
-saved graph to nobody; the function is told it by the size that the engine's reader asks of that one file
-before it maps it, and gives no time where the reader asked of none or of several. Where the catalogue or the
-conversation index's directory is not there it opens nothing and gives null. Otherwise it reads the catalogue
-through a connection for reading only, and opens the conversation index as a question does, by the engine's
-ordinary opening: that adds the engine's own tables to an index that lacks them, and empties an index that was
-written under other versions of the engine, as it does for any question. `readMeaning(asked)` is the same for
-a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the index
-runs. The status pane shows it as its fact `Meaning` (above, The panes), read in the pane's own reading
-(`readPane` of `src/pane-reading.ts`).
+whether a service is configured, the model that the index adopted and when, the chunks of the conversation now,
+what the saved graph holds (generation, vectors, bytes) and when its file was last written, how many vectors are
+newer than it and how many of those a question would not rank, and what the worker recorded (complete, its last
+count of the chunks without a vector and when, its last failure). It counts nothing itself: the engine's count
+of the chunks without a vector is a join over every vector (0.7 s at this host's size), which the worker pays
+when it counts and no reading does. The record is read after the chunks are counted: the worker says "not
+complete" before it puts text. The reader's `status()` counts the vectors newer than the mapped graph, which is
+every vector while no graph is mapped (none saved yet, or one that cannot be used): in those states a reading
+costs about what the engine's count would. The engine names the file of a saved graph to nobody; the function is
+told it by the size that the engine's reader asks of that one file before it maps it, and gives no time where
+the reader asked of none or of several. Where the catalogue or the conversation index's directory is not there
+it opens nothing and gives null. Otherwise it reads the catalogue through a connection for reading only, and
+opens the conversation index as a question does, by the engine's ordinary opening: that adds the engine's own
+tables to an index that lacks them, and empties an index that was written under other versions of the engine, as
+it does for any question. `readMeaning(asked)` is the same for a Node process, and `MEANING_THREAD` the module
+that `inProcess` runs it in, as a pane's reading of the index runs. The status pane shows it as its fact
+`Meaning` (above, The panes), read in the pane's own reading (`readPane` of `src/pane-reading.ts`).
 
 **What the search by meaning costs**, measured on this host's own sessions on 6 and 7 December 2026 (13,448
 session files, 345,000 chunks of conversation, a model of 768 dimensions served on the host, the worker at its

@@ -207,8 +207,8 @@ function errors(state: PaneState): Fact[] {
 
 /** A model's name is cut at this many characters, as the confirmed mockup has it. */
 const MODEL_NAME_CHARACTERS = 24;
-/** An age of this fact in its largest unit alone from an hour on (`2h ago`, not `2h 13m ago`): the count with
- *  its age then stays one line of 60 columns, and the fact two lines of 100, at any age. */
+/** An age of this fact in its largest unit alone from an hour on (`2h ago`, not `2h 13m ago`): with the
+ *  confirmed mockup's figures the count with its age then stays one line of 60 columns. */
 function roughAgo(instant: number, now: number): string {
   const elapsed = Math.max(0, now - instant);
   if (elapsed >= DAY_MILLISECONDS) return `${Math.floor(elapsed / DAY_MILLISECONDS)}d ago`;
