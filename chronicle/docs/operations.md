@@ -2816,7 +2816,11 @@ that an earlier release registered keeps the form `piece`, a 4-byte vector in ea
 archive is converted. The first start that registers a `text` space is a one-way step for the release ("The one-way
 step" below), beside the one of a change of the model. The specification is
 `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`. In a quotation below `<id>` stands for the 64
-hexadecimal digits of a space's id and `<s>` for the first 32 of them.
+hexadecimal digits of a space's id and `<s>` for the first 32 of them. *The native run* below is one run, made once on
+2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: this release's, that of
+the release before it, which has the gate of "The one-way step", and that of one build without the gate. What it
+showed is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. A sentence below
+that says "the run" or "a run" without that name is of an earlier run.
 
 - **The two forms.** `ch_embedding_spaces.vector_form` says how a space's vectors are stored. No statement of the
   service changes it once the space is registered.
@@ -2976,10 +2980,15 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     erasure's failure. Where that deletion fails itself, the step fails with the deletion's failure instead: the
     pass's line is then of the deletion, and purged content can remain for a later pass. In the run the purged
     session's epoch and its rows of messages, raw bytes, records and fragments were gone after the first failed pass,
-    and its three keys stayed queued. The steps after `deletePurged` are not run: no upload is swept, the pending list
-    of the fragments' index is not merged, no staged generation is removed (the run's one stayed through both failed
-    passes) and nothing is retired. A queued retirement of search rows of a generation of the space names the
-    reference table in `retire`, the pass's last step (read in the code, not run). A pass that reached no such
+    and its three keys stayed queued; in the native run likewise, with 60 keys, after the one failed pass that it
+    waited for, which logged the same line and no line of the erasure. The steps after `deletePurged` are not run: no
+    upload is swept, the pending list of the fragments' index is not merged, no staged generation is removed (the
+    run's one stayed through both failed passes, the native run's through its one) and nothing is retired. A queued
+    retirement of search rows of a generation of the space names the reference table in `retire`, the pass's last
+    step. The native run showed that on a copy whose space had lost both tables, with no key of the space queued,
+    after a start under another space: each of the eight jobs that replaced a session's generation logged `retirement
+    left to maintenance` with the SQLSTATE `42P01`, and the first pass after the start failed in `retire`, at the
+    retirement of a generation, with the line above; the eight retirements stayed queued. A pass that reached no such
     statement did not fail.
   - With the reference table alone gone, nothing queues a key while the process serves: a purge deleted a
     session's pieces and queued nothing, so the vectors of its texts stay.
@@ -3159,24 +3168,41 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     WHERE version=41;` returned a row before this release was installed has been started by a release that
     applies it, which built from `main` has the gate. The row says that such a release once started there, not
     which executable a rollback would start, and not that it was built from `main`.
-  - **A release without the gate** is not refused for the space. What it does was **read, not observed**: in the
-    code of one such build, `main` at `1936d9ca7` (the model change landed, the gate not yet), and of no other;
-    no server of it was started on a database with a `text` space. `<d>` is the number of dimensions that it is
-    configured with.
+  - **A release without the gate** is not refused for the space. What it does was read in the code of one such
+    build, `main` at `1936d9ca7` (the model change landed, the gate not yet), and of no other. The native run then
+    started that build's server on five copies of its archive, each with a space of the form `text`: on each copy as
+    it was, and again after the rollback past migration 035 (the paragraph under the table). The last column has what
+    the native run showed of a case, or that it did not make the case. `<d>` is the number of dimensions that such a
+    release is configured with.
 
-    | The case | What that release does (read, not observed) |
-    |---|---|
-    | Its start; `ch_search_hnsw_d<d>` is invalid | refused `migration-required`, with the statements that drop and build the index |
-    | Its start; that index is missing and `ch_search_chunks` measures more than 1 GiB | refused `migration-required`, with the statement that builds it |
-    | Its start; that index is missing and the table measures at most 1 GiB | it starts and builds the index |
-    | Its start; that index is valid | it starts. The index holds the search rows that have a vector of `<d>` dimensions: none that was published in the form `text` |
-    | A semantic or hybrid search; a session that the reader can read is pending, or is published under a profile that is not registered, or has an owner without a target of a registered profile | refused `unavailable`, as on any database |
-    | A semantic search that is not refused so | **answered, with no failure, from the search rows that hold a vector**: no piece that was published in the form `text`, so at first no hit and `total` 0, later the pieces that this release wrote itself. Its leg, its exact pass and its count test the row's vector, so no leg is short and none is refused. The archive search's semantic operand likewise |
-    | A hybrid search that is not refused so | its text leg drops every candidate whose search row has no vector |
-    | A publication | writes each piece's 4-byte vector into both of its rows, under a space whose row says `text`, and no reference |
-    | A retirement | deletes search rows and clears their chunks' vectors, and leaves the references: no key is queued, and nothing erases a vector |
-    | A purge | its cascade deletes the references and the trigger queues their keys, which nothing takes |
-    | An append that writes pieces of an open passage again | finds no vector in a published piece of the form `text`: `internal`, which ends the worker and with it the server |
+    | The case | What that release does (read in its code) | In the native run |
+    |---|---|---|
+    | Its start; `ch_search_hnsw_d<d>` is invalid | refused `migration-required`, with the statements that drop and build the index | refused so, before the rollback past migration 035 and after it |
+    | Its start; that index is missing and `ch_search_chunks` measures more than 1 GiB | refused `migration-required`, with the statement that builds it | not made: the archive's table was far smaller |
+    | Its start; that index is missing and the table measures at most 1 GiB | it starts and builds the index | it started, and the index was there and valid afterwards |
+    | Its start; that index is valid | it starts. The index holds the search rows that have a vector of `<d>` dimensions: none that was published in the form `text` | it started, on three copies |
+    | A semantic or hybrid search; a session that the reader can read is pending, or is published under a profile that is not registered, or has an owner without a target of a registered profile | refused `unavailable`, as on any database | refused `unavailable` in both modes on two copies of a change under way, where sessions were pending. The two other cases were not made |
+    | A semantic search that is not refused so | **answered, with no failure, from the search rows that hold a vector**: no piece that was published in the form `text`, so at first no hit and `total` 0, later the pieces that this release wrote itself. Its leg, its exact pass and its count test the row's vector, so no leg is short and none is refused. The archive search's semantic operand likewise | answered with no hit and `total` 0: two queries on each of two copies whose sessions were all published in the form `text`. Not made: a search after that build had published a piece itself; the archive search's operand |
+    | A hybrid search that is not refused so | its text leg drops every candidate whose search row has no vector | answered with no hit and `total` 0 on the same copies, for the two queries, to each of which its word search answered a session |
+    | A publication | writes each piece's 4-byte vector into both of its rows, under a space whose row says `text`, and no reference | so: the 20 pieces of a session that it indexed had a vector in both rows, and their texts neither a reference nor a vector row |
+    | A retirement | deletes search rows and clears their chunks' vectors, and leaves the references: no key is queued, and nothing erases a vector | the 60 search rows of a generation that it replaced were deleted and its 60 references left; the queue stayed empty and no vector row went. The generation's chunks, published in the form `text`, held no vector to clear |
+    | A purge | its cascade deletes the references and the trigger queues their keys, which nothing takes | so: the purged session's 60 references went and 60 keys were queued; 20 s later the keys and every vector row were there |
+    | An append that writes pieces of an open passage again | finds no vector in a published piece of the form `text`: `internal`, which ends the worker and with it the server | so: the process ended with `chronicle failure stage=serve code=internal error=DomainError message="internal"`; the job was left `Running`, and nothing of the new revision was published |
+
+    That build has no migration 035: the tokens' move reached `main` after it. On a database on which this release has
+    started, its start therefore gets no further than its migration 005 while the view that the move leaves under
+    `ch_tokens` is there: the migration fails on it, and the start ends with the line of "The previous release cannot
+    start on a moved database" under "Tokens on the shared account tables (migration 035)" and has changed nothing. A
+    refusal that it makes before its first migration comes before that, and the first two rows' is one. In the native
+    run its start ended with that line on four copies, and with the first row's refusal on the fifth, whose index was
+    invalid, each time with the schema and every table's count as before. What the rows from the third on say was seen
+    after `chronicle/scripts/down-035-shared-tokens.sql` had been applied to the copy, as that migration's "Rollback"
+    gives it: an instruction that "Every way back to an earlier release is closed by it" below closes on a database
+    with a space of the form `text`. The build's word search, of which the table has no row, answered after the change
+    and during one (for the phrase of one session: that session, `total` 1). A build without the gate that has
+    migration 035, as `main` was between the landing of the tokens' move and the landing of the gate, does not fail at
+    migration 005, which there leaves a view alone (read at `c82c1bd50`, `main` before the landing of the gate); the
+    native run started no such build, and nothing else of one was read.
 
   - **The rule for a rollout.** A release that has the gate is rolled out, and started on the database, before a
     release that has this one's stored form. A rollback from this release then meets a release that refuses to
@@ -3215,13 +3241,19 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     registration back. `chronicle/scripts/down-035-shared-tokens.sql`, for one, puts `ch_tokens` back as the release
     before migration 035 has it, copies the tokens back, empties the shared table of tokens, removes the ledger's row
     35 and commits, and touches no row of `ch_embedding_spaces`. After it the space is registered as `text` as before,
-    and the release that the script made the database ready for is one that is not started there. Which release such
+    and the release that the script made the database ready for is one that is not started there. (The native run
+    applied the script to five scratch copies that had such a space, in a session of the
+    service's role with the server stopped: its preflight and its apply ended with status 0,
+    and a copy had as many spaces of the form `text` afterwards as before.) Which release such
     an instruction leads to decides what happens there. The way back of migration 042 leads to the release before that
     migration: built from `main` it has migration 041 and the gate, and its start is refused. Every other of these
     instructions leads to a release that lacks the migration or the change that the instruction goes back past, and
     with it migration 041: built from `main` it has no gate, so its start is not refused for the space, and nothing
     but this text keeps it from being started. The rows of "A release without the gate" above are of one build, which
-    has every migration before 041; what an older build does on such a database was not read.
+    has the migrations before 041 without migration 035, so that on such a database its own start cannot pass the
+    tokens' move until that migration's rollback has been applied (the paragraph under the table there). What an older
+    build does on such a database was not read, and of a build without the gate that has migration 035 no more than
+    that paragraph says.
 - **A return, and a change into a `text` space.** A space that is adopted again has the form of its row.
   - A return to a space that a release before this one registered writes 4-byte vectors in rows again, for the
     sessions that it embeds again: the form is the space's, and the owner decided that an earlier space keeps its
@@ -3246,7 +3278,10 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   the space, so a grant by name that was made before that start does not cover them. Without it the role's
   semantic and hybrid `search_sessions` fail on PostgreSQL's refusal (SQLSTATE `42501`), which the storage reports
   as `database-unavailable` and a reader is answered as `unavailable`, "operation failed", with
-  `outcome=unavailable` in the operation record; its lexical search and its other read tools are answered. The
+  `outcome=unavailable` in the operation record; its lexical search and its other read tools are answered. In the
+  native run the server's log had of each such search that record alone, and no line of the search
+  with the SQLSTATE or with `database-unavailable`; PostgreSQL's log, set there to take the role's
+  errors, had `permission denied for table ch_text_vectors_<s>` with the search's statement. The
   tables belong to the owner of the service's tables, so the service's own role needs nothing.
 - **The Models view and the count before a change.** Neither tells the two forms apart: this is read in the code, and
   the suites of both pass on a store of each form; no archive that holds a space of each form was put under the view.
