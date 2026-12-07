@@ -1679,6 +1679,11 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
       // The statement for few matches without a scope, and the count's first column, limit and source.
       ("few, lexical",product.statement("a",lexical("copper"),None,None),"965b4ac0c28cbe1effaeda99aa1c1d6bd695d2d060091960995c3b647041a69f"),
       ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"dfcf5ae5af7af49bf8dad9bdad3805e05a22d81723bb626f7f2f70d5580effae"))
+      // The digests of the hybrid statements are of a space of the form `piece`, whose statements they pin (the unit of
+      // the stored vectors, SV.R22). Of the form `text` a hybrid statement has the space's own leg and reaches a
+      // candidate's vector through its reference (SV.R10, SV.R11): another text, by that unit's purpose, in the leg, in
+      // the lexical leg's join and in the cast of the second ranking, and the same text in every relation of the lists.
+      .filter((name,_,_) => form==SpaceForm.Piece || !name.contains("hybrid"))
     assertEquals(pinned.map((name,statement,_) => name -> sha256(statement.sql)),pinned.map((name,_,digest) => name -> digest))
     assertEquals(product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true).args,List[Sql.Param]("a","a","a","\"copper bridge\"",200000,200000,200000,200000,8,8,8,"\"copper bridge\""))
     assert(product.bound(lexical("copper")).sql.startsWith("SELECT CASE WHEN bound.tree<>'T' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ regexp_replace(bound.tree,'<(-|[0-9]+)>','&','g')::tsquery LIMIT ?) m) END,bound.phrase FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree,"),product.bound(lexical("copper")).sql)
@@ -1817,6 +1822,12 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     val (found,picked)=(30*51+30+30*3,30*8+30*4)
   }
   private def crowd(store: PostgresStore): Crowd = {
+    // The rows that this fixture writes by SQL are pieces that no semantic leg reads: of the form `piece` by a vector
+    // of another number of dimensions in the search row, as said above. In a space of the form `text` the same rows are
+    // served pieces without a reference, each with a vector in its search row: a break of that form's invariant I1T
+    // (the unit of the stored vectors, SV.R5), which the fixture plants and says so. No leg reads them there either:
+    // a leg of that form reaches a piece through its reference, and so does the lexical leg's join.
+    if(form==SpaceForm.Text) store.breaking()
     val crowded=plain.copy(project=Some("crowd"),startedAt=Some("2026-01-10T00:00:00Z"))
     val own=List.tabulate(90)(n => session(store,"a",s"crowd-$n",List(s"nothing crowd $n"),crowded))
     val hidden=List.tabulate(6)(n => session(store,"c",s"crowd-hidden-$n",List(s"nothing hidden $n"),crowded))
