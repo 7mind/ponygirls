@@ -936,17 +936,64 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   GB); a deployment that warms relations at its start has to be told about them.
 - **Very frequent words in the MCP search.** A search whose text matches more than 200,000 passages is answered by a
   statement of its own that finds and counts every matching session and ranks each by its first 8 matching passages
-  (`CONTRACT.md`). On production on 2026-12-06, with 6.2 million passages in 13,100 sessions, it took 2.4 to 2.6 s for
-  a word in 8 % of the passages, 5 to 6 s for one in 25 %, 5 to 9 s for one in 39 % and 7 to 10 s for the most
-  frequent word tried (74 %); the release before took 3 to 4 s, 6 to 9 s, 8 to 13 s and 12 to 16 s in the same rounds.
-  The statement deadline is 30 s. Its time still grows with the passages that match (about a second a million) and
-  with the sessions that hold the word, so with the archive: when such searches come near the deadline, nothing in
-  the configuration widens the margin. How long they take is in the server's log: a line `client operation
-  transport=mcp operation=search_sessions … millis=…` for every search of a second or more. What the statement needs:
-  it keeps the matching passages' rows in a temporary file, 0.3 GB for the most frequent word then (a
-  `temp_file_limit` has to allow that), and it sorts each session's matches among its first 64 passages in memory,
-  58 MB for that word: a `work_mem` of 64 MB for the service's role holds that today, and under a smaller one, or in a
-  larger archive, the sort goes to disk, which is slower and not wrong.
+  (`CONTRACT.md`). From the release with the index of a list's place on
+  ([The place index of the word lists](#the-place-index-of-the-word-lists-migration-042)) that statement has two forms.
+  No answer depends on which of them a search is sent. How long such searches take is in the server's log: a line
+  `client operation transport=mcp operation=search_sessions … millis=…` for every search of a second or more. The
+  statement deadline is 30 s.
+  - *The statement that reads the row of every matching passage,* which is the only form of the release before: for a
+    text with a phrase, without a scope (a quoted phrase, and every term that the word rule cuts into several words,
+    such as `gateway_deploy.py`); for a text without an indexable part (negations only), with a scope or without; and
+    for a hybrid search whose session has less than 64 MB of `work_mem` ("Memory" below). On production on 2026-12-06,
+    with 6.2 million passages in 13,100 sessions, it took 2.4 to 2.6 s for a word in 8 % of the passages, 5 to 6 s for
+    one in 25 %, 5 to 9 s for one in 39 % and 7 to 10 s for the most frequent word tried (74 %). Its time grows with the
+    passages that match (about a second a million) and with the sessions that hold the word, so with the archive: when
+    such searches come near the deadline, nothing in the configuration widens the margin. It keeps the matching
+    passages' rows in a temporary file, 0.3 GB for the most frequent word then (a `temp_file_limit` has to allow that),
+    and it sorts each session's matches among its first 64 passages in memory, 58 MB for that word.
+  - *The statements that read the lists through the index,* for every other such text. Without a scope the statement
+    first reads the text's matches among the first 64 passages of each of the reader's sessions, through both indexes at
+    once. It goes on through the index only for a *dense* text, one with more than 8 such matches a session of the
+    reader's corpus on average; for any other it then reads the row of every matching passage once, as the release
+    before. And it takes no step through the index at all where the search's filter leaves the reader at most 3,125
+    sessions: there it is the statement of the release before with one count of the sessions before it. Under a scope
+    the statement reads the lists of the scope's sessions through both indexes, for a phrase too.
+  - *These statements have not been measured on production:* the index does not exist there until the operator's
+    commands of the next section have run. What to expect is known only from a local copy of production's size
+    (2026-12-06: synthetic lists, one reader who owns every session, a warm cache, one search at a time on a loaded
+    host), as the ratio of the whole request to the same request with the statement of the release before, medians of
+    four rounds. The seconds are that copy's and say nothing of production's. Faster or even, for dense texts: 0.64 for
+    the most frequent word (4.8 s where the request before took 7.5 s), 0.67 for three frequent words, 0.95 for a word
+    in a quarter of the passages, 1.07 for two words, and 0.60 for the most frequent word under a filter that leaves
+    45 % of the sessions. Slower, for a text that is not dense: 1.13 to 1.22 in eight cases (2.7 s where the request
+    before took 2.2 s for a word in 8 % of the passages); it pays the first step and then the read of the release
+    before. Slower, for a dense text under a filter that leaves the reader more than 3,125 sessions but few (on the copy
+    up to about 4,200 to 5,500, by arithmetic): 1.21 to 1.44 for three texts under one filter; it pays both steps and
+    then that read. Under a filter that leaves at most 3,125 sessions the work was that of the release before (the same
+    plan, the same buffers); its time has two rounds only: 0.88 to 1.08 for three texts, and 1.27, then 1.01 and 1.09,
+    for the most frequent word. Under a scope of 3 to 1,000 sessions the statement took 0.06 to 0.68 of the one before,
+    in every one of 15 cases.
+  - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
+    reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
+    changes. A hybrid search sets nothing, because there `work_mem` also sizes the vector scan. It reads the lists
+    through the index only where its session has at least 64 MB of `work_mem` from the role or the database, and is sent
+    the statement of the release before where it has less. Production's role has 64 MB. Keep it so, and give the
+    service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
+    page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
+    where the statement of the release before took 3.7 s, and did not end within 60 s for two more frequent words, which
+    is why it is not sent there; and the statement of the release before is itself slow below it (for the word in 8 % of
+    the passages 8.1 and 11.8 s under 16 MB, 2.8 s under 64 MB).
+- **A scoped search for a text of few matches.** In the releases since the scoped search, the statement for a text that
+  at most 200,000 passages hold tested every row the word index returned against the scope by casting the scope's whole
+  list of sessions again for that row. On production on 2026-12-06 (read-only, the deployed release's statement):
+  0.45 ms a row under a scope of 1,000 sessions, so 1.5 s for a word in 3,311 passages, where the same statement took
+  59 ms with nothing cast a row and the search without a scope 196 ms; 4.3 s for a word in 9,603 passages; 431 ms under
+  300 sessions and 55 ms under 30 for the first word. By arithmetic, not run: the 30 s deadline is passed where the
+  matching rows times the scope's sessions exceed about 67 million (200,000 rows under 1,000 sessions: 90 s). The
+  release with the place index tests each row against a hashed set of the scope's sessions that is made once a
+  statement; its rows are still found through the word index alone. On the local copy that took 15 ms where the earlier
+  statement took 1,662 ms (a word in 3,010 passages under 1,000 sessions; the copy's times). The corrected statement has
+  not been measured on production.
 - **A page of the search view refused by its byte budget.** One page of an archive search reads at most 256 KiB of
   stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored
   passage. On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word
@@ -964,7 +1011,115 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   the server and run `chronicle/scripts/down-036-search-words.sql` as the tables' owner (read-only preflight, then
   `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
-  search rows whose generation and revision the lists repeat.
+  search rows whose generation and revision the lists repeat. With the table the script drops the index of migration
+  042, whose ledger row 42 it leaves ("The way back" of the next section).
+
+## The place index of the word lists (migration 042)
+
+From this release on the MCP search reads the word lists of a reader's sessions through a second index of
+`ch_search_words`: `ch_search_words_place`, on a list's session (as the bytes `uuid_send` gives its id) and its ordinal,
+the passage's place in its session. Nothing else of the schema changes, and no answer of a search changes. What a search
+does with the index is in "Very frequent words in the MCP search" under [Word lists](#word-lists-migration-036); the
+specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 to R88.
+
+- **Migration 042 and a start.** The migration file builds the index where it is missing and, in the same transaction,
+  sets the statistics target of the index's expression to 0, so that `ANALYZE` stores no planner statistics of it, as it
+  stores none of the lists' column `words`. Ledger row 42 records the file; whether the index exists a start reads in
+  the catalog, at every start. A start builds the index itself, inside its first transaction, only while the table's
+  main heap measures at most 1 GiB (1,073,741,824 bytes of `pg_relation_size`: the rows without their out-of-line
+  lists). On a larger table without the index it refuses with `migration-required`, and it refuses an invalid index (an
+  interrupted concurrent build) at any size. It asks before its first migration and again after the word lists' step;
+  only a start that has something to build or to correct then takes the table's `SHARE` lock, asks a third time under it
+  and keeps the lock until its first transaction ends. A start that finds the index valid, the target 0 and no
+  statistics stored takes no lock for it and changes nothing. Production's table is above the bound: 3.1 GB without its
+  out-of-line storage on 2026-12-05 ("Cost" under Word lists). The first start of this release there is refused until
+  the commands below have run.
+- **The commands, before the upgrade of a large archive.** The refusal names them. For a missing index it reads
+  `ch_search_words has <bytes> bytes, more than the 1073741824 a start builds index ch_search_words_place on; before
+  starting this release, in psql as the table's owner (the serving release may keep running):` and goes on, on the same
+  line, with the commands:
+
+  ```
+  SET statement_timeout=0; SET lock_timeout=0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_place ON ch_search_words(uuid_send(session_id),ordinal);
+  ALTER INDEX ch_search_words_place ALTER COLUMN 1 SET STATISTICS 0;
+  ```
+
+  Run them in this order, in one psql session in autocommit, as the owner of the table, while the running release keeps
+  serving. Both belong to the build: the second is what keeps the expression without statistics. For an invalid index
+  the refusal reads `index ch_search_words_place is invalid (an interrupted concurrent build); before starting this
+  release, in psql as the table's owner (the serving release may keep running):` and names one command more, after the
+  two `SET` and before the build:
+
+  ```
+  DROP INDEX CONCURRENTLY ch_search_words_place;
+  ```
+
+  The commands may be run on an archive of any size before the upgrade: a start that finds the index as they leave it
+  builds nothing. They have not been run on a database of production's size. On the local copy of that size
+  (6.16 million lists, a local disk, no other session writing) the concurrent build took 7.7 s and the index was 239 MB;
+  a build beside writers was not run. A concurrent build waits, as every such build, for the transactions that have
+  written the table.
+- **Why beside the earlier release.** The index is on the expression and not on `session_id`: no statement of a release
+  before this one names the expression, so none can use the index, and the earlier release serves as it did while the
+  index is built and afterwards. Measured on the local copy with the statements of the release before: with the index
+  present no plan changed in 157 planned cases, before and after an `ANALYZE`, and 85 of 87 timed cases stayed within
+  their spread (the other two are a count of under 6 ms each, with the same plan on both sides). The earlier release
+  keeps the index with every list it writes; on the copy 10,000 lists written through the trigger cost nothing outside
+  the spread. Do not build an index on `(session_id, ordinal)` itself in its place: on the same copy its mere presence
+  changed the plans of the earlier release's scoped searches and of its searches under a `project` filter, and searches
+  for frequent words under that filter or under a scope of 1,000 sessions ran past 60 s.
+- **What a start corrects, and reports.** The first command alone leaves the default target. An `ANALYZE` of the table
+  between the two commands, an automatic one too, stores statistics of the expression, which neither the second command
+  nor any later `ANALYZE` nor a `REINDEX` removes (established on PostgreSQL 18.7 by the unit's author). A start ends
+  both states itself, under the table's `SHARE` lock: it sets the target to 0 and removes the stored statistics
+  (`pg_clear_attribute_stats`, PostgreSQL 18), both catalog statements that read no row of the table, and reports a line
+  for each once the whole start has succeeded, where a start reports its claim order's fill ("Start fill" under
+  [Claim order columns](#claim-order-columns-migration-033)):
+
+  ```
+  index ch_search_words_place: the statistics target of its expression set to 0 (it was the default)
+  index ch_search_words_place: the planner statistics of its expression removed
+  ```
+
+  The first line names the number where somebody had set one (`it was 100`). Both statements need the owner of the
+  table. Not run: such a start under a role that does not own the table (by the code's comment it fails with the
+  statement's failure), and the waits of the `SHARE` lock beside writers of lists, a concurrent build or a running
+  `ANALYZE`.
+- **The order on a large archive.** (1) While the earlier release serves: the commands above, both. (2) Wait until no
+  `ANALYZE` of `ch_search_words` is running (`pg_stat_progress_analyze` shows none for the table), and begin none. (3)
+  Start the release. The reason for (2) is a finding of the unit's review, from reading, with PostgreSQL's part of it
+  inferred and not run: a start that finds nothing to correct has read the catalog without the table's lock, and an
+  `ANALYZE`, an autovacuum worker's too, that began before the `ALTER INDEX` can store its statistics of the expression
+  after that start has passed. The release then serves with statistics of the expression, which is the planner risk that
+  the target 0 exists to exclude; no answer changes. Whether it happened is read as the table's owner, in a session
+  whose schema is the service's, by the start's own read of the stored statistics:
+
+  ```
+  SELECT count(*) FROM pg_stats WHERE schemaname=current_schema() AND tablename='ch_search_words_place';
+  ```
+
+  It returns 0 where nothing is stored. Where it returns more, start the release once more: the next start removes the
+  statistics and reports the second line above. Also run no `chronicle/scripts/build-036-search-words.sql` while a
+  release starts that has the index to build or to correct: the reviewer infers that PostgreSQL would end one of the two
+  (not run). On an upgrade that also crosses the offline steps of migrations 034 and 035 the commands still come first,
+  beside the earlier release: by the reviewer's reading a large archive without the index is refused at the start's
+  first ask, before anything has moved.
+- **The lists first.** The index stands on migration 036's table. On an archive whose lists are not built (before
+  `build-036-search-words.sql`, or after `down-036`) the script comes first; it does not build this index (a case holds
+  that). Then the commands above, then the release. A start in between is refused first for the lists and, once the
+  script has built them, for the index (the second by the author's reading of the start's order, not run).
+- **Memory, cache.** The measurements on the copy had the index in memory (prewarmed before each series of times); a
+  cold cache was not measured. A deployment that warms relations at its start has to be told about
+  `ch_search_words_place`, as about the relations of "Cache" under Word lists. What the searches need of `work_mem` is
+  in "Very frequent words in the MCP search" there: 64 MB for the service's role, which production has.
+- **The way back.** The earlier release needs nothing. It starts and serves on a database that has the index and ledger
+  row 42: none of its statements can use the index (the 157 planned cases above), it keeps the index with the lists it
+  writes, so that this release starts again afterwards without a build, and by the reviewer's reading it reads the
+  ledger rows 6, 33 and 36 alone. Migration 042 has no down-script. `chronicle/scripts/down-036-search-words.sql` drops
+  the lists' table and with it this index, and leaves ledger row 42; the next start of this release builds the lists and
+  the index again on a small archive, whatever the ledger says (a case holds both), and on a large one is refused twice,
+  as under "The lists first".
 
 ## Embedding parts of ended runs (migration 038)
 
