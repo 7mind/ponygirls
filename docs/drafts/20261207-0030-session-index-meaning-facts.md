@@ -87,3 +87,62 @@ this pane (`20261206-1300-recall-and-session-index-panes/`).
 Limits: every number, name and time is invented; no index, no session file and no embedding service was read
 or asked. A picture is tmux's grid of cells, not a terminal's pixels. The author read the text of each capture
 and could not look at the pictures.
+
+## As built (unit X6, 7 December 2026)
+
+The owner confirmed the mockup with the label `Meaning`, the worker's last count with its age, and no words of
+its own for a change of model. The fact is built in `src/panes.ts` of the session index (`meaningFact`), read by
+`readPane` of `src/pane-reading.ts`. Evidence of the real pane in a fixture account, at both widths, with the
+print run's text and the reading's cost: Manure artifact `312aa7b5527878acf6085d660a4632e2` (public; made by
+`session-index-meaning-evidence.sh` and `session-index-meaning-page.py` of
+`20261206-1300-recall-and-session-index-panes/`).
+
+The words, in the order of the segments:
+
+| State | The fact |
+|---|---|
+| no service | `off · no embedding service in the search settings` |
+| search settings unreadable | the reader's reason, for example `the account's search settings cannot be read (not-json)` |
+| not counted yet | `N passages · how many have a vector is not counted yet · mode hybrid has nothing to rank with yet` |
+| counted, no graph saved | `U of N passages not embedded 40s ago · mode hybrid has nothing to rank with yet · model M, D wide` |
+| embedding | `U of N passages not embedded 40s ago · model M, D wide · graph of G vectors saved 30s ago · K not in it yet` |
+| complete | `N passages embedded · model M, D wide · graph of G vectors saved 3m ago` |
+| complete, some cannot be embedded | `embedding complete · U of N passages cannot be embedded · model … · graph …` |
+| a failure stands | first an `Error` fact `embedding failed 2m ago: <reason>`, the title `attention`; `Meaning` as above |
+| the reading of it failed | `could not be read · <reason>` |
+
+Differences from the mockup, each with its reason:
+
+1. **The count.** The mockup: `211,400 of 339,004 passages embedded`. Built: `127,604 of 339,004 passages not
+   embedded 40s ago`. The owner chose the worker's last count; the record is of the passages without a vector
+   and of when, and "embedded" by subtraction would state more than the record supports. `40s ago` stands for
+   the brief's `yet, counted 40s ago`, to keep the mockup's length: the count and the model fit one line at 100
+   columns.
+2. **The count stays what it was while the worker embeds.** The worker counts when it adopts a model and when a
+   look finds nothing more to embed, not at every step. During a first embedding the fact reads `N of N passages
+   not embedded` with a growing age, while the graph's segments say what is there now. A count of 0 in a record
+   that is not complete (text was put after the count) reads `0 of N passages not embedded 15s ago`.
+3. **Before the worker has counted**: `N passages · how many have a vector is not counted yet`, where the
+   mockup's state 2 read `0 of 84,512 passages embedded`: nothing is counted then.
+4. **Complete with a saved graph that lacks vectors**: `… · graph of 1,024 vectors saved 13s ago · 9,776 not in it
+   yet` can stand in a complete index, because the worker saves the graph at its own times; the mockup's state 4
+   showed a graph that held everything.
+5. **Another model than before** (the mockup's state 6): no words of its own, by the owner's choice. No datum
+   says that a saved graph is of an earlier model.
+6. **The failure's reason** is the worker's recorded text (`the embedding service answered with status 503`),
+   not the mockup's invented one.
+7. **Not in the mockup**: `embedding complete · U of N passages cannot be embedded`; `the saved graph cannot be
+   used (<reason>)`; the reason why the service or the graph's addon is unavailable, in the place of `mode
+   hybrid has nothing to rank with yet`; `could not be read`.
+8. **The Worker fact's word `embedding`** is shown as the mockup has it. The evidence does not capture it: the
+   worker renews its lease with that word between requests, and the evidence holds a request.
+
+`saved T ago` is shown. The engine names the saved graph's file to nobody; `meaningState` learns it from the one
+size that the engine's reader asks of that file before it maps it, and takes the file's modification time. Where
+the reader asked the size of no file or of several, the age is left out and the fact reads `graph of N vectors
+saved`. The engine is not changed.
+
+The reading: the search settings, the catalogue's record, the engine reader's `status()`. The engine's count of
+the passages without a vector is not called. On the evidence's fixture (10,800 passages, 31 MiB on disk), 20
+openings: the session's own process busy 1.2 ms (median; 4.9 ms longest); the facts after 242 ms (286 ms
+longest), the reading's process included. The reading on the owner's index is the coordinator's to measure.
