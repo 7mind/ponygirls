@@ -115,6 +115,26 @@ python3 -m unittest discover -s "$REPO/chronicle/eval/relevance/tests" \
   -p test_search_diagnostics_report.py -v
 ```
 
+**State on 2026-12-07**, from a run of this block on a scratch database whose
+embedding space is of the form `piece`. The build and the `runMain` line work in
+this form, and the tool passes its checks and writes its capture. The next
+command, the report, then ends `ValueError: captured union rank differs`, as it
+does for a capture in which production rows have equal lexical scores (in the
+run the query matched no piece in full, so every row had the lexical score 0).
+The report ranks rows of equal score by chunk id (`ranks` in
+`search_diagnostics_report.py`), and so does the tool's exhaustive ranking
+(`ORDER BY matched_lex DESC,id` in `SearchDiagnostics.scala`); the service's
+statements have ordered them by `session_id`, `ordinal`, `id` since `07008dac2`
+(2026-11-21, `SearchPolicy.tieBreak`), and a captured row carries no `ordinal`.
+This is not corrected. A correction has to change the capture's format, the
+tool's exhaustive ranking, the report and the report's tests together, and none
+is promised here. From `3d5541cce` (2026-12-05) until this date the tool could
+write no capture of a corpus that has a word: its check of the live projection
+compared a search row's `document` with the oracle's word list, which that
+commit introduced, and could not pass for a piece that has a word (the tool
+ended `diagnostic-corpus`). It now compares the piece's word list
+(`ch_search_words`) with it.
+
 Retain `OWNED_BUILD`, its compile/run log, inputs and new outputs as evidence.
 Only the short SBT temporary directory is removed on shell exit. SBT's project
 metadata targets also remain inside the owned checkout. Do not rerun against an
