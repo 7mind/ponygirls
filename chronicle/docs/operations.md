@@ -177,6 +177,9 @@ connection pool), each statement of 500 rows committed.
   ones) until the source's next revision. Generations published by this release are ordinary rows to the previous one;
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
   epoch layout) run this script first, then `down-025`, then `down-024`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Window reuse (migration 027)
 
@@ -204,6 +207,9 @@ together.
   jobs that are not Complete into their own checkpoints (the preflight prints how many and their bytes), so such a job
   resumes from exactly the work it accepted, then drops the reference table, the index and the column. Before an older
   rollback run it first, then `down-026`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Incremental publication (migration 028)
 
@@ -252,6 +258,9 @@ written with its rows before it.
   start while a lineage version exists: per source it flattens the published version into rows of its own generation
   (and retires the source's other lineage versions: their pins answer `indexed-view-retired`), restartable after an
   interruption. Before an older rollback run it first, then `down-027`, then `down-026`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Publication after a database restart (migration 029)
 
@@ -336,6 +345,9 @@ rebuild reset it. Every other failure is charged as before.
   job at once. To drop them, stop the server and run `chronicle/scripts/down-029-transient-failures.sql` (read-only
   preflight, then `mode=apply` with the confirmation it names): it clears the holds and drops the columns. Before an
   older rollback run it first, then `down-028`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **Migration 030** (applied by the start) adds `ch_tokens.operate_jobs` and `ch_mutations.token` (metadata-only, no
   rewrite): the OperateJobs grant of a token and the token that executed a mutation first (job operations for tokens,
   CONTRACT.md). Since migration 035 the tokens are rows of the shared account table and the grant is the scope
@@ -344,6 +356,9 @@ rebuild reset it. Every other failure is charged as before.
   that names it), then deploy the earlier release. No data step and no down script: the earlier release ignores both
   columns. Issued tokens with OperateJobs act with their typed scopes and regain OperateJobs if OPS returns; revoke them
   first if that is unwanted. For an older rollback, 030 needs nothing: run `down-029`, then `down-028`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Resumable annotation continuations (migration 031)
 
@@ -412,6 +427,9 @@ ignores the key but refuses an `indexing` section without the three capacities.
   031 objects, stop the server and run `chronicle/scripts/down-031-annotation-partials.sql` (read-only preflight, then
   `mode=apply` with the confirmation it names). Before an older rollback run it first; then 030 needs nothing:
   `down-029`, then `down-028` (the connection pool adds no migration).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Claim order columns (migration 033)
 
@@ -455,6 +473,9 @@ ignores the key but refuses an `indexing` section without the three capacities.
   (full revert only), stop the server and run `chronicle/scripts/down-033-claim-order.sql` (read-only preflight, then
   `mode=apply` with the confirmation it names); a later start migrates again (ages lost). Before an older rollback run it
   first.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Session start times and the time filters of search
 
@@ -477,6 +498,9 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
   once more an hour later: an upload attempt that the earlier release opened with such a start still commits within
   its lease (an hour, which each part renews), and the script's `uploads.open.outside` counts those that can.
 - **Rollback.** The previous release reads the same rows and fails as before while such a start is stored.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## The shared account tables, before the credential store moves
 
@@ -491,6 +515,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   stored row changes.
 - **Rollback to a release before the tables.** It starts on a database that has the tables and ignores them. Nothing is
   to be removed. (From a database whose sessions have moved, see the rollback of migration 034.)
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
   the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
   library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line).
@@ -574,6 +601,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   view of its own session. Like the other down scripts it addresses the schema `public`. If the view was removed by hand
   and the previous release served without the script, the next start of this release ends every session the shared table
   held (it cannot know which of them that release revoked) and carries those made in between.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **A process and its declaration.** A server process serves a configured user's session only while its own
   configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by that
   keeps running while a start installs another declaration of a user answers `401` to that user's sessions and sign-ins,
@@ -760,6 +790,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   removed by hand and the previous release served without the script, the next start of this release ends no token
   (that release could neither list nor revoke a token of the shared table), carries the tokens issued in between, and
   keeps the shared table's row of a configured token that the previous release wrote again.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **A view under the name.** Migration 035 takes any view under the name `ch_tokens` for the moved state, as 034 does
   for `ch_sessions`: a view put there by hand keeps a start from moving anything, and only the way back tells the
   migration's view from another.
@@ -965,6 +998,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
   search rows whose generation and revision the lists repeat.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Embedding parts of ended runs (migration 038)
 
@@ -1217,6 +1253,9 @@ run can still present a claim.
   runs that have not ended are all there. A part that this release stored has no content hash and is never taken by
   that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
   and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Vectors of pieces that search no longer serves (migration 039)
 
@@ -1484,6 +1523,9 @@ run can still present a claim.
   and the script have changed: it reads the vector of a staged chunk and of a published piece only, and those are
   there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
   after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
@@ -1517,6 +1559,9 @@ run can still present a claim.
   `Hold ends HH:MM (back-off)` with `Prior: <error>`. Rolling back only the image needs no order: an older release ignores
   the extra `providerBackoff` key. Rolling back the NixOS module itself needs the option removed from the host
   configuration before or with it (an older module has no such option).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Models
 
@@ -2865,6 +2910,33 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     being started on the database after a `text` space is registered, and the way back from such a start is the
     backup that a change of the model requires before every start that retargets (precondition 2 above); a new
     database has none.
+  - **Every way back to an earlier release is closed by it, whether or not the place that gives it says so.** Every
+    instruction of this document, of `chronicle/README.md` and of the contract (`chronicle/CONTRACT.md`) that ends in
+    the start, or the deployment, of a release before this one is closed on a database on which a space of the form
+    `text` is registered: no release before this one is started there. The rule does not rest on a pointer: it is of
+    an instruction that carries the sentence "Closed once a space of the form `text` is registered" and equally of one
+    that does not. The places that a search found, and that were read, carry it. In this document: the paragraphs
+    headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038 and 039 and under "Session
+    start times and the time filters of search"), "Rollback past OPS" (migration 030), "Rollback to a release before
+    the tables" under "The shared account tables, before the credential store moves", "Switching it off" under
+    "Provider back-off" (rolling back the image) and "Where it is kept, and for how long" under "The Models view"
+    (migration 041 has no rollback script). In the README and the contract: a clause at each rollback that they give.
+    A place that names an earlier release without sending an operator to one has no such sentence, as where a section
+    says that an earlier release ignores what its migration made. On a database that has no space of the form `text`
+    this unit adds no restriction to those instructions: what restricted them before it still does (a start that
+    retargets: "The one-way step" of "A change of the embedding model" above). The statement above tells which of the
+    two a database is: a new database has a space of the form `text` from its first start, an existing one from the
+    start that registered another space. None of the scripts that those instructions name (`down-024` to `down-036` in
+    `chronicle/scripts`) names the registry of spaces, a space's form or a table of a `text` space: none is refused
+    for the form, and none takes a registration back. `chronicle/scripts/down-035-shared-tokens.sql`, for one, puts
+    `ch_tokens` back as the release before migration 035 has it, copies the tokens back, empties the shared table of
+    tokens, removes the ledger's row 35 and commits, and touches no row of `ch_embedding_spaces`. After it the space
+    is registered as `text` as before, and the release that the script made the database ready for is one that is not
+    started there. The release that such an instruction leads to lacks the migration or the change that the
+    instruction goes back past, and with it migration 041: built from `main` it has no gate, so its start is not
+    refused for the space, and nothing but this text keeps it from being started. The rows of "A release without the
+    gate" above are of one build, which has every migration before 041; what an older build does on such a database
+    was not read.
 - **A return, and a change into a `text` space.** A space that is adopted again has the form of its row.
   - A return to a space that a release before this one registered writes 4-byte vectors in rows again, for the
     sessions that it embeds again: the form is the space's, and the owner decided that an earlier space keeps its
@@ -3054,6 +3126,9 @@ modules.
   the migration: it is DDL only and idempotent, reads and locks no table of the archive, and has no rollback
   script, because a release before this one neither reads nor writes the three tables (so the migration says; no
   such release was run beside them).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 042)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **What is not written is a gap, never a zero.** A minute that no process recorded, as every minute is while no
   process runs, is a gap of the charts ("not recorded"), and a minute that was recorded without a reading of the
   index has no point in the index's chart. While the database does not take a minute's rows they wait in the
