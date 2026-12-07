@@ -166,7 +166,7 @@ connection pool), each statement of 500 rows committed.
   budget, while `vacuum_index_cleanup = on` would make every vacuum of the table (also those its inserts trigger) walk
   the whole index. This paragraph is of an embedding space of the form `piece`, whose vector index holds the search
   rows. A search row of a space of the form `text` holds no vector and is an entry of no vector index: that space's
-  index has one entry for each stored vector ("Vectors of a `text` space (migration 043)").
+  index has one entry for each stored vector ("Vectors of a `text` space (migration 044)").
 - **Disk.** A re-published session's staged rows exist beside its published ones until the switch (twice its index rows
   during its publication). Earlier generations' chunk and passage rows stay, as before, without their vectors (from
   migration 039 on: "Vectors of pieces that search no longer serves" below); those an explicit rebuild retires are
@@ -180,7 +180,7 @@ connection pool), each statement of 500 rows committed.
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
   epoch layout) run this script first, then `down-025`, then `down-024`.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Window reuse (migration 027)
@@ -210,7 +210,7 @@ together.
   resumes from exactly the work it accepted, then drops the reference table, the index and the column. Before an older
   rollback run it first, then `down-026`.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Incremental publication (migration 028)
@@ -236,7 +236,7 @@ written with its rows before it.
   pieces (about 64 a window) in rows, HNSW insertions, retired search rows and their vacuum. Passages end where the
   annotator closes them; nothing bounds their length. In an embedding space of the form `text` a piece that is written
   again takes the reference of the piece that it is written from: no vector is copied, and no entry of the vector
-  index is added for it ("Vectors of a `text` space (migration 043)").
+  index is added for it ("Vectors of a `text` space (migration 044)").
 - **Finite metadata horizon (behaviour change for newly published content):** opt-in; its effect on real-model relevance
   is not measured (scripted mechanism result only: reports/ingest-c/REL/RESULTS.md); on the clone it would save ≈ 2 % of
   append work. With `metadataHorizonWindows` H (for example 16) a piece carries its passage's summary and tags as they
@@ -263,7 +263,7 @@ written with its rows before it.
   (and retires the source's other lineage versions: their pins answer `indexed-view-retired`), restartable after an
   interruption. Before an older rollback run it first, then `down-027`, then `down-026`.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Publication after a database restart (migration 029)
@@ -350,7 +350,7 @@ rebuild reset it. Every other failure is charged as before.
   preflight, then `mode=apply` with the confirmation it names): it clears the holds and drops the columns. Before an
   older rollback run it first, then `down-028`.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **Migration 030** (applied by the start) adds `ch_tokens.operate_jobs` and `ch_mutations.token` (metadata-only, no
   rewrite): the OperateJobs grant of a token and the token that executed a mutation first (job operations for tokens,
@@ -361,7 +361,7 @@ rebuild reset it. Every other failure is charged as before.
   columns. Issued tokens with OperateJobs act with their typed scopes and regain OperateJobs if OPS returns; revoke them
   first if that is unwanted. For an older rollback, 030 needs nothing: run `down-029`, then `down-028`.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Resumable annotation continuations (migration 031)
@@ -432,7 +432,7 @@ ignores the key but refuses an `indexing` section without the three capacities.
   `mode=apply` with the confirmation it names). Before an older rollback run it first; then 030 needs nothing:
   `down-029`, then `down-028` (the connection pool adds no migration).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Claim order columns (migration 033)
@@ -478,7 +478,7 @@ ignores the key but refuses an `indexing` section without the three capacities.
   `mode=apply` with the confirmation it names); a later start migrates again (ages lost). Before an older rollback run it
   first.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Session start times and the time filters of search
@@ -503,7 +503,7 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
   its lease (an hour, which each part renews), and the script's `uploads.open.outside` counts those that can.
 - **Rollback.** The previous release reads the same rows and fails as before while such a start is stored.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## The shared account tables, before the credential store moves
@@ -520,7 +520,7 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
 - **Rollback to a release before the tables.** It starts on a database that has the tables and ignores them. Nothing is
   to be removed. (From a database whose sessions have moved, see the rollback of migration 034.)
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
   the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
@@ -606,7 +606,7 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   and the previous release served without the script, the next start of this release ends every session the shared table
   held (it cannot know which of them that release revoked) and carries those made in between.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **A process and its declaration.** A server process serves a configured user's session only while its own
   configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by that
@@ -798,7 +798,7 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   (that release could neither list nor revoke a token of the shared table), carries the tokens issued in between, and
   keeps the shared table's row of a configured token that the previous release wrote again.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **A view under the name.** Migration 035 takes any view under the name `ch_tokens` for the moved state, as 034 does
   for `ch_sessions`: a view put there by hand keeps a start from moving anything, and only the way back tells the
@@ -1069,7 +1069,7 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   large archive only where an index `ch_search_fts` exists ("Rollback." under
   [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## The place index of the word lists (migration 042)
@@ -1187,7 +1187,7 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   it builds inside its start otherwise ("Rollback." under
   [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## The old search columns and their index (migration 043)
@@ -1264,6 +1264,9 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
   production: the unit has not run there. The item rests on the review of the unit (2026-12-07), which ran the way back
   with the code of both releases on the cluster described above; every time is that cluster's and none is production's,
   and a sentence that has another source names it.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
   - *Why a step is needed.* `002.sql` of the release before has `CREATE INDEX IF NOT EXISTS ch_search_fts ON
     ch_search_chunks USING gin(document)`. On a database without a relation of that name its start builds the index:
     inside the start's first transaction, not concurrently, with no bound of size, under the start's statement timeout
@@ -1599,7 +1602,7 @@ run can still present a claim.
   that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
   and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Vectors of pieces that search no longer serves (migration 039)
@@ -1617,7 +1620,7 @@ run can still present a claim.
   the form `text` has NULL in `ch_chunks.embedding` from its first write, whether search serves it or not: where a
   retirement of this section clears a vector, it deletes that piece's reference, by the same rule and in the same
   units, and the script below counts such a piece under `chunks.cleared` and finds nothing of it to clear ("Vectors
-  of a `text` space (migration 043)").
+  of a `text` space (migration 044)").
 - **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
   no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
   takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
@@ -1874,7 +1877,7 @@ run can still present a claim.
   there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
   after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Provider back-off (`indexing.providerBackoff`)
@@ -1910,7 +1913,7 @@ run can still present a claim.
   the extra `providerBackoff` key. Rolling back the NixOS module itself needs the option removed from the host
   configuration before or with it (an older module has no such option).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
 ## Models
@@ -2025,7 +2028,7 @@ first start that did not logs no such line.
    change writes a new row of `ch_chunks` for every piece that it embeds again, and the space that the clearing and
    the vacuum free inside the table is what those rows can use. The script is run before the change, not during it,
    when the change's publications and retirements write the same table.
-5. **The change is performed by a release that has the stored form `text`** (migration 043: "Vectors of a `text`
+5. **The change is performed by a release that has the stored form `text`** (migration 044: "Vectors of a `text`
    space" below). The owner decided that vectors written from the first change of the model on are 2-byte floats,
    with no conversion of the existing archive. That release keeps the decision: every space that its start
    registers has the form `text`, one stored 2-byte vector for each distinct text of an owner, and the archive's
@@ -2350,8 +2353,8 @@ retargeting's own statement and with a job's own read of a published decision, o
    the step's end, also where the first preflight prints that line: the line counts what is left to clear, and says
    nothing of whether the space of what was cleared can be used again.
 7. The stored form of a new space's vectors (precondition 5): the release that performs the change has migration
-   043. A start of such a release leaves the ledger's row (`SELECT version FROM ch_schema_migrations WHERE
-   version=43;`), and the start of step 10 registers the new space as `text`, which is the one-way step of "Vectors
+   044. A start of such a release leaves the ledger's row (`SELECT version FROM ch_schema_migrations WHERE
+   version=44;`), and the start of step 10 registers the new space as `text`, which is the one-way step of "Vectors
    of a `text` space" below.
 8. The measurement (precondition 6; not made).
 9. For a start under a space of the form `piece` whose index of its dimensions is missing, as on a return to an
@@ -2469,7 +2472,7 @@ retargeting's own statement and with a job's own read of a published decision, o
 
   The numbers are of the moment of the retargeting, not of the progress since.
 - **The vector index of the configured dimensions.** This index, its gate and its build are of a configured space
-  of the form `piece`: a space that a release before migration 043 registered. Under a space of the form `text` a
+  of the form `piece`: a space that a release before migration 044 registered. Under a space of the form `text` a
   start asks for no index over `ch_search_chunks` and builds none; it makes the space's own tables with their index
   ("Vectors of a `text` space" below). The semantic legs of a `piece` space go through `ch_search_hnsw_d<d>`, one
   index for each number of dimensions `<d>`. A start under such a space builds it in its first transaction only
@@ -2847,7 +2850,7 @@ Nothing above is of a first change alone: a start decides on stored rows.
 #### Two spaces of the same dimensions
 
 This subsection is of two spaces of the form `piece` that have the same number of dimensions, so of a change
-between two spaces that releases before migration 043 registered: under the release of that migration, a return to
+between two spaces that releases before migration 044 registered: under the release of that migration, a return to
 one of them. A space of the form `text` has a vector index of its own, over a table of its own, also at the
 dimensions of another space; a leg through it compares no vector of another space, and nothing below is of it
 ("Vectors of a `text` space" below).
@@ -2902,7 +2905,7 @@ SET lock_timeout = 0;
 REINDEX INDEX CONCURRENTLY ch_search_hnsw_d<d>;
 ```
 
-From migration 043 on a new space is of the form `text` and has an index of its own, also at the dimensions of the
+From migration 044 on a new space is of the form `text` and has an index of its own, also at the dimensions of the
 earlier space, so a rebuild of `ch_search_hnsw_d<d>` after a change is of a change between two `piece` spaces
 alone.
 
@@ -2948,7 +2951,7 @@ alone.
   each made on the restored database before that release is started on it: the statement above returns no row; and the
   statement that tells a space of the form `text`, `SELECT id FROM ch_embedding_spaces WHERE vector_form='text';`
   ("The one-way step" under "Vectors of a `text` space" below), returns no row, or fails because the column is missing
-  (`ERROR:  column "vector_form" does not exist`), as it does where no start of the release of migration 043 has run).
+  (`ERROR:  column "vector_form" does not exist`), as it does where no start of the release of migration 044 has run).
   Three things hold before the release before is started on the restored database.
   The deployment's configuration names that database. The service's role is admitted to it and holds its privileges
   there, those on the database itself among them: the rehearsal restored into a database that it had made, and had
@@ -2962,7 +2965,7 @@ alone.
   past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
   search answers.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **The gate of the stored form.** From the release of `main` that brought the gate and migration 041 together on, a
   start is refused on a database in which an embedding space is registered whose vectors are stored in a form that the
@@ -2970,9 +2973,9 @@ alone.
   one line `chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an
   embedding space whose vectors are stored in a form that this release does not know (text); start the release that
   registered it, or a later one"`, which names in its brackets the forms that it found (here `text`; `no form
-  recorded` for a space whose row names none, which the column of migration 043 does not admit: a run saw the line so
+  recorded` for a space whose row names none, which the column of migration 044 does not admit: a run saw the line so
   only with such a row planted) and says what to start instead. A release built from `main` before that one has no
-  such check. The release of migration 043 registers every new space in the form `text`, which a release that has the
+  such check. The release of migration 044 registers every new space in the form `text`, which a release that has the
   gate and not that migration does not know, and knows `piece` and `text` itself: its own gate stays for a form of a
   later release. So the start that registers a `text` space is a second one-way step: "Vectors of a `text` space"
   below has its rule, what a release with the gate and a release without it do after it, and the order of a rollout.
@@ -2980,7 +2983,7 @@ alone.
 Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
 is. It has no Models view either ("The Models view" below).
 
-### Vectors of a `text` space (migration 043)
+### Vectors of a `text` space (migration 044)
 
 From this release on an embedding space has one of two *stored forms*, recorded with its row for good. A space of the
 form `text` keeps one stored vector, as 2-byte floats, and one entry of its vector index for each distinct text of an
@@ -3016,7 +3019,7 @@ that says "the run" or "a run" without that name is of an earlier run.
     vectors of a space are entries of the space's one index ("Not built" below).
 - **Which form a space has, and how to tell.** A start registers the space of its configuration where the registry
   has no row of it, and from this release on registers it as `text`; a space that has a row keeps the form of its
-  row. So every space that a release before this one registered is `piece` (migration 043 adds the column with that
+  row. So every space that a release before this one registered is `piece` (migration 044 adds the column with that
   default), every space registered since is `text`, and the first space of a new database is `text`. A session's
   vectors are in the form of the space that it is published under. No line of a start says in which form it
   registered a space, or that it made tables. The database does:
@@ -3033,7 +3036,7 @@ that says "the run" or "a run" without that name is of an earlier run.
   unverified id=<id> code=model-transport: the saved manifest stays bound` and ended with status 0, and `<id>` was the
   id of the registry's row. On a database on which no start of this release has run the column is missing and the
   statement fails (`ERROR:  column "vector_form" does not exist`); `SELECT version FROM ch_schema_migrations WHERE
-  version=43;` returns a row once a start has applied the migration.
+  version=44;` returns a row once a start has applied the migration.
 - **The tables of a `text` space.** The start that registers the space makes them, in its first transaction:
 
   | Object | What it is |
@@ -3279,7 +3282,7 @@ that says "the run" or "a run" without that name is of an earlier run.
     fails the unit, and with it the step and the pass.
   - *A batch that arrives while a unit waits* for the same owner's lock is served after that unit. This and the
     order of the three requests are held by the suite's cases; no run of this text showed them.
-- **The first start of this release.** Migration 043 is run by every start and is DDL alone: it writes no row of
+- **The first start of this release.** Migration 044 is run by every start and is DDL alone: it writes no row of
   `ch_chunks` or `ch_search_chunks`, builds no index over them and rewrites no table. Its first application adds the
   column to `ch_embedding_spaces` and drops `NOT NULL` from `ch_search_chunks.embedding`, each under the table's
   ACCESS EXCLUSIVE lock, and creates on `ch_sources` the trigger of "A session's owner does not change" below, under a
@@ -3303,12 +3306,13 @@ that says "the run" or "a run" without that name is of an earlier run.
   the three locks (seen in the same way), so no later start asks for the registry's lock.
   - *A start that applies migration 042 for the first time as well*: an installation that goes from a release before
     "The place index of the word lists (migration 042)" to this one. Both migrations are applied in the start's first
-    transaction, 043 directly after 041 and 042 later, after the word lists' step. So the three locks above are taken
+    transaction: 044 after 041 and after the file of migration 043, which stands between those two ("The old search
+    columns and their index"), and 042 later, after the word lists' step. So the three locks above are taken
     while the start holds nothing of migration 042, and the start still holds them, the registry's among them, while
     it does that migration's work and to the end of the transaction. What that migration builds, which lock of the
     lists' table it takes and what that lock waits for is its own section's to say ("Migration 042 and a start" and
     "The order on a large archive" there). Its commands for a large archive come before this start as before any: a
-    start that is refused for that index is refused before its first migration, so it has applied migration 043 no
+    start that is refused for that index is refused before its first migration, so it has applied migration 044 no
     more than any other. The order is read in the start's code. The locks were observed with psql and not with a
     start, by the merge of the two units: every file of the first transaction applied in the start's order to a
     database from which what both migrations make had been taken away, and each of the two files applied again, which
@@ -3317,7 +3321,7 @@ that says "the run" or "a run" without that name is of an earlier run.
   database, as a rollback, a stand-by or a second process. A new database is in that state from its first start; a
   database of an earlier release enters it at the first start of this release that registers another space, which is
   the start of a change of the embedding model. Until then this release changes nothing that an earlier release meets:
-  a start under an unchanged embedding identity, whose space the registry has, applies migration 043, registers
+  a start under an unchanged embedding identity, whose space the registry has, applies migration 044, registers
   nothing, leaves the space `piece` and makes no table for it, and the installation is rolled back like any release.
   Whether a database is past the step:
 
@@ -3400,7 +3404,7 @@ that says "the run" or "a run" without that name is of an earlier run.
     `text` is registered: no release before this one is started there. The rule does not rest on a pointer: it is of
     an instruction that carries the sentence "Closed once a space of the form `text` is registered" and equally of one
     that does not. The places that a search found, and that were read, carry it. In this document: the paragraphs
-    headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038 and 039 and under "Session
+    headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038, 039 and 043 and under "Session
     start times and the time filters of search"), "Rollback past OPS" (migration 030), "Rollback to a release before
     the tables" under "The shared account tables, before the credential store moves", "The way back" under "The place
     index of the word lists" (migration 042), "The way back is the backup" under "A change of the embedding model"
@@ -3421,8 +3425,9 @@ that says "the run" or "a run" without that name is of an earlier run.
     applied the script to five scratch copies that had such a space, in a session of the
     service's role with the server stopped: its preflight and its apply ended with status 0,
     and a copy had as many spaces of the form `text` afterwards as before.) Which release such
-    an instruction leads to decides what happens there. The way back of migration 042 leads to the release before that
-    migration: built from `main` it has migration 041 and the gate, and its start is refused. Every other of these
+    an instruction leads to decides what happens there. The way back of migration 042 and the "Rollback" of migration
+    043 lead to the release before that migration: built from `main` it has migration 041 and the gate, and its start
+    is refused. Every other of these
     instructions leads to a release that lacks the migration or the change that the instruction goes back past, and
     with it migration 041: built from `main` it has no gate, so its start is not refused for the space, and nothing
     but this text keeps it from being started. The rows of "A release without the gate" above are of one build, which
@@ -3442,7 +3447,7 @@ that says "the run" or "a run" without that name is of an earlier run.
     texts that are new to their owner. The operator's concurrent build before a change (the order's step 9) is of
     a return to a `piece` space whose index is missing, and of nothing else.
 - **A session's owner does not change.** A vector and a reference carry the owner of their piece's session, so
-  migration 043 puts a trigger on `ch_sources` that refuses an update which changes `owner` (`ERROR:  immutable
+  migration 044 puts a trigger on `ch_sources` that refuses an update which changes `owner` (`ERROR:  immutable
   source owner`, SQLSTATE `23514`); an update that names the column with its own value passes. No statement of the
   service sets the column after the row is inserted. Moving a session to another owner is not built: it would
   have to lift that refusal for its own statement and, in one transaction under both owners' locks, move each
@@ -3655,7 +3660,7 @@ modules.
   script, because a release before this one neither reads nor writes the three tables (so the migration says; no
   such release was run beside them).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
-  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 - **What is not written is a gap, never a zero.** A minute that no process recorded, as every minute is while no
   process runs, is a gap of the charts ("not recorded"), and a minute that was recorded without a reading of the
@@ -3779,7 +3784,7 @@ A role requires an immutable 40-character repository revision, a complete relati
 
 ## Indexed retrieval and SSD tuning
 
-API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by the cosine distance of their stored vectors, full precision in an embedding space of the form `piece` and half precision in one of the form `text` ("Vectors of a `text` space (migration 043)"). Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors, which a space of the form `piece` has and one of the form `text` has not (it stores each vector scaled to unit length, as 2-byte floats), and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
+API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by the cosine distance of their stored vectors, full precision in an embedding space of the form `piece` and half precision in one of the form `text` ("Vectors of a `text` space (migration 044)"). Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors, which a space of the form `piece` has and one of the form `text` has not (it stores each vector scaled to unit length, as 2-byte floats), and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
 
 Set host-wide tuning on the shared provider, not an application's retired local-cluster options: `ponygirls.servicePostgres.randomPageCost = 1.1`, `effectiveIoConcurrency = 200` and `maintenanceIoConcurrency = 100` are SSD-oriented starting values. Provider options also expose explicit buffer/cache/maintenance memory budgets. These settings affect every database in that cluster; external databases are not modified. No RAM size is guessed, and fsync/synchronous-commit durability must remain enabled. This is not a storage benchmark: measure query plans/recall and the actual workload.
 
