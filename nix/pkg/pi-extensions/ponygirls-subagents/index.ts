@@ -26,7 +26,6 @@ import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
-import { promptCacheWindowMs } from "./src/cache-window.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -359,8 +358,8 @@ export default function (pi: ExtensionAPI): void {
       workerCompaction: (model) => readParentCompaction({ cwd: binding.cwd, agentDir, projectTrusted: binding.projectTrusted }, model),
       // Each worker launch is told the governing session's trust in its project as last recorded here.
       workerProjectTrusted: () => binding.projectTrusted,
-      // Pi reads the retention of this process's cache entries from its environment; workers are launched without the variable.
-      promptCacheWindows: { governor: promptCacheWindowMs(process.env["PI_CACHE_RETENTION"]), worker: promptCacheWindowMs(undefined) },
+      // Pi reads the retention of this process's cache entries from its environment.
+      cacheRetention: process.env["PI_CACHE_RETENTION"],
       governorRequestStartedAt: () => binding.requestStartedAt,
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;

@@ -6,13 +6,21 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { LONG_PROMPT_CACHE_LIFETIME_MS, PROMPT_CACHE_LIFETIME_MS, PROMPT_CACHE_MARGIN_MS, cacheSafeWaitMs, promptCacheWindowMs } from "../src/cache-window.ts";
 import type { ProviderAdmissionResponse } from "../src/protocol.ts";
 import { PROTOCOL_VERSION } from "../src/types.ts";
 import type { ProviderAdmissionHandler } from "../src/worker-launch.ts";
+import { defaultSupervisorPolicy } from "../src/policy.ts";
+import { DummyToolExecutor } from "../src/sandbox.ts";
+import { InMemoryRunStore } from "../src/store.ts";
+import { Supervisor } from "../src/supervisor.ts";
+import { DummyWorkspaceManager } from "../src/workspace.ts";
 import { CtlWorker, mkSup, tick } from "./ctl-worker.ts";
-import { TEST_MODEL } from "./fake-worker.ts";
+import { TEST_MODEL, bothExecutors, testGovernor, until } from "./fake-worker.ts";
+import { testDir } from "./test-dirs.ts";
 
 /** The window the test supervisors are given, and a timeout a caller asks for that is far beyond it. */
 const WINDOW_MS = 400;
@@ -31,7 +39,7 @@ type AdmittingWorker = CtlWorker & { admit: () => Promise<ProviderAdmissionRespo
 function admitting(windowMs: number, governorRequestStartedAt: () => number | null = () => null): { sup: ReturnType<typeof mkSup>["sup"]; worker: (agentId: string) => AdmittingWorker } {
   const workers = new Map<string, AdmittingWorker>();
   const { sup } = mkSup({
-    promptCacheWindows: { governor: windowMs, worker: windowMs },
+    cacheWindowMs: windowMs,
     governorRequestStartedAt,
     policy: (p) => { p.nesting = true; p.maxDepth = 2; },
     factory: ({ agentId }) => {
@@ -111,4 +119,29 @@ test("the production windows: five minutes less the margin, or an hour less the 
   assert.equal(promptCacheWindowMs(undefined), 280_000);
   assert.equal(promptCacheWindowMs("short"), 280_000);
   assert.equal(promptCacheWindowMs("long"), 3_580_000);
+});
+
+test("a worker is launched with the cache retention of the governing process, and without one when that has none", async (t) => {
+  for (const cacheRetention of ["long", undefined]) {
+    const dir = testDir("subagents-cache-retention-");
+    const seen = join(dir, "seen.json");
+    // Stands in for the worker executable: it says what it was launched with and leaves, which fails the launch.
+    const workerPath = join(dir, "worker.mjs");
+    writeFileSync(workerPath, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ retention: process.env.PI_CACHE_RETENTION ?? null }));\n`);
+    const sup = new Supervisor({
+      rootId: "root-1",
+      governor: testGovernor,
+      rootDir: join(dir, "root"),
+      store: new InMemoryRunStore("root-1"),
+      policy: defaultSupervisorPolicy(),
+      executors: bothExecutors(new DummyToolExecutor()),
+      workspace: new DummyWorkspaceManager(),
+      workerPath,
+      ...(cacheRetention === undefined ? {} : { cacheRetention }),
+    });
+    t.after(() => sup.shutdown());
+    await sup.spawn("governor", { taskName: "probe", message: "start", profile: "reader" }, "spawn").catch(() => undefined);
+    await until(() => existsSync(seen), 10_000, "the stand-in worker ran");
+    assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")), { retention: cacheRetention ?? null }, String(cacheRetention));
+  }
 });

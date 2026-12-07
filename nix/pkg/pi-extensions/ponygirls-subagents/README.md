@@ -624,8 +624,8 @@ caller is known, the wait lasts as asked.
 - The governing session: the start is that of its model's latest answer, and
   the lifetime follows `PI_CACHE_RETENTION` in Pi's environment.
 - A child: the start is the latest admission of a provider request of its
-  worker. Workers are launched without `PI_CACHE_RETENTION`, so their entries
-  live five minutes.
+  worker. Workers are launched with the `PI_CACHE_RETENTION` of the governing
+  process, so their entries live as long as its own.
 
 The rule does not help where the next request is late for another reason: a
 tool call of the same turn that runs longer than the wait, a child that queues

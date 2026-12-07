@@ -66,7 +66,7 @@ import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
-import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheWindows } from "./cache-window.ts";
+import { cacheSafeWaitMs, promptCacheWindowMs } from "./cache-window.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
@@ -412,10 +412,15 @@ export interface SupervisorOptions {
   now?: () => string;
   questionTtlMs?: number;
   /**
-   * How long after the start of a provider request the next one must start to find the prompt cache, for the
-   * governing session and for workers; a wait ends within it. Absent: the short lifetime for both.
+   * The value of PI_CACHE_RETENTION in the governing process, which says how long the provider keeps the
+   * prompt-cache entries of its requests. Workers are launched with the same value. Absent: unset.
    */
-  promptCacheWindows?: PromptCacheWindows;
+  cacheRetention?: string;
+  /**
+   * How long after the start of a provider request the next one must start to find the prompt cache; a wait
+   * ends within it. Absent: what the retention gives.
+   */
+  cacheWindowMs?: number;
   /** The start of the governing model's latest provider request, null when none is known. Absent: none is known. */
   governorRequestStartedAt?: () => number | null;
   /** Called (synchronously) after every published event; for coalesced UI refresh. */
@@ -600,7 +605,7 @@ export class Supervisor implements GateHost {
   private opts!: SupervisorOptions;
   private questionTtlMs!: number;
   private now!: () => string;
-  private promptCacheWindows!: PromptCacheWindows;
+  private cacheWindowMs!: number;
   private governorRequestStartedAt!: () => number | null;
 
   constructor(options: SupervisorOptions) {
@@ -681,7 +686,7 @@ export class Supervisor implements GateHost {
       this.gate = new GateController(this);
       this.opts = options;
       this.questionTtlMs = options.questionTtlMs ?? QUESTION_TTL_MS;
-      this.promptCacheWindows = options.promptCacheWindows ?? { governor: promptCacheWindowMs(undefined), worker: promptCacheWindowMs(undefined) };
+      this.cacheWindowMs = options.cacheWindowMs ?? promptCacheWindowMs(options.cacheRetention);
       this.governorRequestStartedAt = options.governorRequestStartedAt ?? (() => null);
       this.now = options.now ?? (() => new Date().toISOString());
       this.replayJournal();
@@ -2610,6 +2615,8 @@ export class Supervisor implements GateHost {
       agentDir: join(this.rootDir, "worker-agent-dirs", agentId),
       sessionsDir: join(this.rootDir, "sessions"),
       hostAgentDir: this.opts.hostAgentDir,
+      // A worker's Pi reads the retention of its cache entries from its own environment.
+      extraEnv: this.opts.cacheRetention === undefined ? {} : { PI_CACHE_RETENTION: this.opts.cacheRetention },
     }, newWorkerBinding(this.epoch, agentId));
   }
 
@@ -4542,9 +4549,9 @@ export class Supervisor implements GateHost {
 
   /** A wait's timeout, shortened so that the caller's next provider request starts within its prompt-cache window. */
   private cacheSafeTimeout(caller: CallerId, askedMs: number): number {
-    if (isGovernor(caller)) return cacheSafeWaitMs(askedMs, this.governorRequestStartedAt(), Date.now(), this.promptCacheWindows.governor);
+    if (isGovernor(caller)) return cacheSafeWaitMs(askedMs, this.governorRequestStartedAt(), Date.now(), this.cacheWindowMs);
     const rt = this.agents.get(caller);
-    return cacheSafeWaitMs(askedMs, rt === undefined ? null : rt.providerRequestStartedAt, Date.now(), this.promptCacheWindows.worker);
+    return cacheSafeWaitMs(askedMs, rt === undefined ? null : rt.providerRequestStartedAt, Date.now(), this.cacheWindowMs);
   }
 
   private waitResult(waiter: WaiterReg, completed: boolean, reason: WaitResult["reason"], relevant: JournalRecord[]): WaitResult {

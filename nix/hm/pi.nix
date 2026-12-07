@@ -173,8 +173,7 @@ let
     # requests wrote 58% of the cache-write tokens of the governing sessions and 70% of those of subagents
     # (measured on 7 December 2026; Haystack ponygirls:fact-pi-prompt-cache-rewrites-by-cause). An entry costs
     # 1.6 times as much to write. On trial: a session started with the variable set to anything else, or to
-    # nothing, keeps the short entries. Workers of ponygirls-subagents get an environment of their own, without
-    # the variable.
+    # nothing, keeps the short entries.
     postBuild = ''
       wrapProgram $out/bin/pi \
         --prefix PATH : ${ddgsPython}/bin \

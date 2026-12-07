@@ -19,12 +19,6 @@ export const LONG_PROMPT_CACHE_LIFETIME_MS = 60 * 60_000;
  */
 export const PROMPT_CACHE_MARGIN_MS = 20_000;
 
-/** The cache windows of the two kinds of caller of a supervisor's wait. */
-export interface PromptCacheWindows {
-  governor: number;
-  worker: number;
-}
-
 /**
  * How long after the start of one provider request the next must start to find the prompt cache, by the value of
  * `PI_CACHE_RETENTION` in the environment of the process that sends the requests.
