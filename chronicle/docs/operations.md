@@ -3162,7 +3162,8 @@ that says "the run" or "a run" without that name is of an earlier run.
     chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an embedding space whose vectors are stored in a form that this release does not know (text); start the release that registered it, or a later one"
     ```
 
-    In the run the database's schema and its counts were the same before and after that start. The gate reached
+    In the run the database's schema and its counts were the same before and after that start, and in the native run
+    before and after each of `serve`, `serve-standby` and `migrate`, each refused with that line. The gate reached
     `main` in the landing that brought migration 041 (the Models view), so a release built from `main` has the
     gate exactly when it applies that migration: a database on which `SELECT version FROM ch_schema_migrations
     WHERE version=41;` returned a row before this release was installed has been started by a release that
@@ -3207,7 +3208,9 @@ that says "the run" or "a run" without that name is of an earlier run.
   - **The rule for a rollout.** A release that has the gate is rolled out, and started on the database, before a
     release that has this one's stored form. A rollback from this release then meets a release that refuses to
     start. Where this release follows a release without the gate, nothing but this text keeps that release from
-    being started on the database after a `text` space is registered, and the way back from such a start is a backup
+    being started on the database after a `text` space is registered, but for a build without migration
+    035, whose start the tokens' move stops at its migration 005 until that migration's rollback has
+    been applied (the paragraph under the table above); and the way back from such a start is a backup
     of the whole database taken before the start that registers the first space of the form `text`, whether or not
     that start retargets anybody. A start registers the space of its configuration where the registry has no row of it
     ("Which form a space has" above): the first start under an embedding space that the database does not have. Where
@@ -3284,7 +3287,14 @@ that says "the run" or "a run" without that name is of an earlier run.
   errors, had `permission denied for table ch_text_vectors_<s>` with the search's statement. The
   tables belong to the owner of the service's tables, so the service's own role needs nothing.
 - **The Models view and the count before a change.** Neither tells the two forms apart: this is read in the code, and
-  the suites of both pass on a store of each form; no archive that holds a space of each form was put under the view.
+  the suites of both pass on a store of each form. The native run asked both of one archive that held a space of each
+  form: a `piece` space with 1,210 pieces and, from the start that adopted a second model on, a `text` space. The
+  count walked 8 of 8 sessions during that change and after it. During it it had `verified=6`, `carriedFailed=2` and
+  `carriedFailedPublished=1`, the numbers that it had had before that start, when the archive held the `piece` space
+  alone, and after it `verified=8`. The view answered at each of four reads, with the adoption of the `text` space as
+  the current one and that of the `piece` space among the earlier models with its 1,210 pieces. The numbers of its
+  index went from 0 embedded, 1,060 waiting and 150 failed of 1,210 pieces at its first reading to 1,480 embedded of
+  1,480 after the change: the pieces published under the `text` space, whose vector table then held 1,111 rows.
   The dashboard's Models view ("The Models view" below) classes a session by the embedding space of the profile that
   it is published under, and counts the pieces of its published generation by the count that the publication recorded,
   or by the generation's rows of `ch_chunks` where it recorded none. It reads no search row, no vector and no
