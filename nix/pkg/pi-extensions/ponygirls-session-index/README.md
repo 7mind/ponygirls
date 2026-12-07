@@ -286,10 +286,10 @@ reason. The tool is declared the same either way.
 **What is embedded.** The chunks of the conversation index (the kinds `user`, `assistant`, `summary`), each as
 the text that `read(key)` gives for its document: the redacted text that was indexed. The activity index is
 never embedded. A part that can no longer be read back, or reads back as another text than the index holds a
-digest of, is not embedded; the worker counts such passages, and an answer says how many there are. The vectors live in the
-conversation index's own store, and go when their document goes: a file that is retired (it changed other than
-by an append, it is gone, the rules of redaction changed) loses its documents as before and its vectors with
-them.
+digest of, is not embedded; the worker counts such passages, and an answer says how many there are. The
+vectors live in the conversation index's own store, and go when their document goes: a file that is retired
+(it changed other than by an append, it is gone, the rules of redaction changed) loses its documents as before
+and its vectors with them.
 
 **`find` with `mode: "hybrid"`** is the engine's `hybrid` over the conversation index
 (`../ponygirls-pi-search/README.md`, Semantic and hybrid search): the best 100 passages by words (every word of
