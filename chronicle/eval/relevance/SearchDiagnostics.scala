@@ -24,7 +24,17 @@ import scala.util.control.NonFatal
   * section 17, A22). Without the refusal no check of its own ends such a run: over rows that hold no vector the
   * count of invalid corpus vectors and the comparison of a search row's vector with its chunk's count nothing (a
   * comparison with NULL is no difference), and it writes a capture in which every row of the oracle has a null
-  * distance and a null score. */
+  * distance and a null score.
+  *
+  * It reads a database on which a server of this release has started. The service's read of the configured space,
+  * which a capture calls ([[IndexProfiles.semantic]]), and the read of the form at the tool's start name the
+  * registry's column `vector_form`, which migration 044 adds; a server meets no database without it, since a start
+  * applies the migration first, but the tool never starts or migrates a database. So where the registry of embedding
+  * spaces has no such column (a database of a release before migration 044, the one that brought migration 043
+  * among them, or one without a registry) the tool refuses at its start by a code of its own,
+  * `diagnostic-database-before-044`, before it reads the form or creates its output (the same specification, section
+  * 17, A23); the remedy is one start of this release's server on the database. Without the refusal such a run ended
+  * `external-or-io-error` on PostgreSQL's undefined column. */
 object SearchDiagnostics {
   private val dimensions = 768
   private val maximumInputBytes = 16L * 1024 * 1024
@@ -185,8 +195,14 @@ object SearchDiagnostics {
     Check(config.embedding.dimensions == dimensions, "diagnostic-input", "768-dimensional embedding configuration required")
     input.cases.foreach(r => SearchPolicy.vector(r.vector, config))
     val db = new Database(config, IndexProfileCatalog.current(config))
-    // Of the stored form `piece` alone (the head of this file). A space without a row is left to each case's own check.
-    db.transaction(c => StoredVector.of(c, EmbeddingSpaceDescriptor.from(config.embedding).id)).filter(_ != StoredVector.Piece)
+    // A database on which a server of this release has started, and of the stored form `piece` alone (the head of this
+    // file): the catalogue is asked for the registry's column of forms before the form is read, in one transaction. A
+    // space without a row is left to each case's own check.
+    db.transaction { c =>
+      Check(Sql.one(c, "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('ch_embedding_spaces') AND attname='vector_form' AND NOT attisdropped)")(_.getBoolean(1)).contains(true),
+        "diagnostic-database-before-044", "the registry of embedding spaces has no column vector_form: a server of this release has not started on the database")
+      StoredVector.of(c, EmbeddingSpaceDescriptor.from(config.embedding).id)
+    }.filter(_ != StoredVector.Piece)
       .foreach(stored => throw DomainError(s"diagnostic-space-form-${stored.form}", "the diagnostics are of an embedding space of the stored form piece"))
     val archive = new PostgresArchive(db, config)
     val search = new PostgresSearch(db, archive, config)
