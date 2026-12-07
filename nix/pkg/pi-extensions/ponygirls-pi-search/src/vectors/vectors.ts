@@ -3,7 +3,7 @@
 import type { StatementSync } from 'node:sqlite';
 import { IN_SCOPE, integer, scopeJson, storeOf, text, unstorable, type Row, type Scope, type SearchIndex, type Store } from '../search-index.ts';
 import { VectorRefusal } from './errors.ts';
-import { LIVE_CHUNK, LIVE_VECTORS } from './schema.ts';
+import { GROUPS_NAMED, LIVE_CHUNK, LIVE_VECTORS, LIVE_VECTORS_OF_GROUPS } from './schema.ts';
 import { dot, requireLittleEndian, storedBytes, storedComponents, unit } from './stored-form.ts';
 
 /** An embedding space: the id that its manifest gives it, and the length of its vectors. */
@@ -17,6 +17,9 @@ export interface StoredVector { readonly id: number; readonly chunk: ChunkRef; r
 export interface VectorHit { readonly chunk: ChunkRef; readonly score: number }
 export interface VectorCounts { readonly chunks: number; readonly withVector: number }
 export interface VectorSpaceCount { readonly space: VectorSpace; readonly vectors: number }
+/** A ranking of the live vectors after an id. `ranked`: how many vectors it weighed. `lastId`: the id of the last
+ *  of them, or the id given where there was none. */
+export interface RankedAfter { readonly hits: readonly VectorHit[]; readonly ranked: number; readonly lastId: number }
 
 export interface Vectors {
   readonly space: VectorSpace;
@@ -31,6 +34,9 @@ export interface Vectors {
   counts(scope: Scope): VectorCounts;
   /** The `k` chunks in scope nearest to `query` by cosine. Exact: every vector in scope is compared. */
   exact(query: Float32Array, k: number, scope: Scope): readonly VectorHit[];
+  /** As `exact`, over no more than the first `limit` live vectors in scope with an id above `afterId`, ids
+   *  ascending: what is newer than a saved graph. `limit` is a whole number from 1. */
+  exactAfter(query: Float32Array, k: number, scope: Scope, afterId: number, limit: number): RankedAfter;
   /** The stored vectors of live chunks with an id above `afterId`, ids ascending: what a graph index is built from. */
   read(afterId: number, limit: number): readonly StoredVector[];
   /** Of `ids`, those that are still the vector of a chunk of the index. */
@@ -57,6 +63,9 @@ const SELECT_SPACE = 'SELECT id, dimensions FROM vector_space WHERE name = ?';
 // The unary plus keeps SQLite from reading the vectors by an index of the space or the key: a page is read by id.
 const OF_SPACE_AFTER = 'WHERE +v.space = ? AND v.id > ?';
 const SCOPED_VECTORS = 'AND +v.key IN (SELECT value FROM json_each(?))';
+// The unary plus keeps the vectors first, in the order of their ids: each is then asked for its document's group.
+const GROUPED_VECTORS = `AND +d.document_group IN (${GROUPS_NAMED})`;
+const IN_GROUPS = `AND d.document_group IN (${GROUPS_NAMED})`;
 const VECTOR_COLUMNS = 'SELECT v.id AS id, v.key AS key, v.digest AS digest, v.start AS start, v.length AS length, v.value AS value';
 const VECTOR_PAGE = 'ORDER BY v.id LIMIT ?';
 const CHUNKS = 'FROM document d JOIN chunk c ON c.document = d.id';
@@ -74,10 +83,9 @@ function requireSpace(space: VectorSpace): void {
   if (!Number.isSafeInteger(space.dimensions) || space.dimensions < 1) throw new VectorRefusal({ kind: 'space-not-storable', cause: 'dimensions' });
 }
 
-/** The keys of a scope that is not everything. A scope of groups is refused: no vector is ranked or counted by group. */
-export function keysOf(scope: Exclude<Scope, { readonly kind: 'all' }>): ReadonlySet<string> {
-  if (scope.kind === 'groups') throw new VectorRefusal({ kind: 'scope-of-groups' });
-  return scope.keys;
+/** The names that a scope's filter reads: the keys or the groups, as a JSON array. */
+function namesOf(scope: Exclude<Scope, { readonly kind: 'all' }>): string {
+  return scopeJson(scope.kind === 'keys' ? scope.keys : scope.groups);
 }
 
 function requireLimit(limit: number): void {
@@ -136,10 +144,14 @@ class StoredVectors implements Vectors {
   private readonly missingChunksAfter: StatementSync;
   private readonly countChunksAll: StatementSync;
   private readonly countChunksScoped: StatementSync;
+  private readonly countChunksGrouped: StatementSync;
   private readonly countVectorsAll: StatementSync;
   private readonly countVectorsScoped: StatementSync;
+  private readonly countVectorsGrouped: StatementSync;
   private readonly pageAll: StatementSync;
   private readonly pageScoped: StatementSync;
+  private readonly pageGrouped: StatementSync;
+  private readonly vectorsOfGroups: StatementSync;
   private readonly liveIds: StatementSync;
   private readonly storedOfIds: StatementSync;
 
@@ -156,10 +168,14 @@ class StoredVectors implements Vectors {
     this.missingChunksAfter = database.prepare(`SELECT d.key AS key, d.digest AS digest, c.start AS start, c.length AS length ${CHUNKS} WHERE NOT EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) AND d.key >= ? AND (d.key > ? OR c.start > ?) ORDER BY d.key, c.start LIMIT ?`);
     this.countChunksAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE`);
     this.countChunksScoped = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE ${IN_SCOPE}`);
+    this.countChunksGrouped = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE TRUE ${IN_GROUPS}`);
     this.countVectorsAll = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK})`);
     this.countVectorsScoped = database.prepare(`SELECT count(*) AS n ${CHUNKS} WHERE EXISTS (SELECT 1 FROM ${VECTOR_OF_CHUNK}) ${IN_SCOPE}`);
+    this.countVectorsGrouped = database.prepare(`SELECT count(*) AS n ${LIVE_VECTORS_OF_GROUPS}`);
     this.pageAll = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS} ${OF_SPACE_AFTER} ${VECTOR_PAGE}`);
     this.pageScoped = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS} ${OF_SPACE_AFTER} ${SCOPED_VECTORS} ${VECTOR_PAGE}`);
+    this.pageGrouped = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS} ${OF_SPACE_AFTER} ${GROUPED_VECTORS} ${VECTOR_PAGE}`);
+    this.vectorsOfGroups = database.prepare(`${VECTOR_COLUMNS} ${LIVE_VECTORS_OF_GROUPS}`);
     this.liveIds = database.prepare(`SELECT v.id AS id FROM json_each(?) AS asked CROSS JOIN vector v ON v.id = asked.value ${LIVE_CHUNK} WHERE v.space = ?`);
     this.storedOfIds = database.prepare(`${VECTOR_COLUMNS} FROM json_each(?) AS asked CROSS JOIN vector v ON v.id = asked.value ${LIVE_CHUNK} WHERE v.space = ? ORDER BY v.id`);
   }
@@ -205,8 +221,9 @@ class StoredVectors implements Vectors {
     return this.store.reading(() => {
       const space = this.spaceRow();
       if (scope.kind === 'all') return { chunks: count(this.countChunksAll.get()), withVector: count(this.countVectorsAll.get(space)) };
-      const keys = scopeJson(keysOf(scope));
-      return { chunks: count(this.countChunksScoped.get(keys)), withVector: count(this.countVectorsScoped.get(space, keys)) };
+      const names = namesOf(scope);
+      if (scope.kind === 'groups') return { chunks: count(this.countChunksGrouped.get(names)), withVector: count(this.countVectorsGrouped.get(space, names)) };
+      return { chunks: count(this.countChunksScoped.get(names)), withVector: count(this.countVectorsScoped.get(space, names)) };
     });
   }
 
@@ -214,24 +231,48 @@ class StoredVectors implements Vectors {
     if (!Number.isSafeInteger(k) || k < MIN_NEAREST || k > MAX_NEAREST) throw new VectorRefusal({ kind: 'k-out-of-range', k, minimum: MIN_NEAREST, maximum: MAX_NEAREST });
     const direction = unit(query, this.space.dimensions, NO_QUERY_PLACE);
     return this.store.reading(() => {
-      const space = this.spaceRow();
-      const keys = scope.kind === 'all' ? null : scopeJson(keysOf(scope));
+      if (scope.kind !== 'groups') return this.rankedAfter(direction, k, scope, BEFORE_EVERY_ID, Number.MAX_SAFE_INTEGER).hits;
+      // The vectors of groups are found from the groups, a row at a time: no vector of another group is read.
       const nearest: VectorHit[] = [];
-      for (let afterId = BEFORE_EVERY_ID; ;) {
-        const page = keys === null ? this.pageAll.all(space, afterId, EXACT_PAGE_VECTORS) : this.pageScoped.all(space, afterId, keys, EXACT_PAGE_VECTORS);
-        for (const row of page) {
-          const hit = { chunk: chunkOf(row), score: dot(direction, storedComponents(blob(row, 'value'), this.space.dimensions)) };
-          const worst = nearest[nearest.length - 1];
-          if (nearest.length === k && worst !== undefined && !before(hit, worst)) continue;
-          const place = nearest.findIndex((held) => before(hit, held));
-          nearest.splice(place === NOT_FOUND ? nearest.length : place, 0, hit);
-          if (nearest.length > k) nearest.pop();
-        }
-        const last = page[page.length - 1];
-        if (last === undefined) return nearest;
-        afterId = integer(last, 'id');
-      }
+      for (const row of this.vectorsOfGroups.iterate(this.spaceRow(), namesOf(scope))) this.weigh(nearest, k, direction, row);
+      return nearest;
     });
+  }
+
+  exactAfter(query: Float32Array, k: number, scope: Scope, afterId: number, limit: number): RankedAfter {
+    if (!Number.isSafeInteger(k) || k < MIN_NEAREST || k > MAX_NEAREST) throw new VectorRefusal({ kind: 'k-out-of-range', k, minimum: MIN_NEAREST, maximum: MAX_NEAREST });
+    if (!Number.isSafeInteger(afterId)) throw new VectorRefusal({ kind: 'id-out-of-range', id: afterId });
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new VectorRefusal({ kind: 'limit-out-of-range', limit, minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+    const direction = unit(query, this.space.dimensions, NO_QUERY_PLACE);
+    return this.store.reading(() => this.rankedAfter(direction, k, scope, afterId, limit));
+  }
+
+  /** The `k` best of the first `limit` live vectors in scope after `after`, read in pages by ascending id. */
+  private rankedAfter(direction: Float32Array, k: number, scope: Scope, after: number, limit: number): RankedAfter {
+    const space = this.spaceRow();
+    const names = scope.kind === 'all' ? null : namesOf(scope);
+    const scoped = scope.kind === 'groups' ? this.pageGrouped : this.pageScoped;
+    const nearest: VectorHit[] = [];
+    let ranked = 0;
+    for (let afterId = after; ;) {
+      const size = Math.min(EXACT_PAGE_VECTORS, limit - ranked);
+      const page = names === null ? this.pageAll.all(space, afterId, size) : scoped.all(space, afterId, names, size);
+      for (const row of page) this.weigh(nearest, k, direction, row);
+      ranked += page.length;
+      const last = page[page.length - 1];
+      if (last !== undefined) afterId = integer(last, 'id');
+      if (page.length < size || ranked === limit) return { hits: nearest, ranked, lastId: afterId };
+    }
+  }
+
+  /** Puts the vector of `row` in its place among the `k` best so far, where it is one of them. */
+  private weigh(nearest: VectorHit[], k: number, direction: Float32Array, row: Row): void {
+    const hit = { chunk: chunkOf(row), score: dot(direction, storedComponents(blob(row, 'value'), this.space.dimensions)) };
+    const worst = nearest[nearest.length - 1];
+    if (nearest.length === k && worst !== undefined && !before(hit, worst)) return;
+    const place = nearest.findIndex((held) => before(hit, held));
+    nearest.splice(place === NOT_FOUND ? nearest.length : place, 0, hit);
+    if (nearest.length > k) nearest.pop();
   }
 
   read(afterId: number, limit: number): readonly StoredVector[] {

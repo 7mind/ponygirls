@@ -1,5 +1,5 @@
-// A document can name a group: the three text searches narrowed to groups, the change of a group, the removal of a
-// group, and what does not take a scope of groups.
+// A document can name a group: the text searches, the vectors, the graph and the search by meaning narrowed to
+// groups, the change of a group and the removal of a group.
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,15 +7,17 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  MAX_NAME_UNITS, MAX_PAGE_LIMIT, MAX_VECTOR_BATCH, REMOVE_GROUP_CHUNKS, SearchRefusal, VectorRefusal, WriteInsideRead, manifestId, openSearchIndex,
+  MAX_NAME_UNITS, MAX_PAGE_LIMIT, MAX_VECTOR_BATCH, REMOVE_GROUP_CHUNKS, SearchRefusal, WriteInsideRead, openSearchIndex,
   openSemanticSearch, openVectors, openVectorGraph,
-  type Candidates, type Page, type Scope, type SearchDocument, type SearchIndex, type WordHit, type WordPage,
+  type Candidates, type ChunkVector, type Page, type Scope, type SearchDocument, type SearchIndex, type WordHit, type WordPage,
 } from '../src/index.ts';
 import { DATABASE_FILE_NAME } from '../src/search-index.ts';
 import { EVERYWHERE, Random, places, withIndex } from './support.ts';
 import { STOPPED_CLOCK } from './graph-support.ts';
-import { FIRST_MANIFEST, NEVER_ABORTED, STOPPED, WHOLE, ManualClock, START_TIME, Texts, putSentences, refusalOf, setting, stepsToTheEnd } from './semantic-support.ts';
-import { chunkRefs, randomVector, textOfChunks } from './vector-support.ts';
+import {
+  NEVER_ABORTED, SENTENCES, STOPPED, WHOLE, ManualClock, START_TIME, Texts, digestOf, numberedText, putNumbered, putSentences, refusalOf, setting, stepsToTheEnd,
+} from './semantic-support.ts';
+import { chunkRefs, nearestByLoop, putAll, randomVector, storedForms, textOfChunks } from './vector-support.ts';
 
 const FIRST_PAGE: Page = { limit: MAX_PAGE_LIMIT, offset: 0 };
 const groupsOf = (...groups: string[]): Scope => ({ kind: 'groups', groups: new Set(groups) });
@@ -244,39 +246,109 @@ for (const place of places()) {
     assert.equal(index.counts().documents, 3);
   }));
 
-  test(`${place.name}: the vectors and the graph refuse a scope of groups`, () => withIndex(place, (index) => {
-    index.put({ key: 'a', digest: 'd', text: 'alpha', group: 'g' });
-    const vectors = openVectors(index, { id: 'space', dimensions: 3 });
-    vectors.put([{ chunk: { key: 'a', digest: 'd', start: 0, length: 5 }, vector: Float32Array.of(1, 2, 3) }]);
-    const refused = (call: () => unknown): void => { assert.throws(call, (error) => error instanceof VectorRefusal && error.reason.kind === 'scope-of-groups'); };
-    refused(() => vectors.counts(groupsOf('g')));
-    refused(() => vectors.exact(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
+  test(`${place.name}: the vectors and the graph narrowed to groups are those of the groups' documents, counted and ranked exactly`, () => withIndex(place, (index) => {
+    const random = new Random(2027);
+    const dimensions = 8;
+    const documents = generatedCorpus(random);
+    index.transaction(() => { for (const document of documents) index.put(document); });
+    const groupOf = new Map(documents.map((document) => [document.key, document.group]));
+    const inScope = (key: string, groups: readonly string[]): boolean => { const group = groupOf.get(key); return group !== undefined && groups.includes(group); };
+    const vectors = openVectors(index, { id: 'space', dimensions });
+    // The documents of `near` lie about the query, those of `far` away from it; every seventh other chunk has no vector.
+    const query = randomVector(random, dimensions);
+    const chunks = documents.flatMap((document) => chunkRefs(document.key, document.digest, document.text));
+    const given: ChunkVector[] = chunks.filter((chunk, at) => groupOf.get(chunk.key) === 'near' || groupOf.get(chunk.key) === 'far' || at % 7 !== 0).map((chunk) => {
+      const noise = randomVector(random, dimensions);
+      const near = groupOf.get(chunk.key) === 'near';
+      return { chunk, vector: near ? query.map((value, component) => value + 0.05 * (noise[component] as number)) : groupOf.get(chunk.key) === 'far' ? query.map((value) => -value) : noise };
+    });
+    putAll(vectors, given);
+    const stored = storedForms(given);
     const graph = openVectorGraph(index, vectors, { clock: STOPPED_CLOCK });
     try {
-      graph.advance({ vectors: 10, milliseconds: Number.MAX_VALUE });
-      refused(() => graph.nearest(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
-      refused(() => graph.nearestHeld(Float32Array.of(1, 2, 3), 1, groupsOf('g')));
-      assert.equal(graph.nearest(Float32Array.of(1, 2, 3), 1, EVERYWHERE).hits.length, 1);
+      // A graph that holds nothing ranks nothing under `nearestHeld`, and counts the vectors of the groups.
+      const alpha = given.filter(({ chunk }) => inScope(chunk.key, ['alpha'])).length;
+      assert.deepEqual(graph.nearestHeld(query, 10, groupsOf('alpha')), { hits: [], lacking: alpha, method: 'graph' });
+      assert.equal(graph.advance({ vectors: Number.MAX_SAFE_INTEGER, milliseconds: Number.MAX_VALUE }), 0);
+      const firstHundred = vectors.exact(query, MAX_PAGE_LIMIT, EVERYWHERE);
+      assert.ok(firstHundred.length === MAX_PAGE_LIMIT && firstHundred.every((hit) => groupOf.get(hit.chunk.key) === 'near'), 'the first hundred of everything are of one group');
+      let ranked = 0;
+      for (const [scopeName, groups] of SCOPES) {
+        const scope = groupsOf(...groups);
+        assert.deepEqual(vectors.counts(scope), { chunks: chunks.filter((chunk) => inScope(chunk.key, groups)).length, withVector: given.filter(({ chunk }) => inScope(chunk.key, groups)).length }, `counts in ${scopeName}`);
+        for (const asked of [query, randomVector(random, dimensions), randomVector(random, dimensions)]) {
+          for (const k of [1, 10, MAX_PAGE_LIMIT]) {
+            const expected = nearestByLoop(asked, stored.filter(({ chunk }) => inScope(chunk.key, groups)), k);
+            assert.deepEqual(vectors.exact(asked, k, scope), expected, `exact in ${scopeName}`);
+            assert.deepEqual(graph.nearest(asked, k, scope), { hits: expected, lacking: 0, method: 'exact' }, `nearest in ${scopeName}`);
+            assert.deepEqual(graph.nearestHeld(asked, k, scope), { hits: expected, lacking: 0, method: 'exact' }, `nearestHeld in ${scopeName}`);
+            ranked += expected.length;
+          }
+        }
+      }
+      assert.ok(ranked > 1000, `the narrowed rankings had hits to compare (${ranked})`);
+      const far = graph.nearest(query, MAX_PAGE_LIMIT, groupsOf('far')).hits;
+      assert.ok(far.length >= FAR_DOCUMENTS && far.length === given.filter(({ chunk }) => groupOf.get(chunk.key) === 'far').length, 'the group beyond the first hundred is ranked');
     } finally { graph.close(); }
   }));
 
-  test(`${place.name}: semantic and hybrid refuse a scope of groups with that reason, and answer the same query without it`, async () => {
+  test(`${place.name}: semantic and hybrid narrowed to groups answer as the same search narrowed to the keys of the groups' documents`, async () => {
     const index = place.open();
     try {
       const { search, texts } = setting(index);
       putSentences(index, texts);
+      const groupOfKey = new Map<string, string>([['mars', 'sky'], ['saturn', 'sky'], ['venus', 'sky'], ['bread', 'food'], ['cake', 'food'], ['soup', ''], ['tram', 'ways'], ['ferry', 'ways'], ['train', 'ways']]);
+      const inGroups = (): void => index.transaction(() => {
+        for (const [key, group] of groupOfKey) { const text = SENTENCES.get(key) ?? numberedText('near', key); index.put({ key, digest: digestOf(text), text, group }); }
+      });
+      inGroups();
+      // A document that no step can embed is pending in its group and in no other.
+      texts.answerWith('unread', null);
+      index.put({ key: 'unread', digest: 'u', text: 'a planet that is not embedded', group: 'sky' });
       await stepsToTheEnd(search, WHOLE);
-      const page: Page = { limit: 10, offset: 0 };
-      assert.ok((await search.semantic('which planet has two moons', EVERYWHERE, page, NEVER_ABORTED)).hits.length > 0);
-      assert.ok((await search.hybrid('harbour station', EVERYWHERE, page, NEVER_ABORTED)).hits.length > 0);
-      for (const scope of [groupsOf('any'), groupsOf()]) {
-        assert.deepEqual(await refusalOf(search.semantic('which planet has two moons', scope, page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-        assert.deepEqual(await refusalOf(search.hybrid('harbour station', scope, page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-      }
-      // Also where no service is configured: the narrowing is refused before anything else is said of the search.
+      const keysOf = (groups: readonly string[]): Scope => ({ kind: 'keys', keys: new Set([...groupOfKey, ['unread', 'sky'] as const].filter(([, group]) => groups.includes(group)).map(([key]) => key)) });
+      const scopes: readonly (readonly [string, readonly string[]])[] = [
+        ['one group', ['sky']], ['the group of the empty name', ['']], ['several groups', ['sky', 'ways']], ['every group', ['sky', 'food', '', 'ways', 'near']], ['no group', []],
+        ['an unknown name', ['never put']], ['known and unknown names', ['never put', 'food', 'a\ud800', 'x'.repeat(MAX_NAME_UNITS + 1)]],
+      ];
+      const window: Page = { limit: MAX_PAGE_LIMIT, offset: 0 };
+      const queries = ['which planet has two moons', 'harbour station', 'bread', 'document of the near series tells of item', 'machine code of the compiler'];
+      /** Every search under every scope, held to the same search under the keys; returns the hits compared. */
+      const compared = async (whole: boolean): Promise<number> => {
+        let hits = 0;
+        for (const query of queries) {
+          const everywhere = await search.semantic(query, EVERYWHERE, window, NEVER_ABORTED);
+          for (const [scopeName, groups] of scopes) {
+            for (const mode of ['semantic', 'hybrid'] as const) {
+              const narrowed = await search[mode](query, groupsOf(...groups), window, NEVER_ABORTED);
+              assert.deepEqual(narrowed, await search[mode](query, keysOf(groups), window, NEVER_ABORTED), `${mode} of ${JSON.stringify(query)} in ${scopeName}`);
+              assert.ok(narrowed.hits.every((hit) => groups.includes(groupOfKey.get(hit.key) ?? 'none')), 'every hit is of the groups');
+              assert.equal(narrowed.pending, groups.includes('sky') ? 1 : 0, `what is pending in ${scopeName}`);
+              hits += narrowed.hits.length;
+              // Where the ranking of everything holds every chunk, the narrowed one is what is left of it.
+              if (whole && mode === 'semantic') {
+                assert.deepEqual(narrowed.hits, everywhere.hits.filter((hit) => groups.includes(groupOfKey.get(hit.key) ?? 'none')), `${scopeName}: the same hits, in the same order, with the same scores`);
+              }
+            }
+          }
+        }
+        return hits;
+      };
+      assert.ok(SENTENCES.size < MAX_PAGE_LIMIT);
+      assert.ok(await compared(true) > 200, 'the narrowed searches had hits to compare');
+
+      // A group of more documents than a page of everything holds, all nearer to a query than any other document.
+      for (const key of putNumbered(index, texts, 'near', NEAR_DOCUMENTS)) groupOfKey.set(key, 'near');
+      inGroups();
+      await stepsToTheEnd(search, WHOLE);
+      assert.ok(await compared(false) > 800);
+      const nearQuery = 'document of the near series tells of item';
+      const firstHundred = await search.semantic(nearQuery, EVERYWHERE, window, NEVER_ABORTED);
+      assert.ok(firstHundred.hits.length === MAX_PAGE_LIMIT && firstHundred.hits.every((hit) => groupOfKey.get(hit.key) === 'near'));
+      assert.deepEqual((await search.semantic(nearQuery, groupsOf('ways', 'food'), window, NEVER_ABORTED)).hits.map((hit) => hit.key).sort(), ['bread', 'cake', 'ferry', 'train', 'tram']);
+      // Without a service the search is refused as ever, also under a scope of groups.
       const without = openSemanticSearch({ index, service: null, texts: new Texts(), dependencies: { clock: new ManualClock(START_TIME), graph: { clock: STOPPED } } });
-      assert.deepEqual(await refusalOf(without.hybrid('harbour station', groupsOf('any'), page, NEVER_ABORTED)), { kind: 'scope-of-groups' });
-      assert.equal(manifestId(FIRST_MANIFEST).length > 0, true);
+      assert.deepEqual(await refusalOf(without.hybrid('harbour station', groupsOf('any'), window, NEVER_ABORTED)), { kind: 'not-configured' });
     } finally { index.close(); place.dispose(); }
   });
 }

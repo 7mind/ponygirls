@@ -37,6 +37,11 @@ export function putDocument(index: SearchIndex, document: number, edition: numbe
   index.put({ key: keyOf(document), digest: `digest ${edition}`, text: textOf(document, edition) });
 }
 
+/** Puts document `document` in its `edition` into `group`; with the edition held, the group alone changes. */
+export function putDocumentInGroup(index: SearchIndex, document: number, edition: number, group: string): void {
+  index.put({ key: keyOf(document), digest: `digest ${edition}`, text: textOf(document, edition), group });
+}
+
 /** Puts documents `from` up to `from + given.length` in their first edition, each with its vector, and returns them. */
 export function putCorpus(index: SearchIndex, vectors: Vectors, from: number, given: readonly Float32Array[]): ChunkVector[] {
   index.transaction(() => given.forEach((_, at) => putDocument(index, from + at, 0)));

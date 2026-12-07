@@ -70,6 +70,28 @@ const SCHEMA = `
   INSERT INTO state(only) VALUES (1);
 `;
 
+/** How far the embedding of the conversation is. The table is no part of the catalogue's form: a worker that
+ *  embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it.
+ *  `holder`: the worker that found the embedding complete. Whoever takes the lease after it, of whatever version,
+ *  may put text that has no vector, and a version that does not embed says nothing of it: so the taking itself,
+ *  which every version does by the same statement, ends "complete" unless the taker is that worker. */
+const EMBEDDING_TABLE = 'embedding';
+const EMBEDDING_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
+    only INTEGER PRIMARY KEY CHECK(only = 1),
+    complete INTEGER NOT NULL,
+    holder TEXT,
+    unembedded INTEGER,
+    counted_at INTEGER,
+    failure TEXT,
+    failure_at INTEGER
+  ) STRICT;
+  INSERT OR IGNORE INTO ${EMBEDDING_TABLE}(only, complete) VALUES (1, 0);
+  CREATE TRIGGER IF NOT EXISTS embedding_of_another_holder AFTER INSERT ON lease
+    WHEN NEW.holder IS NOT (SELECT holder FROM ${EMBEDDING_TABLE})
+    BEGIN UPDATE ${EMBEDDING_TABLE} SET complete = 0; END;
+`;
+
 /** The root of an index is not the user's own, or its group or others can read, write or enter it. */
 export class RootNotPrivate extends Error {
   constructor(root: string) {
@@ -174,6 +196,21 @@ export interface Lease {
 }
 
 export interface Failure { readonly at: number; readonly text: string }
+
+/** How far the embedding of the conversation is, as the holder of the lease recorded it. */
+export interface EmbeddingState {
+  /** Every passage of the conversation index that can be embedded has a vector of the adopted model. It is
+   *  false from before text of the conversation is put or removed, and from when another worker takes the lease,
+   *  until a step of the worker has found nothing left to embed; and in a catalogue in which no worker has embedded. */
+  readonly complete: boolean;
+  /** How many passages of the whole conversation index had no vector when the worker last counted, and when
+   *  that was; null where it has not counted. Where `complete`, these are passages that cannot be embedded. */
+  readonly unembedded: number | null;
+  readonly countedAt: number | null;
+  /** What the embedding failed at last; null where its last request succeeded. */
+  readonly failure: Failure | null;
+}
+const NOTHING_EMBEDDED: EmbeddingState = { complete: false, unembedded: null, countedAt: null, failure: null };
 
 /** What the index does not hold yet of what it should. */
 export interface Progress {
@@ -391,6 +428,27 @@ export class Catalogue {
     this.#run('UPDATE state SET failure = ?, failure_at = ?', failure === null ? null : failure.text, failure === null ? null : failure.at);
   }
 
+  #embedding(sql: string, ...values: SQLInputValue[]): void {
+    this.#write(() => {
+      this.#database.exec(EMBEDDING_SCHEMA);
+      this.#run(sql, ...values);
+    });
+  }
+
+  /** The embedding of the conversation is not complete: written before its text is put or removed. */
+  setEmbeddingIncomplete(): void { this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET complete = 0`); }
+
+  /** How many passages of the conversation had no vector at `at`, and whether `holder`, the worker that counted,
+   *  found that this is all that can be embedded. */
+  setEmbeddingCount(unembedded: number, at: number, complete: boolean, holder: string): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET unembedded = ?, counted_at = ?, complete = ?, holder = ?`, unembedded, at, complete ? 1 : 0, holder);
+  }
+
+  /** What the embedding of the conversation failed at last; null: its last request succeeded. */
+  setEmbeddingFailure(failure: Failure | null): void {
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET failure = ?, failure_at = ?`, failure === null ? null : failure.text, failure === null ? null : failure.at);
+  }
+
   // ------------------------------------------------------------------------------------------- what anyone reads
 
   /** A live file by its id; null for a file that is gone, changed, or was never there. */
@@ -423,6 +481,17 @@ export class Catalogue {
   failure(): Failure | null {
     const row = this.#one('SELECT failure, failure_at FROM state');
     return row === undefined || row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') };
+  }
+
+  /** How far the embedding of the conversation is, as a worker recorded it under its lease. */
+  embedding(): EmbeddingState {
+    if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return NOTHING_EMBEDDED;
+    const row = this.#one(`SELECT complete, unembedded, counted_at, failure, failure_at FROM ${EMBEDDING_TABLE}`);
+    if (row === undefined) return NOTHING_EMBEDDED;
+    return {
+      complete: number(row, 'complete') === 1, unembedded: optionalNumber(row, 'unembedded'), countedAt: optionalNumber(row, 'counted_at'),
+      failure: row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') },
+    };
   }
 
   /** The text seen in the live files of one origin, by kind: of every kind, whatever the setting indexes. */

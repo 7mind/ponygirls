@@ -1,6 +1,7 @@
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { answer, identityOfFile } from './asked.ts';
 import { projectOf } from './projects.ts';
+import { nodeMeaning, rank, type Meaning } from './ranked.ts';
 import type { Answer, Question } from './question.ts';
 import { repositoryRedaction } from './redaction.ts';
 import { openSessionIndex } from './session-index.ts';
@@ -10,7 +11,16 @@ import { openSessionIndex } from './session-index.ts';
  *  the question stops what it can leave undone, by the wall clock. */
 export interface Asked { readonly root: string; readonly question: Question; readonly projectOf: string | null; readonly checkUntil: number }
 
-export function answerAsked(asked: Asked): Answer {
+/** What a ranking needs, for the question that `asked` hands over. The embedding service may answer the query
+ *  until the question stops what it can leave undone; `ended` ends that wait. */
+function meaningOf(asked: Asked, agentDirectory: string): { readonly meaning: Meaning; ended(): void } {
+  const expiry = new AbortController();
+  const timer = setTimeout(() => expiry.abort(), Math.max(0, asked.checkUntil - Date.now()));
+  return { meaning: nodeMeaning(agentDirectory, asked.root, expiry.signal), ended: () => clearTimeout(timer) };
+}
+
+/** The answer, at once; for a ranking, which asks the embedding service, once that has answered. */
+export function answerAsked(asked: Asked): Answer | Promise<Answer> {
   let question = asked.question;
   if (asked.projectOf !== null && question.kind !== 'read') {
     let project: string | null;
@@ -20,6 +30,10 @@ export function answerAsked(asked: Asked): Answer {
   }
   const redaction = repositoryRedaction();
   const index = openSessionIndex(asked.root, redaction);
+  if (question.kind === 'rank') {
+    const { meaning, ended } = meaningOf(asked, question.agentDirectory);
+    return rank({ index, redaction, own: identityOfFile(question.ownFile) }, question, meaning).finally(() => { ended(); index.close(); });
+  }
   try {
     return answer({ index, redaction, own: identityOfFile(question.ownFile) }, question, { over: () => Date.now() >= asked.checkUntil });
   } finally {

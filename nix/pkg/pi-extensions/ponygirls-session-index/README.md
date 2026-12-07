@@ -5,6 +5,8 @@ sessions (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`, section
 switch off the extension reads the switch at the session's start and after each turn and does nothing else: its
 tool is registered hidden, no process is started, no index is opened and no file or directory is made. With the
 switch on, a session is offered the tool and runs a worker that keeps the index while it holds the index's lease.
+Where the account's search settings name an embedding service, the worker also embeds the conversation, and the
+tool's mode `hybrid` ranks by meaning (below, Search by meaning); the extension has no switch of its own for it.
 
 ## The switch and the setting
 
@@ -142,14 +144,15 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
 
 ## The tool `session_recall`
 
-One tool with three actions. It answers from the index and the session files; it matches words and exact text,
-not meaning.
+One tool with three actions. It answers from the index and the session files. The modes `words` and `literal`
+match words and exact text, not meaning; the mode `hybrid` ranks the conversation by meaning and by words
+together, where the account has an embedding service (below, Search by meaning).
 
 | Parameter | Actions | Meaning |
 |---|---|---|
 | `action` | | `find`, `list` or `read` |
-| `query` | find | the words, or with `mode` `literal` the exact text, taken as written: spaces count, and three spaces are a text to look for |
-| `mode` | find | `words` (default): every word of the query within one passage (a chunk of at most 2,048 bytes of one part), as the engine's `words`; `literal`: the exact text, case-sensitive, of 3 to 1,024 characters |
+| `query` | find | the words, or with `mode` `literal` the exact text, taken as written: spaces count, and three spaces are a text to look for; with `mode` `hybrid` a question or a description in a sentence |
+| `mode` | find | `words` (default): every word of the query within one passage (a chunk of at most 2,048 bytes of one part), as the engine's `words`; `literal`: the exact text, case-sensitive, of 3 to 1,024 characters; `hybrid`: a ranking of the conversation by meaning and by words (below, Search by meaning) |
 | `scope` | find, list | `project` (default): the sessions whose project is that of this session's working directory (`projectOf`), subagents' sessions included; `all`: every project of the host |
 | `session` | find, list, read | one session's id |
 | `after`, `before` | find, list | sessions that started at this time or later, and before that time: `YYYY-MM-DD` (its first instant in UTC) or a date and time with its zone, as the tool `recall` reads them. A time written finer than a millisecond is compared as written: a session that started at `10:00:00.000` started before `10:00:00.0001`. A session whose header has no start is left out by either |
@@ -271,6 +274,123 @@ undone and says what it left: it stops comparing candidates of a literal and so 
 least"), does not count a hit's further parts, or, where the page itself is not full yet, gives the hits it has
 as the first of the page and says that the search was ended. A part of a result is never given as the whole.
 
+## Search by meaning
+
+The second stage of the index (the proposal's sections 3.3, 4.5 and 4.7): the worker embeds the conversation,
+and `find` has the mode `hybrid`. Both follow the account's search settings, which Home Manager writes from
+`programs.pi.search.embedding` (`<agent directory>/search-defaults.json`, read by `readSearchSettings` of
+`@ponygirls/pi-search`): with an embedding service named there, the worker embeds and the mode answers; without
+one nothing is embedded, no request is made, no graph directory is made, and the mode is refused with that
+reason. The tool is declared the same either way.
+
+**What is embedded.** The chunks of the conversation index (the kinds `user`, `assistant`, `summary`), each as
+the text that `read(key)` gives for its document: the redacted text that was indexed. The activity index is
+never embedded. A part that can no longer be read back, or reads back as another text than the index holds a
+digest of, is not embedded; the worker counts such passages, and an answer names them. The vectors live in the
+conversation index's own store, and go when their document goes: a file that is retired (it changed other than
+by an append, it is gone, the rules of redaction changed) loses its documents as before and its vectors with
+them.
+
+**`find` with `mode: "hybrid"`** is the engine's `hybrid` over the conversation index
+(`../ponygirls-pi-search/README.md`, Semantic and hybrid search): the best 100 passages by words (every word of
+the query in one passage, BM25) and the nearest 100 by meaning, joined by reciprocal rank, of which the best 100
+are the ranking. The question is narrowed as every `find` is: the filters leave session files, and the engine
+ranks in the groups of those files and in no other.
+- **One hit a session**: the sessions of those 100 passages, in the ranking's order, each at its best passage,
+  with how many of the ranked passages are its own. A hit has what a hit by words has, and its place is read
+  by `read` in the same way. The excerpt begins at the first of the query's words in the passage, or at the
+  passage's beginning where it holds none.
+- **A ranking, not a count of matches.** Every passage is somewhere in a ranking by meaning: that a session is
+  ranked does not say that it matches. The answer says so, how many passages are ranked (at most 100,
+  `LEG_WINDOW` of the engine) and of how many sessions, and how many stand on the page. It ranks the
+  conversation only: a text that stands in thinking, a tool call or a tool result is not found by this mode.
+- **Pages** are of the sessions of the ranking, asked with `offset` and `view` as the other modes' are. A page
+  at or beyond the last session of the ranking is refused with that reason: the engine ranks 100 passages and
+  no more.
+- **What the ranking was made without** is said in two parts. *The graph's*: where passages of the sessions
+  asked about have a vector that the saved graph does not hold and the question did not rank one by one, the
+  answer says how many; that count is exact for the question (the page's `pending`). *The embedding's*: the
+  question counts nothing. The worker records in the catalogue whether the embedding of the conversation is
+  complete; where it is not, the answer says so, with the worker's last count of the passages without a vector
+  and the count's age, as a count of the whole conversation at that time and not of the question's sessions. A
+  passage without a vector is still ranked by its words. Where the embedding is complete and passages remain
+  that cannot be embedded, the answer says how many.
+- **It is never answered in another mode.** Each of these is a refusal that says what it is, with no hit: no
+  embedding service in the account's search settings; settings that cannot be read; the addon of the graph
+  cannot be loaded; nothing embedded yet; no graph saved yet, or a saved graph that cannot be used; the service
+  did not answer the query within the question's time (three quarters of its bound, 3 s); the service failed;
+  the service answers as another model than the one the index was embedded with. A query without a word
+  character is refused before anything is sent.
+- **What leaves the process**: one request to the embedding service, with the query's text, and nothing else.
+  The question's process reads the settings file, binds to the model that the index adopted last (it asks the
+  service for no manifest), maps the graph's file, and never writes. A filter that leaves no session is
+  answered empty without a request.
+- **The order of its reads** is that of the other modes: how far the index is, the session files that the
+  filters leave, then the index; the engine reads the page in one state of the conversation index. The hits'
+  texts are read back afterwards, as every excerpt is.
+- The modes `words` and `literal` do not touch any of this: their code and their answers are as before.
+
+**The graph is a file.** The engine's vector graph (USearch) is written by the worker to
+`<root>/conversation-graph/` and mapped by each question's process; a question ranks the vectors that are newer
+than the file one by one, up to 4,096 of them (`TAIL_EXACT_VECTORS`), and counts what is beyond
+(`../ponygirls-pi-search/README.md`, The graph). The engine saves by its own policy (after 1,024 new vectors and
+not more often than once a minute); the worker asks for a save twice besides: when everything is embedded and
+no graph was ever saved, so that a small index can be asked at once, and when it is told to stop.
+
+**The worker embeds while it holds the lease, between two looks.** A look indexes first (below, A pass): what
+was appended to the session files is put before a step is spent on vectors. Then, until the next look is due
+(5 s by the worker's clock), the worker makes steps of the engine's semantic writer: each is at most one
+request to the service (at most 16 passages), the storing of its vectors, and the graph's taking in of stored
+vectors within 1,024 vectors and 250 ms (`STEP_VECTORS`, `STEP_MILLISECONDS`). Before each step it renews the
+lease when that is due, and the holder's word in the lease is `embedding`; after each it hears a stop. A stop
+also ends a request that is out, of which nothing is kept. A worker that finds the lease gone makes no further
+step and closes its writer without a save. A worker that waits for the lease has no writer open.
+- **Complete, and the count.** The catalogue's table `embedding` holds what a question reads: `complete`, the
+  worker's last count of the passages without a vector with its time, and the last failure. The worker writes
+  `complete = false` under its lease, in a transaction of the catalogue that ends before the one of the index
+  begins, before it puts or removes text of the conversation, and before the first step of a writer that it
+  opened (which may adopt another model). A worker that is ended between the two leaves "not complete" over an
+  index that lacks nothing, which the next worker's count corrects; never the reverse. It writes `complete = true` only when a step
+  found nothing left to embed and a count of the index, in one state of it, shows that every passage without a
+  vector is one that cannot be embedded. The count reads every vector, so it is made then, when a model is
+  adopted, and while there is more to embed at most once a minute (`COUNT_INTERVAL_MILLISECONDS`, the interval
+  of the engine's saves), not at every step. While the catalogue says complete, the worker makes no step at all.
+- **The settings are read at every look**, by the worker itself: a service that appears is embedded for at the
+  next look, a service that goes closes the writer, and another configuration opens another writer. Settings
+  that cannot be read stop the embedding and are recorded as its failure; nothing is sent while they last.
+- **A failure of the service** is recorded with its kind and time, and cleared by the next request that
+  succeeds; the engine waits 2 s after the first failure, twice as long after each further one, 5 minutes at
+  most, before it asks again. A failure names no address, credential or text.
+- **A change of the model** is the engine's adoption of another manifest: the passages are embedded again in
+  the new space, and the vectors of the old one are removed when the new one lacks nothing. A worker learns of
+  it when it opens a writer (at its start, when it takes the lease, when the settings change) or when the
+  service answers a request under another identity: it then holds, records why, and opens another writer at
+  its next look. A worker whose embedding is complete asks the service nothing, so on a host where no session
+  is written it does not notice; a question does, and is refused with that reason, until text is next put.
+- **A restart** opens the writer on the saved graph, which the engine resumes from; what was embedded and
+  stored is not embedded again, saved or not, because the vectors are in the store.
+- **Two versions.** A worker of a version that does not embed keeps the two indices as before while it holds
+  the lease: what it puts has no vector, the documents it removes take their vectors with them (the vectors of
+  a document that is gone are not live to the engine), and it writes nothing about the embedding. So that an
+  answer does not go on saying "complete" over text that such a worker put, the catalogue itself ends it: a
+  trigger on the lease's table, which a worker that embeds makes with the table `embedding`, sets
+  `complete = false` whenever the lease is taken by another worker than the one that found the embedding
+  complete. Every version takes the lease by the same statement, so this holds for a worker that knows nothing
+  of it. The table and the trigger are no part of the catalogue's form (`CATALOGUE_FORMAT` is unchanged): an
+  older version reads and writes the tables it knows. Two workers of this version are kept apart by the lease;
+  the engine's writes of vectors are not inside the lease's transaction, so a worker that stood still, lost the
+  lease and wakes inside a step still stores the vectors of that one request (at most 16 passages, each refused
+  by the engine where its document changed meanwhile) and stops at its next renewal. Its save of the graph is
+  refused by the engine once the new holder has saved (`another-writer`).
+
+**The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request and
+without making anything: whether a service is configured, the model that the index adopted and when, the chunks
+of the conversation and how many have a vector (counted then: it reads every chunk), what the saved graph holds
+(generation, vectors, bytes), how many vectors are newer than it and how many of those a question would not
+rank, and what the worker recorded (complete, its last count, its last failure). `readMeaning(asked)` is the
+same for a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the
+index runs. No pane shows it yet.
+
 ## The index
 
 One directory, the root (in production `<agent directory>/session-index/`), mode 0700, made where there is none.
@@ -278,9 +398,10 @@ A root that is not the user's own, or that its group or others can read, write o
 (`RootNotPrivate`). It holds:
 
 - `catalogue.sqlite`: which file is which session of which project, how far each was read, the worker's lease,
-  the setting and the last failure;
+  the setting and the last failure, and how far the embedding of the conversation is;
 - `conversation/` and `activity/`: two indices of `@ponygirls/pi-search`, which keep no text
-  (`../ponygirls-pi-search/README.md`).
+  (`../ponygirls-pi-search/README.md`); the conversation's holds the vectors of its passages too;
+- `conversation-graph/`: the saved graph over those vectors, only where a worker has embedded.
 
 The index is as private as the session files: it is made of their text, and the catalogue holds their paths.
 
@@ -407,7 +528,8 @@ complete, is not in these numbers yet.
 ## The worker
 
 **One for the host.** The catalogue holds a lease: its holder's name and process id, when it was taken and last
-renewed, and what the holder was doing then (`starting`, `listing`, `indexing`, `removing`, `waiting`). A worker
+renewed, and what the holder was doing then (`starting`, `listing`, `indexing`, `removing`, `embedding`,
+`waiting`). A worker
 takes the lease when nobody holds it or the holder has not renewed it for 30 s (`LEASE_EXPIRY_MILLISECONDS`),
 renews it every 5 s (`LEASE_RENEWAL_MILLISECONDS`: between two batches and while it waits), and deletes it when
 it is told to stop. A worker that is killed leaves a lease that expires 30 s after its last renewal. Only time
@@ -441,7 +563,10 @@ then one transaction of the catalogue records the new offset, the counts and the
 of these leaves parts in an index beyond the recorded offset; the next worker reads those lines again and puts
 the same keys with the same digests, which changes nothing. Documents are removed only of a file that the
 catalogue already calls retired, or whose activity it has first stopped promising. A pass over unchanged files
-opens no file and writes nothing.
+opens no file and writes nothing. Before a batch's conversation parts are put, and before a retired file's
+documents are removed, the catalogue is told that the embedding is not complete. Between two passes the holder
+embeds, where the account has an embedding service and the embedding is not complete (above, Search by
+meaning); otherwise it waits.
 
 **Locks.** Each write transaction is one batch (about a third of a second at 2.8 MB of text a second) or one call
 of the engine's `removeGroup`, which removes the documents of a bounded number of chunks (the engine's
@@ -496,6 +621,12 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - The settings' files (`src/settings.ts`): `indexedSetting`, `savedIndexedSetting`, `indexedPlace`,
   `writeIndexedSetting`; `registerSessionIndexPanes(pi, parts)` (`src/pane-command.ts`) registers the command
   and the overview's entry over a session's half.
+- The search by meaning: `rank(asking, question, meaning)` and `nodeMeaning(agentDirectory, root, expired)`
+  (`src/ranked.ts`); `meaningState`, `readMeaning`, `MEANING_THREAD` (`src/meaning-state.ts`);
+  `conversationEmbedding(ports)` and `GRAPH_DIRECTORY` (`src/embedding.ts`); `Catalogue.embedding()`. A call's
+  `details` in the mode `hybrid` is a `Ranked` (`src/question.ts`): `hits` with `passages`, `sessions`,
+  `passages`, `window`, `ownAmong`, `view`, `notRanked`, `embedding` (`complete`, `unembedded`, `countedAgo`),
+  `model`, `state`.
 - `addressOf(key)`, `keyOf(address)`, `groupOf(fileId)` (`src/keys.ts`): a hit's key names its file, and a set of
   file ids is a scope of groups for the engine's searches. `partDocuments(index)` (`src/engine.ts`): how many
   documents of an index are parts.
@@ -517,6 +648,16 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - A page after the first is refused where the sessions before it changed; by words that can also be a change of
   the ranking that new documents caused. The pages are then asked again from the first.
 
+- The mode `hybrid` ranks 100 passages at most, so a session whose best passage stands below them is not in
+  the ranking, however far the pages are followed; a narrower question (a project, a session, a span of time)
+  ranks within what the filters leave.
+- A worker that embeds holds the whole graph in memory while it holds the lease, also at rest (above, What the
+  search by meaning costs).
+- A change of the embedding model is noticed by a worker only when it opens a writer or sends a request (above,
+  A change of the model).
+- Without an embedding service configured, `meaningState` says nothing of vectors that an earlier service left
+  in the index: the engine's reader looks at them only with a service.
+
 ## Tests
 
 `nix build .#checks.x86_64-linux.ponygirls-session-index`: the reader on a file with every entry type; redaction
@@ -534,6 +675,23 @@ that it does, with the production bound): how long a question's process takes to
 real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
+
+The search by meaning is tested with a scripted embedding service: a local HTTP server that the engine's own
+client asks, whose vectors are a fixed function of a text and exact in the store's 2-byte floats, so that an
+oracle's order is the engine's, ties too (`tests/meaning-support.ts`). `tests/hybrid.test.ts`: every question
+under every filter alone and joined against the oracle's ranking over a plain scan of the files (the sessions,
+their order, one hit a session, the pages, one request a question), and the same text of `words` and `literal`
+before and after the embedding. The oracle takes the order within the word leg from the engine, whose BM25 it
+does not make again; which passages are in that leg it finds itself. `tests/hybrid-states.test.ts`: each
+refusal's words, a ranking while passages have no vector, the order of the two writes (text put, no step), a
+part that cannot be read back, and the question's own process. `tests/embedding.test.ts`: the worker with and
+without a service, without the lease, what is appended while it embeds, a stop, a restart, a lost lease,
+another model between two workers and under a running one, a replaced file and other rules of redaction, a
+failing service and the engine's wait by a controlled clock, settings that break, come back and go.
+`tests/embedding-process.test.ts`: the worker's own process, and the state read in a process of its own.
+`tests/tool-hybrid.test.ts`: the call, the declaration's words, every line of a ranking's text.
+`tests/session.test.mjs`: real sessions of Pi with and without a service. The trial on a host's real session
+files is `scripts/experiments/session-index/meaning-trial.mjs`.
 
 These tests keep real time, and are the first place to look when the check fails under load. In
 `tests/asking.test.ts`: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that
