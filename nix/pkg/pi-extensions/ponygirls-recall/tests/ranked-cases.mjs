@@ -25,7 +25,8 @@ export const RANKED_CASES = [
   { name: 'a refused query: a word beyond the longest', query: query('k'.repeat(SESSIONS_LONGEST_WORD_BYTES + 1)), direct: find('k'.repeat(SESSIONS_LONGEST_WORD_BYTES + 1)) },
   { name: 'a refused query: no word', query: query('... --- !!!'), direct: find('... --- !!!') },
 ];
-const sessionOf = hit => /^session (\S+?)[ :]/.exec(hit.what)[1];
+/** The session of a hit, by its read line. */
+const sessionOf = hit => hit.read.args.session;
 const sessionsOf = reading => reading.hits.map(sessionOf);
 const oneLine = text => text.replace(/\s+/g, ' ').trim();
 /** What a reading says its hits are the first of: the sessions and the passages of the ranking. */
