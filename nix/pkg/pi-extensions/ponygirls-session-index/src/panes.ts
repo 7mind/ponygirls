@@ -220,10 +220,9 @@ function embeddedSoFar(state: MeaningState, at: number): FactSegment[] {
   if (recorded.unembedded === null || recorded.countedAt === null) {
     return [{ text: passages(chunks), state: failing ? 'attention' : 'running' }, { text: 'how many have a vector is not counted yet' }];
   }
-  const counted: FactSegment = { text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${ago(recorded.countedAt, at)}`, state: failing ? 'attention' : 'running' };
-  // Not complete although the count found nothing left: text was put or removed, or another worker took the
-  // lease, after that count.
-  return recorded.unembedded === 0 ? [counted, { text: 'not counted again since a change' }] : [counted];
+  // A count of none in a record that is not complete: text was put or removed, or another worker took the
+  // lease, after that count. The words are the same: the count is of then.
+  return [{ text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${ago(recorded.countedAt, at)}`, state: failing ? 'attention' : 'running' }];
 }
 
 /** The fact `Meaning`: off where no embedding service is configured; otherwise how far the embedding is, what
