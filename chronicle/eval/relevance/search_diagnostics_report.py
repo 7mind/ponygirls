@@ -15,8 +15,17 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def tie(row):
+    """The place of a row among rows of an equal value, as the product orders them: by session, then by the chunk's
+    ordinal in its session (a chunk without one after the ordered ones), then by chunk id. A row without the key
+    `ordinal` is of a capture written before the key existed, when the product ordered by chunk id alone."""
+    if 'ordinal' not in row:
+        return ('', False, 0, row['id'])
+    return (row['sessionId'], row['ordinal'] is None, row['ordinal'] or 0, row['id'])
+
+
 def ranks(rows, field, descending=False):
-    ordered = sorted(rows, key=lambda row: ((-1 if descending else 1) * row[field], row['id']))
+    ordered = sorted(rows, key=lambda row: ((-1 if descending else 1) * row[field], tie(row)))
     return {row['id']: ordinal for ordinal, row in enumerate(ordered, 1)}
 
 
@@ -24,7 +33,7 @@ def session_ranking(rows, scores):
     winners = {}
     for row in rows:
         previous = winners.get(row['sessionId'])
-        if previous is None or (-scores[row['id']], row['id']) < (-scores[previous['id']], previous['id']):
+        if previous is None or (-scores[row['id']], tie(row)) < (-scores[previous['id']], tie(previous)):
             winners[row['sessionId']] = row
     ordered = sorted(winners.values(), key=lambda row: (-scores[row['id']], row['sessionId']))
     return [{'sessionId': row['sessionId'], 'chunkId': row['id'], 'score': float(scores[row['id']]),
@@ -52,6 +61,7 @@ def validate_rows(rows):
         for key in ('id', 'sessionId', 'generation'):
             require(str(uuid.UUID(row[key])) == row[key], 'noncanonical UUID')
         require(type(row['revision']) is int and row['revision'] > 0, 'invalid revision')
+        require(row.get('ordinal') is None or (type(row['ordinal']) is int and row['ordinal'] >= 0), 'invalid ordinal')
         for key in ('lex', 'distance', 'halfDistance', 'score'):
             require(type(row[key]) in (int, float) and math.isfinite(row[key]), 'nonfinite score')
 
@@ -90,6 +100,7 @@ def report_case(case, task, budget, constant):
     corpus, production = case['exhaustive'], case['production']
     validate_rows(corpus)
     validate_rows(production)
+    require(len({'ordinal' in row for row in corpus + production}) <= 1, 'ordinal in some rows only')
     require(case['corpusCount'] == len(corpus), 'corpus count differs')
     require(case['searchQuery']['query'] == task['query'] and case['evaluatorPrincipal'] == task['principal'], 'fixed evaluator input differs')
     mode = case['searchQuery']['mode']
@@ -161,8 +172,9 @@ def build_report(capture, fixture):
             'snapshot': capture['snapshot'], 'cases': cases,
             'interpretation': ['Layer differences diagnose selection, not general semantic accuracy.',
                                'Actual hybrid recomputes lr/vr over the candidate union, grants vector RRF to every candidate and lexical RRF when lex>0, independent of leg membership. This is not automatically a defect.',
-                               'Membership RRF uses full-cosine rerank within ANN membership and lexical score/id rank within lexical membership; it does not infer ANN traversal ordinal.',
-                               'Membership RRF orders exact Fractions, then chunk/session UUIDs for ties; scoreRational and scoreExact preserve the rational value, while score is display-only binary float.',
+                               'Equal values are ranked as the product orders them: by session UUID, then the chunk ordinal in its session (a chunk without one last), then chunk UUID. Rows of a capture without the key ordinal, written before the key existed, are ranked by chunk UUID alone, the product order of that time.',
+                               'Membership RRF uses full-cosine rerank within ANN membership and lexical score rank within lexical membership, equal values in that order; it does not infer ANN traversal ordinal.',
+                               'Membership RRF orders exact Fractions; an exact tie takes that order for the session winner and session UUID for session order; scoreRational and scoreExact preserve the rational value, while score is display-only binary float.',
                                'No answer synthesis or correct abstention is measured. Empty relevance sets have null recall.',
                                'Actual final ordering uses captured SQL score text (Decimal); independent binary-float formula checks use tolerance and do not redefine SQL numeric ties.',
                                'ANN membership reflects the actual SQL under the captured planner; index usage is not independently asserted.']}

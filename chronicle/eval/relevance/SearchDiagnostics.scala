@@ -94,8 +94,8 @@ object SearchDiagnostics {
       ("CASE WHEN document @@ websearch_to_tsquery('english',?) THEN lex ELSE 0 END", List[Sql.Param](WordRule.websearch(q.query))) else ("0::real", Nil)
     val exhaustive = rows(c, oracle, s""",diagnostic_lexical AS(
       SELECT *,$credit AS matched_lex FROM scored),
-      diagnostic_ranked AS(SELECT *,row_number() OVER(ORDER BY matched_lex DESC,id) AS matched_lr FROM diagnostic_lexical)
-      SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,
+      diagnostic_ranked AS(SELECT *,row_number() OVER(ORDER BY matched_lex DESC,${SearchPolicy.tieBreakSql("")}) AS matched_lr FROM diagnostic_lexical)
+      SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,'ordinal',x.ordinal,
       'generation',x.generation,'revision',x.revision,'lex',x.matched_lex,'distance',x.distance,
       'halfDistance',l2_normalize(x.embedding)::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions),
       'lr',x.matched_lr,'vr',x.vr,'score',x.score,'scoreExact',x.score::text,'sessionWinner',winner.id=x.id,'sessionRank',winner.session_rank) AS value
@@ -106,7 +106,7 @@ object SearchDiagnostics {
     val hasLexical = q.mode == SearchMode.Hybrid && q.query.nonEmpty
     val lexicalMembership = if(hasLexical) "EXISTS(SELECT 1 FROM lexical l WHERE l.id=x.id)" else "false"
     // All membership and score observations consume this one MATERIALIZED ann traversal.
-    val production = rows(c, plan, s""" SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,
+    val production = rows(c, plan, s""" SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,'ordinal',x.ordinal,
       'generation',x.generation,'revision',x.revision,'lex',x.lex,'distance',x.distance,
       'halfDistance',l2_normalize(x.embedding)::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions),
       'annMember',EXISTS(SELECT 1 FROM ann a WHERE a.id=x.id),'lexicalMember',$lexicalMembership,
@@ -198,7 +198,7 @@ object SearchDiagnostics {
           "candidateBudget" -> Json.fromInt(SearchPolicy.candidatesPerLeg), "rrfConstant" -> Json.fromInt(SearchPolicy.reciprocalRankConstant),
           "lexicalCreditPolicy" -> Json.fromString("full-websearch-match-before-lexical-rank-v1"),
           "annOrderObservation" -> Json.fromString("membership only; half-distance tie traversal order and ANN ordinal are not observed"),
-          "sessionTiePolicy" -> Json.fromString("winner: score DESC, chunk UUID ASC; session rank: score DESC, session UUID ASC"),
+          "sessionTiePolicy" -> Json.fromString(s"equal values in lr, vr and a session's winner: ${SearchPolicy.tieBreak.mkString(" ASC, ")} ASC, a row without ordinal after the ordered ones; session rank: score DESC, session UUID ASC"),
           "cases" -> Json.arr(cases*))
       }
       val bytes = (result.noSpaces + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)

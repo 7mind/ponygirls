@@ -23,7 +23,7 @@ def example():
     rows = []
     for n, lex, distance, half, lr, vr, session_rank in (
             (1, 0.0, .1, .4, 3, 1, 1), (2, .6, .3, .2, 1, 3, 3), (3, .2, .2, .1, 2, 2, 2)):
-        rows.append({'id': identifier(n), 'sessionId': identifier(100 + n), 'generation': identifier(200 + n),
+        rows.append({'id': identifier(n), 'sessionId': identifier(100 + n), 'ordinal': 0, 'generation': identifier(200 + n),
                      'revision': 1, 'lex': lex, 'distance': distance, 'halfDistance': half,
                      'lr': lr, 'vr': vr, 'score': 1 - distance, 'scoreExact': str(1 - distance), 'sessionWinner': True, 'sessionRank': session_rank})
     production = copy.deepcopy(rows)
@@ -39,6 +39,22 @@ def example():
             'catalog': [{'documentId': f'd{n}', 'sessionId': identifier(100 + n), 'generation': identifier(200 + n), 'revision': 1}
                         for n in (1, 2, 3)]}
     task = {'id': 'q', 'principal': 'reader', 'query': 'fixed input', 'relevant': ['d1']}
+    return case, task
+
+
+def tied():
+    """The example with its sessions exchanged between the chunks 1 and 3 and no credit for chunk 3: two candidates of
+    lex 0 whose sessions (103, 101) and chunk ids (1, 3) order differently. The captured ranks are the example's own,
+    which is the product's order of the two: chunk 3, of the smaller session, before chunk 1."""
+    case, task = example()
+    for rows in (case['exhaustive'], case['production']):
+        rows[0]['sessionId'], rows[2]['sessionId'] = rows[2]['sessionId'], rows[0]['sessionId']
+        rows[0]['generation'], rows[2]['generation'] = rows[2]['generation'], rows[0]['generation']
+        rows[2]['lex'] = 0.0
+    for row, session_rank in zip(case['production'], (2, 1, 3)):
+        row['lexRrf'] = 1 / (60 + row['lr']) if row['lex'] > 0 else 0
+        row['score'] = row['lexRrf'] + row['vectorRrf']
+        row.update(scoreExact=str(row['score']), sessionRank=session_rank)
     return case, task
 
 
@@ -141,6 +157,53 @@ class DiagnosticReportContract(unittest.TestCase):
                 for n, session in ((3, 102), (2, 101), (1, 101))]
         result = report.cosine_ranking(rows)
         self.assertEqual([r['chunkId'] for r in result], [identifier(1), identifier(3)])
+
+    def test_equal_values_rank_by_session_then_ordinal_then_chunk(self):
+        case, task = tied()
+        self.assertEqual({row['id']: row['lr'] for row in case['production']}, {identifier(1): 3, identifier(2): 1, identifier(3): 2})
+        result = report.report_case(case, task, 3, 60)
+        self.assertTrue(result['formulaVerified'])
+        self.assertEqual([r['chunkId'] for r in result['layers']['productionActualUnionFormula']], [identifier(2), identifier(1), identifier(3)])
+        # The same rows ranked by chunk id, as before the product's order, are refused.
+        for rows in (case['exhaustive'], case['production']):
+            with self.subTest(rows=rows is case['production']):
+                changed = copy.deepcopy(case)
+                target = changed['production'] if rows is case['production'] else changed['exhaustive']
+                target[0]['lr'], target[2]['lr'] = 2, 3
+                with self.assertRaisesRegex(ValueError, 'captured union rank differs'):
+                    report.report_case(changed, task, 3, 60)
+        # Within one session the ordinal decides, not the chunk id: chunk 3 at ordinal 0 is before chunk 1 at ordinal 1.
+        rows = [{'id': identifier(n), 'sessionId': identifier(101), 'ordinal': ordinal, 'distance': .1} for n, ordinal in ((1, 1), (3, 0))]
+        self.assertEqual(report.ranks(rows, 'distance'), {identifier(3): 1, identifier(1): 2})
+
+    def test_session_winner_among_equal_scores_is_the_first_ordinal_and_a_chunk_without_one_is_last(self):
+        rows = [{'id': identifier(n), 'sessionId': identifier(session), 'ordinal': ordinal, 'distance': .1}
+                for n, session, ordinal in ((1, 101, 1), (2, 101, 0), (3, 102, None), (4, 102, 7))]
+        result = report.cosine_ranking(rows)
+        self.assertEqual([(r['sessionId'], r['chunkId']) for r in result], [(identifier(101), identifier(2)), (identifier(102), identifier(4))])
+        self.assertEqual(report.ranks(rows, 'distance'), {identifier(2): 1, identifier(1): 2, identifier(4): 3, identifier(3): 4})
+        for bad in (-1, 1.0, '0', True):
+            with self.subTest(ordinal=bad), self.assertRaisesRegex(ValueError, 'invalid ordinal'):
+                case, _ = example()
+                report.validate_rows([dict(case['exhaustive'][0], ordinal=bad)])
+
+    def test_capture_without_ordinal_keeps_the_chunk_order_of_its_time_and_a_mixed_one_is_refused(self):
+        case, task = tied()
+        for row in case['exhaustive'] + case['production']:
+            del row['ordinal']
+        # Written before the key existed: the product ordered equal values by chunk id alone, 1 before 3.
+        with self.assertRaisesRegex(ValueError, 'captured union rank differs'):
+            report.report_case(copy.deepcopy(case), task, 3, 60)
+        for rows in (case['exhaustive'], case['production']):
+            rows[0]['lr'], rows[2]['lr'] = 2, 3
+        for row, session_rank in zip(case['production'], (2, 1, 3)):
+            row['lexRrf'] = 1 / (60 + row['lr']) if row['lex'] > 0 else 0
+            row['score'] = row['lexRrf'] + row['vectorRrf']
+            row.update(scoreExact=str(row['score']), sessionRank=session_rank)
+        self.assertTrue(report.report_case(copy.deepcopy(case), task, 3, 60)['formulaVerified'])
+        case['production'][1]['ordinal'] = 0
+        with self.assertRaisesRegex(ValueError, 'ordinal in some rows only'):
+            report.report_case(case, task, 3, 60)
 
     def test_postgres_numeric_rrf_ties_are_not_split_by_binary_recomputation(self):
         # regression: 1/61+1/549 == 1/63+1/427, but their binary sums differ.
