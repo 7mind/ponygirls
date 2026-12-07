@@ -85,10 +85,17 @@ object SearchDiagnostics {
       r.getLong("n")
     }.get
     Check(count <= corpusBound && count <= remainingRows, "diagnostic-corpus", "corpus capture bound exceeded")
+    // The live projection that the service's statements read, against the oracle's corpus: a piece's identity and
+    // vector in its search row and, since migration 036, its words in its list (ch_search_words, one row a search
+    // row: the statements read `list.words`, and the oracle computes ch_passage_words of the chunk). That migration's
+    // trigger writes a list with every search row, an empty one for a piece whose text, summary and tags have no
+    // word: so a missing list is a difference exactly where the oracle's document is not empty.
     val mismatches = Sql.one(c, oracle.sql + """ SELECT count(*) FROM corpus ch
-      LEFT JOIN ch_search_chunks live ON live.id=ch.id JOIN ch_generations g ON g.id=ch.generation
+      LEFT JOIN ch_search_chunks live ON live.id=ch.id LEFT JOIN ch_search_words list ON list.id=ch.id
+      JOIN ch_generations g ON g.id=ch.generation
       WHERE live.id IS NULL OR live.generation<>ch.generation OR live.session_id<>ch.session_id
-      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding OR live.document<>ch.document""", oracle.args*)(_.getLong(1)).get
+      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding
+      OR coalesce(list.words,''::tsvector)<>ch.document""", oracle.args*)(_.getLong(1)).get
     Check(mismatches == 0, "diagnostic-corpus", "live search projection differs from oracle")
     // Keep the legacy cosine oracle, but observe the current full-match lexical credit policy.
     val exhaustive = rows(c, oracle, s""",diagnostic_lexical AS(
