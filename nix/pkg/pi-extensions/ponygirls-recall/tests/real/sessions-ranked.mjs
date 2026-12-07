@@ -14,9 +14,9 @@ import { FIXTURES, checkoutIdentity, finish, piSession, until } from './support.
 
 const EXTENSION = 'nix/pkg/pi-extensions/ponygirls-session-index';
 /** How long the scripted service takes for a request to embed documents while a state between two of the worker's steps is to be seen. */
-const SLOW_DOCUMENTS_MS = 8_000;
-/** How many sessions are written to catch a state between two saves of the graph, and how long each is waited for. */
-const LATER_FILES = 5, LATER_FILE_MS = 25_000;
+const SLOW_DOCUMENTS_MS = 4_000;
+/** The messages of the session that is written while the service is slow: several requests of the worker. */
+const LATER_MESSAGES = 200;
 const asked = (text, overrides = {}) => ({ query: text, mode: 'hybrid', scope: 'project', project: ASKING_PROJECT, after: null, before: null, limit: 10, ...overrides });
 const callOf = query => SESSIONS.plan(query, []).call;
 /** One call of the tool with every read of its hits: what a fixture holds of it. */
@@ -57,25 +57,15 @@ try {
   const refusals = {};
   refusals['a page beyond the ranking'] = await recorded(session, asked(BY_MEANING), beyondCall);
 
-  // The service is slow with documents: a session written now is without vectors for a while, which the answer says
-  // from the worker's record; then its passages have vectors that the saved graph does not hold until it is saved again.
+  // The service is slow with documents, and a session of many messages is written: for a while its passages are
+  // without vectors, which the answer says from the worker's record; and while the worker embeds them request after
+  // request, some have vectors that the graph it saved last does not hold yet.
   service.coming = each => each.kind === 'documents' ? new Promise(resolve => setTimeout(resolve, SLOW_DOCUMENTS_MS)) : undefined;
-  writeSession(session.agentDir, { id: 'written-later', cwd: session.cwd, started: '2026-12-07T09:00:00.000Z', parts: [user('A later note about the golf course and the hotel.')] });
+  writeSession(session.agentDir, { id: 'written-later', cwd: session.cwd, started: '2026-12-07T09:00:00.000Z',
+    parts: Array.from({ length: LATER_MESSAGES }, (_unused, at) => user(`Note ${at} about the golf course and the hotel.`)) });
   const incomplete = await rankedWhen(session, 'the embedding of the conversation is not complete', details => !details.embedding.complete);
   verifyRanked(incomplete, incomplete.query);
-  // The worker saves its graph a minute after the last save at the earliest: the vectors of a session that is embedded
-  // just after a save are not in the saved graph for a while. Sessions are written one after another until an answer says so.
-  let notRanked = null;
-  for (let file = 0; file < LATER_FILES && notRanked === null; file++) {
-    writeSession(session.agentDir, { id: `written-later-${file}`, cwd: session.cwd, started: `2026-12-07T10:00:0${file}.000Z`, parts: [user(`Note ${file} about the golf course and the hotel.`)] });
-    const deadline = performance.now() + LATER_FILE_MS;
-    while (notRanked === null && performance.now() < deadline) {
-      const record = await recorded(session, asked(BY_MEANING));
-      if (!record.outcome.isError && record.outcome.details.kind === 'ranked' && record.outcome.details.notRanked > 0) notRanked = record;
-      else await new Promise(resolve => setTimeout(resolve, 200));
-    }
-  }
-  assert.ok(notRanked !== null, 'an answer with vectors that the saved graph lacks');
+  const notRanked = await rankedWhen(session, 'vectors that the saved graph lacks', details => details.notRanked > 0);
   verifyRanked(notRanked, notRanked.query);
   service.coming = () => {};
 
