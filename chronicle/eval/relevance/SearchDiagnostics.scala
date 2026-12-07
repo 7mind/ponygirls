@@ -12,10 +12,13 @@ import scala.util.control.NonFatal
 
 /** Evaluation entry point: deliberately not included in the production source directories.
   *
-  * It is of an embedding space of the stored form `piece` (`ch_embedding_spaces.vector_form`, migration 042): its own
+  * It is of an embedding space of the stored form `piece` (`ch_embedding_spaces.vector_form`, migration 043): its own
   * statements read a piece's vector in the piece's rows, as that form stores it (the corpus's `embedding`, which they
   * also compare with that of `ch_search_chunks`), and compute `halfDistance` by the expression of that form's vector
-  * index. A piece of a space of the form `text` has no vector in its rows. */
+  * index. A piece of a space of the form `text` has no vector in its rows. The two statements of the service that it
+  * captures ([[PostgresSearch.legacyStatement]], [[PostgresSearch.statement]]), both of a query that ranks by meaning,
+  * are built for that form, which the tool states and does not read from the registry: on a database whose
+  * configured space is of the form `text` they are not the statements that the service sends. */
 object SearchDiagnostics {
   private val dimensions = 768
   private val maximumInputBytes = 16L * 1024 * 1024
@@ -76,7 +79,7 @@ object SearchDiagnostics {
     }
     Check(catalog.size == request.expectedPublications.size, "diagnostic-catalog", "visible publication catalog mismatch")
     // Use the semantic legacy plan only: legacy hybrid changes rank denominators to the whole corpus.
-    val oracle = search.legacyStatement(request.principal, q.copy(mode = SearchMode.Semantic), Some(request.vector))
+    val oracle = search.legacyStatement(request.principal, q.copy(mode = SearchMode.Semantic), Some(request.vector), Some(StoredVector.Piece))
     val count = Sql.one(c, oracle.sql + " SELECT count(*) AS n,count(*) FILTER(WHERE vector_dims(embedding)<>768 OR vector_norm(embedding)=0) AS bad FROM corpus", oracle.args*) { r =>
       Check(r.getLong("bad") == 0, "diagnostic-corpus", "invalid corpus vector")
       r.getLong("n")
@@ -98,7 +101,7 @@ object SearchDiagnostics {
       FROM diagnostic_ranked x JOIN (SELECT *,row_number() OVER(ORDER BY score DESC,session_id) AS session_rank FROM sessions) winner USING(session_id)
       ORDER BY x.id""", List(q.query,vector))
     Check(exhaustive.size == count, "diagnostic-corpus", "oracle count mismatch")
-    val plan = search.statement(request.principal, q, Some(request.vector))
+    val plan = search.statement(request.principal, q, Some(request.vector), Some(StoredVector.Piece))
     val hasLexical = q.mode == SearchMode.Hybrid && q.query.nonEmpty
     val lexicalMembership = if(hasLexical) "EXISTS(SELECT 1 FROM lexical l WHERE l.id=x.id)" else "false"
     // All membership and score observations consume this one MATERIALIZED ann traversal.
