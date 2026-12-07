@@ -3527,6 +3527,29 @@ run" or "a run" without one of the two names is of an earlier run.
     to 20.0 s and of 9.6 to 10.4 s. No search was refused and no statement was cancelled: the longest statement, an
     exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
+  - *Where that time goes.* It is the count's and the exact pass's, in both forms: each of the two statements read all
+    1,858,117 search rows of the sessions that the reader may see, of which 4,375 or 2,232 passed the filter, because
+    it tests the filter for each search row, on metadata that it brings for that row (seen in the rehearsal's log for
+    a `project` filter; by the code the other filters of a search are tested for each search row too). So what the two
+    statements read follows what the reader may see and not what the filter leaves; the sample is a third of the
+    team's archive, and what the statements take on the whole of it, and whether each stays under the statement
+    timeout there, was not measured. The exact pass of the `text` space also joined every reference by a hash that
+    outgrew the role's 64 MB and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal
+    that did. The release before this one builds the count and the exact pass of a `piece` space over the same join
+    (read in its code; it answered no search in the rehearsal). The hybrid mode has the same count and exact pass
+    (read in the code; not asked). The archive search (the dashboard's list and its search with evidence) has a count
+    and an exact pass of its own for an operand whose first pass comes back short. Each of its restrictions is a
+    condition on a session's one row of the statement's corpus and names no search row, so it is decided once for each
+    session and not once for each search row, and the cause that the rehearsal showed for `search_sessions` is not in
+    its statements; whether its count and its exact pass read the search rows of the admitted sessions alone is
+    PostgreSQL's choice of a method for the join of the search rows to that row, which no run has shown (read in the
+    code; not asked in the rehearsal). The lexical mode has no such leg and sends neither statement (read in the
+    code); the rehearsal asked no word search, and what a word search for a text of many matches does under a filter
+    is in "Very frequent words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's
+    deployment on 2026-12-07, which ran the release before this one, a search by meaning with one tag as its filter
+    was answered `unavailable`, "operation failed", twice, the second time after about 45 s, and a word search with
+    the same tag was answered at once, with a total of 20: one deployment, one tag, one day, and no figure of the
+    archive beyond that.
 - **Not built.**
   - *An index for each owner.* All owners' vectors of a space are entries of the space's one index, as the owner
     decided. Its stated limits: a scan passes other owners' entries, which spend its budget, so its reach and its
