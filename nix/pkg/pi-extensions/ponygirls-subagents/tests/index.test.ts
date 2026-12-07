@@ -8,6 +8,7 @@ import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { Type, type TSchema } from "typebox";
 import { childToolSpec } from "../src/tools.ts";
+import { promptCacheWindowMs } from "../src/cache-window.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
 import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -300,6 +301,49 @@ test("wait_agent returns promptly when its tool call is aborted", async () => {
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
+});
+
+test("wait_agent ends while the prompt cache of the governing model's latest request is alive", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-cache-window-"));
+  const { tools, handlers, ctx } = await loadExtension(agentDir);
+  try {
+    await handlers.get("session_start")!({}, ctx);
+    // The governing model's request started long enough ago to leave this much of its cache window.
+    const leftMs = 400;
+    const askedMs = 5_000;
+    // As pi does: an event reaches the handler the extension registered for it, if it registered one.
+    await handlers.get("message_start")?.({ message: { role: "assistant", timestamp: Date.now() - (promptCacheWindowMs(undefined) - leftMs) } }, ctx);
+    const started = Date.now();
+    const res = await tools.get("wait_agent")!("t-cache", { condition: "activity", cursor: 1_000_000, timeout_ms: askedMs }, undefined, undefined, ctx);
+    const waited = Date.now() - started;
+    assert.match(res.content[0]!.text, /"reason":"timeout"/);
+    assert.ok(waited < askedMs - 1_000, `the wait outlasted the cache window: it took ${waited} ms with ${leftMs} ms of the window left`);
+    assert.ok(waited >= leftMs - 20, `the wait ended after ${waited} ms, before the ${leftMs} ms left of the window`);
+  } finally {
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("wait_agent lasts as asked when the governing session's cache entries live an hour", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-cache-window-long-"));
+  const before = process.env["PI_CACHE_RETENTION"];
+  process.env["PI_CACHE_RETENTION"] = "long";
+  t.after(() => {
+    if (before === undefined) delete process.env["PI_CACHE_RETENTION"];
+    else process.env["PI_CACHE_RETENTION"] = before;
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+  const { tools, handlers, ctx } = await loadExtension(agentDir);
+  await handlers.get("session_start")!({}, ctx);
+  t.after(() => handlers.get("session_shutdown")!({ reason: "quit" }, ctx));
+  const askedMs = 600;
+  // The same start as leaves 100 ms of the short window: with long retention most of an hour is left.
+  await handlers.get("message_start")?.({ message: { role: "assistant", timestamp: Date.now() - (promptCacheWindowMs(undefined) - 100) } }, ctx);
+  const started = Date.now();
+  const res = await tools.get("wait_agent")!("t-cache-long", { condition: "activity", cursor: 1_000_000, timeout_ms: askedMs }, undefined, undefined, ctx);
+  assert.match(res.content[0]!.text, /"reason":"timeout"/);
+  assert.ok(Date.now() - started >= askedMs - 20, `the wait ended after ${Date.now() - started} ms, before the ${askedMs} ms asked`);
 });
 
 test("a reload handoff that is never reattached retires its supervisor lease", async (t) => {

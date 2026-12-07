@@ -66,6 +66,7 @@ import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheWindows } from "./cache-window.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
@@ -326,6 +327,8 @@ interface AgentRuntime {
   checkpointing: Promise<void> | null;
   /** Child wait in progress: cancels its queued lease reacquisition. */
   leaseWaitCancel: (() => void) | null;
+  /** When the latest provider request of this agent's worker was admitted, which is just before it starts; null before any. */
+  providerRequestStartedAt: number | null;
   /** Post-generation continuation deferred until active descendants stop. */
   afterDescendants: (() => void) | null;
   /** Provider usage of the active generation as of its latest tool call. */
@@ -408,6 +411,13 @@ export interface SupervisorOptions {
   workerFactory?: WorkerFactory;
   now?: () => string;
   questionTtlMs?: number;
+  /**
+   * How long after the start of a provider request the next one must start to find the prompt cache, for the
+   * governing session and for workers; a wait ends within it. Absent: the short lifetime for both.
+   */
+  promptCacheWindows?: PromptCacheWindows;
+  /** The start of the governing model's latest provider request, null when none is known. Absent: none is known. */
+  governorRequestStartedAt?: () => number | null;
   /** Called (synchronously) after every published event; for coalesced UI refresh. */
   onChange?: () => void;
 }
@@ -489,6 +499,7 @@ function newRuntime(record: AgentRecord): AgentRuntime {
     workerBoot: null,
     checkpointing: null,
     leaseWaitCancel: null,
+    providerRequestStartedAt: null,
     afterDescendants: null,
     usageSnapshot: null,
     joinInterrupted: false,
@@ -589,6 +600,8 @@ export class Supervisor implements GateHost {
   private opts!: SupervisorOptions;
   private questionTtlMs!: number;
   private now!: () => string;
+  private promptCacheWindows!: PromptCacheWindows;
+  private governorRequestStartedAt!: () => number | null;
 
   constructor(options: SupervisorOptions) {
     this.rootId = options.rootId;
@@ -668,6 +681,8 @@ export class Supervisor implements GateHost {
       this.gate = new GateController(this);
       this.opts = options;
       this.questionTtlMs = options.questionTtlMs ?? QUESTION_TTL_MS;
+      this.promptCacheWindows = options.promptCacheWindows ?? { governor: promptCacheWindowMs(undefined), worker: promptCacheWindowMs(undefined) };
+      this.governorRequestStartedAt = options.governorRequestStartedAt ?? (() => null);
       this.now = options.now ?? (() => new Date().toISOString());
       this.replayJournal();
       this.store.append("root.init", { rootId: this.rootId, epoch: this.epoch, at: this.now() });
@@ -3088,6 +3103,8 @@ export class Supervisor implements GateHost {
       return denial === undefined ? owned : { ok: false, code: denial.code, error: denial.message };
     };
     const admission = check();
+    // Every admission but the authentication of a request already counted stands before a new request.
+    if (admission.ok && payload.reason !== "auth") rt.providerRequestStartedAt = Date.now();
     if (!admission.ok || rt.parentModel === null || rt.backend !== null || payload.reason !== "auth") return admission;
     const source = this.opts.parentModels;
     if (source === undefined) return { ok: false, code: "MODEL_UNAVAILABLE", error: "parent model authentication source is unavailable" };
@@ -4509,7 +4526,7 @@ export class Supervisor implements GateHost {
         condition,
         joinTaskRunIds,
         joinToken: randomUUID(),
-        timer: setTimeout(() => waiter.resolve(this.waitResult(waiter, false, "timeout", this.relevantRecords(waiter))), Math.min(Math.max(1, timeoutMs || WAIT_DEFAULT_MS), WAIT_MAX_MS)),
+        timer: setTimeout(() => waiter.resolve(this.waitResult(waiter, false, "timeout", this.relevantRecords(waiter))), this.cacheSafeTimeout(caller, Math.min(Math.max(1, timeoutMs || WAIT_DEFAULT_MS), WAIT_MAX_MS))),
         resolve: (r) => {
           clearTimeout(waiter.timer);
           const i = this.waiters.indexOf(waiter);
@@ -4521,6 +4538,13 @@ export class Supervisor implements GateHost {
       const immediate = this.checkWaitSatisfied(waiter);
       if (immediate) waiter.resolve(immediate);
     });
+  }
+
+  /** A wait's timeout, shortened so that the caller's next provider request starts within its prompt-cache window. */
+  private cacheSafeTimeout(caller: CallerId, askedMs: number): number {
+    if (isGovernor(caller)) return cacheSafeWaitMs(askedMs, this.governorRequestStartedAt(), Date.now(), this.promptCacheWindows.governor);
+    const rt = this.agents.get(caller);
+    return cacheSafeWaitMs(askedMs, rt === undefined ? null : rt.providerRequestStartedAt, Date.now(), this.promptCacheWindows.worker);
   }
 
   private waitResult(waiter: WaiterReg, completed: boolean, reason: WaitResult["reason"], relevant: JournalRecord[]): WaitResult {

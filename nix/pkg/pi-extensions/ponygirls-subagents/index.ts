@@ -26,6 +26,7 @@ import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+import { promptCacheWindowMs } from "./src/cache-window.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -131,6 +132,8 @@ interface SessionBinding {
   projectTrusted: boolean;
   /** Skills and context files pi loaded for the current run (what children can receive). */
   instructions: InstructionSet | null;
+  /** The start of the governing model's latest provider request; null before any. */
+  requestStartedAt: number | null;
   notices: NoticeDelivery;
   ui: ExtensionContext["ui"] | null;
   statusTimer: ReturnType<typeof setTimeout> | null;
@@ -322,6 +325,7 @@ export default function (pi: ExtensionAPI): void {
     const store = new FileRunStore(rootDir, sessionId);
     const binding: SessionBinding = {
       sessionId, rootDir, supervisor: null as unknown as Supervisor, model: null, modelRegistry: ctx.modelRegistry, backends, cwd: ctx.cwd, instructions: null,
+      requestStartedAt: null,
       projectTrusted: ctx.isProjectTrusted(),
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
@@ -355,6 +359,9 @@ export default function (pi: ExtensionAPI): void {
       workerCompaction: (model) => readParentCompaction({ cwd: binding.cwd, agentDir, projectTrusted: binding.projectTrusted }, model),
       // Each worker launch is told the governing session's trust in its project as last recorded here.
       workerProjectTrusted: () => binding.projectTrusted,
+      // Pi reads the retention of this process's cache entries from its environment; workers are launched without the variable.
+      promptCacheWindows: { governor: promptCacheWindowMs(process.env["PI_CACHE_RETENTION"]), worker: promptCacheWindowMs(undefined) },
+      governorRequestStartedAt: () => binding.requestStartedAt,
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;
         const base = binding.governingBaseCtx;
@@ -556,7 +563,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "wait_agent",
       label: "Wait for subagents",
-      description: "Wait for durable events after a cursor; returns a bounded event batch, messages addressed to you (with text), and a new cursor to pass next time. condition activity, any_settled, or all_settled; targets capture exact task-run ids (taskRunId null = the agent's current run; no targets = all unfinished runs). A child's question ends a settlement wait early with reason needs_response. New user input or Escape cancels the wait (children keep running).",
+      description: "Wait for durable events after a cursor; returns a bounded event batch, messages addressed to you (with text), and a new cursor to pass next time. condition activity, any_settled, or all_settled; targets capture exact task-run ids (taskRunId null = the agent's current run; no targets = all unfinished runs). A child's question ends a settlement wait early with reason needs_response. A wait can end with reason timeout before timeout_ms has passed, so that your next request still finds the prompt cache: wait again to go on waiting. New user input or Escape cancels the wait (children keep running).",
       parameters: waitParameters<TSchema>(Type),
       executionMode: "sequential",
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -854,6 +861,13 @@ export default function (pi: ExtensionAPI): void {
     if (!binding) return;
     // New user input cancels waits without cancelling children.
     binding.supervisor.cancelCallerWaits(caller);
+  });
+
+  // The prompt cache of the governing model lives from the start of its latest request; its waits end within that.
+  pi.on("message_start", (event, ctx) => {
+    if (event.message.role !== "assistant") return;
+    const binding = bindings.get(ctx.sessionManager.getSessionId());
+    if (binding) binding.requestStartedAt = event.message.timestamp;
   });
 
   pi.on("session_shutdown", async (event, ctx) => {

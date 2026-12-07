@@ -8,6 +8,7 @@ import type { GovernorContext, WorkerFactory, WorkerPort } from "../src/supervis
 import { Supervisor } from "../src/supervisor.ts";
 import type { WorkerEvent } from "../src/protocol.ts";
 import type { ToolRequest } from "../src/worker-launch.ts";
+import type { PromptCacheWindows } from "../src/cache-window.ts";
 import { InMemoryRunStore, type RunStore } from "../src/store.ts";
 import type { GoverningRegistry } from "../src/external-dispatcher.ts";
 import type { ParentModels } from "../src/parent-models.ts";
@@ -134,6 +135,8 @@ export function mkSup(opts: {
   workspace?: WorkspaceManager;
   governor?: () => GovernorContext;
   onChange?: () => void;
+  promptCacheWindows?: PromptCacheWindows;
+  governorRequestStartedAt?: () => number | null;
 }): { sup: Supervisor; dir: string; workers: CtlWorker[]; byAgent: (agentId: string) => CtlWorker[]; executors: { sandbox: DummyToolExecutor; host: DummyToolExecutor } } {
   const dir = opts.dir ?? testDir("subagents-ctl-");
   const policy = defaultSupervisorPolicy();
@@ -153,6 +156,8 @@ export function mkSup(opts: {
     governingRegistry: opts.governingRegistry,
     parentModels: opts.parentModels,
     onChange: opts.onChange,
+    promptCacheWindows: opts.promptCacheWindows,
+    governorRequestStartedAt: opts.governorRequestStartedAt,
     workerFactory: opts.factory ?? ((o) => {
       const w = new CtlWorker(o.agentId);
       workers.push(w);

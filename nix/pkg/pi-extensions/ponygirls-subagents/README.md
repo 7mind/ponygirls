@@ -609,6 +609,29 @@ uncertainty and a next task may proceed after terminal UNCERTAIN in host
 scope, with late billing preserved under the original identity; replays
 rebuild duplicate fencing and never re-account.
 
+## Waits and the prompt cache
+
+A provider keeps the prompt-cache entries of a conversation for a fixed time
+from the start of the request that last read them: five minutes by default,
+an hour with `PI_CACHE_RETENTION=long`. The request after a wait that outlasts
+them writes the whole prompt to the cache again. `wait_agent` therefore ends
+with reason `timeout` no later than that lifetime less 20 seconds after the
+start of the caller's latest provider request, even when `timeout_ms` asks for
+more (it takes at most 300 seconds). The model waits again, and that request
+refreshes the entries. When the window has passed already, or no request of the
+caller is known, the wait lasts as asked.
+
+- The governing session: the start is that of its model's latest answer, and
+  the lifetime follows `PI_CACHE_RETENTION` in Pi's environment.
+- A child: the start is the latest admission of a provider request of its
+  worker. Workers are launched without `PI_CACHE_RETENTION`, so their entries
+  live five minutes.
+
+The rule does not help where the next request is late for another reason: a
+tool call of the same turn that runs longer than the wait, a child that queues
+for a runnable slot after its wait, or a session that ended its turn and is
+woken by a notice later.
+
 ## Capacity recovery and retained models
 
 Before falling back to working alone, inspect `list_agents` and the capacity

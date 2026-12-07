@@ -227,7 +227,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
       };
     case "wait_agent":
       return {
-        description: "Wait for durable events after a cursor; returns a bounded batch, messages addressed to you (with text), and a new cursor. condition activity, any_settled, or all_settled (targets capture exact task-run ids). Your runnable slot is released while you wait.",
+        description: "Wait for durable events after a cursor; returns a bounded batch, messages addressed to you (with text), and a new cursor. condition activity, any_settled, or all_settled (targets capture exact task-run ids). A wait can end with reason timeout before timeout_ms has passed, so that your next request still finds the prompt cache: wait again to go on waiting. Your runnable slot is released while you wait.",
         parameters: waitParameters(T),
       };
     case "list_agents":
