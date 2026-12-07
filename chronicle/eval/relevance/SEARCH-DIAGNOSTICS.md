@@ -12,6 +12,12 @@ references stay in that file). The helper never initializes/migrates the databas
 starts a worker, ingests content or calls a model. Supply real 768-dimensional
 query embeddings generated separately using that configuration's actual model.
 
+The tool of this release reads a database on which a server of this release has
+started (its registry of embedding spaces has the column `vector_form`, which
+migration 044 adds) and whose configured space is of the form `piece`; another
+is refused (`diagnostic-database-before-044`, `diagnostic-space-form-text`), and
+the remedy for an earlier database is one start of this release's server on it.
+
 Two limits of the inputs, as read in the code and not repaired here. The
 configuration must declare its embedding identity in the file: the tool reads it
 with `Config.load`, which refuses (`config`) an `embedding` block with
