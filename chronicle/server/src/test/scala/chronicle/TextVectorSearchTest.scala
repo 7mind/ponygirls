@@ -188,6 +188,35 @@ final class TextVectorSearchTest extends munit.FunSuite {
     assertEquals(store.search.search("c",semantic,Some(east)).hits.map(_.session.id),List(foreign))
   }}
 
+  test("SV.R10: the predicate stands before the limit: an entry's pieces that the reader's filter leaves out take no place of its pieces that the filter admits: of one text of an owner in two sessions of two projects, as many pieces in each as a window holds, a filter by the project of the session that is later in the order of ties leaves the leg that session's pieces, all of them and in that order") { text { (store,space) =>
+    val each=SearchPolicy.candidatesPerLeg
+    // Two sessions of owner a in two projects, each with a window's number of pieces of the one text: one entry of
+    // the space's index, of twice as many pieces as the leg's limit.
+    val projects=List("one","other").map { project =>
+      val base=Fixtures.snapshot()
+      store.postgres.ingest("a",base.copy(metadata=base.metadata.copy(project=Some(project),tags=Nil))).sessionId -> project
+    }.toMap
+    val claims=List.fill(2)(store.postgres.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get)
+    assertEquals(claims.map(_.sessionId).toSet,projects.keySet)
+    claims.foreach(claim => store.storePublication(claim,List.tabulate(each)(_ => IndexedChunk(Chunk(UUID.randomUUID(),claim.sessionId,"a text of two windows of pieces","synthetic",Nil,Nil,0.0),east))))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    assertEquals(store.textVectors.size,1,"one vector for the text")
+    // The order of ties begins with the session's id: which of the two sessions is the later one is read from the
+    // ids that they were given, and the filter names that session's project. The entry's first pieces in the order
+    // of ties, as many as the limit, are then all of the session that the filter leaves out.
+    val List(earlier,later)=projects.keys.toList.sortBy(_.toString)
+    assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT session_id FROM ch_search_chunks ORDER BY session_id")(_.getObject(1,classOf[UUID]))),List(earlier,later),"as PostgreSQL orders the two ids")
+    val admitted=pieces(store,later)
+    assertEquals((pieces(store,earlier).size,admitted.size),(each,each))
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      val held=window(store,"a",meaning(mode,none.copy(project=Some(projects(later)))),east,None)
+      assertEquals(held.size,each,s"$mode: the leg's rows are as many as the filter admits of the entry's pieces, up to the limit")
+      assertEquals(held,admitted,s"$mode: every row is of the session that the filter admits, in the order of ties, and none of the other")
+    }
+    val found=store.search.search("a",meaning(SearchMode.Semantic,none.copy(project=Some(projects(later)))),Some(east))
+    assertEquals((found.hits.map(_.session.id),found.total),(List(later),1))
+  }}
+
   /** Two sessions of owner a with one text, published under the fixture's space, of the form `first`: the one that
     * will wait with the vector nearest to the query, the other with a farther one. Then the store as the process
     * under another space of the same dimensions has it, that space registered in the form `second`: there the one is
