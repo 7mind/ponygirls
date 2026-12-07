@@ -34,8 +34,20 @@
 # difference is asserted (`ok - …`); where they are silent the script prints what happened (`recorded - …`) and asserts
 # nothing. A step that does not go as the texts say is a failure to be read: no line is changed to fit it.
 # Exit status: 0, the way back was open and every step went as the texts say; 3, `closed`: the texts close the way back,
-# and the previous release's refusal, where they give one, was as they say; anything else is a failure (1 an assertion,
-# 2 an input that the script refuses or does not cover).
+# and the previous release's refusal, where they give one, was as they say; anything else is a failure.
+#   2  the script itself refuses the run or does not cover it, and says so in one line before any server is started:
+#      `refused - …` or `not covered - …` from the program (a fixture that is not the wrapper's; a PREVIOUS_REV that
+#      is no full id of a commit of this repository, or that has a migration which this tree lacks; a migration of
+#      the difference that has a down- script and no line in the table below; model-change where this tree's example
+#      declares no `embedding.revision`; EARLIER_SPACE against the rule below; same-model with two declared
+#      identities), or the shell's line for a value of REHEARSED_UPGRADE that is neither of the two, and for no psql
+#      or no git;
+#   1  an assertion failed (the line that it would have printed, as an AssertionError), or the program ended in an
+#      error of its own.
+# Two wrong inputs do not end with 2. A required variable that is not set ends the shell before the program, with the
+# variable's line and the shell's own status (1 from the bash that this was run with). An executable's path that does
+# not exist ends the program with Python's error, status 1. A signal (TERM, HUP, INT) ends the run with 128 plus its
+# number.
 #
 # REHEARSED_UPGRADE says which upgrade step 2 is. It has no default:
 #   same-model    this release keeps the embedding identity of the previous one. The way back is expected open, and the
