@@ -10,6 +10,8 @@ import java.sql.{Connection,ResultSet}
 import java.util.{Base64,Locale,UUID}
 import scala.util.Try
 
+/** The vector of a term's text (TextTerm.text; ParsedArchiveExpression.textOperands): `operand` is that text. Two terms
+  * of one text have one vector. */
 final case class ArchiveVector(operand: String,values: List[Double])
 /** How an archive index ranks a relevance-ordered page. The rule is the backend's (owner decision Q254), so a relevance
   * cursor names the rule that produced the score it carries and an index refuses the cursor of any other rule
@@ -58,21 +60,26 @@ object ArchiveRanking {
   *    revision like any other instant, where no message has a time and the metadata no end; and a bound may be any
   *    instant. A page compares and orders the times as numbers, so none fails for a stored time or for a bound.
   *  - '''The expression''' (ArchiveExpression) is a Boolean formula over fields and text operands. A field means what
-  *    [[ArchiveRows.holds]] says of the row. A text operand selects, by the expression's mode: in `Lexical` the heads
+  *    [[ArchiveRows.holds]] says of the row. A text operand is a ''term'' ([[TextTerm]]): in `Semantic` and `Hybrid`
+  *    the items that were typed together without a written operator, as one operand with one text; in `Lexical` one
+  *    item (owner decisions Q111 and Q112; the grammar is ExpressionSyntax.Dialect.Archive). A term selects, by the
+  *    expression's mode: in `Lexical` the heads
   *    that hold it ([[ArchiveProjection.holds]]: its fold occurs in a stored fragment of a metadata value or of a
   *    message's text), an exact rule over every head whose owner's indexing is on; in `Semantic` the sessions with a
-  *    piece in the operand's ''candidate window'', which is at most [[SearchPolicy.candidatesPerLeg]] pieces nearest to
-  *    the operand's vector among the pieces of the published generations of the universe's sessions whose owner's
-  *    indexing is on and whose rows pass the expression's required field conjuncts
+  *    piece in the term's ''candidate window'', which is at most [[SearchPolicy.candidatesPerLeg]] pieces nearest to
+  *    the vector of the term's text among the pieces of the published generations of the universe's sessions whose
+  *    owner's indexing is on and whose rows pass the expression's required field conjuncts
   *    (ParsedArchiveExpression.candidateFilter); in `Hybrid` the sessions of that window and the sessions that the
-  *    operand's words select: those with a piece of the published generation, or with a metadata value of the head,
-  *    that matches the operand in the backend's language of words (which words a text has and how they are compared
-  *    is the backend's, owner decisions Q254 and Q70; the cut `WordRule` is there for every backend), among the
-  *    universe's sessions whose owner's indexing is on. This part has no window: it is complete. A window is complete
-  *    or the read fails: when no more pieces than its bound qualify, all of them are in it; a backend that cannot give
-  *    an operand its nearest pieces fails `unavailable` and returns no partial page. `NOT` excludes what an operand
-  *    retrieved. An expression with a
-  *    text operand in a semantic mode needs each operand's vector (`unavailable` without one) and fails as
+  *    term's words select: those with ONE piece of the published generation, or with ONE metadata value of the head,
+  *    that matches every item of the term in the backend's language of words (which words a text has, how they are
+  *    compared and what a quoted item asks beyond its words is the backend's, owner decisions Q254 and Q70; the cut
+  *    `WordRule` is there for every backend), among the universe's sessions whose owner's indexing is on. A session
+  *    that holds one item in one piece and another item in another piece is not selected by the term's words; a
+  *    written AND between the items asks for each by itself. This part has no window: it is complete. A window is
+  *    complete or the read fails: when no more pieces than its bound qualify, all of them are in it; a backend that
+  *    cannot give a term its nearest pieces fails `unavailable` and returns no partial page. `NOT` excludes what a
+  *    term retrieved. An expression with a
+  *    term in a semantic mode needs the vector of each term's text (`unavailable` without one) and fails as
   *    `SearchIndex.search` does for a reader that is no enabled user, while a session of the reader is pending after
   *    a change of the embedding model, and for a profile that is not registered.
   *  - '''The count and its scope.''' `total` counts every row the expression selects, not the page. `textScope` says
@@ -97,8 +104,8 @@ trait ArchiveIndex {
   /** The rule that ranks this index's relevance-ordered pages, as its cursors name it. */
   def ranking: ArchiveRanking
   /** One page of the archive: at most `query.limit` rows (1 to 100, else `invalid`) after the cursor's position.
-    * `parsed` is `query.expression` parsed; `vectors` holds the vector of each of its text operands when its mode is not
-    * `Lexical`. Charges nothing. */
+    * `parsed` is `query.expression` parsed; `vectors` holds the vector of the text of each of its terms
+    * (`parsed.textOperands`) when its mode is not `Lexical`. Charges nothing. */
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult
   /** The page [[browse]] answers for the same arguments (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else
     * `invalid`), with one entry of evidence for each of its rows, in their order: at most
@@ -110,14 +117,16 @@ trait ArchiveIndex {
     *    expression and then by the messages' positions; each is the head's view and the span of the operand's first
     *    occurrence in that message, [[TextFold.occurrence]], in UTF-8 bytes of the stored text. A head that holds an
     *    operand only in its metadata has no literal evidence.
-    *  - ''Word'' evidence (`Hybrid` mode): for each text operand that is not negated, in their order, the piece of the
-    *    lowest ordinal that matches it: the published view and the bytes where the operand stands in the piece's text
-    *    ([[WordRule.place]]), else the piece's span; its kind is `Literal`.
+    *  - ''Word'' evidence (`Hybrid` mode): for each term that is not negated, in their order, the piece of the
+    *    lowest ordinal that holds every item of it: the published view and the bytes where the first item, in typed
+    *    order, that stands in the piece's text stands ([[WordRule.place]]), else the piece's span; its kind is
+    *    `Literal`. One place a term.
     *  - ''Semantic'' evidence (not in `Lexical` mode): of the session's pieces in the operands' candidate windows, the
     *    nearest to their operand's vector first (then by the operands' order, the piece's ordinal and its id): each is
     *    the published view, the piece's summary and its spans in their order. A piece is read through its view as the
     *    session reads read one, so a retired or leftover generation fails the read as it fails them.
-    *  - Word or literal places first, then semantic pieces not already shown, up to the bound.
+    *  - Word or literal places first, then semantic pieces not already shown, up to the bound. The operand a place
+    *    shows is the text of its term.
     *
     * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
     * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
@@ -208,26 +217,38 @@ private[chronicle] object LexicalCandidates {
     value.sliding(trigramWidth).filter(_.forall(ch => ch>='a' && ch<='z' || ch>='A' && ch<='Z' || ch>='0' && ch<='9')).map(_.toLowerCase(Locale.ROOT)).distinct.take(minimumTrigrams).size==minimumTrigrams
   def pattern(value: String): String = "%"+value.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
 }
-/** PostgreSQL's query of a text operand's words in `Hybrid` mode (word-search specification, R7, R8, R41): the operand's
-  * words as a phrase or, when the operand has parts of its own and the `english` configuration drops none of them, its
-  * parts as a phrase. Whether a part is dropped is asked of PostgreSQL: the parts read with `english` and read with
-  * `simple`, which has no stop word, have the same number of query nodes. */
+/** PostgreSQL's query of a term's words in `Hybrid` mode (word-search specification, R7, R8, R41; owner decisions Q111
+  * and Q112). Of one item: its words as a phrase or, when the item has parts of its own and the `english` configuration
+  * drops none of them, its parts as a phrase. Whether a part is dropped is asked of PostgreSQL: the parts read with
+  * `english` and read with `simple`, which has no stop word, have the same number of query nodes. Of a term: the `&&`
+  * of the queries of its items, so that ONE word list has to hold every item; the query of a term of one item is that
+  * item's, as it was before terms. */
 private[chronicle] object OperandWords {
   private val phrase="phraseto_tsquery('english',?)"
-  /** The query as an SQL expression with its arguments; none for an operand without a word, which has no word part. */
-  def query(operand: String): Option[ArchiveSql] = {
-    val words=WordRule.words(operand).mkString(" "); val parts=WordRule.parts(operand).mkString(" ")
+  /** An item's query as an SQL expression with its arguments; none for an item without a word. */
+  def query(item: String): Option[ArchiveSql] = {
+    val words=WordRule.words(item).mkString(" "); val parts=WordRule.parts(item).mkString(" ")
     if(words.isEmpty) None
     else if(parts==words) Some(ArchiveSql(phrase,List(words)))
     else Some(ArchiveSql(s"CASE WHEN numnode($phrase)=numnode(phraseto_tsquery('simple',?)) THEN $phrase||$phrase ELSE $phrase END",List(parts,parts,words,parts,words)))
   }
+  /** A term's query; none for a term none of whose items has a word, which has no word part. An item without a word
+    * adds nothing, and an item typed twice is asked once. An item all of whose words the `english` configuration drops
+    * has a query that is empty, and PostgreSQL's `&&` with an empty query is its other side: such an item adds nothing
+    * either, and a term of such items alone has a query that no list matches. */
+  def query(term: TextTerm): Option[ArchiveSql] = term.items.map(_.text).distinct.flatMap(query(_: String)) match {
+    case Nil => None
+    case List(one) => Some(one)
+    case several => Some(ArchiveSql(several.map(item => s"(${item.text})").mkString("&&"),several.flatMap(_.args)))
+  }
 }
 object PostgresArchiveIndex {
-  /** PostgreSQL's ranking of a relevance-ordered page, `postgres-words-1`: for each text operand that is not negated,
-    * 1/61 for a literal match (`Lexical`) or a word match (`Hybrid`) and 1/(60+rank) for the session's rank by its
-    * nearest piece in the operand's window, summed as PostgreSQL `numeric`; a cursor carries the sum's text, a decimal
-    * fraction of at most 40 digits. */
-  val ranking: ArchiveRanking = ArchiveRanking.named("postgres-words-1",ArchiveRanking.unnamed.score)
+  /** PostgreSQL's ranking of a relevance-ordered page, `postgres-terms-1`: for each term that is not negated, 1/61
+    * for a literal match (`Lexical`) or a word match (`Hybrid`) and 1/(60+rank) for the session's rank by its nearest
+    * piece in the term's window, summed as PostgreSQL `numeric`; a cursor carries the sum's text, a decimal fraction of
+    * at most 40 digits. Its predecessor `postgres-words-1` summed the same for every item of what is now one term: a
+    * cursor that names it is of another rule, and is refused. */
+  val ranking: ArchiveRanking = ArchiveRanking.named("postgres-terms-1",ArchiveRanking.unnamed.score)
 }
 final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends ArchiveIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
@@ -244,7 +265,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * port's order. The only copy of a session's tags in a page, so the only one a search's page is charged for. */
   private val shownTags = s"to_json(c.tags[1:${ArchiveRows.shownTags}]) AS tag_values"
   private val wordWitnesses = "word_witnesses"
-  /** `literalPositions`: by text operand index, the first matching message positions of the head's epoch, for the operands
+  /** `literalPositions`: by term index, the first matching message positions of the head's epoch, for the terms
     * whose candidates name every match (none for a legacy head). */
   private[chronicle] final case class PageRow(value: ArchiveRow,key: Option[String],relevanceScore: Option[String],witnesses: List[ArchiveSemanticWitness],literalPositions: Map[Int,List[Int]],wordWitnesses: List[ArchiveWordWitness],indexingAllowed: Boolean)
   private def insensitive(column: String,value: String): ArchiveSql = ArchiveSql(s"COALESCE(lower(($column) $unicode)=lower(? $unicode),false)",List(value))
@@ -320,19 +341,23 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   }
   private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor]): ArchiveSql =
     compile(reader,query,parsed,vectors,position,false)
-  /** The positive text operands (indexes) whose matching fragments the page query holds (`e$i`). */
+  // A term is known by its place in `parsed.terms` (its index): the relations of a statement, the witnesses of a page
+  // row and the legs carry that index, and a text node of the expression finds it by its name
+  // (ParsedArchiveExpression.termIndex). Only a term's vector is found by a string, the term's text, which two terms
+  // of different items may share: they have one vector, and each its own relations.
+  /** The terms (indexes) that are not negated and whose matching fragments the page query holds (`e$i`). */
   private def literalCandidates(parsed: ParsedArchiveExpression): List[Int] =
     if(parsed.mode!=SearchMode.Lexical) Nil
-    else positive(parsed.expression,false).distinct.map(parsed.textOperands.indexOf).filter(index => LexicalCandidates.trigrams(parsed.textOperands(index)))
+    else positiveTerms(parsed).filter(index => LexicalCandidates.trigrams(parsed.terms(index).text))
   private def literalPositions(index: Int): String = s"literal_positions_$index"
-  /** The word part of each text operand of a hybrid expression, by operand index: none for an operand without a word,
-    * and none in another mode. */
+  /** The word part of each term of a hybrid expression, by term index: none for a term without a word, and none in
+    * another mode. */
   private def wordQueries(parsed: ParsedArchiveExpression): Map[Int,ArchiveSql] =
-    if(parsed.mode!=SearchMode.Hybrid) Map.empty else parsed.textOperands.zipWithIndex.flatMap((operand,index) => OperandWords.query(operand).map(index -> _)).toMap
-  /** The text operands (indexes) that are not negated and have a word part, in the operands' order. */
+    if(parsed.mode!=SearchMode.Hybrid) Map.empty else parsed.terms.zipWithIndex.flatMap((term,index) => OperandWords.query(term).map(index -> _)).toMap
+  /** The terms (indexes) that are not negated and have a word part, in the terms' order. */
   private def wordOperands(parsed: ParsedArchiveExpression): List[Int] = {
     val words=wordQueries(parsed)
-    positive(parsed.expression,false).distinct.map(parsed.textOperands.indexOf).filter(words.contains)
+    positiveTerms(parsed).filter(words.contains)
   }
 
   // Keep source metadata in the ACL-visible corpus. Only the indexed publication and text memberships are gated.
@@ -373,7 +398,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
   }
 
-  /** `passes`: semantic operands (by index) evaluated otherwise than by the first pass through the index. */
+  /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index. */
   private def compile(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],witnesses: Boolean,passes: Map[Int,LegPass]=Map.empty): ArchiveSql = {
     val ranked=relevanceOrdered(query,parsed)
     val semantic=parsed.mode!=SearchMode.Lexical
@@ -383,7 +408,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val ctes=List.newBuilder[String]; ctes+=(if(words.isEmpty) corpus else corpus(",i.words AS metadata_words"))
     val args=List.newBuilder[Sql.Param]; args++=List(reader,reader,reader)
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
-    parsed.textOperands.zipWithIndex.foreach { case (operand,index) =>
+    parsed.terms.zipWithIndex.foreach { case (term,index) =>
+      // What a term is to the literal relations and to the embedder: in `Lexical` mode its one item.
+      val operand=term.text
       if(lexical) {
         // Lexical v1 already folds whole fields before fragmentation; folding again transforms every candidate on reads.
         // Keep single-key and unextractable patterns on the early-exit path; bind multi-key scans before the corpus join.
@@ -397,7 +424,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       }
       // The sessions with a piece of their published generation whose word list matches, each with the lowest ordinal of
       // such a piece, and the heads with a metadata value whose list matches. No window and no profile: a list has no vector.
-      // The operand's query is a row of its own, which both parts read through a sub-select: written into their
+      // A list matches a term when it holds every item of it (OperandWords.query): the index answers the conjunction, so
+      // what is read of a term of several items is the lists that hold them all.
+      // The term's query is a row of its own, which both parts read through a sub-select: written into their
       // predicates, a generic plan would compute it again for every row it rechecks or filters.
       words.get(index).foreach { asked =>
         val query=s"(SELECT query FROM q$index)"
@@ -420,15 +449,14 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
         }
       }
     }
-    def membership(operand: String): ArchiveSql = {
-      val index=parsed.textOperands.indexOf(operand)
-      Check(index>=0,"query","unregistered text operand")
+    def membership(name: String): ArchiveSql = {
+      val index=parsed.termIndex(name)
       val parts=(if(lexical) List(s"EXISTS(SELECT 1 FROM l$index WHERE id=c.id)") else Nil)++(if(words.contains(index)) List(s"EXISTS(SELECT 1 FROM w$index WHERE session_id=c.id)",s"EXISTS(SELECT 1 FROM v$index WHERE id=c.id)") else Nil)++
         (if(semantic) List(s"EXISTS(SELECT 1 FROM a$index WHERE session_id=c.id)") else Nil)
       ArchiveSql(parts.mkString("("," OR ",")"),Nil)
     }
     val compiled=expression(parsed.expression,membership)
-    val positives=positive(parsed.expression,false).distinct.map(parsed.textOperands.indexOf)
+    val positives=positiveTerms(parsed)
     val terms=List.newBuilder[String]; terms+="0::numeric"
     val joins=List.newBuilder[String]
     if(ranked) positives.foreach { index =>
@@ -449,7 +477,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     def anyWorded(prefix: String,column: String): List[String] = worded.map(i => s"EXISTS(SELECT 1 FROM $prefix$i WHERE $column=c.id)")
     val pieceMatch=(anyWorded("w","session_id"):+semanticMatch).mkString("("," OR ",")")
     val valueMatch=if(worded.isEmpty) "false" else anyWorded("v","id").mkString("("," OR ",")")
-    val matchedView=if(hybrid && parsed.textOperands.nonEmpty) s"CASE WHEN $pieceMatch THEN c.indexed_revision WHEN $valueMatch THEN c.revision END AS matched_revision,CASE WHEN $pieceMatch THEN c.generation END AS matched_generation"
+    val matchedView=if(hybrid && parsed.terms.nonEmpty) s"CASE WHEN $pieceMatch THEN c.indexed_revision WHEN $valueMatch THEN c.revision END AS matched_revision,CASE WHEN $pieceMatch THEN c.generation END AS matched_generation"
       else s"CASE WHEN $lexicalMatch THEN c.revision WHEN $semanticMatch THEN c.indexed_revision END AS matched_revision,CASE WHEN NOT $lexicalMatch AND $semanticMatch THEN c.generation END AS matched_generation"
     val score=terms.result().mkString("+")
     val (columnKey,numeric)=sort(query)
@@ -472,14 +500,14 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       val candidates=positives.map(i => s"SELECT $i AS operand,id,ordinal,distance FROM a$i WHERE session_id=page.id").mkString(" UNION ALL ")
       s"(SELECT coalesce(jsonb_agg(to_jsonb(w)), '[]'::jsonb) FROM (SELECT operand,id,page.indexed_revision AS revision,page.generation AS generation FROM ($candidates) candidates ORDER BY distance,operand,ordinal,id LIMIT ${ArchiveSearchPolicy.maximumMatches}) w)"
     } else "'[]'::jsonb"
-    // The word witnesses of a page row: for the operands that are not negated, in their order, the lowest ordinal of a
-    // matching piece of the row's published generation; as many as a row has matches at most.
+    // The word witnesses of a page row: for the terms that are not negated, in their order, the lowest ordinal of a
+    // piece of the row's published generation that holds every item of the term; as many as a row has matches at most.
     val wordReferences=if(witnesses && worded.nonEmpty) {
       val candidates=worded.zipWithIndex.map((i,place) => s"SELECT $place AS place,$i AS operand,ordinal FROM w$i WHERE session_id=page.id").mkString(" UNION ALL ")
       s",(SELECT coalesce(jsonb_agg(jsonb_build_object('operand',w.operand,'ordinal',w.ordinal) ORDER BY w.place),'[]'::jsonb) FROM (SELECT place,operand,ordinal FROM ($candidates) candidates ORDER BY place LIMIT ${ArchiveSearchPolicy.maximumMatches}) w) AS $wordWitnesses"
     } else ""
-    val legRows=if(semantic) parsed.textOperands.indices.map(index => s",(SELECT count(*) FROM a$index) AS ${annRows(index)}").mkString else ""
-    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$wordReferences$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(parsed.textOperands)++cursor.args++List(query.limit+1))
+    val legRows=if(semantic) parsed.terms.indices.map(index => s",(SELECT count(*) FROM a$index) AS ${annRows(index)}").mkString else ""
+    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$wordReferences$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(index => parsed.terms(index).text)++cursor.args++List(query.limit+1))
   }
   private def row(r: ResultSet): ArchiveRow = {
     val id=r.getObject("id",classOf[UUID])
@@ -520,8 +548,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   }
   private[chronicle] def execute(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],materialization: Option[ReadMaterialization]): (ArchiveResult,List[PageRow]) = {
     ArchivePaging.page(query.limit)
-    val bounded=parsed.mode!=SearchMode.Lexical && parsed.textOperands.nonEmpty
-    if(parsed.mode!=SearchMode.Semantic && parsed.textOperands.nonEmpty)
+    val bounded=parsed.mode!=SearchMode.Lexical && parsed.terms.nonEmpty
+    if(parsed.mode!=SearchMode.Semantic && parsed.terms.nonEmpty)
       ArchiveSearchPolicy.configureLexical(c)
     if(bounded) {
       IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred)
@@ -529,7 +557,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     }
     val ranked=relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
-    val legs=if(bounded) parsed.textOperands.indices.toList else Nil
+    val legs=if(bounded) parsed.terms.indices.toList else Nil
     lazy val visible=visibleCount(c,reader,parsed)
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
