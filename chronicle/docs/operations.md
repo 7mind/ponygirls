@@ -164,7 +164,9 @@ connection pool), each statement of 500 rows committed.
   rows sit in less than 2 % of the table's pages, PostgreSQL skips the index and their entries stay until a later vacuum
   crosses that line — at the production table's ≈ 11 rows per page that is fewer than ≈ 20,000 entries, below the scan
   budget, while `vacuum_index_cleanup = on` would make every vacuum of the table (also those its inserts trigger) walk
-  the whole index.
+  the whole index. This paragraph is of an embedding space of the form `piece`, whose vector index holds the search
+  rows. A search row of a space of the form `text` holds no vector and is an entry of no vector index: that space's
+  index has one entry for each stored vector ("Vectors of a `text` space (migration 043)").
 - **Disk.** A re-published session's staged rows exist beside its published ones until the switch (twice its index rows
   during its publication). Earlier generations' chunk and passage rows stay, as before, without their vectors (from
   migration 039 on: "Vectors of pieces that search no longer serves" below); those an explicit rebuild retires are
@@ -232,7 +234,9 @@ written with its rows before it.
   decides), and nothing else before the cut: **append publication work = the addition plus the passage still open at the
   cut (clone: p99 20 windows / 1,210 pieces, max 64 windows / 3,858 pieces)**; such an append costs that passage's
   pieces (about 64 a window) in rows, HNSW insertions, retired search rows and their vacuum. Passages end where the
-  annotator closes them; nothing bounds their length.
+  annotator closes them; nothing bounds their length. In an embedding space of the form `text` a piece that is written
+  again takes the reference of the piece that it is written from: no vector is copied, and no entry of the vector
+  index is added for it ("Vectors of a `text` space (migration 043)").
 - **Finite metadata horizon (behaviour change for newly published content):** opt-in; its effect on real-model relevance
   is not measured (scripted mechanism result only: reports/ingest-c/REL/RESULTS.md); on the clone it would save ≈ 2 % of
   append work. With `metadataHorizonWindows` H (for example 16) a piece carries its passage's summary and tags as they
@@ -1431,6 +1435,11 @@ run can still present a claim.
   that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search
   reads vectors from `ch_search_chunks` only, which this release does not change. An earlier generation cannot be made
   searchable again without embedding its texts again. A rebuild's retirement deletes the chunks themselves, as before.
+  What this section says of a piece's vector is said of an embedding space of the form `piece`. A piece of a space of
+  the form `text` has NULL in `ch_chunks.embedding` from its first write, whether search serves it or not: where a
+  retirement of this section clears a vector, it deletes that piece's reference, by the same rule and in the same
+  units, and the script below counts such a piece under `chunks.cleared` and finds nothing of it to clear ("Vectors
+  of a `text` space (migration 043)").
 - **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
   no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
   takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
@@ -2803,9 +2812,8 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     `ch_chunks.embedding` and in `ch_search_chunks.embedding`, and the semantic legs of the space go through
     `ch_search_hnsw_d<d>`, the index over the search rows of its `<d>` dimensions. What the sections of earlier
     migrations say of a piece's vector, of its clearing and of that index ("Upgrading to streamed indexing",
-    "Incremental publication", "Vectors of pieces that search no longer serves") is said of this form, and so is
-    what "Indexed retrieval and SSD tuning" says of the rerank by full-precision distance and of the stored
-    original vectors.
+    "Incremental publication", "Vectors of pieces that search no longer serves") is said of this form, as each of
+    them says at its place.
   - `text`: an owner's pieces of one text have one stored vector, as 2-byte floats (pgvector's `halfvec`), in the
     space's *vector table*, with one entry of the space's own vector index. A second table, the *reference table*,
     has a row for each piece that has a vector: the piece's chunk, its owner and the key of its text. A piece has a
@@ -2859,13 +2867,15 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
 - **What a start does with them.** A start under a `text` space builds no index over `ch_search_chunks` and is
   not asked for one: the gate of "The vector index of the configured dimensions" above is of a configured space of
   the form `piece`. Under the start lock it looks for the space's five objects in the catalogue, in the schema
-  where it makes its relations:
+  where it makes its relations, and it knows whether the space had its row before this start:
 
   | The catalogue has | The start |
   |---|---|
   | none of the five, and the start itself registers the space | makes the five, empty, in its first transaction: nothing is scanned or built over rows |
   | all five, both indexes valid | executes none of the five statements and asks for no lock of the tables |
   | both tables and the trigger, an index of the two missing or invalid | is refused `migration-required`, with the operator's statements in the refusal. Nothing is made |
+  | a table or the trigger missing while another of the five is there | is refused `migration-required`, with which of the two tables and the trigger the catalogue has, and the remedy: the database restored from a backup that has them. Nothing is made |
+  | none of the five, for a space that had its row before this start | is refused as in the row before it. Nothing is made, by this start or by a later one |
 
   The refusals as a start prints them, of a missing vector index and of an invalid one (an interrupted concurrent
   build):
@@ -2879,13 +2889,38 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   EXISTS ch_text_pieces_<s>_text ON ch_text_pieces_<s>(owner,text_key);`. In the run each refusal's statements,
   executed as the role that owns the tables, were followed by a start that succeeded. Where an index of another
   relation has the name of one of the space's two indexes, the start is refused `migration-required` likewise, and
-  its text says how to free the name. A second `text` space whose id begins with the same 32 digits as a
-  registered one's is refused `internal` at every start under it; a start's line carries the text of a
-  `migration-required` or a `config` refusal only, so that line has the code alone.
+  its text says how to free the name.
+
+  The refusal for a table or the trigger, as `migrate` printed it where the reference table had been dropped by hand
+  (it went with its trigger; where both tables had been dropped, `serve` printed the line that `migrate` printed):
+
+  ```
+  chronicle failure stage=migrate code=migration-required error=DomainError message="the embedding space <id> of the form text has not all of its two tables and its trigger: the vector table ch_text_vectors_<s> exists, the reference table ch_text_pieces_<s> is missing, its trigger ch_text_pieces_<s>_removed is missing; a start makes them together, with their indexes, when it registers a space, and gives none of them back; before starting this release, restore the database from a backup that has them"
+  ```
+
+  Each of the three is `exists` or `is missing` as the catalogue has it. Where the trigger alone had been dropped
+  the line had `exists`, `exists`, `is missing`; where both tables had been dropped and none of the five was left it
+  had `is missing` three times, at a first start and at a second, and neither start made anything. What the
+  catalogue has of a space's five is read with two statements:
+
+  ```sql
+  SELECT c.relname, c.relkind, i.indisvalid FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid=c.oid WHERE c.relname IN ('ch_text_vectors_<s>','ch_text_vectors_<s>_hnsw','ch_text_pieces_<s>','ch_text_pieces_<s>_text') ORDER BY 1;
+  SELECT tgname FROM pg_trigger WHERE tgname='ch_text_pieces_<s>_removed' AND NOT tgisinternal;
+  ```
+
+  The first returns a row for each of the four relations that is there (`r` for a table, `i` for an index, with `t`
+  where the index is valid), the second the trigger's name where it is there. For a space that has its five they
+  return four rows and one. After the reference table was dropped they returned the vector table and its index,
+  and no trigger; after both tables were dropped, no row.
+
+  A second `text` space whose id begins with the same 32 digits as a registered one's is refused `internal` at
+  every start under it; a start's line carries the text of a `migration-required` or a `config` refusal only, so
+  that line has the code alone.
 - **The tables are not dropped by hand.** Nothing of the service drops a table or an index of a `text` space, and
-  nothing of this release gives a dropped table back. What runs on scratch databases showed after a hand's `DROP
-  TABLE` beside a serving process, before any start was made (the vector table cannot go alone: PostgreSQL refuses
-  the statement while the reference table's foreign key names it):
+  nothing of this release gives a dropped table back: the next start is refused (the table above), `migrate` and
+  `serve` alike, and the remedy that its line names is the only one. What runs on scratch databases showed after a
+  hand's `DROP TABLE` beside a serving process, before any start was made (the vector table cannot go alone:
+  PostgreSQL refuses the statement while the reference table's foreign key names it):
   - Every statement that names a dropped table fails. A reader's search by meaning (the MCP tool `search_sessions`
     in the semantic and the hybrid mode) was answered `unavailable`, "operation failed"; word search answered. A
     text operand of the archive search in the Semantic and the Hybrid mode sends a statement of the same tables
@@ -3022,6 +3057,18 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   on a database is made while no other process of the deployment serves, where that can be arranged. A repeated
   application of the migration reads the catalogue and asks for none of the three locks (seen in the same way), so no
   later start asks for the registry's lock.
+  - *A start that applies migration 042 for the first time as well*: an installation that goes from a release before
+    "The place index of the word lists (migration 042)" to this one. Both migrations are applied in the start's first
+    transaction, 043 directly after 041 and 042 later, after the word lists' step. So the three locks above are taken
+    while the start holds nothing of migration 042, and the start still holds them, the registry's among them, while
+    it does that migration's work and to the end of the transaction. What that migration builds, which lock of the
+    lists' table it takes and what that lock waits for is its own section's to say ("Migration 042 and a start" and
+    "The order on a large archive" there). Its commands for a large archive come before this start as before any: a
+    start that is refused for that index is refused before its first migration, so it has applied migration 043 no
+    more than any other. The order is read in the start's code. The locks were observed with psql and not with a
+    start, by the merge of the two units: every file of the first transaction applied in the start's order to a
+    database from which what both migrations make had been taken away, and each of the two files applied again, which
+    asked for no lock.
 - **The one-way step.** Once a start has registered a space as `text`, no release before this one is started on the
   database, as a rollback, a stand-by or a second process. A new database is in that state from its first start; a
   database of an earlier release enters it at the first start of this release that registers another space, which is
@@ -3130,6 +3177,16 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   as `database-unavailable` and a reader is answered as `unavailable`, "operation failed", with
   `outcome=unavailable` in the operation record; its lexical search and its other read tools are answered. The
   tables belong to the owner of the service's tables, so the service's own role needs nothing.
+- **The Models view and the count before a change.** Neither tells the two forms apart: this is read in the code, and
+  the suites of both pass on a store of each form; no archive that holds a space of each form was put under the view.
+  The dashboard's Models view ("The Models view" below) classes a session by the embedding space of the profile that
+  it is published under, and counts the pieces of its published generation by the count that the publication recorded,
+  or by the generation's rows of `ch_chunks` where it recorded none. It reads no search row, no vector and no
+  reference, and a piece of a `text` space has its row of `ch_chunks` as a piece of a `piece` space has, without a
+  vector in it. The count before a change (`chronicle-server count-embedding-change`) reads no chunk, no search row
+  and no vector, and not the registry of spaces. So neither shows what a space's two tables hold or how many keys wait
+  to be erased: "The tables of a `text` space" has the statement for the tables' sizes and "The erasure" the one for
+  the queue.
 - **Not built.**
   - *An index for each owner.* All owners' vectors of a space are entries of the space's one index, as the owner
     decided. Its stated limits: a scan passes other owners' entries, which spend its budget, so its reach and its
@@ -3142,9 +3199,11 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     rejects most pieces near its query does that work for each of them. What it costs is measured by the unit's
     rehearsal, and a remedy is decided after it; none is built.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
-  - *A `text` form of leg H of the upload harness* (`chronicle/scripts/upload-bounds.py`): its legs B and H account
-    for a piece's vector as a `piece` space stores it. The `text` form of leg H's accounting is owed before a
-    rollout that performs a change into a `text` space, run once on the tree to be rolled out.
+  - *A `text` form of leg H of the upload harness* (`chronicle/scripts/upload-bounds.py`): its legs A, B, E and H
+    state the form `piece` and plant it before their first start, and leg H's accounting of an append is of that
+    form (a chunk's update for each superseded piece, where a `text` space deletes a reference). The `text` form of
+    leg H is owed before a rollout that performs a change into a `text` space, run once on the tree to be rolled
+    out. The check of the semantic legs' budget (`chronicle/scripts/test-ann-budget.sh`) runs once for each form.
   - *The storage on ClickHouse.* The two forms are of the PostgreSQL storage. Chronicle's storage on ClickHouse
     keeps a vector with each piece, and nothing of this section is built for it.
 
@@ -3418,7 +3477,7 @@ A role requires an immutable 40-character repository revision, a complete relati
 
 ## Indexed retrieval and SSD tuning
 
-API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by full-precision cosine distance. Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
+API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by the cosine distance of their stored vectors, full precision in an embedding space of the form `piece` and half precision in one of the form `text` ("Vectors of a `text` space (migration 043)"). Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors, which a space of the form `piece` has and one of the form `text` has not (it stores each vector scaled to unit length, as 2-byte floats), and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
 
 Set host-wide tuning on the shared provider, not an application's retired local-cluster options: `ponygirls.servicePostgres.randomPageCost = 1.1`, `effectiveIoConcurrency = 200` and `maintenanceIoConcurrency = 100` are SSD-oriented starting values. Provider options also expose explicit buffer/cache/maintenance memory budgets. These settings affect every database in that cluster; external databases are not modified. No RAM size is guessed, and fsync/synchronous-commit durability must remain enabled. This is not a storage benchmark: measure query plans/recall and the actual workload.
 
