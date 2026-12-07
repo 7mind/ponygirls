@@ -5,7 +5,7 @@
  */
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { SupervisorBackend, type ShutdownReason, type TaskBackend } from "./backend.ts";
+import { SupervisorBackend, type PipeSession, type ShutdownReason, type TaskBackend } from "./backend.ts";
 import { BgTaskError, OWNER_HANDOFF_WAIT_MS, SIDECAR_SUFFIX, retryDelayMs, type SessionId } from "./protocol.ts";
 
 export interface RuntimeConfig {
@@ -30,12 +30,14 @@ export interface ActivationInit {
   sessionId: SessionId;
   sessionFile: string | undefined;
   config: ConfigResult;
+  pipeSession?: PipeSession;
 }
 
 export class Activation {
   readonly sessionId: SessionId;
   readonly sidecar: string | null;
   private readonly config: ConfigResult;
+  private readonly pipeSession?: PipeSession;
   private starting: Promise<TaskBackend> | null = null;
   private current: SupervisorBackend | null = null;
   private disposed = false;
@@ -48,6 +50,7 @@ export class Activation {
     this.sessionId = init.sessionId;
     this.sidecar = init.sessionFile ? `${init.sessionFile}${SIDECAR_SUFFIX}` : null;
     this.config = init.config;
+    this.pipeSession = init.pipeSession;
   }
 
   get isDisposed(): boolean {
@@ -77,7 +80,7 @@ export class Activation {
     if (!this.starting) {
       const config = this.config.config;
       const sidecar = this.sidecar;
-      this.starting = SupervisorBackend.attachOrStart({ python: config.python, script: config.script, shell: config.shell, sidecar, sessionId: this.sessionId, handoffWaitMs: OWNER_HANDOFF_WAIT_MS })
+      this.starting = SupervisorBackend.attachOrStart({ python: config.python, script: config.script, shell: config.shell, sidecar, sessionId: this.sessionId, handoffWaitMs: OWNER_HANDOFF_WAIT_MS }, this.pipeSession)
         .then(async (backend) => {
           if (this.disposed) {
             this.current = backend;

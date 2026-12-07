@@ -7,8 +7,8 @@ command, `/bg`, and completion notices that wake an idle session. Implements
 A small Python supervisor (stdlib only) owns each session's tasks: one PTY and
 one POSIX process group per task, the durable registry, and the outbox state.
 The TypeScript extension owns Pi integration, the tool, the viewer, and
-notice delivery. They talk over a private newline-delimited JSON control socket;
-the supervisor also supports pipes for its standalone contract tests.
+notice delivery. They exchange newline-delimited JSON over a private socket.
+Darwin yolo uses inherited pipes so Pi can reach its supervisor under Seatbelt.
 
 ## Scope
 
@@ -144,9 +144,12 @@ remove them.
 - If Pi or its whole process group is killed, the isolated supervisor cleans
   up, records `dead/owner_lost`, and releases the lock. Linux watches an owner
   pidfd and uses an abstract Unix socket; macOS checks its direct parent and
-  uses a pathname socket in a private, user-owned directory. Both check the
+  uses a pathname socket in a private, user-owned directory outside yolo. Both socket transports check the
   connecting process's PID and UID. Unannounced control EOF also cleans up;
-  only an explicit reload handoff permits reconnection.
+  only an explicit reload handoff permits reconnection. Under Darwin yolo, the
+  session manager retains its inherited pipes during reload. The replacement
+  client claims them for the same session ID and sidecar before the lease expires.
+  Closing the pipe ends ownership even during that lease.
 - Recovery never signals saved PIDs or PGIDs. A killed supervisor's unfinished
   records become `dead/supervisor_lost` on the next start; during an activation
   the next start is immediate (see below), so their notices need no user action.

@@ -158,7 +158,7 @@ Read-only access is granted to system files required to run the agent:
 
 ### What is NOT confined
 
-- **IP networking** — Agents can still make TCP connections, including to local listeners. Outbound connections to filesystem-backed Unix sockets are denied except for the exact per-launch tmux broker and configured Podman endpoint. A filesystem grant such as `--rw` does not grant socket connections.
+- **IP networking** — Agents can still make TCP connections, including to local listeners. Outbound connections to filesystem-backed Unix sockets are denied except for the macOS DNS resolver (`/private/var/run/mDNSResponder`), the per-launch tmux broker and the configured Podman endpoint. A filesystem grant such as `--rw` does not grant socket connections.
 - **The rest of your home directory** — Everything outside the working directory and the active profile's directories is denied. In particular, if you use the default profile, agents have read-write access to their real `~/.claude`, `~/.codex`, `~/.pi` directories but are denied all other home directories.
 
 The Unix-socket policy applies to one launch and protects that launch's broker

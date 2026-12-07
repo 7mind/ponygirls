@@ -47,3 +47,4 @@
     (subpath (string-append (param "HOME_DIR") "/.config/mcp")))
 
 (deny network-outbound (regex #".+"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))

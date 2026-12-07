@@ -167,6 +167,20 @@ class ReconnectTest(helpers.SupervisorTestBase):
         os.kill(c.proc.pid, signal.SIGUSR1)
         self.assert_owner_lost(c, task)
 
+    def test_pipe_handoff_expires_with_inherited_pipe_still_open(self):
+        c = self.client(script=os.path.join(helpers.HERE, "reconnect_supervisor.py"))
+        task = c.spawn("sleep 300")
+        self.assertEqual(c.call("detach", {}), {})
+        os.kill(c.proc.pid, signal.SIGUSR1)
+        self.assert_owner_lost(c, task)
+
+    def test_owner_pipe_eof_ends_reload_lease(self):
+        c = self.client()
+        task = c.spawn("sleep 300")
+        self.assertEqual(c.call("detach", {}), {})
+        c.proc.stdin.close()
+        self.assert_owner_lost(c, task)
+
     def test_unauthenticated_or_second_connection_does_not_displace_owner(self):
         c = self.socket_client()
         other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
