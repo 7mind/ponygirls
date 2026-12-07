@@ -22,6 +22,8 @@ import './session.css';
 import { RequestFailure, type ManagerStats } from './transport/types.ts';
 const MESSAGE_PAGE_SIZE = 40;
 const SOURCE_SCROLL_GAP = 8;
+// Scroll offsets differ by up to a pixel through rounding alone.
+const SCROLL_ROUNDING = 1;
 const RELATED_LIMIT = 6;
 // Prose messages fold after about seven lines (session.css `.msg-fold`). Rendered lines are estimated from the text: a
 // source line wraps every LINE_CHARACTERS characters at the 720 px measure. A system prompt longer than one line folds to one.
@@ -462,14 +464,32 @@ function ConversationSnapshot({ connection, stats, user, sessionId, relatedHref,
   const related = useResource(connection, stats, sessionId, '', snapshot !== null, () => readSource(new Operation_Related(sessionId, RELATED_LIMIT), value => value instanceof Result_Related ? value.result : null, null));
   const messageOffset = messages.meta === null ? 0 : messages.meta.offset;
   function messageAt(position: number): Message | undefined { return messages.meta === null ? undefined : messages.items[position - messageOffset]; }
+  // A scroll that left its message below the top of the pane, because the loaded messages end before the pane can scroll
+  // that far (the last messages of a page): the navigation it belongs to and where in the pane the message stopped.
+  const shortScroll = useRef<{ operation: number; messageId: string; offset: number } | null>(null);
+  function paneOffset(element: HTMLElement, pane: HTMLElement): number { return element.getBoundingClientRect().top - pane.getBoundingClientRect().top; }
   // Instant: a smooth scroll would be cut short by ScrollAnchor's corrections when the highlighted rows render.
   function scrollToMessage(messageId: string): boolean {
     const target = document.getElementById(`message-${messageId}`);
     if (sourcePane === null || target === null || !sourcePane.contains(target)) return false;
-    const top = target.getBoundingClientRect().top - sourcePane.getBoundingClientRect().top + sourcePane.scrollTop - SOURCE_SCROLL_GAP;
+    const top = paneOffset(target, sourcePane) + sourcePane.scrollTop - SOURCE_SCROLL_GAP;
     sourcePane.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    const offset = paneOffset(target, sourcePane);
+    shortScroll.current = offset - SOURCE_SCROLL_GAP > SCROLL_ROUNDING ? { operation: navigation.current, messageId, offset } : null;
     return true;
   }
+  // A short scroll is repeated when the loaded messages change, and asks for the page that follows while it stays short
+  // (the trigger at the end of the list does not ask again after a request that an earlier page's read turned away). It is
+  // given up when another navigation began, or when the message is no longer where the scroll left it in the pane: the
+  // reader scrolled. ScrollAnchor keeps that place when earlier messages arrive above.
+  useEffect(() => {
+    const short = shortScroll.current;
+    if (short === null) return;
+    const target = document.getElementById(`message-${short.messageId}`);
+    if (short.operation !== navigation.current || sourcePane === null || target === null || Math.abs(paneOffset(target, sourcePane) - short.offset) > SCROLL_ROUNDING) { shortScroll.current = null; return; }
+    scrollToMessage(short.messageId);
+    if (shortScroll.current !== null && messages.hasMore) messages.loadMore();
+  }, [messages.items]);
   function finishSourceScroll(pending: PendingSourceScroll & { messageId: string }) {
     if (pending.origin === 'find' || pending.origin === 'search') setLanded(pending);
     else scrollToMessage(pending.messageId);

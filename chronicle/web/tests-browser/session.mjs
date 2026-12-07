@@ -160,6 +160,13 @@ async function scrollMessageToTop(page, id) {
 }
 /** Waits until the message's top edge is inside the transcript pane (passage navigation scrolls smoothly). */
 async function waitShown(page, id) { await page.waitForFunction(target => { const element = document.getElementById(`message-${target}`), pane = document.querySelector('[data-pane="transcript"]'); if (element === null || pane === null) return false; const rect = element.getBoundingClientRect(), bounds = pane.getBoundingClientRect(); return rect.top >= bounds.top - 1 && rect.top < bounds.bottom; }, id); }
+/** The position bar's "Go to message…" with a message number. */
+async function goToMessage(page, number) {
+  await page.getByRole('button', { name: 'Go to message…', exact: true }).click();
+  await page.getByRole('spinbutton', { name: 'Message number', exact: true }).fill(String(number)); await page.getByRole('spinbutton', { name: 'Message number', exact: true }).press('Enter');
+}
+/** Two animation frames: what a commit of the page scheduled has run. */
+async function frames(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function waitTop(page, id) { await page.waitForFunction(target => { const pane = document.querySelector('[data-pane="transcript"]'); if (pane === null) return false; const top = pane.getBoundingClientRect().top; const first = [...pane.querySelectorAll('[data-message-id]')].find(element => element.getBoundingClientRect().bottom > top + 8); return first !== undefined && first.dataset.messageId === target; }, id); }
 
 try {
@@ -296,6 +303,64 @@ try {
     await page.getByText('End of session · 200 messages', { exact: true }).waitFor(); await waitShown(page, 'm200'); await assertContiguous(page);
     assert.ok(calls(fixture, api.Operation_GetMessages).every(call => call.operation.limit <= MESSAGE_PAGE), 'message pages stay bounded');
   });
+  // Regression: the loaded messages ended before the pane could bring the message of a jump to its top (the last messages of
+  // a page); the page that follows arrived and the message stayed below the top.
+  await run('a jump to one of the last messages of a page brings it to the top when the page that follows arrives', { configure: fixture => { fixture.messageCount = 200; } }, async ({ page, fixture }) => {
+    const reads = () => calls(fixture, api.Operation_GetMessages).map(call => [call.operation.offset, call.operation.limit]);
+    await ready(page);
+    // A loaded message: the first page ends three messages after it.
+    await goToMessage(page, 37); await waitTop(page, 'm37'); await visible(page).filter({ hasText: /^Messages 37–/ }).waitFor();
+    assert.deepEqual(reads(), [[0, MESSAGE_PAGE], [MESSAGE_PAGE, MESSAGE_PAGE]], 'the page that follows is the only further read');
+    // A message that is not loaded: the page the jump reads ends three messages after it.
+    await goToMessage(page, 117); await waitTop(page, 'm117'); await assertContiguous(page);
+    assert.deepEqual(reads().slice(2), [[2 * MESSAGE_PAGE, MESSAGE_PAGE], [3 * MESSAGE_PAGE, MESSAGE_PAGE]], 'the jump reads its page and the page that follows');
+  });
+  await run('a link to one of the last messages of a page opens with that message at the top and keeps it in the address', { hash: fixture => sessionHash(fixture, `${rowPin(fixture, 0)}&at=m37`) }, async ({ page }) => {
+    await ready(page); await waitTop(page, 'm37');
+    await page.waitForFunction(() => new URLSearchParams(location.hash.split('?')[1]).get('at') === 'm37');
+  });
+  await run('a jump that stopped short while an earlier page was being read reaches the top after both pages arrived', { configure: fixture => {
+    // The page before the first jump's page is answered when the scenario releases it.
+    fixture.messageCount = 200; fixture.heldPages = [];
+    fixture.goal50Operation = (operation, _envelope, send) => {
+      if (!(operation instanceof api.Operation_GetMessages) || operation.offset !== 2 * MESSAGE_PAGE) return false;
+      const all = fixture.messagesAt(operation.view.revision);
+      fixture.heldPages.push(() => send(new api.Result_Messages(new api.MessagesResult(all.slice(operation.offset, operation.offset + operation.limit), all.length, operation.offset, operation.view))));
+      return true;
+    };
+  } }, async ({ page, fixture }) => {
+    const offsets = () => calls(fixture, api.Operation_GetMessages).map(call => call.operation.offset);
+    await ready(page);
+    // The first message of a page: the page before it is asked for at once, and stays unanswered.
+    await goToMessage(page, 121); await waitTop(page, 'm121'); await fixture.waitUntil(() => offsets().includes(2 * MESSAGE_PAGE), 'the page before the jump is requested');
+    // After two frames the end of the list has asked for the page that follows, and was turned away: one such read at a time.
+    await goToMessage(page, 157); await waitShown(page, 'm157'); await frames(page);
+    assert.notEqual(await topMessage(page), 'm157', 'the jump stopped short: its page ends before the pane can scroll that far');
+    assert.deepEqual(offsets(), [0, 3 * MESSAGE_PAGE, 2 * MESSAGE_PAGE], 'the page that follows is not read while the earlier page is');
+    for (const reply of fixture.heldPages.splice(0)) reply();
+    await waitTop(page, 'm157'); await assertContiguous(page);
+    assert.deepEqual(offsets(), [0, 3 * MESSAGE_PAGE, 2 * MESSAGE_PAGE, 4 * MESSAGE_PAGE], 'the page that follows is read once the earlier page arrived');
+  });
+  await run('a reader who scrolls after a jump that stopped short keeps the place when the page that follows arrives', {}, async ({ page, fixture }) => {
+    await ready(page); fixture.holdMessages = true;
+    await goToMessage(page, 37); await fixture.waitUntil(() => calls(fixture, api.Operation_GetMessages).length === 2, 'the page that follows the jump is requested'); await waitShown(page, 'm37');
+    assert.notEqual(await topMessage(page), 'm37', 'the jump stopped short: its page ends before the pane can scroll that far');
+    await transcriptPane(page).evaluate(pane => pane.scrollTo({ top: 0, behavior: 'instant' })); await waitTop(page, 'm1');
+    fixture.releaseMessages(); await message(page, 'm41').waitFor(); await frames(page);
+    assert.equal(await topMessage(page), 'm1', 'the reader\'s place is kept');
+  });
+  await run('a jump that stopped short does not move the transcript once another navigation has begun', {}, async ({ page, fixture }) => {
+    await ready(page); fixture.holdMessages = true;
+    await goToMessage(page, 37); await fixture.waitUntil(() => calls(fixture, api.Operation_GetMessages).length === 2, 'the page that follows the jump is requested'); await waitShown(page, 'm37');
+    // A passage whose message is not loaded: its locator stays unanswered, so that navigation has begun and not ended.
+    fixture.holdLocators = true; await outlineRow(page, /A passage on a later bounded source page/).click();
+    await page.getByText('Locating the original message…', { exact: true }).waitFor(); await frames(page);
+    const top = await topMessage(page); assert.notEqual(top, 'm37', 'the jump stopped short');
+    fixture.releaseMessages(); await message(page, 'm41').waitFor(); await frames(page);
+    assert.equal(await topMessage(page), top, 'the earlier jump is not completed over the navigation that followed it');
+    fixture.releaseLocators();
+    await waitShown(page, 'm65'); await message(page, 'm65').locator('mark').waitFor();
+  });
 
   // ── Transcript rendering: inert untrusted text, exact clipboard and source bytes (was transcript.mjs, run.mjs) ──
   const longText = '# Heading\n' + '\n'.repeat(21000);
@@ -383,6 +448,12 @@ try {
     await finder(page).getByRole('button', { name: 'Find messages', exact: true }).click(); await page.waitForFunction(() => document.querySelectorAll('[aria-label="Matching messages"] li').length === 40);
     assert.equal(findCalls(fixture)[2].operation.cursor, undefined, 'Find messages restarts from the first page');
     assert.equal(fixture.calls.some(call => call.operation instanceof api.Operation_GetRaw || call.operation instanceof api.Operation_Search || call.operation instanceof api.Operation_StartMcpTest), false);
+  });
+  // Regression: as for a jump of the position bar (above), through the landing of a Find result.
+  await run('a Find result among the last messages of a page lands at the top when the page that follows arrives', history(), async ({ page }) => {
+    await ready(page); await findHits(page, FIND_LITERAL); await hit(page, 157, 'm157').click();
+    await page.getByRole('status', { name: 'Source navigation status', exact: true }).filter({ hasText: 'message 157 ·' }).waitFor();
+    await waitTop(page, 'm157');
   });
   await run('a `find=` address runs that literal once on arrival and is not kept in the address', history({ hash: fixture => sessionHash(fixture, `${rowPin(fixture, 0)}&pane=find&find=${encodeURIComponent(FIND_LITERAL)}`) }), async ({ page, fixture }) => {
     await ready(page); await hit(page, 131, 'm131').waitFor();
