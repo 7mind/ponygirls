@@ -222,16 +222,14 @@ const passages = (count: number): string => `${formatCount(count)} ${count === 1
 function embeddedSoFar(state: MeaningState, at: number): FactSegment[] {
   const { recorded, chunks } = state;
   const failing = recorded.failure !== null;
-  if (recorded.complete) {
-    return recorded.unembedded === null || recorded.unembedded === 0 ? [{ text: `${passages(chunks)} embedded`, state: 'ok' }]
-      : [{ text: 'embedding complete', state: 'ok' }, { text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} cannot be embedded`, state: 'attention' }];
-  }
-  if (recorded.unembedded === null || recorded.countedAt === null) {
-    return [{ text: passages(chunks), state: failing ? 'attention' : 'running' }, { text: 'how many have a vector is not counted yet' }];
-  }
-  // A count of none in a record that is not complete: text was put or removed, or another worker took the
-  // lease, after that count. The words are the same: the count is of then.
-  return [{ text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${roughAgo(recorded.countedAt, at)}`, state: failing ? 'attention' : 'running' }];
+  // The passages are of now and the worker's count is of when it counted: two segments, the count with its age.
+  // Only a record that said "complete" throughout the reading, with a count of none, makes them one figure.
+  const complete = recorded.complete && state.completeThroughout;
+  const now: FactSegment = { text: passages(chunks), state: failing ? 'attention' : 'running' };
+  if (recorded.unembedded === null || recorded.countedAt === null) return [now, { text: 'how many have a vector is not counted yet' }];
+  if (complete && recorded.unembedded === 0) return [{ text: `${passages(chunks)} embedded`, state: 'ok' }];
+  const counted = `${formatCount(recorded.unembedded)} ${complete ? 'could not be' : 'not'} embedded ${roughAgo(recorded.countedAt, at)}`;
+  return complete ? [{ text: 'embedding complete', state: 'ok' }, { text: passages(chunks) }, { text: counted, state: 'attention' }] : [now, { text: counted }];
 }
 
 /** The fact `Meaning`: off where no embedding service is configured; otherwise how far the embedding is, what

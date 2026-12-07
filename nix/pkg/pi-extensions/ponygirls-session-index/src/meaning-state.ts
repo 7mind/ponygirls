@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { SearchSettingsError, VectorGraphUnavailable, openSearchIndex, openSemanticReader, type EmbeddingConfiguration, type GraphFiles, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
 import { readCatalogue, type EmbeddingState } from './catalogue.ts';
@@ -18,12 +18,15 @@ export interface MeaningState {
    *  adopted. null otherwise. */
   readonly unavailable: string | null;
   /** The model that the index adopted last, as the embedding service named it, and when; null where it adopted
-   *  none, and where no service is configured: without one the vectors are not looked at. */
+   *  none, where no service is configured (without one the vectors are not looked at), and where no file of a
+   *  graph is on disk: the engine tells the adopted model only together with a count of the vectors newer than
+   *  the mapped graph, which without a graph is a count of every vector. */
   readonly model: { readonly name: string; readonly revision: string; readonly dimensions: number; readonly adoptedAt: number } | null;
   /** The passages (chunks) of the conversation index now. How many of them have a vector is not counted here:
    *  `recorded` has the worker's last count. */
   readonly chunks: number;
-  /** The graph that the worker saved last and a question maps; null where the index has adopted no model.
+  /** The graph that the worker saved last and a question maps; null where the index has adopted no model, and
+   *  where no file of a graph is on disk.
    *  `saved`: null where none is saved or the saved one cannot be used (`unusable` says which). `savedAt`: when
    *  the file of the saved graph was last written, by the file's own time; null where none is mapped or its
    *  file could not be told. `newer`: the vectors that the saved graph does not hold, which a question ranks one
@@ -33,6 +36,14 @@ export interface MeaningState {
   /** What the worker recorded under its lease: whether the embedding is complete, its last count of the passages
    *  without a vector and when, and what its embedding failed at last. */
   readonly recorded: EmbeddingState;
+  /** Whether the record said "complete" from before the passages were counted until after, with no write of
+   *  `complete` between: only then is `chunks` the number of passages that the record says are embedded. */
+  readonly completeThroughout: boolean;
+}
+
+/** Whether any file of a graph is on disk under `directory`. */
+function holdsGraph(directory: string): boolean {
+  return existsSync(directory) && readdirSync(directory).length > 0;
 }
 
 /** The graph's files as the reader is given them, with the files it asked the size of: the engine names the file
@@ -72,14 +83,23 @@ export async function meaningState(root: string, sources: Pick<Meaning, 'configu
   try {
     const conversation = openSearchIndex({ directory });
     try {
-      // The worker's record is read after the passages are counted, never before: the worker says "not complete"
-      // before it puts text, so a record read later than the count says no more embedded than there is.
-      const none = (): Pick<MeaningState, 'model' | 'chunks' | 'graph' | 'recorded'> => {
+      // The worker's record is read before the passages are counted and again after, as a question does
+      // (`ranked.ts`): the worker says "not complete" before it puts or removes text, so the passages that were
+      // counted are those of the record only where both readings say "complete" and no such write came between.
+      const before = catalogue.embedding();
+      const after = (): Pick<MeaningState, 'recorded' | 'completeThroughout'> => {
+        const recorded = catalogue.embedding();
+        return { recorded, completeThroughout: before.complete && recorded.complete && before.changes === recorded.changes };
+      };
+      const none = (): Pick<MeaningState, 'model' | 'chunks' | 'graph' | 'recorded' | 'completeThroughout'> => {
         const { chunks } = conversation.counts();
-        return { model: null, chunks, graph: null, recorded: catalogue.embedding() };
+        return { model: null, chunks, graph: null, ...after() };
       };
       if (unreadable !== null) return { ...none(), service: null, unavailable: unreadable };
       if (configuration === null) return { ...none(), service: false, unavailable: null };
+      // Without a file of a graph on disk nothing can be mapped, and the reader's `status()` would count every
+      // vector of the index to say how many are newer than no graph: it is not asked.
+      if (!holdsGraph(join(root, GRAPH_DIRECTORY))) return { ...none(), service: true, unavailable: null };
       let reader;
       const graphFiles = watched(sources.files);
       try {
@@ -94,7 +114,7 @@ export async function meaningState(root: string, sources: Pick<Meaning, 'configu
         const { space } = status.adopted.manifest;
         return {
           service: true, unavailable: null, model: { name: space.model, revision: space.revision, dimensions: space.dimensions, adoptedAt: status.adopted.adoptedAt },
-          chunks: status.chunks, recorded: catalogue.embedding(),
+          chunks: status.chunks, ...after(),
           graph: status.graph === null ? null : { saved: status.graph.mapped, savedAt: status.graph.mapped === null ? null : writtenAt(graphFiles.sized),
             unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
         };

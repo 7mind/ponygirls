@@ -184,7 +184,7 @@ test('Activity indexed: the value list sets it, a save writes the account\'s fil
     assert.equal(readFileSync(indexedFile, 'utf8'), '{"version":1,"indexed":"everything"}\n');
     assert.equal(readFileSync(switchFile, 'utf8'), '{"version":2,"enabled":true}\n');
     assert.equal(h.state.reconciled, 5);
-    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY, agentDirectory: h.agentDir }, 'the reading after the save asks under the saved value');
+    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY, agentDirectory: h.agentDir, meaning: false }, 'the reading after the save asks under the saved value');
     await h.close(showing);
     assert.deepEqual(SETTINGS, [MAIN, EVERY, NONE]);
     assert.equal(DEFAULT_SETTING, MAIN);
@@ -350,7 +350,7 @@ test('the setting changed from outside while the pane\'s reading of the index ra
       // Held: the pane has read the settings (`everything`) and waits for the index, which is asked under that value.
       const opening = h.open('settings');
       await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(h.asked, [{ root: h.root, setting: EVERY, agentDirectory: h.agentDir }]);
+      assert.deepEqual(h.asked, [{ root: h.root, setting: EVERY, agentDirectory: h.agentDir, meaning: false }]);
       writeFileSync(indexedFile, '{"version":1,"indexed":"conversation-only"}');
       answer();
       const { showing } = await opening;

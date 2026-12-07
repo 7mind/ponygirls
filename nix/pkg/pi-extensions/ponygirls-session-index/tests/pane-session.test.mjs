@@ -251,7 +251,7 @@ test('a real session whose worker embeds through a scripted service: the fact wh
   const meaning = async () => factsOf((await h.status([WIDE])).drawn[0]).Meaning;
   await until('the worker to have adopted the model and counted, with its request for vectors held', () => { const now = record(); return now !== null && now.countedAt !== null && service.asked.some(asked => asked.kind === 'documents'); });
   assert.deepEqual([record().complete, record().unembedded], [false, texts.length]);
-  assert.match(await meaning(), /^3 of 3 passages not embedded (\d+s|\d+m( \d+s)?) ago · mode hybrid has nothing to rank with yet · model scripted\/model, 256 wide$/);
+  assert.match(await meaning(), /^3 passages · 3 not embedded (\d+s|\d+m( \d+s)?) ago · mode hybrid has nothing to rank with yet$/);
   release();
   service.coming = () => {};
   await until('the worker to have embedded the conversation and saved its graph', () => { const now = record(); return now !== null && now.complete && existsSync(join(f.root, GRAPH_DIRECTORY)) && readdirSync(join(f.root, GRAPH_DIRECTORY)).length === 1; });
