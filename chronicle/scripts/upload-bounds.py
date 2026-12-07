@@ -3234,7 +3234,8 @@ def run_h(root):
     heads = list(measured)
     # Kept with the run's evidence: each head's answers as the readers got them, ids as they are (so that a reader of
     # the file can redo comparison (4): `normalized` over a head's answers but its semantic and hybrid ones, then
-    # equality of the three; and can look an id up in the head's preserved dump), its exact answers and judged chunks.
+    # equality of the three, an answer that a head lacks being a difference; and can look an id up in the head's
+    # preserved dump), its exact answers and judged chunks.
     (root / 'index-H-answers.jsonl').write_text(json.dumps({name: dict(answers=m['answers'], exact={f'{k[0]} {k[1]}': v for k, v in m['exact'].items()},
                                                                         chunks={f'{k[0]} {k[1]}': v for k, v in m['chunks'].items()}) for name, m in measured.items()}) + '\n')
     # (1) stored content, after the provenance that allows excluding the search rows' revision
@@ -3306,12 +3307,17 @@ def run_h(root):
           dict(recalls=recalls, differences=differences), defer=True)
     # (4) lexical answers, pages, session: equal up to ids, the ids numbered over these answers alone. A semantic or
     # hybrid answer of one head may show another piece first, which (3) judges; numbered with them, an id of a compared
-    # answer would take its number from an answer that is not compared.
-    others = [key for key in measured['incremental']['answers'] if not key.startswith(('search semantic', 'search hybrid'))]
-    compared = {name: normalized({key: m['answers'][key] for key in others}, session) for name, m in measured.items()}
-    plain = sorted(key for key in others if not compared['incremental'][key] == compared['root'][key] == compared['root2'][key])
+    # answer would take its number from an answer that is not compared. The answers compared are those that any of the
+    # heads has (a page's key names an offset that its head computed from its own counts: reader_answers): an answer
+    # that a head lacks is a difference, named with the others.
+    others = sorted({key for m in measured.values() for key in m['answers'] if not key.startswith(('search semantic', 'search hybrid'))})
+    lacking = {name: [key for key in others if key not in m['answers']] for name, m in measured.items()}
+    compared = {name: normalized({key: m['answers'][key] for key in others if key in m['answers']}, session) for name, m in measured.items()}
+    plain = sorted(key for key in others if any(key in keys for keys in lacking.values())
+                   or not compared['incremental'][key] == compared['root'][key] == compared['root2'][key])
     check(f'H7: {len(others)} lexical answers, chunk and passage pages and the session are identical up to ids on the incremental head and both roots'
-          + (f'; differing: {plain}' if plain else ''), not plain, plain, defer=True)
+          + (f'; differing: {plain}' if plain else '') + (f'; answers that a head lacks: {lacking}' if any(lacking.values()) else ''), not plain,
+          dict(differing=plain, lacking=lacking), defer=True)
     note(f'H: the {H_APPENDS} appends and their publications took {growth_seconds / 60:.1f} min')
     h.stub.stop()
     return dict(fixture=fixture.summary(), shape=h.stub.shape_file.read_text(), rootIndexing=root_indexing, revisions=revisions, growthSeconds=round(growth_seconds, 1),
