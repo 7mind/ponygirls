@@ -523,7 +523,7 @@ FOR EACH ROW WHEN (
     def versions()=db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations ORDER BY version")(_.getInt(1)))
     db.initialize()
     val fresh=versions()
-    assertEquals(fresh,List(2,3,6,8,9,14,17,20,21,22,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,40,41,42,43))
+    assertEquals(fresh,List(2,3,6,8,9,14,17,20,21,22,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,40,41,42,43,44))
     earlier(db); beforeSessions(db)
     assertEquals(versions(),fresh.filterNot(Set(34,35)))
     db.initialize()

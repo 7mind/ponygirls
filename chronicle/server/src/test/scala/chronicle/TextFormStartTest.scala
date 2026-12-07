@@ -12,7 +12,7 @@ import scala.util.Using
   * space of the form `text` is one that a start of the case registers (SV.R1): none is planted, since a start
   * refuses a space that had its row before it and has not its objects (the specification's amendment A15). */
 final class TextFormStartTest extends munit.FunSuite {
-  private val migration: String = Using.resource(getClass.getResourceAsStream("/043_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  private val migration: String = Using.resource(getClass.getResourceAsStream("/044_text_vectors.sql"))(stream => Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
   private val lockTimeout = "55P03"
   private def execute(c: Connection,sql: String): Unit = Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
   /** A database of the case's own, started once with the fixtures' configuration. */
@@ -33,7 +33,7 @@ final class TextFormStartTest extends munit.FunSuite {
     "DROP TRIGGER IF EXISTS ch_immutable_source_owner ON ch_sources","DROP FUNCTION IF EXISTS ch_immutable_source_owner()",
     "DROP FUNCTION IF EXISTS ch_queue_text_erasure()","DROP TABLE IF EXISTS ch_text_erasures",
     "ALTER TABLE ch_search_chunks ALTER COLUMN embedding SET NOT NULL","ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form",
-    "DELETE FROM ch_schema_migrations WHERE version=43")
+    "DELETE FROM ch_schema_migrations WHERE version=44")
   /** What migration 043 makes, as the catalog has it: the definitions, each line absent where its object is; and the
     * identities of the objects (the column's number, the queue's relation, the functions, the trigger), by which a
     * second application is seen to have made none of them again. */
@@ -47,7 +47,7 @@ final class TextFormStartTest extends munit.FunSuite {
       lines("SELECT 'queue '||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('ch_text_erasures') AND contype<>'n' ORDER BY 1")++
       lines("SELECT 'function '||proname FROM pg_proc WHERE proname IN('ch_queue_text_erasure','ch_immutable_source_owner') ORDER BY 1")++
       lines("SELECT 'trigger '||pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='ch_sources'::regclass AND tgname='ch_immutable_source_owner'")++
-      lines("SELECT 'ledger '||version FROM ch_schema_migrations WHERE version=43")
+      lines("SELECT 'ledger '||version FROM ch_schema_migrations WHERE version=44")
     val identities=
       lines("SELECT 'form column '||attnum FROM pg_attribute WHERE attrelid='ch_embedding_spaces'::regclass AND attname='vector_form' AND NOT attisdropped")++
       lines("SELECT 'queue '||to_regclass('ch_text_erasures')::oid WHERE to_regclass('ch_text_erasures') IS NOT NULL")++
@@ -64,7 +64,7 @@ final class TextFormStartTest extends munit.FunSuite {
     "queue PRIMARY KEY (space, owner, id)",
     "function ch_immutable_source_owner","function ch_queue_text_erasure",
     "trigger CREATE TRIGGER ch_immutable_source_owner BEFORE UPDATE OF owner ON public.ch_sources FOR EACH ROW EXECUTE FUNCTION ch_immutable_source_owner()",
-    "ledger 43")
+    "ledger 44")
   /** [[made]] of a database of the release before the migration. */
   private val before=(List("search row vector notnull=true"),List.empty[String])
   /** The registered spaces with their forms. */
@@ -128,6 +128,8 @@ final class TextFormStartTest extends munit.FunSuite {
     assertEquals(db.transaction(made)._1,migrated,"a new database")
     db.transaction(before043)
     assertEquals(db.transaction(made),before)
+    // Of the two migrations that this tree's ledger records from 43 on, the release before has the first alone.
+    assertEquals(db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version>=43 ORDER BY version")(_.getInt(1))),List(43))
     db.initialize()
     val first=db.transaction(made)
     assertEquals(first._1,migrated,"a database of the release before")

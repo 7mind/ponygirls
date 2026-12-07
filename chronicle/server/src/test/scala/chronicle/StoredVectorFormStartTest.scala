@@ -14,7 +14,7 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
   import IdentityCases.{command,declared,json,scenario,written}
   override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.DurationInt(5).minutes
   /** The migration that makes the column: its text, as a start applies it. */
-  private val migration: String = scala.util.Using.resource(getClass.getResourceAsStream("/043_text_vectors.sql"))(stream => scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  private val migration: String = scala.util.Using.resource(getClass.getResourceAsStream("/044_text_vectors.sql"))(stream => scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
   /** The column of a release later than this one, which knows a third form: without the check of the two. */
   private val unchecked="ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece'"
   /** The column of a release that this one knows nothing of: a row need name no form. */
