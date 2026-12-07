@@ -2607,17 +2607,18 @@ alone.
   statement above returns what it returned when the backup was taken (no row, where the installation was not itself
   past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
   search answers.
-- **The gate of the stored form.** From the release that brought migration 041 on, a start is refused on a database
-  in which an embedding space is registered whose vectors are stored in a form that the release does not know:
-  `serve`, `serve-standby` and `migrate` end before the start has changed anything, with the one line `chronicle
-  failure stage=migrate code=migration-required error=DomainError message="this database holds an embedding space
-  whose vectors are stored in a form that this release does not know (text); start the release that registered it,
-  or a later one"`, which names in its brackets the forms that it found (here `text`; `no form recorded` for a space
-  whose row names none) and says what to start instead. A release older than that has no such check. The release
-  of migration 042 registers every new space in the form `text`, which the release of migration 041 does not know,
-  and knows `piece` and `text` itself: its own gate stays for a form of a later release. So the start that
-  registers a `text` space is a second one-way step: "Vectors of a `text` space" below has its rule, what a
-  release with the gate and a release without it do after it, and the order of a rollout.
+- **The gate of the stored form.** From the release of `main` that brought the gate and migration 041 together on, a
+  start is refused on a database in which an embedding space is registered whose vectors are stored in a form that the
+  release does not know: `serve`, `serve-standby` and `migrate` end before the start has changed anything, with the
+  one line `chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an
+  embedding space whose vectors are stored in a form that this release does not know (text); start the release that
+  registered it, or a later one"`, which names in its brackets the forms that it found (here `text`; `no form
+  recorded` for a space whose row names none) and says what to start instead. A release built from `main` before that
+  one has no such check. The release of migration 042 registers every new space in the form `text`, which a release
+  that has the gate and not that migration does not know, and knows `piece` and `text` itself: its own gate stays for
+  a form of a later release. So the start that registers a `text` space is a second one-way step: "Vectors of a `text`
+  space" below has its rule, what a release with the gate and a release without it do after it, and the order of a
+  rollout.
 
 Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
 is. It has no Models view either ("The Models view" below).
@@ -2883,8 +2884,9 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     In the run the database's schema and its counts were the same before and after that start. The gate reached
     `main` in the landing that brought migration 041 (the Models view), so a release built from `main` has the
     gate exactly when it applies that migration: a database on which `SELECT version FROM ch_schema_migrations
-    WHERE version=41;` returned a row before this release was installed has been started by a release that has
-    the gate. The row says that such a release once started there, not which executable a rollback would start.
+    WHERE version=41;` returned a row before this release was installed has been started by a release that
+    applies it, which built from `main` has the gate. The row says that such a release once started there, not
+    which executable a rollback would start, and not that it was built from `main`.
   - **A release without the gate** is not refused for the space. What it does was **read, not observed**: in the
     code of one such build, `main` at `1936d9ca7` (the model change landed, the gate not yet), and of no other;
     no server of it was started on a database with a `text` space. `<d>` is the number of dimensions that it is
