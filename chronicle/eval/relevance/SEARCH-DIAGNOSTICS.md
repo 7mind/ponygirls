@@ -61,28 +61,26 @@ Errors print only a stable category, not JDBC/configuration details.
 
 ## Build and run
 
-From the repository root of an owned checkout, enter the pinned toolchain:
+The repository has one sbt build, the root's. The tool is compiled with the server as one more source of the
+project `chronicleServer` (which `chronicle/scripts/sbt.sh` selects), for one sbt invocation. From the repository
+root of an owned checkout, enter the pinned toolchain:
 
 ```bash
 nix develop .#chronicle --command bash
 ```
 
-The normal pinned shell supplies Java, `SBT_LAUNCH_JAR` and `SBT_JAVA_OPTS` with
-Maven Central configured; an empty dependency cache may require approved network
-access. This is **not** an offline environment. For an approved offline run,
-provision the locked dependencies/bootstrap first and supply an existing file-only
-repository configuration via `SBT_JAVA_OPTS` (`-Dsbt.override.build.repos=true`,
-`-Dsbt.repository.config=/absolute/approved/repositories`, `-Dsbt.offline=true`),
-with `COURSIER_MODE=offline`. Do not substitute a historical ignored build file or
-invent a cache path; the configured offline repository must actually exist.
+The pinned shell supplies Java, `SBT_LAUNCH_JAR`, `SBT_JAVA_OPTS` with Maven Central configured, Python and
+PostgreSQL. sbt uses its standard caches (`~/.sbt`, `~/.cache/coursier`). With those filled it needs no network
+(the runs behind this text, 2026-12-07, had `COURSIER_MODE=offline` and `-Dsbt.offline=true` appended to
+`SBT_JAVA_OPTS`); with an empty cache it needs approved network access. This is **not** an offline environment
+by itself.
 
-Still at the repository root inside that shell, set `CONFIG`, `REQUEST`,
-`FIXTURE`, `NEW_CAPTURE` and `NEW_REPORT` to absolute paths. Inputs must exist;
-outputs must not exist. Then run this block. It creates its own absolute build
-location and short temporary directory; no previously exported classpath or
-ignored helper build files are needed. SBT source settings, compilation and
-`runMain` deliberately share **one invocation**, because settings are ephemeral.
+Still at the repository root inside that shell, set `CONFIG`, `REQUEST`, `FIXTURE`, `NEW_CAPTURE`, `NEW_REPORT`
+and `LOG` to absolute paths. Inputs must exist; `NEW_CAPTURE` and `NEW_REPORT` must not exist. Then run this
+block. The source setting, the compilation and `runMain` deliberately share **one invocation**: a setting made
+by `set` lasts for that invocation only.
 
+<!-- diagnostics-demo.sh extracts the next block and runs it: keep this line directly above it. -->
 ```bash
 set -euo pipefail
 : "${CONFIG:?absolute owned-database config required}"
@@ -90,42 +88,35 @@ set -euo pipefail
 : "${FIXTURE:?absolute frozen fixture required}"
 : "${NEW_CAPTURE:?absolute new capture path required}"
 : "${NEW_REPORT:?absolute new report path required}"
-for path in "$CONFIG" "$REQUEST" "$FIXTURE" "$NEW_CAPTURE" "$NEW_REPORT"; do
+: "${LOG:?absolute path for the compile and run log required}"
+for path in "$CONFIG" "$REQUEST" "$FIXTURE" "$NEW_CAPTURE" "$NEW_REPORT" "$LOG"; do
   [[ "$path" == /* ]] || { printf '%s\n' 'absolute paths required' >&2; exit 1; }
 done
-REPO="$PWD"
-mkdir -p "$REPO/.local"
-OWNED_BUILD="$(mktemp -d "$REPO/.local/search-diagnostics.XXXXXX")"
-OWNED_TMP="$(mktemp -d /tmp/cdiag.XXXXXX)"
-trap 'rm -rf -- "$OWNED_TMP"' EXIT
-export HOME="$OWNED_BUILD/home"
-export COURSIER_CACHE="$OWNED_BUILD/coursier"
-mkdir -p "$HOME" "$COURSIER_CACHE"
-read -r -a sbt_options <<< "${SBT_JAVA_OPTS:?pinned shell repository settings required}"
-(
-  cd "$REPO/chronicle"
-  java "${sbt_options[@]}" -Dsbt.supershell=false -Dsbt.ci=true \
-    -Dsbt.server.autostart=false "-Djava.io.tmpdir=$OWNED_TMP" \
-    "-Duser.home=$HOME" "-Dsbt.boot.directory=$OWNED_BUILD/boot" \
-    "-Dsbt.global.base=$OWNED_BUILD/global" "-Dsbt.ivy.home=$OWNED_BUILD/ivy" \
-    "-Dcoursier.cache=$COURSIER_CACHE" -jar "$SBT_LAUNCH_JAR" \
-    "set root / target := file(\"$OWNED_BUILD/target\")" \
-    "set contracts / target := file(\"$OWNED_BUILD/contracts-target\")" \
-    'set Compile / unmanagedSources += baseDirectory.value / "eval/relevance/SearchDiagnostics.scala"' \
-    compile \
-    "runMain chronicle.SearchDiagnostics \"$CONFIG\" \"$REQUEST\" \"$NEW_CAPTURE\" \"$FIXTURE\"" \
-    </dev/null >"$OWNED_BUILD/compile-run.log" 2>&1
-)
-python3 "$REPO/chronicle/eval/relevance/search_diagnostics_report.py" \
+chronicle/scripts/sbt.sh \
+  'set Compile / unmanagedSources += baseDirectory.value / "eval/relevance/SearchDiagnostics.scala"' \
+  'Compile / compile' \
+  "runMain chronicle.SearchDiagnostics \"$CONFIG\" \"$REQUEST\" \"$NEW_CAPTURE\" \"$FIXTURE\"" \
+  </dev/null >"$LOG" 2>&1
+python3 chronicle/eval/relevance/search_diagnostics_report.py \
   --capture "$NEW_CAPTURE" --fixture "$FIXTURE" --output "$NEW_REPORT"
-python3 -m unittest discover -s "$REPO/chronicle/eval/relevance/tests" \
+python3 -m unittest discover -s chronicle/eval/relevance/tests \
   -p test_search_diagnostics_report.py -v
 ```
 
-Retain `OWNED_BUILD`, its compile/run log, inputs and new outputs as evidence.
-Only the short SBT temporary directory is removed on shell exit. SBT's project
-metadata targets also remain inside the owned checkout. Do not rerun against an
-existing capture/report or reuse stale compiled artifacts from another source.
+`runMain` forks a JVM whose working directory is `chronicle/`, which is why the paths are absolute. A refusal
+of the tool ends the block at the sbt line with exit 1; its code is the line `search-diagnostics failed: <code>`
+in `LOG`. In the checkout the block writes only into ignored directories: sbt into `target/`, `project/target/`
+and `project/project/`, Python into the `__pycache__` beside its scripts. Keep `LOG`, the inputs and the new
+outputs as evidence. Do not rerun against an existing capture or report.
+
+[`diagnostics-demo.sh`](diagnostics-demo.sh) is the on-demand demonstration of both steps (its header has the
+invocation; it is not part of verify and not a test suite). It makes an owned PostgreSQL cluster under `/tmp`,
+publishes seven small synthetic sessions with given vectors and no model
+([`DiagnosticsDemoCorpus.scala`](DiagnosticsDemoCorpus.scala), compiled the same way), writes the three inputs,
+runs the tool and the report step, shows what their checks refuse on changed copies of the database and of the
+captures, extracts the block above from this file and runs it as it stands, and removes the cluster. Run it when
+the tool, the report step, this block or the search statements they read change. It shows that the two steps
+work, not anything about relevance.
 
 ## Current production ranking
 

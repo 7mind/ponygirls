@@ -8,7 +8,8 @@
 # given vectors through the archive's own publication (no model, no network), writes CONFIG, FIXTURE and REQUEST,
 # runs SearchDiagnostics, runs search_diagnostics_report.py on each capture, and stops and removes the cluster. Copies
 # of the database with one thing changed by SQL show what the tool's checks refuse; captures with one value changed
-# show what the report's checks refuse. The last step runs the block of SEARCH-DIAGNOSTICS.md, "Build and run".
+# show what the report's checks refuse. The last step takes the block of SEARCH-DIAGNOSTICS.md, "Build and run", out
+# of that file and runs it as it stands.
 #
 # Every line `ok - ...` is an observation that is what this tree's document says; `DIFFERS - ...` is one that is not,
 # and the script then exits 1 after its last step. `by hand:` lines are the same comparison made by SQL or on the
@@ -257,25 +258,25 @@ if [[ -s "$run/capture-semantic.json" ]]; then
   fi
 fi
 
-echo "== the documented block (SEARCH-DIAGNOSTICS.md, Build and run): every case in one request (log: sbt-documented.log)"
-CONFIG="$run/config-$template.json" REQUEST="$run/request-all.json" FIXTURE="$run/fixture.json" NEW_CAPTURE="$run/capture-all.json" NEW_REPORT="$run/report-all.json"
+echo "== the documented block (SEARCH-DIAGNOSTICS.md, Build and run), taken from the document as it stands: every case in one request (logs: documented-block.log, sbt-documented.log)"
+awk '/^<!-- diagnostics-demo.sh extracts the next block/ { armed = 1; next }
+  armed && /^```bash$/ { inside = 1; next }
+  inside && /^```$/ { exit }
+  inside' "$here/SEARCH-DIAGNOSTICS.md" > "$run/documented-block.sh"
+[[ -s "$run/documented-block.sh" ]] || { echo "the block was not found in SEARCH-DIAGNOSTICS.md" >&2; exit 1; }
 documented=0
 (
   cd "$repo"
-  chronicle/scripts/sbt.sh \
-    'set Compile / unmanagedSources += baseDirectory.value / "eval/relevance/SearchDiagnostics.scala"' \
-    'Compile / compile' \
-    "runMain chronicle.SearchDiagnostics \"$CONFIG\" \"$REQUEST\" \"$NEW_CAPTURE\" \"$FIXTURE\"" \
-    </dev/null >"$run/sbt-documented.log" 2>&1 &&
-  python3 chronicle/eval/relevance/search_diagnostics_report.py \
-    --capture "$NEW_CAPTURE" --fixture "$FIXTURE" --output "$NEW_REPORT" >>"$run/sbt-documented.log" 2>&1
-) || documented=$?
-if (( documented == 0 )) && [[ -s "$NEW_CAPTURE" && -s "$NEW_REPORT" ]]; then
-  verdict "both steps on the three cases" 'capture and report' 'capture and report'
-  echo "  capture-all.json $(stat -c %s "$NEW_CAPTURE") bytes, report-all.json $(stat -c %s "$NEW_REPORT") bytes"
-  helper verdicts "$NEW_REPORT"
+  CONFIG="$run/config-$template.json" REQUEST="$run/request-all.json" FIXTURE="$run/fixture.json" \
+    NEW_CAPTURE="$run/capture-all.json" NEW_REPORT="$run/report-all.json" LOG="$run/sbt-documented.log" \
+    bash "$run/documented-block.sh"
+) >"$run/documented-block.log" 2>&1 || documented=$?
+if (( documented == 0 )) && [[ -s "$run/capture-all.json" && -s "$run/report-all.json" ]]; then
+  verdict "both steps on the three cases, and the report step's unit tests" 'capture and report' 'capture and report'
+  echo "  capture-all.json $(stat -c %s "$run/capture-all.json") bytes, report-all.json $(stat -c %s "$run/report-all.json") bytes; $(grep -E '^Ran [0-9]+ tests' "$run/documented-block.log" | tail -n 1), $(tail -n 1 "$run/documented-block.log")"
+  helper verdicts "$run/report-all.json"
 else
-  verdict "both steps on the three cases" 'capture and report' "failed (exit $documented): $(sed 's/\x1b\[[0-9;]*m//g' "$run/sbt-documented.log" | grep -E '^search-diagnostics failed: |^ValueError: ' | tail -n 1)"
+  verdict "both steps on the three cases, and the report step's unit tests" 'capture and report' "failed (exit $documented): $(sed 's/\x1b\[[0-9;]*m//g' "$run/sbt-documented.log" "$run/documented-block.log" 2>/dev/null | grep -E '^search-diagnostics failed: |^ValueError: |^FAILED' | tail -n 1)"
 fi
 
 echo "diagnostics-demo: $differing of $checks observations differ from what the document says"
