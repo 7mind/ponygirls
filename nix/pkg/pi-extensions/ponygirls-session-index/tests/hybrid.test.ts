@@ -104,7 +104,7 @@ test('hybrid under every filter alone and joined gives the sessions of the oracl
     assert.ok(state !== null && state.graph !== null && state.graph.saved !== null);
     assert.deepEqual({ ...state, model: { ...state.model, adoptedAt: 0 }, graph: { ...state.graph, savedAt: 0, saved: { ...state.graph.saved, bytes: 0, frontier: 0 } }, recorded: { ...state.recorded, changes: 0 } },
       { service: true, unavailable: null, model: { name: 'scripted/model', revision: 'r1', dimensions: 256, adoptedAt: 0 }, chunks: parts.length,
-        graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, savedAt: 0, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, changes: 0, unembedded: 0, countedAt: 1_000_000, failure: null } });
+        graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, savedAt: 0, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, changes: 0, unembedded: 0, countedAt: 1_000_000, failure: null }, completeThroughout: true });
     assert.equal(await vectorsNow(scene.root, scene.meaning), parts.length);
     assert.equal(service.asked.length, askedBefore);
     assert.equal(await meaningState(join(scene.scratch, 'no-index-here'), scene.meaning), null, 'no index: nothing is made');
