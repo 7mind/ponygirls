@@ -9,7 +9,8 @@ import java.util.UUID
 
 /** The corpus and the inputs of `diagnostics-demo.sh`, the on-demand demonstration of `SearchDiagnostics`.
   * Evaluation-only, outside the server's source directories, compiled beside the tool. It is given the configuration
-  * of an EMPTY database that its caller owns, starts the schema there (`Database.initialize`), and publishes a few
+  * of an EMPTY database that its caller owns (a database that holds any relation is refused `demo-input` before
+  * anything is started or written), starts the schema there (`Database.initialize`), and publishes a few
   * sessions through the archive's own publication (`publishProblems`), so that every stored row is one this tree
   * writes. No model is called: the pieces' texts and vectors are the ones below.
   *
@@ -90,8 +91,17 @@ object DiagnosticsDemoCorpus {
     Check(config.embedding.dimensions == dimensions, "demo-input", "768-dimensional embedding configuration required")
     val db = new Database(config, IndexProfileCatalog.current(config))
     val published = try {
+      // Before anything is started: a start runs this tree's migrations, and on a database of an earlier release some
+      // of their steps are not undone by a later start. The database must hold no relation at all (table, index,
+      // sequence, view) outside PostgreSQL's own schemas: so none of the service, of whatever release, name or schema,
+      // and nothing else either. Extensions that bring no relation (vector, pg_trgm) pass. Read-only: nothing is written.
+      val relations = db.transaction { c =>
+        Sql.exec(c, "SET LOCAL transaction_read_only = on")
+        Sql.one(c, """SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)'""")(_.getLong(1)).get
+      }
+      Check(relations == 0, "demo-input", "the database already holds relations: an empty one of the caller's own is required; nothing was started or written")
       db.initialize()
-      Check(db.transaction(c => Sql.one(c, "SELECT count(*) FROM ch_sources")(_.getLong(1))).contains(0L), "demo-input", "the database already holds sessions: an empty one of the caller's own is required")
       val archive = new PostgresArchive(db, config)
       val sessions = documents.map(document => document -> archive.ingest(owner, snapshot(document)))
       // Chunk ids fall as (session id, ordinal) rises.

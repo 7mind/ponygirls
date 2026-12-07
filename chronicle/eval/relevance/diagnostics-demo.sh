@@ -9,7 +9,8 @@
 # runs SearchDiagnostics, runs search_diagnostics_report.py on each capture, and stops and removes the cluster. Copies
 # of the database with one thing changed by SQL show what the tool's checks refuse; captures with one value changed
 # show what the report's checks refuse. The last step takes the block of SEARCH-DIAGNOSTICS.md, "Build and run", out
-# of that file and runs it as it stands.
+# of that file and runs it as it stands. The corpus program is for an empty database: given the one it has just
+# filled, it must refuse before it starts or writes anything, which is shown too.
 #
 # Every line `ok - ...` is an observation that is what this tree's document says; `DIFFERS - ...` is one that is not,
 # and the script then exits 1 after its last step. `by hand:` lines are the same comparison made by SQL or on the
@@ -56,7 +57,8 @@ password=chronicle-test-password
 printf '%s\n' "$password" > "$run/database-password"
 chmod 600 "$run/database-password"
 "$POSTGRES_HOME/bin/initdb" -D "$work/pg" -U postgres -A scram-sha-256 --pwfile="$run/database-password" --no-locale --encoding=UTF8 >"$run/initdb.log"
-"$POSTGRES_HOME/bin/pg_ctl" -D "$work/pg" -l "$run/postgres.log" -o "-h 127.0.0.1 -p $port -k $work -c fsync=off -c synchronous_commit=off -c full_page_writes=off" -w start >/dev/null
+# No autovacuum: this script is the cluster's only writer, so that an unchanged next transaction id means that nothing wrote.
+"$POSTGRES_HOME/bin/pg_ctl" -D "$work/pg" -l "$run/postgres.log" -o "-h 127.0.0.1 -p $port -k $work -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c autovacuum=off" -w start >/dev/null
 sql() { PGPASSWORD=$password "$POSTGRES_HOME/bin/psql" -X -q -A -t -v ON_ERROR_STOP=1 -h "$work" -p "$port" -U postgres -d "$1" -c "$2"; }
 template=diagnostics_demo
 sql postgres "CREATE DATABASE $template"
@@ -200,6 +202,25 @@ report() {  # NAME [CAPTURE]: the report step on a capture; sets `outcome`
 lists_differing() { sql "$1" "SELECT count(*) FROM ch_chunks ch LEFT JOIN ch_search_words list ON list.id=ch.id WHERE list.id IS NULL OR list.words<>ch_passage_words(ch.value)"; }
 bound() { python3 -c 'import json,sys
 print([case["bound"] for case in json.load(open(sys.argv[1]))["cases"] if case["caseId"]==sys.argv[2]][0])' "$run/corpus.json" "$1"; }
+
+# ---- the corpus program is for an empty database: given the one it has just filled, it refuses before it starts anything ----
+echo "== the corpus program on a database that is not empty"
+# The migrations' ledger, every relation outside PostgreSQL's own schemas with its file and its columns, and the next
+# transaction id of the cluster, which moves with any write.
+state() { sql "$template" "SELECT (SELECT count(*)::text||' ledger rows '||md5(string_agg(version::text,',' ORDER BY version)) FROM ch_schema_migrations)
+  ||'; '||(SELECT count(*)::text||' relations '||md5(string_agg(concat_ws(':',c.oid,n.nspname,c.relname,c.relkind,c.relfilenode),',' ORDER BY c.oid))
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)')
+  ||'; '||(SELECT count(*)::text||' columns '||md5(string_agg(concat_ws(':',a.attrelid,a.attnum,a.attname,a.atttypid,a.attnotnull,a.attisdropped),',' ORDER BY a.attrelid,a.attnum))
+    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)')
+  ||'; next transaction id '||pg_snapshot_xmax(pg_current_snapshot())::text"; }
+before=$(state)
+again=0
+java -cp "$classpath" chronicle.DiagnosticsDemoCorpus "$run/config-$template.json" "$run/corpus-again" >"$run/corpus-again.log" 2>&1 || again=$?
+after=$(state)
+refusal=$(sed -n 's/^diagnostics-demo corpus failed: \([^:]*\):.*/\1/p' "$run/corpus-again.log" | tail -n 1)
+if (( again != 0 )) && [[ ! -e "$run/corpus-again" ]]; then outcome="refused $refusal (exit $again)"; else outcome="ran (exit $again)"; fi
+verdict "the corpus program given the database that the run above started and filled" 'refused demo-input (exit 1)' "$outcome"
+verdict "that database's ledger, relations, columns and next transaction id after the call" "$before" "$after"
 
 echo "== W1, the projection check: what a search reads"
 tool plain "$template" q-plain
