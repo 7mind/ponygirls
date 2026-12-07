@@ -2918,12 +2918,15 @@ def provenance_ok(value):
 # Of a space of the form `text` (the specification's SV.R3, SV.R5 and SV.R28; the unit's own suites read the same
 # invariant, I1T, in TextVectorInvariant): every visible piece of the session's published head has its reference, under
 # the key of its text (the SHA-256 of the text's bytes as UTF-8) and its session's owner, and the vector row that the
-# reference names; and no chunk and no search row of the database, visible or not, has a vector in its row.
+# reference names; and no chunk and no search row of the database, visible or not, has a vector in its row. The key
+# and the owner are compared so that an absent one is a wrong one (IS DISTINCT FROM): a chunk without a text gives no
+# key, and a source's owner is a column that may be NULL; a piece without a reference counts in both, beside
+# `withReference`.
 REFERENCES_SQL = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v, s.owner, (SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=gg.id) AS pieces
                   FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
         held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
         visible AS (SELECT c.id, sha256(convert_to(c.value->>'text', 'UTF8')) AS key FROM held m JOIN ch_chunks c ON c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi)
-      SELECT count(*), count(r.chunk), count(*) FILTER (WHERE r.text_key<>v.key), count(*) FILTER (WHERE r.owner<>g.owner), count(x.text_key), max(g.pieces),
+      SELECT count(*), count(r.chunk), count(*) FILTER (WHERE r.text_key IS DISTINCT FROM v.key), count(*) FILTER (WHERE r.owner IS DISTINCT FROM g.owner), count(x.text_key), max(g.pieces),
              (SELECT count(*) FROM ch_chunks WHERE embedding IS NOT NULL), (SELECT count(*) FROM ch_search_chunks WHERE embedding IS NOT NULL)
       FROM g CROSS JOIN visible v LEFT JOIN %(references)s r ON r.chunk=v.id LEFT JOIN %(vectors)s x ON x.owner=r.owner AND x.text_key=r.text_key"""
 
