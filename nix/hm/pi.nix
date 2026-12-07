@@ -168,10 +168,18 @@ let
     # ponygirls-subagents forks SDK workers outside the extension loader; they
     # import pi's built package tree from this exact derivation.
     # ponygirls-bg-tasks gets its supervisor interpreter and task shell here.
+    # PI_CACHE_RETENTION=long asks the provider for prompt-cache entries that live an hour, not five minutes: a
+    # request more than five minutes after the one before wrote its whole prompt to the cache again, and such
+    # requests wrote 58% of the cache-write tokens of the governing sessions and 70% of those of subagents
+    # (measured on 7 December 2026; Haystack ponygirls:fact-pi-prompt-cache-rewrites-by-cause). An entry costs
+    # 1.6 times as much to write. On trial: a session started with the variable set to anything else, or to
+    # nothing, keeps the short entries. Workers of ponygirls-subagents get an environment of their own, without
+    # the variable.
     postBuild = ''
       wrapProgram $out/bin/pi \
         --prefix PATH : ${ddgsPython}/bin \
         --set-default PI_SUBAGENTS_SDK_ROOT ${piBase}/lib/node_modules/pi-monorepo \
+        --set-default PI_CACHE_RETENTION long \
         --set PONYGIRLS_AST_GREP_BIN ${lib.getExe pkgs.ast-grep} \
         --set PONYGIRLS_AST_GREP_GIT_BIN ${lib.getExe pkgs.git} \
         ${lib.optionalString codegraphLocal "--set PONYGIRLS_CODEGRAPH_BIN ${lib.escapeShellArg codegraphServer.command} --set PONYGIRLS_CODEGRAPH_FLOCK_BIN ${pkgs.flock}/bin/flock"} \

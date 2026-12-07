@@ -75,4 +75,8 @@ assert builtins.length (lib.subtractLists enabledPackages mixed.programs.pi.sett
 assert lib.assertMsg (fixtureSol "{ id: \"gpt-6.10-sol\" } { id: \"gpt-6.9-sol\" }" == "gpt-6.10-sol") "latestSolModel must order dotted versions numerically";
 assert lib.assertMsg (fixtureSol "{ id: \"gpt-6-sol\" } { id: \"gpt-5.6-sol\" }" == "gpt-6-sol") "latestSolModel must prefer the higher major version";
 assert lib.assertMsg (!(builtins.tryEval (fixtureSol "no sol models here")).success) "latestSolModel must fail fast on a catalog without sol models";
-pkgs.runCommand "pi-providers-hm-eval" { } "touch $out"
+pkgs.runCommand "pi-providers-hm-eval" { } ''
+  # The wrapper starts Pi with one-hour prompt-cache entries unless its environment says otherwise.
+  grep -qxF "export PI_CACHE_RETENTION=\''${PI_CACHE_RETENTION-'long'}" ${disabled.programs.pi.package}/bin/pi
+  touch $out
+''
