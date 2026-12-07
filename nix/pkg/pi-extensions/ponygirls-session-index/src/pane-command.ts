@@ -82,7 +82,7 @@ export function registerSessionIndexPanes(pi: ExtensionAPI, parts: PaneParts): v
     const setting = place.read.kind === 'set' ? place.read.value : place.read.kind === 'absent' ? DEFAULT_SETTING : half.setting;
     const base = { enabled: snapshot.values.enabled, source: snapshot.sources.enabled, place, setting, half, root: parts.root, home: parts.home };
     if (!base.enabled) return { ...base, index: { kind: 'off' } };
-    const outcome = await parts.readIndex({ asked: { root: parts.root, setting }, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });
+    const outcome = await parts.readIndex({ asked: { root: parts.root, setting, agentDirectory: parts.agentDirectory }, thread: PANE_THREAD, bound: PANE_READ_BOUND_MILLISECONDS, clock: WALL_CLOCK, signal });
     const index: IndexSeen = outcome.kind === 'timed-out' ? { kind: 'late', bound: outcome.bound }
       : outcome.kind === 'failed' ? { kind: 'failed', reason: outcome.reason }
       : outcome.answer.kind === 'none' ? { kind: 'none' } : { kind: 'read', reading: outcome.answer.reading };

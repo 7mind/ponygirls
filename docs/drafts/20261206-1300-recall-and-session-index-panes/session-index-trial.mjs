@@ -91,7 +91,7 @@ if (mode === 'measure') {
   const configuration = sessionIndexSwitch({ appendEntry() {} }, account);
   const header = { type: 'session', id: 'trial' };
   const context = { cwd: account, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'trial', getHeader: () => header, getEntries: () => [], getEntryCount: () => 0 } };
-  const asked = { root: options.root, setting: SETTING };
+  const asked = { root: options.root, setting: SETTING, agentDirectory: account };
   const half = { offered: true, setting: SETTING, worker: null, ended: null };
   const milliseconds = (values) => { const sorted = [...values].sort((a, b) => a - b); return `median ${sorted[Math.floor(sorted.length / 2)].toFixed(1)} ms, longest ${sorted[sorted.length - 1].toFixed(1)} ms`; };
   const own = [], whole = [], inside = [];

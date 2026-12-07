@@ -1,14 +1,14 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { SearchSettingsError, VectorGraphUnavailable, openSearchIndex, openSemanticReader, type EmbeddingConfiguration, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
+import { SearchSettingsError, VectorGraphUnavailable, openSearchIndex, openSemanticReader, type EmbeddingConfiguration, type GraphFiles, type SavedGraph, type UnusableGraphFile } from '@ponygirls/pi-search';
 import { readCatalogue, type EmbeddingState } from './catalogue.ts';
 import { GRAPH_DIRECTORY, settingsWords } from './embedding.ts';
 import { nodeMeaning, type Meaning } from './ranked.ts';
 import { INDEX_DIRECTORIES } from './session-index.ts';
 
 // How far the search by meaning of an index is, as data for whoever shows it. It is read from the search
-// settings, the catalogue, the conversation index and the saved graph: where there is no index nothing is
-// opened, and the embedding service is not asked.
+// settings, the catalogue's record and the engine reader's status: where there is no index nothing is opened,
+// the embedding service is not asked, and nothing is counted (the worker counts, and records what it found).
 
 export interface MeaningState {
   /** Whether the account's search settings name an embedding service; null where they cannot be read. */
@@ -20,18 +20,34 @@ export interface MeaningState {
   /** The model that the index adopted last, as the embedding service named it, and when; null where it adopted
    *  none, and where no service is configured: without one the vectors are not looked at. */
   readonly model: { readonly name: string; readonly revision: string; readonly dimensions: number; readonly adoptedAt: number } | null;
-  /** The passages (chunks) of the conversation index, and how many of them have a vector of that model, counted
-   *  now: the count reads every chunk. `withVector` is null where no model is adopted or looked at. */
+  /** The passages (chunks) of the conversation index now. How many of them have a vector is not counted here:
+   *  `recorded` has the worker's last count. */
   readonly chunks: number;
-  readonly withVector: number | null;
   /** The graph that the worker saved last and a question maps; null where the index has adopted no model.
-   *  `saved`: null where none is saved or the saved one cannot be used (`unusable` says which). `newer`: the
-   *  vectors that the saved graph does not hold, which a question ranks one by one; `lacking`: those of them
-   *  beyond what a question ranks so, which a ranking under scope `all` is made without. */
-  readonly graph: { readonly saved: SavedGraph | null; readonly unusable: 'not-saved' | UnusableGraphFile | null; readonly newer: number; readonly lacking: number } | null;
+   *  `saved`: null where none is saved or the saved one cannot be used (`unusable` says which). `savedAt`: when
+   *  the file of the saved graph was last written, by the file's own time; null where none is mapped or its
+   *  file could not be told. `newer`: the vectors that the saved graph does not hold, which a question ranks one
+   *  by one; `lacking`: those of them beyond what a question ranks so, which a ranking under scope `all` is
+   *  made without. */
+  readonly graph: { readonly saved: SavedGraph | null; readonly savedAt: number | null; readonly unusable: 'not-saved' | UnusableGraphFile | null; readonly newer: number; readonly lacking: number } | null;
   /** What the worker recorded under its lease: whether the embedding is complete, its last count of the passages
    *  without a vector and when, and what its embedding failed at last. */
   readonly recorded: EmbeddingState;
+}
+
+/** The graph's files as the reader is given them, with the files it asked the size of: the engine names the file
+ *  of a saved graph to nobody, and asks its size before it maps it. */
+function watched(files: GraphFiles): { readonly files: GraphFiles; readonly sized: Set<string> } {
+  const sized = new Set<string>();
+  return { files: { ...files, size: (path) => { sized.add(path); return files.size(path); } }, sized };
+}
+
+/** When the file of the mapped graph was last written: told only where the reader asked the size of one file. */
+function writtenAt(sized: ReadonlySet<string>): number | null {
+  if (sized.size !== 1) return null;
+  const [path] = sized;
+  const status = path === undefined ? undefined : statSync(path, { throwIfNoEntry: false });
+  return status === undefined ? null : Math.floor(status.mtimeMs);
 }
 
 /** The state of the search by meaning of the index under `root`, or null where there is no index there: no
@@ -57,12 +73,13 @@ export async function meaningState(root: string, sources: Pick<Meaning, 'configu
   try { recorded = catalogue.embedding(); } finally { catalogue.close(); }
   const conversation = openSearchIndex({ directory });
   try {
-    const none = { model: null, chunks: conversation.counts().chunks, withVector: null, graph: null, recorded };
+    const none = { model: null, chunks: conversation.counts().chunks, graph: null, recorded };
     if (unreadable !== null) return { ...none, service: null, unavailable: unreadable };
     if (configuration === null) return { ...none, service: false, unavailable: null };
     let reader;
+    const graphFiles = watched(sources.files);
     try {
-      reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: sources.files } });
+      reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: graphFiles.files } });
     } catch (error) {
       if (!(error instanceof VectorGraphUnavailable)) throw error;
       return { ...none, service: true, unavailable: 'the addon of the vector graph cannot be loaded' };
@@ -73,8 +90,9 @@ export async function meaningState(root: string, sources: Pick<Meaning, 'configu
       const { space } = status.adopted.manifest;
       return {
         service: true, unavailable: null, model: { name: space.model, revision: space.revision, dimensions: space.dimensions, adoptedAt: status.adopted.adoptedAt },
-        chunks: status.chunks, withVector: status.chunks - reader.unembedded({ kind: 'all' }), recorded,
-        graph: status.graph === null ? null : { saved: status.graph.mapped, unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
+        chunks: status.chunks, recorded,
+        graph: status.graph === null ? null : { saved: status.graph.mapped, savedAt: status.graph.mapped === null ? null : writtenAt(graphFiles.sized),
+          unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
       };
     } finally {
       reader.close();
@@ -91,8 +109,8 @@ export interface MeaningAsked { readonly root: string; readonly agentDirectory: 
 /** The module that reads the state in a thread of a process of its own: what `inProcess` of `asking.ts` takes. */
 export const MEANING_THREAD = new URL('./meaning-thread.ts', import.meta.url);
 
-/** The state as a Node process reads it: the count of the passages with a vector reads every chunk, so it runs
- *  where a pane's reading of the index runs, and not in a session's process. */
+/** The state as a Node process reads it. It opens the conversation index, so it runs where a pane's reading of
+ *  the index runs, and not in a session's process. */
 export function readMeaning(asked: MeaningAsked): Promise<MeaningState | null> {
   return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal, () => Date.now()));
 }
