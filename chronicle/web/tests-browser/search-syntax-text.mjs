@@ -1,8 +1,8 @@
 // The "Search syntax" popover of Search and Archive (ExpressionEditor, SyntaxHelp) as the owner confirmed it (decision
-// Q114), paragraph by paragraph: each paragraph's text, with a line feed where the popover breaks a line, and its code
+// Q114; the sentence on quotes by his later decision Q119), paragraph by paragraph: each paragraph's text, with a line feed where the popover breaks a line, and its code
 // spans in their order. A view's own note follows these paragraphs (Archive: the note of a bounded result).
 export const SYNTAX_HELP = [
-  { text: 'Type what you are looking for as plain text. Words typed together are one term: it is searched by meaning once, as a whole. Put a phrase in quotes to require it word for word.', code: [] },
+  { text: 'Type what you are looking for as plain text. Words typed together are one term: it is searched by meaning once, as a whole. Put a phrase in quotes to look for its words next to each other, in that order.', code: [] },
   { text: 'Combine terms with AND, OR, NOT in capitals and (…) or {…}; and, or, not in small letters are ordinary words. Quote field values containing spaces.', code: ['AND', 'OR', 'NOT', '(…)', '{…}', 'and', 'or', 'not'] },
   { text: 'how the read budget of a search is charged project:"chronicle"\nproject:"chronicle" AND (tag:"architecture" OR tag:"migration")\n"read budget" AND NOT deadline',
     code: ['how the read budget of a search is charged project:"chronicle"', 'project:"chronicle" AND (tag:"architecture" OR tag:"migration")', '"read budget" AND NOT deadline'] },
