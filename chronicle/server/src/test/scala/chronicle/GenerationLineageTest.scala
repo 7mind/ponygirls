@@ -461,6 +461,13 @@ final class GenerationLineageTest extends munit.FunSuite {
     // pass where one was to do) lacks them for its own tests of the rows, not for the index: without this, an index
     // that keeps rows from every scan, as a graph built over another order of the heap did (above), reads as a
     // fault of visibility.
+    //
+    // The check is a precondition of this spread of the vectors at these sizes, not a property of the index.
+    // Measured 2026-12-07 by rebuilding the index: the scan returned every row with 400 and with 2,000 extra pieces
+    // in every build (2,000: 30 builds in the unit and 72 in its review), at every size the review tried up to 3,000
+    // and with 4,000 in 30 builds of 30; with 6,000 it did not, in 2 builds of 2 (6,213 of 6,233 rows returned). A
+    // case that asks for more pieces, as the visibility case does when `CandidatePolicy.efSearch` is raised, may
+    // fail here for that reason, before any search of it runs.
     f.db.transaction { c =>
       val dimensions=SearchPolicy.dimensions(f.config)
       val index=s"ch_search_hnsw_d$dimensions"
@@ -500,17 +507,23 @@ final class GenerationLineageTest extends munit.FunSuite {
       assertEquals((result.hits.map(_.session.id).toSet,result.total),(sessions,sessions.size),s"$reader $scope")
       if(reader=="a") assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$reader $scope")
     }
-    // A first pass with a scan budget of one tuple ends with the index's first batch, `hnsw.ef_search` elements (1,000,
-    // `CandidatePolicy.efSearch`), which is read whole before the budget is asked. The fixture has twice the
-    // constant of hidden rows nearer the query than every visible one, and follows it: the batch leaves visible rows
-    // unreached, the leg comes back short (the control below holds that), and the second pass is exact (visible set
-    // within the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first
-    // pass goes on to the visible rows and is whole.
+    // A first pass with a scan budget of one tuple does not end with its first row. Measured on this fixture
+    // (2026-12-07: the search's index pass, semantic and hybrid, over 12 rebuilt graphs, and every first and control
+    // execution of the case over 2 more in the unit's review): the index gave the pass 1,358 rows, the pass tested
+    // and rejected each, and it returned no visible row. That is what was measured, not a number the extension
+    // documents; it is more than the first batch of `hnsw.ef_search` elements (1,000, `CandidatePolicy.efSearch`),
+    // which the scan reads whole before the budget is asked. The fixture has twice the constant of hidden rows nearer
+    // the query than every visible one (2,019 at 1,000), and follows it: the margin is then about 660 hidden rows.
+    // The leg comes back short (the control below holds that), and the second pass is exact (visible set within
+    // the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first pass
+    // goes on to the visible rows and is whole.
     val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
     // That each label's pass runs is proved twice. By a control: under a budget without an exact ranking and with a
     // second scan no wider than the first, the search is refused as incomplete, so the first pass through the index
-    // is short on this fixture. And by what each search sent (`r`'s pool keeps it): the executions of its page
-    // statement, each as the index pass or the exact one, and the scan budgets set before and between them.
+    // is short on this fixture, and so is the control's second execution, the index pass again under that budget (a
+    // fault of the second index execution that does not depend on the budget's size shows there too). And by what
+    // each search sent (`r`'s pool keeps it): the executions of its page statement, each as the index pass or the
+    // exact one, and the scan budgets set before and between them.
     val control=SemanticLegBudget(1,0,1,64,5000)
     def scanBudget(tuples: Int): String = s"SET LOCAL hnsw.max_scan_tuples = $tuples"
     /** What the search of a label sends under its budget: the policy's scan budget and the first pass's, the index
@@ -528,7 +541,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     /** The control: `read` is refused as incomplete. */
     def incomplete(label: String)(read: => Any): Unit = {
       val outcome=try { read; "answered" } catch { case refused: DomainError => s"${refused.code}: ${refused.detail}" }
-      assertEquals(outcome,s"unavailable: ${SemanticLeg.incompleteDetail}",s"$label: without an exact ranking and with a second scan no wider than the first, a search is refused as incomplete exactly when its first pass through the index is short")
+      assertEquals(outcome,s"unavailable: ${SemanticLeg.incompleteDetail}",s"$label: without an exact ranking and with a second scan no wider than the first, the search must be refused as incomplete. Where it answers, its first pass through the index was not short on this fixture, or its second execution (the index pass again, under a scan budget no larger) answered where it had to be short")
     }
     def query(mode: SearchMode): SearchQuery = SearchQuery(hiddenWord,mode,emptyFilter,10,0)
     /** A search of `a` and its executions. The page statements are known by their texts, which do not hold a scope's
