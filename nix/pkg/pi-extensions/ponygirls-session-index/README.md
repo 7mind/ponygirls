@@ -299,8 +299,9 @@ ranks in the groups of those files and in no other.
 - **One hit a session**: the sessions of those 100 passages, in the ranking's order, each at its best passage,
   with how many of the ranked passages are its own. A hit says the session, the kind of the passage and an
   excerpt as a hit by words does, and its place is read by `read` in the same way; it has no count of further
-  parts that match. The excerpt begins at the first of the query's words in the passage, or at the
-  passage's beginning where it holds none.
+  parts that match. The place and the excerpt are of the passage that was ranked: at the first of the query's
+  words in it, looked for in the text as it is written and whatever its case, or at the passage's beginning
+  where it holds none.
 - **A ranking, not a count of matches.** Every passage is somewhere in a ranking by meaning: that a session is
   ranked does not say that it matches. The answer says so, how many passages are ranked (at most 100,
   `LEG_WINDOW` of the engine) and of how many sessions, and how many stand on the page. It ranks the
@@ -312,20 +313,27 @@ ranks in the groups of those files and in no other.
   asked about have a vector that the saved graph does not hold and the question did not rank one by one, the
   answer says how many; that count is exact for the question (the page's `pending`). *The embedding's*: the
   question counts nothing. The worker records in the catalogue whether the embedding of the conversation is
-  complete; where it is not, the answer says so, with the worker's last count of the passages without a vector
+  complete. The question reads that record before it sends the query and again after the index was ranked, and
+  takes the embedding for complete only where both readings say so and no write of it came between them (the
+  record counts its writes): the worker writes "not complete" before it puts text, so the index that was
+  ranked, which is one between the two readings, then lacked no vector. Where it is not complete, the answer
+  says so, with the worker's last count of the passages without a vector
   and the count's age, as a count of the whole conversation at that time and not of the question's sessions. A
   passage without a vector is still ranked by its words. Where the embedding is complete and passages remain
   that cannot be embedded, the answer says how many.
 - **It is never answered in another mode.** Each of these is a refusal that says what it is, with no hit: no
   embedding service in the account's search settings; settings that cannot be read; the addon of the graph
   cannot be loaded; nothing embedded yet; no graph saved yet, or a saved graph that cannot be used; the service
-  did not answer the query within the question's time (three quarters of its bound, 3 s); the service failed;
+  did not answer the query within the question's time (three quarters of its bound, 3 s, brought by the clock
+  of the question's process, `AnsweringClock` of `src/answering.ts`, which then ends the request); the service
+  failed;
   the service answers as another model than the one the index was embedded with. A query without a word
   character is refused before anything is sent.
 - **What leaves the process**: one request to the embedding service, with the query's text, and nothing else.
   The question's process reads the settings file, binds to the model that the index adopted last (it asks the
   service for no manifest), maps the graph's file, and never writes. A filter that leaves no session is
-  answered empty without a request.
+  answered empty without a request; its query and its pages are refused as under any other filter (a query
+  without a word, a page beyond the ranking).
 - **The order of its reads** is that of the other modes: how far the index is, the session files that the
   filters leave, then the index; the engine reads the page in one state of the conversation index. The hits'
   texts are read back afterwards, as every excerpt is.
@@ -344,13 +352,17 @@ was appended to the session files is put before a step is spent on vectors. Then
 embeds something: a step is at most one request to the service (at most 16 passages, about 0.15 s), the storing
 of its vectors, and the graph's taking in of stored vectors, within 4,096 vectors and 5 s of work
 (`STEP_VECTORS`, `STEP_MILLISECONDS`). Before each step it renews the lease when that is due, and the holder's
-word in the lease is `embedding`; after each it hears a stop, so hearing one waits for one step at most. A stop
-also ends a request that is out, of which nothing is kept. A step that embedded nothing and says that there is
+word in the lease is `embedding`; after each it hears a stop, so hearing one waits for one step at most, and
+two renewals are apart by the renewal's interval and one step at most. A step is its request (which a stop
+ends, and the settings' `deadlineMs` bounds), the engine's read of a page of chunks without a vector, up to 5 s
+for the graph, and, where they fall due, the count and a save of the graph. Of a request that a stop ends
+nothing is kept. A step that embedded nothing and says that there is
 more (it adopted a model, or the graph took in vectors, or it could not move) is followed by a wait until the
 next look. A worker that finds the lease gone makes no further step and closes its writer without a save. A
 worker that waits for the lease has no writer open.
-- **Complete, and the count.** The catalogue's table `embedding` holds what a question reads: `complete`, the
-  worker's last count of the passages without a vector with its time, and the last failure. The worker writes
+- **Complete, and the count.** The catalogue's table `embedding` holds what a question reads: `complete`, how
+  often it was written (`changes`), the worker's last count of the passages without a vector with its time, and
+  the last failure. The worker writes
   `complete = false` under its lease, in a transaction of the catalogue that ends before the one of the index
   begins, before it puts or removes text of the conversation, and before the first step of a writer that it
   opened (which may adopt another model). A worker that is ended between the two leaves "not complete" over
@@ -395,16 +407,24 @@ worker that waits for the lease has no writer open.
   older version reads and writes the tables it knows. Two workers of this version are kept apart by the lease;
   the engine's writes of vectors are not inside the lease's transaction, so a worker that stood still, lost the
   lease and wakes inside a step still stores the vectors of that one request (at most 16 passages, each refused
-  by the engine where its document changed meanwhile) and stops at its next renewal. Its save of the graph is
-  refused by the engine once the new holder has saved (`another-writer`).
+  by the engine where its document changed meanwhile) and stops at its next renewal. Of two writers the engine
+  lets the one that saves first go on and refuses the other (`another-writer`). Where the new holder has saved,
+  the stale worker's save is refused. Where the stale worker's step comes to a due save first, it writes the
+  next generation, and the new holder's next step is refused: its look fails with that, which is recorded as the
+  worker's failure and shown by the status pane, the lease is given up, and the worker that takes it opens its
+  writer on the file that was saved. Nothing is lost by either: the vectors are in the store.
 
-**The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request and
-without making anything: whether a service is configured, the model that the index adopted and when, the chunks
+**The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request:
+whether a service is configured, the model that the index adopted and when, the chunks
 of the conversation and how many have a vector (counted then: it reads every chunk), what the saved graph holds
 (generation, vectors, bytes), how many vectors are newer than it and how many of those a question would not
-rank, and what the worker recorded (complete, its last count, its last failure). `readMeaning(asked)` is the
-same for a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the
-index runs. No pane shows it yet.
+rank, and what the worker recorded (complete, its last count, its last failure). Where the catalogue or the
+conversation index's directory is not there it opens nothing and gives null. Otherwise it reads the catalogue
+through a connection for reading only, and opens the conversation index as a question does, by the engine's
+ordinary opening: that adds the engine's own tables to an index that lacks them, and empties an index that was
+written under other versions of the engine, as it does for any question. `readMeaning(asked)` is the same for
+a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the index
+runs. No pane shows it yet.
 
 **What the search by meaning costs**, measured on this host's own sessions on 6 and 7 December 2026 (13,448
 session files, 345,000 chunks of conversation, a model of 768 dimensions served on the host, the worker at its
@@ -430,8 +450,8 @@ lowest priority, load 40 to 60;
   costs about half a second of a processor every five seconds, as before this stage; each time text is put,
   embedding it costs about 2.3 s more: a step, the engine's read of what lacks a vector, which reads the whole
   store (0.7 s at this size), and the count that proves complete, which does so again.
-- **A step's time** (5 s) bounds the work of one step beside its request, and is the longest the worker goes
-  without hearing a stop or renewing its lease. The first trial ran with 250 ms and stalled at a whole
+- **A step's time** (5 s) bounds what the graph takes in in one step, and with it how long a step lasts beside
+  its request, the engine's read of a page, the count and a save. The first trial ran with 250 ms and stalled at a whole
   processor when few chunks were left: the engine's read of them outlasted a step, which then planned nothing
   and said that there was more. The engine now moves on in every step (its unit E3, confirmed here at this size
   with 250 ms: 4 steps and 10 s to complete), and the worker does not depend on that: a step that embeds
@@ -598,9 +618,12 @@ which then finds it gone and stops indexing as described next. Everything a work
 lease, and a worker that finds the lease gone stops in the middle of its file. The two indices are other databases than
 the catalogue, so each of them names its writer too: a document without text under the key `holder`, whose digest
 is the holder's name. A worker that has taken the lease names itself in both before it does anything else, and
-every write of a worker to an index is one transaction that first reads that name. So a worker that stood still
-(a stopped process) and lost the lease meanwhile writes to neither index again, and whatever it committed, it
-committed before the new holder began. That document is in no group, has no chunk and matches no search;
+every write of a document by a worker to an index is one transaction that first reads that name. So a worker
+that stood still (a stopped process) and lost the lease meanwhile puts and removes no document in either index
+again, and whatever it committed of them, it committed before the new holder began. The vectors of the
+conversation and the row that names its saved graph are written by the engine outside that check: what a worker
+that lost the lease can still write of those is said above (Search by meaning, Two versions). That document
+is in no group, has no chunk and matches no search;
 `counts().documents` of an index includes it, `partDocuments(index)` (`src/engine.ts`) does not.
 
 **An index that lost its documents.** The engine empties an index that was written under other versions of its
@@ -740,10 +763,13 @@ client asks, whose vectors are a fixed function of a text and exact in the store
 oracle's order is the engine's, ties too (`tests/meaning-support.ts`). `tests/hybrid.test.ts`: every question
 under every filter alone and joined against the oracle's ranking over a plain scan of the files (the sessions,
 their order, one hit a session, the pages, one request a question), and the same text of `words` and `literal`
-before and after the embedding. The oracle takes the order within the word leg from the engine, whose BM25 it
-does not make again; which passages are in that leg it finds itself. `tests/hybrid-states.test.ts`: each
-refusal's words, a ranking while passages have no vector, the order of the two writes (text put, no step), a
-part that cannot be read back, and the question's own process. `tests/embedding.test.ts`: the worker with and
+before and after the embedding. The oracle asks the engine nothing: its vector leg is the scripted vectors'
+scores, its word leg its own BM25 over the scanned parts with FTS5's constants (`wordLeg`), each cut to the
+engine's window and joined by reciprocal rank. `tests/hybrid-states.test.ts`: each refusal's words, a ranking
+while passages have no vector, the order of the two writes (text put, no step), text put while the query is
+with the service, the service's time by a controlled clock, more than 4,096 vectors that the saved graph lacks
+in the question's own sessions and others beside them, a part that cannot be read back, and the question's own
+process. `tests/embedding.test.ts`: the worker with and
 without a service, without the lease, what is appended while it embeds, a stop, a restart, a lost lease,
 another model between two workers and under a running one, a replaced file and other rules of redaction, a
 failing service and the engine's wait by a controlled clock, settings that break, come back and go.
