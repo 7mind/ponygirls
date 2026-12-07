@@ -1,21 +1,23 @@
 // Semantic and hybrid search over one index: an object that adopts the manifest of an embedding service, embeds
 // the chunks of the index in the background in bounded steps, and answers by meaning from the graph over the
-// stored vectors, alone or joined with the word ranking.
+// stored vectors, alone or joined with the word ranking. Its graph is its own, built in memory, or the one of the
+// one process that writes: saved to a directory, for the objects that only read (`reader.ts`).
 import { EmbeddingError, type EmbeddingFailure } from '../embedding/errors.ts';
 import { manifestDocument, manifestId, type EmbeddingManifest } from '../embedding/manifest.ts';
 import type { BoundEmbedder, EmbeddingService } from '../embedding/service.ts';
-import { SearchRefusal } from '../errors.ts';
 import { loadAddon } from '../graph/addon.ts';
-import { openVectorGraph, type GraphDependencies, type VectorGraph, type WorkBudget } from '../graph/graph.ts';
-import { MAX_PAGE_LIMIT, MIN_PAGE_LIMIT, storeOf, type Page, type Scope, type SearchIndex, type Store } from '../search-index.ts';
+import type { GraphFiles } from '../graph/files.ts';
+import { openVectorGraph, openVectorGraphWriter, type GraphDependencies, type GraphWriterState, type VectorGraph, type VectorGraphWriter, type WorkBudget } from '../graph/graph.ts';
+import type { SavedGraph } from '../graph/saved.ts';
+import { storeOf, type Page, type Scope, type SearchIndex, type Store } from '../search-index.ts';
 import { VectorRefusal } from '../vectors/errors.ts';
 import { MIN_NEAREST, dropVectorSpace, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type VectorSpace, type Vectors } from '../vectors/vectors.ts';
-import { MAX_QUERY_UNITS, wordExpression } from '../word-tokens.ts';
+import { wordExpression } from '../word-tokens.ts';
 import { Adoptions } from './adoptions.ts';
 import { DocumentTexts, type TextSource } from './documents.ts';
-import { SemanticRefusal, type HoldReason, type SemanticRefusalReason } from './errors.ts';
-import { joinedByReciprocalRank, type JoinedHit, type LegHit } from './fusion.ts';
-import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, LEG_WINDOW, MISSING_PAGE_CHUNKS } from './settings.ts';
+import type { HoldReason } from './errors.ts';
+import { rankedPage, refuse, refuseUnanswerable, unembeddedChunks, wordLeg, type PageSources, type RankedPage } from './page.ts';
+import { BACKOFF_FIRST_MILLISECONDS, BACKOFF_MAX_MILLISECONDS, CHUNKS_PER_REQUEST, MISSING_PAGE_CHUNKS } from './settings.ts';
 
 /** A clock in milliseconds since the epoch: the time of an adoption and the time of the next attempt are its readings. */
 export interface SemanticClock { now(): number }
@@ -73,22 +75,6 @@ export interface StepReport {
   readonly nextAttemptAt: number | null;
 }
 
-export interface RankedHit { readonly key: string; readonly start: number; readonly length: number; readonly score: number }
-
-export interface RankedPage {
-  readonly mode: 'semantic' | 'hybrid';
-  /** The id of the space the vectors were ranked in. */
-  readonly space: string;
-  readonly hits: readonly RankedHit[];
-  /** How many chunks were ranked, within the window of a leg; the page is of these. */
-  readonly ranked: number;
-  /** How many chunks in scope could not take part in the vector ranking: they have no vector in the adopted space,
-   *  or the graph does not hold it yet. */
-  readonly pending: number;
-  /** Whether `pending` is above 0: the answer was made without those chunks. */
-  readonly partial: boolean;
-}
-
 export interface SemanticSearch {
   /** What this object knows, without any request to the service. */
   status(): SemanticStatus;
@@ -99,16 +85,52 @@ export interface SemanticSearch {
   close(): void;
 }
 
+/** When the one process that writes saves its graph of its own accord: once the graph has taken in `afterVectors`
+ *  vectors since it was saved or resumed, and not before `intervalMilliseconds` have passed since its last save. */
+export interface GraphSavePolicy { readonly afterVectors: number; readonly intervalMilliseconds: number }
+
+/** What the object of the one process that writes touches besides what every object does: the file system of the
+ *  files of its graph. */
+export interface SemanticWriterDependencies extends SemanticDependencies { readonly files: GraphFiles }
+
+export interface SemanticWriterParts {
+  readonly index: SearchIndex;
+  readonly service: EmbeddingService | null;
+  readonly texts: TextSource;
+  /** The directory of the saved graph: created where there is none, and held to the privacy of an index's. */
+  readonly graphDirectory: string;
+  readonly save: GraphSavePolicy;
+  readonly dependencies: SemanticWriterDependencies;
+}
+
+export interface SemanticWriterStatus extends SemanticStatus {
+  /** What the writer's graph knows of its saved one; null until a manifest is adopted. */
+  readonly graph: GraphWriterState | null;
+}
+
+/** The semantic search of the one process that writes an index's graph to a directory. It is a `SemanticSearch`
+ *  whose steps also save the graph when that is due. */
+export interface SemanticWriter extends SemanticSearch {
+  status(): SemanticWriterStatus;
+  /** Saves the graph now, whatever the policy says. null: nothing was written, because no manifest is adopted yet,
+   *  or for a reason of `VectorGraphWriter.save` (the graph is being built again, or was discarded just now for its
+   *  keys that are not live, or the store holds no vector of the adopted space). */
+  save(): SavedGraph | null;
+}
+
 const EVERYWHERE: Scope = { kind: 'all' };
-const BLANK = /^\p{White_Space}*$/u;
-const FIRST_PAGE_OFFSET = 0;
 const BACKOFF_GROWTH = 2;
+
+/** Where the graph of the one process that writes is saved, and when. */
+interface Saving { readonly directory: string; readonly policy: GraphSavePolicy; readonly files: GraphFiles }
 
 interface Bound {
   readonly adoption: Adoption;
   readonly embedder: BoundEmbedder;
   readonly vectors: Vectors;
   readonly graph: VectorGraph;
+  /** The same graph where it is one that is saved; null for a graph of this object's own. */
+  readonly writer: VectorGraphWriter | null;
 }
 
 interface PlannedChunk { readonly chunk: ChunkRef; readonly text: string }
@@ -157,17 +179,32 @@ class Work {
   }
 }
 
-function refuse(reason: SemanticRefusalReason): never {
-  throw new SemanticRefusal(reason);
-}
-
 /** Opens the semantic search of `index`. It asks the service nothing and embeds nothing: `step` does. With a
  *  service it loads the USearch addon, and throws `VectorGraphUnavailable` where that cannot load. */
 export function openSemanticSearch(parts: SemanticParts): SemanticSearch {
   const store = storeOf(parts.index);
   // A graph is opened when a manifest is adopted. Without the addon none ever can be: that is said here, at once.
   if (parts.service !== null) loadAddon();
-  return new IndexSemanticSearch(parts, store);
+  return new IndexSemanticSearch(parts, store, null);
+}
+
+/** Opens the semantic search of `index` for the one process that writes its graph to `graphDirectory`: the graph
+ *  is resumed from what was saved there when a manifest is adopted, and saved by the steps when the policy says
+ *  so. The caller guarantees that an index has one such object at a time. */
+export function openSemanticWriter(parts: SemanticWriterParts): SemanticWriter {
+  const store = storeOf(parts.index);
+  const { afterVectors, intervalMilliseconds } = parts.save;
+  if (!Number.isSafeInteger(afterVectors) || afterVectors < 1 || !(intervalMilliseconds >= 0)) refuse({ kind: 'save-policy-out-of-range', afterVectors, intervalMilliseconds });
+  if (parts.service !== null) loadAddon();
+  const search = new IndexSemanticSearch(parts, store, { directory: parts.graphDirectory, policy: parts.save, files: parts.dependencies.files });
+  return {
+    status: () => search.writerStatus(),
+    step: (budget, signal) => search.step(budget, signal),
+    semantic: (query, scope, page, signal) => search.semantic(query, scope, page, signal),
+    hybrid: (query, scope, page, signal) => search.hybrid(query, scope, page, signal),
+    save: () => search.save(),
+    close: () => search.close(),
+  };
 }
 
 class IndexSemanticSearch implements SemanticSearch {
@@ -177,6 +214,10 @@ class IndexSemanticSearch implements SemanticSearch {
   readonly #dependencies: SemanticDependencies;
   readonly #adoptions: Adoptions;
   readonly #documents: DocumentTexts;
+  /** null: the graph is this object's own, and is not saved. */
+  readonly #saving: Saving | null;
+  /** The reading of the graph's clock at this object's last save; null before it. */
+  #savedAt: number | null = null;
   /** Aborted when this object begins to hold and when it is closed: every request of it that is out ends then,
    *  and one that was not sent yet is never sent. */
   readonly #halt = new AbortController();
@@ -195,13 +236,14 @@ class IndexSemanticSearch implements SemanticSearch {
   /** Whether the vectors of other spaces were removed, or there were none: it is done once. */
   #othersRemoved = false;
 
-  constructor(parts: SemanticParts, store: Store) {
+  constructor(parts: SemanticParts, store: Store, saving: Saving | null) {
     this.#index = parts.index;
     this.#store = store;
     this.#service = parts.service;
     this.#dependencies = parts.dependencies;
     this.#adoptions = new Adoptions(store);
     this.#documents = new DocumentTexts(store, parts.texts);
+    this.#saving = saving;
   }
 
   status(): SemanticStatus {
@@ -214,6 +256,34 @@ class IndexSemanticSearch implements SemanticSearch {
       const { withVector } = bound.vectors.counts(EVERYWHERE);
       return { ...state, adopted: bound.adoption, chunks, withVector, inGraph: withVector - this.graphLacks(bound), unavailable: this.unavailableChunks(bound) };
     });
+  }
+
+  writerStatus(): SemanticWriterStatus {
+    const status = this.status();
+    const writer = this.#bound === null ? null : this.#bound.writer;
+    return { ...status, graph: writer === null ? null : writer.state() };
+  }
+
+  save(): SavedGraph | null {
+    this.requireOpen();
+    const writer = this.#bound === null ? null : this.#bound.writer;
+    return writer === null ? null : this.saved(writer);
+  }
+
+  private saved(writer: VectorGraphWriter): SavedGraph | null {
+    const saved = writer.save();
+    this.#savedAt = this.#dependencies.graph.clock.now();
+    return saved;
+  }
+
+  /** Saves the graph where the policy says that it is due. A graph that is being built again holds less than the
+   *  saved one, and is not saved in its place. Returns whether a save was due and wrote nothing: the graph was
+   *  discarded for its keys that are not live, and is to be built again. */
+  private dueSaveDiscarded(writer: VectorGraphWriter, policy: GraphSavePolicy): boolean {
+    const state = writer.state();
+    if (state.behind || state.unsaved < policy.afterVectors) return false;
+    if (this.#savedAt !== null && this.#dependencies.graph.clock.now() - this.#savedAt < policy.intervalMilliseconds) return false;
+    return this.saved(writer) === null;
   }
 
   async step(budget: WorkBudget, signal: AbortSignal): Promise<StepReport> {
@@ -311,11 +381,12 @@ class IndexSemanticSearch implements SemanticSearch {
     if (bound === null) throw new Error('a step went on without an adopted manifest');
     const left = work.left();
     const lacking = left > 0 ? bound.graph.advance({ vectors: budget.vectors, milliseconds: left }) : this.graphLacks(bound);
+    const toBuild = bound.writer !== null && this.#saving !== null && this.dueSaveDiscarded(bound.writer, this.#saving.policy);
     // What the step saw: whether its pass found a chunk to embed, or stopped before the last one.
     let toEmbed = !passEnded;
     // The proof that the adopted space lacks nothing is not begun once the budget is spent.
     if (passEnded && !this.#othersRemoved && work.left() > 0) toEmbed = !this.otherSpacesRemoved(bound);
-    return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0));
+    return this.report(embedded, superseded, false, this.#hold === null && (toEmbed || lacking > 0 || toBuild));
   }
 
   /** Learns the service's manifest and adopts it for the life of this object. */
@@ -335,10 +406,12 @@ class IndexSemanticSearch implements SemanticSearch {
     const manifest = embedder.manifest;
     const space: VectorSpace = { id: manifestId(manifest), dimensions: manifest.space.dimensions };
     const vectors = openVectors(this.#index, space);
-    const graph = openVectorGraph(this.#index, vectors, this.#dependencies.graph);
+    const saving = this.#saving;
+    const writer = saving === null ? null : openVectorGraphWriter(this.#index, vectors, saving.directory, { clock: this.#dependencies.graph.clock, files: saving.files });
+    const graph = writer ?? openVectorGraph(this.#index, vectors, this.#dependencies.graph);
     // Recorded last: an object that cannot open its vectors or its graph has adopted nothing.
     const recorded = this.#adoptions.adopt(space.id, manifestDocument(manifest), this.#dependencies.clock.now());
-    this.#bound = { adoption: { manifest, space, adoptedAt: recorded.adoptedAt }, embedder, vectors, graph };
+    this.#bound = { adoption: { manifest, space, adoptedAt: recorded.adoptedAt }, embedder, vectors, graph, writer };
     this.requestSucceeded();
     return 'adopted';
   }
@@ -503,36 +576,27 @@ class IndexSemanticSearch implements SemanticSearch {
   private async searched(mode: 'semantic' | 'hybrid', query: string, scope: Scope, page: Page, signal: AbortSignal): Promise<RankedPage> {
     this.requireOpen();
     if (signal.aborted) refuse({ kind: 'cancelled' });
-    if (scope.kind === 'groups') refuse({ kind: 'scope-of-groups' });
     if (this.#service === null) refuse({ kind: 'not-configured' });
     const bound = this.#bound;
     if (bound !== null) this.refuseHeld(bound);
     if (this.#hold !== null) refuse({ kind: 'held', hold: this.#hold });
     if (bound === null) return refuse({ kind: 'not-adopted', failure: this.#lastFailure });
-    if (query.length > MAX_QUERY_UNITS) refuse({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
-    if (BLANK.test(query)) refuse({ kind: 'blank-query' });
-    if (!Number.isSafeInteger(page.limit) || page.limit < MIN_PAGE_LIMIT || page.limit > MAX_PAGE_LIMIT) {
-      refuse({ kind: 'limit-out-of-range', limit: page.limit, minimum: MIN_PAGE_LIMIT, maximum: MAX_PAGE_LIMIT });
-    }
-    if (!Number.isSafeInteger(page.offset) || page.offset < FIRST_PAGE_OFFSET) refuse({ kind: 'offset-out-of-range', offset: page.offset });
-    if (page.offset + page.limit > LEG_WINDOW) refuse({ kind: 'beyond-window', offset: page.offset, limit: page.limit, window: LEG_WINDOW });
+    refuseUnanswerable(query, page);
     // The word leg says what it refuses of a query before the query is sent anywhere.
-    if (mode === 'hybrid') this.wordLeg(() => wordExpression(query));
+    if (mode === 'hybrid') wordLeg(() => wordExpression(query));
     const direction = await this.queryVector(bound, query, signal);
     return this.#store.reading(() => {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
-      const words = mode === 'hybrid' ? this.wordLeg(() => this.#index.words(query, scope, { limit: LEG_WINDOW, offset: FIRST_PAGE_OFFSET }).hits) : null;
-      const counts = bound.vectors.counts(scope);
-      // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
-      const nearest = bound.graph.nearestHeld(direction, LEG_WINDOW, scope);
-      const byVectors: JoinedHit[] = nearest.hits.map((hit) => ({ key: hit.chunk.key, start: hit.chunk.start, length: hit.chunk.length, score: hit.score }));
-      const vectorLeg: readonly LegHit[] = byVectors;
-      const ranked = words === null ? byVectors : joinedByReciprocalRank([words, vectorLeg]).slice(0, LEG_WINDOW);
-      // An empty page has one meaning: nothing was ranked.
-      if (page.offset > FIRST_PAGE_OFFSET && page.offset >= ranked.length) refuse({ kind: 'offset-beyond-ranked', offset: page.offset, ranked: ranked.length });
-      const pending = counts.chunks - counts.withVector + nearest.lacking;
-      return { mode, space: bound.adoption.space.id, hits: ranked.slice(page.offset, page.offset + page.limit), ranked: ranked.length, pending, partial: pending > 0 };
+      // A graph of this object's own ranks only the vectors it holds, also in a scope of few keys: the rest is
+      // counted. A writer ranks as the readers of its graph do: the graph, and what is newer than it up to a bound.
+      const writer = bound.writer;
+      const sources: PageSources = {
+        index: this.#index, vectors: bound.vectors,
+        nearest: (vector, k, within) => (writer === null ? bound.graph.nearestHeld(vector, k, within) : writer.nearestWithNewer(vector, k, within)),
+        unembedded: (within) => unembeddedChunks(bound.vectors, within),
+      };
+      return rankedPage(mode, sources, query, direction, scope, page);
     });
   }
 
@@ -565,15 +629,5 @@ class IndexSemanticSearch implements SemanticSearch {
     if (signal.aborted) return refuse({ kind: 'cancelled' });
     this.requireOpen();
     return vector;
-  }
-
-  /** Runs a part of the word leg; what the word search refuses is the refusal of the hybrid search. */
-  private wordLeg<T>(leg: () => T): T {
-    try {
-      return leg();
-    } catch (error) {
-      if (!(error instanceof SearchRefusal)) throw error;
-      return refuse({ kind: 'words-refused', refusal: error.reason });
-    }
   }
 }
