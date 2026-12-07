@@ -3267,6 +3267,11 @@ run" or "a run" without one of the two names is of an earlier run.
     queued keys, and the pass's later work waits for them. So after the purge of an owner with many texts the
     first work of `deletePurged` lasts as long as that owner's queue. (A run with 2,500 keys planted for one owner
     showed three units one after another in one call.)
+  - *In the timed rehearsal* (measured on 2026-12-07 before the old search columns stopped being written; not measured
+    again), after the purge of 14 sessions the queue held 6,720 rows and 3,360 vectors of the owner had no reference.
+    Seven erasing units took the rows, 1,000 a unit and 720 the last, and erased the 3,360 vectors. A unit took 0.08
+    to 0.93 s, with its owner's lock held as long, and wrote 1.1 to 4.8 MB of write-ahead log, nearly all of it images
+    of whole pages; groups of four writers published new texts of the same owner beside the units.
   - *A pass on a database whose spaces are all `piece`* reads the queue twice, one statement in a transaction of
     its own at each of the two places, finds it empty and runs no erasing unit: nothing but a reference table's
     trigger writes the queue. That is all that this release adds to a pass there.
@@ -3287,7 +3292,14 @@ run" or "a run" without one of the two names is of an earlier run.
   ms, which is more than a quarter of it, and with a statement timeout of 1 or 2 ms the statement timeout can end the
   request first, which is a cancellation and no pass-over (`57014`, below). So while a batch lasts no vector of its
   owner is erased, and while a unit decides no reference of its owner is being written. No batch of another owner or
-  of another space waits for the lock, and a purge, a retirement and a search take none.
+  of another space waits for the lock, and a purge, a retirement and a search take none. In the timed rehearsal
+  (measured on 2026-12-07 before the old search columns stopped being written; not measured again) a batch of 309
+  pieces of texts new to their owner held the lock for 1.8 to 2.2 s and one of 171 for 0.9 to 1.1 s; batches of as
+  many pieces of texts that the owner had, for 0.29 to 0.50 s and 0.15 to 0.26 s (seven batches of each kind, from
+  groups of one, two and four writers of the one owner, who hold its lock together: the hold did not grow with the
+  writers, and no batch waited for the lock). Seven erasing units beside groups of four such writers were each granted
+  the lock at once; the longest hold of a batch beside them was 2.9 s of the 5 s at which a unit is passed over, and
+  no unit was passed over. These are figures of a synced disk and of a host whose 1-minute load was 37 to 53.
   - *A unit whose wait runs out is passed over.* It has changed nothing, its owner's keys stay queued, and the
     call goes on with its next owner and the pass with the rest of its step and its later steps. The owner is asked
     for again at the pass's other place and at both places of every later pass. The call's line counts it. In the
