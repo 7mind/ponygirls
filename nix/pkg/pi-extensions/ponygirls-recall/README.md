@@ -233,7 +233,9 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
   - A hit is a hit of the other form, always of the conversation, with a read line of its `session` and `place`
     under the same bound of the id. Its line begins with its share of the ranked passages, `the one ranked passage
     of session <id>…` or `the best of 3 ranked passages of session <id>…`: before every text of the session's file,
-    so that no id or mark of any length pushes it out of the line's 200 characters.
+    so that no id or mark of any length pushes it out of the line's 200 characters. Where the hit has no read line,
+    the reason stands there too, whole: `the best of 2 ranked passages (no read line: its id has 1024 characters) of
+    session …`. (By words and by exact text the reason is among the marks after the id, as it was.)
   - The heading's `searched` begins `the conversation, without tool calls and results, of`: what the mode by
     words finds in a tool call, this mode does not look at.
   - The note has, in this order and each only where it applies: that the index is not built; that it has not read

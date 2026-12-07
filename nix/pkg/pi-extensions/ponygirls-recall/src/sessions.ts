@@ -131,13 +131,16 @@ function hitOf(each: Pick<Static<typeof hit>, 'session' | 'place' | 'kind' | 'ex
   const of = each.session;
   const gone = each.kind === null || each.excerpt === null;
   const fits = JSON.stringify(of.session).length <= SESSIONS_LONGEST_ID_JSON;
+  const unread = gone ? 'no read line: its text can no longer be read from the session file' : fits ? null : `no read line: its id has ${of.session.length} characters`;
+  // In a ranked hit's line the reason stands with the share, before the id (below); in the other form among the marks, as it did.
   const marks = [...(of.own ? ['this session'] : []),
-    ...(gone ? ['no read line: its text can no longer be read from the session file'] : fits ? [] : [`no read line: its id has ${of.session.length} characters`]),
+    ...(unread === null || rankedPassages !== null ? [] : [unread]),
     ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${idText(of.governing)}`}`] : [])];
   const where = each.body === 'conversation' ? 'in the conversation' : 'in the activity only';
-  // Of a ranking: how many of the ranked passages are of this session, of which this is the best. It stands first,
-  // before every text of the session's file, so that no id or mark of any length pushes it out of the line.
-  const share = rankedPassages === null ? '' : rankedPassages === 1 ? 'the one ranked passage of ' : `the best of ${rankedPassages} ranked passages of `;
+  // Of a ranking: how many of the ranked passages are of this session, of which this is the best, and why the hit has
+  // no read line where it has none. Both stand first, before every text of the session's file, so that no id or mark
+  // of any length pushes them out of the line.
+  const share = rankedPassages === null ? '' : `${rankedPassages === 1 ? 'the one ranked passage' : `the best of ${rankedPassages} ranked passages`}${unread === null ? '' : ` (${unread})`} of `;
   const matched = each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`;
   const called = of.name !== null ? `; named ${quoted(of.name)}` : of.prompt !== null ? `; beginning ${quoted(of.prompt)}` : '';
   const project = `; project ${of.project === null ? 'none' : quotedEnd(of.project)}`;
