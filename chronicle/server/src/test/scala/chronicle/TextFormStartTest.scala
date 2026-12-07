@@ -3,7 +3,7 @@ package chronicle
 import java.sql.{Connection,SQLException}
 import scala.util.Using
 
-/** Migration 043 and the start by the form of the configured space
+/** Migration 044 and the start by the form of the configured space
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it, and the
   * negative cases N9 to N11): what the migration makes and what it locks; the gate of the index over the search rows
   * by form; the five objects of a space of the form `text`, made where the catalog has none, found where it has all,
@@ -17,16 +17,18 @@ final class TextFormStartTest extends munit.FunSuite {
   private def execute(c: Connection,sql: String): Unit = Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
   /** A database of the case's own, started once with the fixtures' configuration. */
   private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("text_form")(config => OwnedDatabase.service(config) { db => db.initialize(); run(config,db) })
-  /** The catalog as the release before migration 043 leaves it, on a database that a start has migrated: what the
-    * migration makes is taken back, with its row of the ledger. A space that is registered there has no form. */
-  private def before043(c: Connection): Unit = {
+  /** The catalog as the release before migration 044 leaves it, on a database that a start has migrated: what the
+    * migration makes is taken back, with its row of the ledger. A space that is registered there has no form. That
+    * release has the migration of the old search columns, and its ledger row 43 stays: it says nothing of this
+    * migration (the specification's section 17, A20). */
+  private def before044(c: Connection): Unit = {
     // The tables of the spaces that a start of this build registered in the form text go first, with their triggers
     // of the migration's function: the release before has none of them.
     TextVectorInvariant.registered(c).foreach(text => List(text.pieces,text.vectors).foreach(table => execute(c,s"DROP TABLE IF EXISTS $table")))
     migrationTakenBack.foreach(execute(c,_))
   }
   /** The index over the search rows of the dimensions of `config`'s space, as a start of the release before the unit
-    * builds it for the space that it registers (U7.R7): what [[before043]] does not give back to a database whose
+    * builds it for the space that it registers (U7.R7): what [[before044]] does not give back to a database whose
     * space this build's first start registered in the form text, which asks for none. */
   private def indexedAsBefore(config: Config): Unit = operator(config,StoredVector.Piece.indexBuild(config.embedding.dimensions))
   private val migrationTakenBack=List(
@@ -34,7 +36,7 @@ final class TextFormStartTest extends munit.FunSuite {
     "DROP FUNCTION IF EXISTS ch_queue_text_erasure()","DROP TABLE IF EXISTS ch_text_erasures",
     "ALTER TABLE ch_search_chunks ALTER COLUMN embedding SET NOT NULL","ALTER TABLE ch_embedding_spaces DROP COLUMN IF EXISTS vector_form",
     "DELETE FROM ch_schema_migrations WHERE version=44")
-  /** What migration 043 makes, as the catalog has it: the definitions, each line absent where its object is; and the
+  /** What migration 044 makes, as the catalog has it: the definitions, each line absent where its object is; and the
     * identities of the objects (the column's number, the queue's relation, the functions, the trigger), by which a
     * second application is seen to have made none of them again. */
   private def made(c: Connection): (List[String],List[String]) = {
@@ -124,9 +126,9 @@ final class TextFormStartTest extends munit.FunSuite {
     } finally store.close()
   }
 
-  test("SV.R21: a start makes what migration 043 makes, on a new database and on one that the release before it left; a second start makes none of it again; the space that the release before registered is of the form piece") { started { (config,db) =>
+  test("SV.R21: a start makes what migration 044 makes, on a new database and on one that the release before it left; a second start makes none of it again; the space that the release before registered is of the form piece") { started { (config,db) =>
     assertEquals(db.transaction(made)._1,migrated,"a new database")
-    db.transaction(before043)
+    db.transaction(before044)
     assertEquals(db.transaction(made),before)
     // Of the two migrations that this tree's ledger records from 43 on, the release before has the first alone.
     assertEquals(db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version>=43 ORDER BY version")(_.getInt(1))),List(43))
@@ -187,7 +189,7 @@ final class TextFormStartTest extends munit.FunSuite {
   }}
 
   test("SV.R21: a first application of the migration beside an open read of ch_search_chunks waits for it, and at its lock timeout leaves the catalog as it was; once the read has ended it goes through") { started { (config,db) =>
-    db.transaction(before043)
+    db.transaction(before044)
     assertEquals(db.transaction(made),before)
     OwnedDatabase.connected(config) { reader =>
       reader.setAutoCommit(false)
@@ -210,7 +212,7 @@ final class TextFormStartTest extends munit.FunSuite {
 
   test("SV.R21 as amended (A9): a start that applies the migration for the first time and fails after the migration's statements, at its commit, leaves the catalog as the release before the migration had it: no column of forms, the search rows' vector NOT NULL, no trigger on ch_sources, no queue and neither function; the start made again applies the migration") { started { (config,db) =>
     val next=config.copy(embedding=config.embedding.copy(revision="text-form-start"))
-    db.transaction(before043)
+    db.transaction(before044)
     assertEquals(db.transaction(made),before)
     // The commit of the transaction that records a retargeting fails: a deferred constraint trigger of the fixture.
     db.transaction { c =>
@@ -249,7 +251,7 @@ final class TextFormStartTest extends munit.FunSuite {
   test("N10: a start under an unchanged identity on a database of the release before the migration registers no space of the form text and makes no table for the space: it keeps the form piece and its index over the search rows") { started { (config,db) =>
     def relations(): List[String] = db.transaction(c => Sql.rows(c,"SELECT relname FROM pg_class WHERE relname ~ '^ch_text_(vectors|pieces)_' ORDER BY 1")(_.getString(1)))
     def indexed(): Option[Boolean] = db.transaction(c => Sql.one(c,"SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(?)",StoredVector.Piece.index(config.embedding.dimensions))(_.getBoolean(1)))
-    db.transaction(before043); indexedAsBefore(config)
+    db.transaction(before044); indexedAsBefore(config)
     val index=indexed()
     assertEquals(index,Some(true))
     db.initialize()
@@ -271,7 +273,7 @@ final class TextFormStartTest extends munit.FunSuite {
     }
     // A database that the release before left, with its space of the form piece: a space of other dimensions.
     started { (config,db) =>
-      db.transaction(before043); indexedAsBefore(config)
+      db.transaction(before044); indexedAsBefore(config)
       val next=config.copy(embedding=config.embedding.copy(revision="text-form-start",dimensions=7))
       start(next,0L)
       assertEquals((forms(db),objects(db,text(next)).size,pieceIndexed(next,db),textRelations(db).size),(List((space(config).id,"piece"),(space(next).id,"text")).sorted,5,None,2))
@@ -294,7 +296,7 @@ final class TextFormStartTest extends munit.FunSuite {
     // Piece to text, and back: the space of the release before stays as that release wrote it, with its index over
     // the search rows and no table; the new space's tables stay when it is left.
     started { (config,db) =>
-      db.transaction(before043); indexedAsBefore(config)
+      db.transaction(before044); indexedAsBefore(config)
       db.initialize()
       val second=another(config)
       assertEquals((forms(db),textRelations(db),pieceIndexed(config,db)),(List((space(config).id,"piece")),Nil,Some(true)))
@@ -336,7 +338,7 @@ final class TextFormStartTest extends munit.FunSuite {
   }}
 
   test("N7: a space that the release before the unit registered gains nothing of the form text by this build's start and a publication under it: no table of the space, no key in the erasure's queue, and a vector in the row of every chunk and of every search row") { started { (config,db) =>
-    db.transaction(before043); indexedAsBefore(config)
+    db.transaction(before044); indexedAsBefore(config)
     db.initialize()
     published(config,db)
     assertEquals((forms(db),textRelations(db)),(List((space(config).id,"piece")),Nil))

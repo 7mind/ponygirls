@@ -83,7 +83,7 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * before this start (the specification's amendment A15), finds them where it has all, and is
   * refused in any other state ([[StoredVector.Text.establish]]). The space's row is read again after the
   * registration: a start that finds another form there than it decided on fails, `internal`, and leaves nothing.
-  * Migration 043 makes what a space of either form needs of the schema; a database on which no space is of the form
+  * Migration 044 makes what a space of either form needs of the schema; a database on which no space is of the form
   * `text` is one that the release before this migration serves. */
 final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) =
@@ -123,7 +123,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
   /** The stored forms of the registered embedding spaces. The form in which a space's vectors are stored is recorded
-    * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 043 makes
+    * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 044 makes
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1), and a release serves a space only in a
     * form that it knows: of another form it has neither the tables nor the statements. The release before that
     * migration, on a database where a space of the form `text` is registered, would, as that specification reads
@@ -141,7 +141,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * First the catalogue is asked whether the table of the name has the column, in the schema where a start makes
     * its relations and not along the search path, as [[indexAndSize]] looks: a table of the name in a later schema
     * is another archive's. That reads the catalogue alone and takes no lock of the table. Without the column, as on
-    * a database that only releases before migration 043 have started on, nothing more is asked. With it, the forms
+    * a database that only releases before migration 044 have started on, nothing more is asked. With it, the forms
     * are read from the table, as text whatever the column's type is and compared byte for byte whatever its
     * collation is (`COLLATE "C"`: two names are one form only where they are the same bytes; `"C"` is PostgreSQL's
     * own collation, named without its schema as every statement of this server names PostgreSQL's own objects, and
@@ -256,7 +256,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   /** The form of the configured embedding space `space` as the database has it before this start's migrations, or as
     * this start will make it (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R21 as its section 17
     * amends it, A1). The form of the space's row; `piece` for a row of a registry that has no column of forms, which
-    * a release before migration 043 wrote; and for a space without a row, also where the start's schema has no
+    * a release before migration 044 wrote; and for a space without a row, also where the start's schema has no
     * registry yet, the form in which this start registers it ([[IndexProfiles.registers]]). The registry and its
     * column are looked for in the schema where the start makes its relations, as [[indexAndSize]] looks. Read under
     * the start lock, which every writer of the registry's forms holds: a start reads the row again once it has

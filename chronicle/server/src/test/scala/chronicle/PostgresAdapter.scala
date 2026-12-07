@@ -169,7 +169,7 @@ object PostgresAdapter extends StoreAdapter {
   /** The row of the configured embedding space of `config` in `form`, in place of the one that the fixture's start
     * registered: the start that follows finds the space registered in `form`. Of the form `text` the row is as a start
     * registers a space from the unit's slice 7 on; of the form `piece` it is written by the statement of the release
-    * before the unit, which names no form (IndexProfiles.register at 1936d9ca7), so that it is as migration 043 leaves
+    * before the unit, which names no form (IndexProfiles.register at 1936d9ca7), so that it is as migration 044 leaves
     * a space that was registered before it. */
   private def planted(c: java.sql.Connection,config: Config,form: SpaceForm): Unit = { unplanted(c,config); inserted(c,EmbeddingSpaceDescriptor.from(config.embedding),form) }
   private def inserted(c: java.sql.Connection,space: EmbeddingSpaceDescriptor,form: SpaceForm): Unit = {
@@ -856,7 +856,7 @@ private object ActivitySchema {
           val sql=scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)
           scala.util.Using.resource(c.createStatement())(_.execute(sql))
         }
-        // The registry as migration 043 leaves it: with the form of a space.
+        // The registry as migration 044 leaves it: with the form of a space.
         Sql.exec(c,"ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece' CHECK(vector_form IN('piece','text'))")
         db.profiles.register(c)
         List("a","b","c").foreach(owner => Sql.exec(c,"INSERT INTO ch_users VALUES(?,?,?,'synthetic')",owner,owner,!seed.disabled.contains(owner)))

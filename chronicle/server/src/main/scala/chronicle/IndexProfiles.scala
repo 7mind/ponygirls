@@ -65,7 +65,7 @@ object IndexProfiles {
   /** The form in which [[register]] records an embedding space that has no row
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): `text`, which its statement names. A
     * space that has a row keeps the form of its row, whatever this answers: one that a release before the unit
-    * registered is `piece` by the default of the column (migration 043), and a return to a space finds its form
+    * registered is `piece` by the default of the column (migration 044), and a return to a space finds its form
     * (SV.R22). From the commit of the first start that registers a space so, no release before the unit is started
     * on the database (SV.R23). */
   def registers(space: EmbeddingSpaceDescriptor): StoredVector = StoredVector.Text(space.id,space.dimensions)

@@ -2,7 +2,7 @@ package chronicle
 
 /** A start on PostgreSQL refuses a database in which an embedding space is registered whose vectors are stored in a
   * form that the release does not know ([[PostgresLifecycle]], the gate of the stored forms). The form of a space is
-  * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 043 makes
+  * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 044 makes
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R23). This release knows the forms `piece`
   * and `text`, and the gate stays for a form of a later release (that specification's section 17, A6): the cases have
   * `later` and `still-later` for forms that no release knows. The fixture's start leaves the column as the migration

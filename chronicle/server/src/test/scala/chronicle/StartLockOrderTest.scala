@@ -58,7 +58,7 @@ private[chronicle] object RecordedTransactions {
   * lock whether or not it has anything to make), by file and line, with the mode; where the first lock admits
   * readers, the later one that does not is beside it. Then the two tables that the shared account library's
   * initialiser locks for its indexes, and the table of the start's last transaction. Last the registry of the
-  * embedding spaces: no start locks it but the one that applies migration 043 for the first time
+  * embedding spaces: no start locks it but the one that applies migration 044 for the first time
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A9). Read from the files and observed
   * on PostgreSQL 18.7 (the unit's build log has the audit, and the log of its merge with the storage ports the
   * second reading, with the lines as they are since). A migration that locks a further table at every start adds
@@ -94,7 +94,7 @@ private[chronicle] object StartLocks {
     "ponygirls_account_sessions",     // AccountSql.initialize SHARE
     "ponygirls_account_tokens",       // AccountSql.initialize SHARE
     "ch_archive_fragments",           // PostgresLifecycle.start, its last transaction SHARE
-    "ch_embedding_spaces")            // 043_text_vectors.sql:31 ACCESS EXCLUSIVE, at its first application alone
+    "ch_embedding_spaces")            // 044_text_vectors.sql:31 ACCESS EXCLUSIVE, at its first application alone
   private val name="[a-z][a-z0-9_]*".r
   /** Those of [[tables]] that `statements` name, in the order in which they name them first: statement after
     * statement, and inside a statement in the order of its text. */
@@ -332,7 +332,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   // named them at `f906b4eb2` (and, where it reads a form, the registry, as the cases above have it). The erasure's
   // own transactions have no order of that release to keep, and name none of the tables that a start locks at every
   // start: the read names the queue alone; a unit asks for its owner's lock while it has named no relation, then
-  // reads the registry of the spaces, which only the first application of migration 043 locks, then names the
+  // reads the registry of the spaces, which only the first application of migration 044 locks, then names the
   // queue and its space's two tables, which a start locks only in the transaction that creates them.
   /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
     * did not retire, a purged session, and an abandoned staged generation. */

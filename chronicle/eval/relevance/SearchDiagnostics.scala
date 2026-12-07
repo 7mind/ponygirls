@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
 
 /** Evaluation entry point: deliberately not included in the production source directories.
   *
-  * It is of an embedding space of the stored form `piece` (`ch_embedding_spaces.vector_form`, migration 043): its own
+  * It is of an embedding space of the stored form `piece` (`ch_embedding_spaces.vector_form`, migration 044): its own
   * statements read a piece's vector in the piece's rows, as that form stores it (the corpus's `embedding`, which they
   * also compare with that of `ch_search_chunks`), and compute `halfDistance` by the expression of that form's vector
   * index. A piece of a space of the form `text` has no vector in its rows. The two statements of the service that it

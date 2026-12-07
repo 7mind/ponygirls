@@ -7,7 +7,7 @@ import scala.concurrent.duration.*
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R17, SV.R19, SV.R20, SV.R29).
   *
   * A vector belongs to an owner's text and to no piece: the reference of each piece names it, and every deletion of
-  * a reference leaves the text's key in the queue (`ch_text_erasures`, migration 043), under its space and its owner.
+  * a reference leaves the text's key in the queue (`ch_text_erasures`, migration 044), under its space and its owner.
   * A maintenance pass ([[PostgresMaintenance]]) takes the queue's rows, owner by owner, in units of this module. A
   * unit erases a vector only where no reference names it at the moment the unit decides, and that moment is exact:
   * the unit holds the owner's lock exclusively, a publication's batch holds it shared from before it reads or writes

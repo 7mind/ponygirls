@@ -1304,7 +1304,7 @@ class Harness:
         `piece` (a vector in the rows of each chunk and of each search row, the vector index over the search rows) is
         planted. The space's row is written as the release before the stored forms registered a space: into that
         release's registry (migration 007's table, which has no column of forms), by its statement, which names no form
-        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 043 gives the
+        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 044 gives the
         row the form `piece`: the form of every deployed archive until its first model change. For the legs whose own
         SQL reads and counts the vectors of rows, B and, in this form, H; and for legs A and E (plant_piece), whose
         assertions were validated in this form: they started the server of a release before the stored forms until
@@ -2985,7 +2985,7 @@ def append_bounds(revision, space):
     pieces) plus the open passage B's pieces before the cut, never the prefix. Each entry (what, measured, limit); write
     deltas only when the revision has them (`writes`).
     By the stored form of the space. `piece`: the retirement clears the vector of each superseded piece, a chunk update.
-    `text` (PassageStorage.writePieces, writeReferences and unserve; migration 043's trigger; TextVectorErasure): no
+    `text` (PassageStorage.writePieces, writeReferences and unserve; migration 044's trigger; TextVectorErasure): no
     chunk is updated or deleted; each piece written gets a reference, and the retirement deletes the reference of each
     superseded piece with its search row; a vector is inserted only for a text of the pieces embedded (the tail) that
     the owner had none of, and none is updated or deleted (a vector row is never updated; in this leg each superseded
