@@ -3058,7 +3058,9 @@ def run_h(root):
     until the queue has no key of the space, so that an append's counters hold what that append caused; no vector is
     erased, because each superseded piece's text is the text of the piece that supersedes it. The roots are published
     into the vector rows that the incremental head has (a text's vector is stored once for its owner), so the three
-    heads are measured through one index."""
+    heads are measured through one index; each root's window, from before its retry to the empty queue after its
+    retirement, is held to no insert, no update and no delete of a vector row, as an append's is to none of the last
+    two."""
     h = Harness(root, 'H')
     space = Space(FORM, h.space()[0])
     h.stub.shape(f'bounded {H_PASSAGE_WINDOWS}')
@@ -3229,6 +3231,9 @@ def run_h(root):
         h.start(f'H-S2-{name}', config=full_config)
         with Phase(f'{label} the head republished as a root ({name}: RetryJob, incrementalPublication=false): stored content, answers, preserved'):
             job_id, fence = one("SELECT id, fence FROM ch_jobs WHERE session_id=:'arg0' AND revision=:'arg1'", session, head['revision'])
+            if space.form == 'text':
+                # The root's window for the space's tables: from before the retry to the empty queue after its retirement.
+                writes_before = table_writes(space.tables)
             calls_before, lsn, began = h.stub.counts(), wal_lsn(), time.monotonic()
             h.reader().call('jobs', 'retry', job_id, '--yes', '--auth', 'session')
             h.wait(f'{label} republication', lambda: one("SELECT state='Complete' AND fence>:'arg1'::bigint FROM ch_jobs WHERE id=:'arg0'", job_id, fence) == 't',
@@ -3239,11 +3244,27 @@ def run_h(root):
             rows = h.generation_rows(session, None)
             kinds = h.publications(session).get(head['revision'])
             full = dict(head=name, seconds=round(full_seconds, 1), walBytes=full_wal, calls=calls, kinds=kinds, **rows)
+            if space.form == 'text':
+                # The retirement queued the key of each reference of the generation that the root replaced: the counters
+                # are read once the maintenance has taken them off the queue, as after an append.
+                h.wait(f'{label} erasure', lambda: space.queued() == 0, period=1)
+                writes = writes_between(writes_before, table_writes(space.tables))
+                full['writes'] = {table: writes[table] for table in (space.vectors, space.references, space.queue)}
             republications.append(full)
             note(f'{label}: {json.dumps(full)}')
             check(f'{label}: the retry republished revision {head["revision"]} as a root ({rows["pieces"]:,} pieces, {full_seconds:.0f} s, log {kinds}) reusing every '
                   f'window ({calls["annotation"]} annotation calls)', rows['root'] and rows['pieces'] == revisions[-1]['pieces'] and kinds and kinds[-1] == 'root'
                   and calls['annotation'] == 0, full)
+            if space.form == 'text':
+                # A root's pieces are embedded again and each text has its vector: the store inserts none (ON CONFLICT DO
+                # NOTHING), a vector row is never updated, and every key that the retirement queues is referred to by
+                # the root's own piece, so the erasure deletes none (PassageStorage.writeReferences, TextVectorErasure).
+                vectors_written, references_written, queue = (full['writes'][table] for table in (space.vectors, space.references, space.queue))
+                check(f'{label}: in the text space the root\'s republication, through its retirement and the empty queue after it, inserted, updated and deleted no '
+                      f'vector row ({vectors_written["ins"]:,} inserted, {vectors_written["upd"]:,} updated, {vectors_written["dele"]:,} deleted; its '
+                      f'{rows["pieces"]:,} pieces were embedded again, {calls["inputs"]:,} inputs; references inserted {references_written["ins"]:,} and deleted '
+                      f'{references_written["dele"]:,}; keys queued {queue["ins"]:,} and taken off {queue["dele"]:,})',
+                      vectors_written == dict(ins=0, upd=0, dele=0), full)
             measure(name, label)
         servers_seen.append(h.stop())
     heads = list(measured)
@@ -3265,10 +3286,11 @@ def run_h(root):
         check(f'H7: in the text space every visible piece has its reference, under the key of its text and its session\'s owner, and the vector that the '
               f'reference names, and no chunk and no search row of the database has a vector in its row: {referencing}',
               all(references_ok(v) for v in referencing.values()), referencing, defer=True)
-        check(f'H7: in the text space a root stored no vector that the owner had and nothing erased one: the vector rows number the same on the three heads '
+        check(f'H7: in the text space a root stored no vector that the owner had and nothing erased one (H5, H6: no vector row inserted, updated or deleted in '
+              f'a root\'s window, {[r["writes"][space.vectors] for r in republications]}): the vector rows number the same on the three heads '
               f'({[v["live"] for v in index_rows_seen.values()]}); each is referred to by a visible piece and none is without a reference; the references '
               f'number the visible pieces; the queue of the keys to erase is empty: {json.dumps(index_rows_seen)}',
-              len({v['live'] for v in index_rows_seen.values()}) == 1
+              all(r['writes'][space.vectors] == dict(ins=0, upd=0, dele=0) for r in republications) and len({v['live'] for v in index_rows_seen.values()}) == 1
               and all(v['invisibleLive'] == 0 and v['withoutReference'] == 0 and v['queued'] == 0 and v['references'] == provenances[name]['visiblePieces']
                       for name, v in index_rows_seen.items()), index_rows_seen, defer=True)
     first = sorted(o for o in measured['incremental']['pieces'].keys() | measured['root']['pieces'].keys()

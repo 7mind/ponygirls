@@ -61,7 +61,8 @@
 #               its text; the exact answers and the ANN leg take the query's vector as the server converts it. The
 #               accounting has the space's two tables and the queue of the keys to erase beside the generation tables;
 #               after each append's retirement, and before a head is measured, the leg waits until the server's upkeep
-#               (a pass a minute) has taken the queued keys, and no vector is erased or updated; the three heads have
+#               (a pass a minute) has taken the queued keys; the vector table's write counts are asserted over each
+#               append's window (no update, no delete) and over each root's (no insert either); the three heads have
 #               the same vector rows.
 #   G  the 1 GiB session grows by 20 appends of +0.5 % (each incremental; collector CPU per append), then a same-length
 #      in-place edit of a line in the middle plus an append: a replacement (source-prefix-changed) whose archive equals the
