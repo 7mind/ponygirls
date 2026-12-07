@@ -10,8 +10,8 @@ import { emptyGraph, loadAddon, type AddonIndex, type GraphAddon } from './addon
 import { GraphCounts, scopeNames, type ScopeNames } from './counts.ts';
 import { VectorGraphRefusal } from './errors.ts';
 import type { GraphFiles } from './files.ts';
-import { askedOfGraph, inOrder, nameOf } from './ranking.ts';
-import { SavedGraphs, fileNameOf, isGraphFileName, openedFile, type NamedGraph, type SavedGraph, type UnusableGraphFile } from './saved.ts';
+import { askedOfGraph, inOrder, nameOf, nearestWithNewer } from './ranking.ts';
+import { SavedGraphs, fileNameOf, isGraphFileName, openedFile, trailerOf, type NamedGraph, type SavedGraph, type UnusableGraphFile } from './saved.ts';
 import { ADVANCE_PAGE_VECTORS, GRAPH_FILE_FORMAT, GRAPH_THREADS, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE } from './settings.ts';
 
 /** A clock in milliseconds; only differences of its readings are used. */
@@ -55,8 +55,8 @@ export interface GraphWriterState {
   readonly notResumed: UnusableGraphFile | null;
   /** How many vectors the graph took in since it was saved or resumed. */
   readonly unsaved: number;
-  /** Whether the graph holds less than the saved one that it resumed from or saved: it is being built again, and
-   *  is not saved in that one's place. */
+  /** Whether the graph is being built again and does not hold yet what the saved one holds of the live vectors:
+   *  it is not saved in that one's place. */
   readonly behind: boolean;
 }
 
@@ -70,6 +70,10 @@ export interface VectorGraphWriter extends VectorGraph {
    *  null: nothing was written, for that reason, or because the graph holds less than the saved one (`behind`),
    *  or because the store holds no vector of the space. It blocks while it counts and writes. */
   save(): SavedGraph | null;
+  /** As a reader's `nearest`, from the graph in memory: the graph, and the first `TAIL_EXACT_VECTORS` live vectors
+   *  in scope that it has not taken in, ranked exactly; `lacking` is the live vectors in scope beyond those. So a
+   *  writer and a reader of one store rank the same vectors while neither is further behind than that bound. */
+  nearestWithNewer(query: Float32Array, k: number, scope: Scope): Nearest;
   state(): GraphWriterState;
 }
 
@@ -115,7 +119,7 @@ export function openVectorGraphWriterOfFormat(
 class UsearchVectorGraph implements VectorGraph {
   private readonly addon: GraphAddon;
   protected readonly counts: GraphCounts;
-  private readonly vectors: Vectors;
+  protected readonly vectors: Vectors;
   private readonly clock: GraphClock;
   /** Null once closed. Its keys are the ids of vectors of the space. */
   protected graph: AddonIndex | null;
@@ -252,6 +256,9 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
   private notResumed: UnusableGraphFile | null;
   /** What `insertions` was when the graph was saved or resumed. */
   private insertionsSaved = 0;
+  /** Whether the graph was discarded for its dead keys and has not come since to hold every live vector, or
+   *  those up to the last id of the saved one. */
+  private rebuilding = false;
 
   constructor(addon: GraphAddon, counts: GraphCounts, vectors: Vectors, dependencies: GraphWriterDependencies, saved: SavedGraphs, directory: string, format: number) {
     super(addon, counts, vectors, dependencies.clock);
@@ -273,7 +280,23 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
   override advance(budget: WorkBudget): number {
     this.open();
     if (!this.counts.inTransaction) this.counts.reading(() => this.requireSoleWriter());
-    return super.advance(budget);
+    const lacking = super.advance(budget);
+    // The last id of the saved graph may be of a vector that is not live any more: a graph that lacks nothing
+    // holds what the saved one holds, whatever its own last id is.
+    if (lacking === 0) this.rebuilding = false;
+    return lacking;
+  }
+
+  nearestWithNewer(query: Float32Array, k: number, scope: Scope): Nearest {
+    const graph = this.open();
+    if (!Number.isSafeInteger(k) || k < MIN_NEAREST || k > MAX_NEAREST) throw new VectorRefusal({ kind: 'k-out-of-range', k, minimum: MIN_NEAREST, maximum: MAX_NEAREST });
+    const direction = unit(query, this.vectors.space.dimensions, NO_QUERY_PLACE);
+    const committed = !this.counts.inTransaction;
+    return this.counts.reading(() => {
+      const { nearest, notLive } = nearestWithNewer(graph, this.frontier, this.vectors, this.counts, query, direction, k, scope);
+      if (committed) for (const id of notLive) graph.remove(BigInt(id));
+      return nearest;
+    });
   }
 
   save(): SavedGraph | null {
@@ -290,6 +313,7 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
     const token = this.files.token();
     const path = join(this.directory, fileNameOf(generation, token));
     graph.save(path);
+    this.files.append(path, trailerOf(generation, token));
     this.files.sync(path);
     const bytes = this.files.size(path);
     if (bytes === null) throw new Error('the file of the graph that was saved is not there');
@@ -306,6 +330,7 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
       this.named = named;
       this.usable = true;
       this.notResumed = null;
+      this.rebuilding = false;
       this.insertionsSaved = this.insertions;
     }
     // Where the space was dropped meanwhile, the file is one that the store does not name.
@@ -318,13 +343,15 @@ class FileVectorGraph extends UsearchVectorGraph implements VectorGraphWriter {
     return { saved: this.named === null ? null : this.named.saved, notResumed: this.notResumed, unsaved: this.insertions - this.insertionsSaved, behind: this.behind() };
   }
 
-  /** Whether the graph holds less than the saved one that this writer resumed from or saved. */
+  /** Whether the graph, being built again, does not hold yet what the saved one that this writer resumed from or
+   *  saved holds of the live vectors. */
   private behind(): boolean {
-    return this.usable && this.named !== null && this.frontier < this.named.saved.frontier;
+    return this.rebuilding && this.usable && this.named !== null && this.frontier < this.named.saved.frontier;
   }
 
   protected override discarded(): void {
     this.insertionsSaved = 0;
+    this.rebuilding = true;
   }
 
   /** The count reads every vector row up to the last one taken in, which at the size a graph is saved for takes

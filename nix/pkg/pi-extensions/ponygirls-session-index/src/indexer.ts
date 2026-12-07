@@ -268,8 +268,8 @@ export class Indexer {
     }
   }
 
-  /** Embeds the conversation in steps for the time between two looks: before each step the lease is renewed
-   *  when that is due, and after each the worker hears a stop. What was appended to the session files is put by
+  /** Embeds the conversation in steps for the time between two looks, for as long as each step embeds something:
+   *  before each step the lease is renewed when that is due, and after each the worker hears a stop. What was appended to the session files is put by
    *  the look before, and by the next one, before another step is spent on vectors. While the catalogue says
    *  that the embedding is complete, no step is made. Whether the time between two looks was used up: false
    *  where the steps ended because nothing was left to embed now. */
@@ -302,6 +302,10 @@ export class Indexer {
       }
       // Nothing left, or a step that saw nothing left while a chunk lacks a vector: the next look comes first.
       if (!stepped.more) return false;
+      // A step that embedded nothing and says that there is more (it adopted a model, or the graph took in
+      // vectors, or it could not move) is not followed by another before the next look: such steps cost the
+      // worker a step a look, whatever they are, and never a processor.
+      if (stepped.embedded === 0) return false;
       await this.#ports.breathe();
     }
     return false;

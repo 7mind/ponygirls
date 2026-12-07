@@ -380,7 +380,8 @@ class IndexSemanticSearch implements SemanticSearch {
     const bound = this.#bound;
     if (bound === null) throw new Error('a step went on without an adopted manifest');
     const left = work.left();
-    const lacking = left > 0 ? bound.graph.advance({ vectors: budget.vectors, milliseconds: left }) : this.graphLacks(bound);
+    // The graph has its turn in every step: where the time is spent before it, it gets the time of the budget anew.
+    const lacking = bound.graph.advance({ vectors: budget.vectors, milliseconds: left > 0 ? left : budget.milliseconds });
     const toBuild = bound.writer !== null && this.#saving !== null && this.dueSaveDiscarded(bound.writer, this.#saving.policy);
     // What the step saw: whether its pass found a chunk to embed, or stopped before the last one.
     let toEmbed = !passEnded;
@@ -441,20 +442,23 @@ class IndexSemanticSearch implements SemanticSearch {
   /** The chunks of the next request: the first ones after the pass's place that have no vector and whose text is
    *  available, in the order of the store. Chunks of unavailable documents are passed over. The pass reads the
    *  store a page at a time and asks the source a document at a time, and begins neither once the budget is spent:
-   *  the next step goes on where this one stopped. */
+   *  the next step goes on where this one stopped. A pass that has read a page deals with its first chunk whatever
+   *  the budget, so no step stops where it began. */
   private planned(bound: Bound, work: Work): Planned {
     const chunks: PlannedChunk[] = [];
     let position = this.#cursor;
     let ended = false;
+    let dealt = false;
     pass: while (work.left() > 0) {
       const page = position === null ? bound.vectors.missing(MISSING_PAGE_CHUNKS) : bound.vectors.missingAfter(position, MISSING_PAGE_CHUNKS);
       for (const chunk of page) {
         if (!this.#documents.knownUnavailable(chunk)) {
-          if (!this.#documents.atHand(chunk) && work.left() <= 0) break pass;
+          if (!this.#documents.atHand(chunk) && work.left() <= 0 && dealt) break pass;
           const text = this.#documents.textOf(chunk);
           if (text !== null) chunks.push({ chunk, text });
         }
         position = chunk;
+        dealt = true;
         if (chunks.length === CHUNKS_PER_REQUEST) break pass;
       }
       if (page.length < MISSING_PAGE_CHUNKS) {
@@ -588,10 +592,12 @@ class IndexSemanticSearch implements SemanticSearch {
     return this.#store.reading(() => {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
-      // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
+      // A graph of this object's own ranks only the vectors it holds, also in a scope of few keys: the rest is
+      // counted. A writer ranks as the readers of its graph do: the graph, and what is newer than it up to a bound.
+      const writer = bound.writer;
       const sources: PageSources = {
         index: this.#index, vectors: bound.vectors,
-        nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within),
+        nearest: (vector, k, within) => (writer === null ? bound.graph.nearestHeld(vector, k, within) : writer.nearestWithNewer(vector, k, within)),
         unembedded: (within) => unembeddedChunks(bound.vectors, within),
       };
       return rankedPage(mode, sources, query, direction, scope, page);

@@ -1,6 +1,6 @@
 // What the tests of the search by meaning share: an embedding service that is a local HTTP server, which the
 // engine's own client asks, with vectors that are a fixed function of a text; and an oracle that ranks the parts
-// of fixture files by those vectors and by words, from a plain scan of the files.
+// of fixture files by those vectors and by words (its own BM25), from a plain scan of the files.
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -202,21 +202,52 @@ export interface OracleRanking {
   readonly wordMatches: number;
 }
 
+/** The constants of BM25 as SQLite's FTS5 has them, and what it takes for a term that most rows hold. */
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
+const IDF_FLOOR = 1e-6;
+/** The engine's word index holds each word of a chunk twice, as a word and as a part of a compound: for the
+ *  fixtures' plain words the two are the same, so a chunk has twice its words as tokens. */
+const TOKENS_A_WORD = 2;
+
+/** The word leg, made here and not asked of the engine: the parts in scope that hold every word of the query, by
+ *  BM25 over every conversation part of the index (a scope narrows what is ranked, not what the words' rarity is
+ *  counted over), better first, then by key. `all`: every conversation part that the index holds. */
+export function wordLeg(all: readonly ScannedPart[], scope: readonly ScannedPart[], query: string): string[] {
+  const asked = wordsOf(query);
+  const tokens = new Map(all.map((part) => [part.key, wordsOf(part.text)]));
+  const rows = all.length;
+  const averageTokens = all.reduce((sum, part) => sum + TOKENS_A_WORD * tokens.get(part.key)!.length, 0) / rows;
+  const rarity = asked.map((word) => {
+    const holding = all.filter((part) => tokens.get(part.key)!.includes(word)).length;
+    const idf = Math.log((rows - holding + 0.5) / (holding + 0.5));
+    return idf <= 0 ? IDF_FLOOR : idf;
+  });
+  return scope.filter((part) => asked.every((word) => tokens.get(part.key)!.includes(word))).map((part) => {
+    const words = tokens.get(part.key)!;
+    const length = TOKENS_A_WORD * words.length;
+    let score = 0;
+    asked.forEach((word, at) => {
+      const frequency = TOKENS_A_WORD * words.filter((held) => held === word).length;
+      score += rarity[at]! * ((frequency * (BM25_K1 + 1.0)) / (frequency + BM25_K1 * (1 - BM25_B + BM25_B * length / averageTokens)));
+    });
+    return { key: part.key, score };
+  }).sort((a, b) => b.score - a.score || byKey(a, b)).map((hit) => hit.key);
+}
+
 /** The ranking that the mode `hybrid` must give: the vector leg is every part in scope that has a vector, by its
- *  score against the query's vector, then by key; the word leg is the parts in scope that hold every word, which
- *  the scan finds, in the order `wordOrder` gives them (the engine's BM25, which is not this unit's and is not
- *  made again here); the two are joined by reciprocal rank and a session stands at its first passage. */
-export function oracleRanking(parts: readonly ScannedPart[], files: readonly Fixture[], filter: Filter, query: string, revision: string, hasVector: (part: ScannedPart) => boolean, wordOrder: (keys: ReadonlySet<string>) => readonly string[]): OracleRanking {
+ *  score against the query's vector, then by key; the word leg is the parts in scope that hold every word, by
+ *  BM25 and then by key (`wordLeg`); each leg is cut to the engine's window, the two are joined by reciprocal
+ *  rank, and a session stands at its first passage. Nothing of it is asked of the engine. */
+export function oracleRanking(parts: readonly ScannedPart[], files: readonly Fixture[], filter: Filter, query: string, revision: string, hasVector: (part: ScannedPart) => boolean): OracleRanking {
   const inScope = new Set(files.filter((file) => leaves(filter, file)).map((file) => file.path));
   const scope = parts.filter((part) => inScope.has(part.path));
   const direction = scriptedVector(query, revision);
   const vectorLeg = scope.filter(hasVector).map((part) => ({ key: part.key, score: score(direction, scriptedVector(part.text, revision)) }))
     .sort((a, b) => b.score - a.score || byKey(a, b)).slice(0, LEG_WINDOW).map((hit) => hit.key);
-  const asked = wordsOf(query);
-  const holding = new Set(scope.filter((part) => asked.every((word) => wordsOf(part.text).includes(word))).map((part) => part.key));
-  const wordLeg = wordOrder(holding).slice(0, LEG_WINDOW);
+  const matching = wordLeg(parts, scope, query);
   const joined = new Map<string, number>();
-  for (const leg of [wordLeg, vectorLeg]) leg.forEach((key, place) => joined.set(key, (joined.get(key) ?? 0) + 1 / (RECIPROCAL_RANK_CONSTANT + 1 + place)));
+  for (const leg of [matching.slice(0, LEG_WINDOW), vectorLeg]) leg.forEach((key, place) => joined.set(key, (joined.get(key) ?? 0) + 1 / (RECIPROCAL_RANK_CONSTANT + 1 + place)));
   const ranked = [...joined].map(([key, joinedScore]) => ({ key, score: joinedScore })).sort((a, b) => b.score - a.score || byKey(a, b)).slice(0, LEG_WINDOW);
   const pathOf = new Map(scope.map((part) => [part.key, part.path]));
   const sessions = new Map<string, { path: string; key: string; passages: number }>();
@@ -225,5 +256,5 @@ export function oracleRanking(parts: readonly ScannedPart[], files: readonly Fix
     const held = sessions.get(path);
     if (held === undefined) sessions.set(path, { path, key: hit.key, passages: 1 }); else held.passages += 1;
   }
-  return { sessions: [...sessions.values()], passages: ranked.length, withoutVector: scope.filter((part) => !hasVector(part)).length, wordMatches: holding.size };
+  return { sessions: [...sessions.values()], passages: ranked.length, withoutVector: scope.filter((part) => !hasVector(part)).length, wordMatches: matching.length };
 }
