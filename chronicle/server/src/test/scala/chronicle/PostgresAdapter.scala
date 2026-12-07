@@ -261,7 +261,13 @@ object PostgresAdapter extends StoreAdapter {
     * where that form stores it (SV.R5, SV.R6, SV.R26). The first chunk of each text of an owner, in the order of
     * generations, places and ids, gives that owner's vector of the text; every chunk that had a vector has a
     * reference; and no row of a chunk or of a search row holds a vector. Of the form `piece` nothing is done. In the
-    * caller's transaction. */
+    * caller's transaction.
+    *
+    * The vector is stored as the store converts one (the specification's section 17, A14: its unit vector, rounded
+    * to 2-byte floats), here by PostgreSQL's arithmetic and not by the server's function, since the rows are the
+    * suite's SQL: `l2_normalize` of the row's 4-byte value, which divides in 8-byte floats and rounds to a 4-byte
+    * one, then the cast, which rounds that to a 2-byte one. That is the value that the index of a space of the form
+    * `piece` is given for the row. */
   def settled(c: java.sql.Connection,config: Config): Unit = {
     admit(own,c.getMetaData.getURL)
     val space=EmbeddingSpaceDescriptor.from(config.embedding).id
@@ -269,7 +275,7 @@ object PostgresAdapter extends StoreAdapter {
       case Some(text: StoredVector.Text) =>
         val placed="FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_sources s ON s.id=g.session_id WHERE p.embedding_space=? AND ch.embedding IS NOT NULL"
         val key="sha256(convert_to(ch.value->>'text','UTF8'))"
-        Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT DISTINCT ON(s.owner,$key) s.owner,$key,ch.embedding::${text.parameter} $placed ORDER BY s.owner,$key,ch.generation,ch.ordinal,ch.id ON CONFLICT(owner,text_key) DO NOTHING",space)
+        Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT DISTINCT ON(s.owner,$key) s.owner,$key,l2_normalize(ch.embedding)::${text.parameter} $placed ORDER BY s.owner,$key,ch.generation,ch.ordinal,ch.id ON CONFLICT(owner,text_key) DO NOTHING",space)
         Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT ch.id,s.owner,$key $placed ON CONFLICT(chunk) DO NOTHING",space)
         Sql.exec(c,s"UPDATE ch_search_chunks sc SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=sc.id AND sc.embedding IS NOT NULL")
         Sql.exec(c,s"UPDATE ch_chunks ch SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=ch.id AND ch.embedding IS NOT NULL"); ()

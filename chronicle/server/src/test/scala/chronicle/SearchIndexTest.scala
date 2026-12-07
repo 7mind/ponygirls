@@ -926,7 +926,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   private def byId(sessions: UUID*): List[UUID] = sessions.toList.sortBy(_.toString)
 
   test("N16, SV.R9: two pieces of one text of one owner that were published with two vectors have, in a space of the form text, one vector, the first that was stored for the owner's text, and so one distance; in a space of the form piece each its own") { withStore { s =>
-    // Vectors that a 2-byte float holds exactly: a stored one is the accepted one in both forms.
+    // Vectors whose direction a 2-byte unit vector holds exactly: a stored one has the accepted one's direction in
+    // both forms (of the form text it is the unit vector, A14: 0.5, 0.5, 0 is stored as 0.70703125 twice and 0).
     val (first,second,between)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
     val diagonal=cosine(between,first)
     val (one,_)=published(s,"a",List("the same text"),List(first))
@@ -994,7 +995,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   test("N21, SV.R15: a query's vector with a component of 100,000 is answered as the unit vector of its direction is, and in a space of the form text so is one whose components are all far below the smallest 2-byte float: the scores are those of that unit vector, rounded to 2-byte floats, and the stored vectors; a vector that is not finite or is all zero as 4-byte floats is refused invalid") { withStore { s =>
-    // Stored vectors that a 2-byte float holds exactly.
+    // Stored vectors whose direction a 2-byte unit vector holds exactly (A14).
     val stored=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
     val sessions=stored.zipWithIndex.map((vector,index) => published(s,"a",List(s"a text of its own $index"),List(vector))._1)
     def expected(query: List[Double]): List[(UUID,Double)] = {

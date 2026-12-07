@@ -8,8 +8,9 @@
 #          deployed archive until its first model change;
 #   text   one vector for each text of an owner in the space's own vector table, which the space's HNSW index is over,
 #          and a reference for each piece: the space as a start registers it. Every planted piece has a text of its own,
-#          so the index has an entry for each piece, as in the form piece, and a planted vector is stored scaled to unit
-#          length: the value that the index of the form piece holds of it.
+#          so the index has an entry for each piece, as in the form piece, and a planted vector is stored as the store
+#          writes one (its unit vector in 2-byte floats; the specification of the stored vectors, section 17, A14),
+#          by PostgreSQL's arithmetic of that conversion: the value that the index of the form piece is given of it.
 # A cluster holds a 300,000-row background archive (one server-indexed template session cloned in SQL; synthetic topic
 # vectors from a loopback stub model) and the form's HNSW index; then
 #   uncommitted  N search rows nearer the query than every visible row, inserted by open transactions (a publication in

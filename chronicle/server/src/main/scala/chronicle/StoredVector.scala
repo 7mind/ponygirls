@@ -206,22 +206,31 @@ object StoredVector {
         }
       }
     }
-    /** Whether the space stores `vector`, a vector of the space's dimensions that phase W accepted (SV.R4): its
-      * 2-byte form, which the cast to the stored type gives, has a component other than zero and none that is not
-      * finite. The type refuses a component beyond its range, in the middle of a batch; and a vector of norm zero is
-      * one that the index leaves out without an error, so that its pieces would be served by no leg, silently. */
-    def storable(vector: Seq[Double]): Boolean = { val stored=vector.map(half); stored.forall(_.isFinite) && stored.exists(_!=0.0f) }
-    /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
-      * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
-      * `invalid`, [[SearchPolicy.queryVector]]); then the vector scaled to unit length, computed in 8-byte
-      * floats; then each component rounded as the stored type rounds ([[half]]). No component of the result is
-      * beyond the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A
-      * cosine distance is of the two vectors' directions, so the scaling changes no answer. */
-    def query(values: List[Double]): Vector[Float] = {
-      SearchPolicy.queryVector(values,dimensions)
+    /** Whether the space stores `vector`, a vector of the space's dimensions that phase W accepted (SV.R4 as the
+      * specification's section 17 amends it, A14): whether it has a direction, the condition of the conversion
+      * ([[unit]]) and that of the check of a query's vector (SV.R15, [[SearchPolicy.queryVector]]). Every component
+      * is finite as a 4-byte float, and not all are zero as 4-byte floats. Nothing else is refused: a component
+      * beyond the stored type's range, and components that are all below its smallest value, are a direction as
+      * any other, and are stored as the unit vector of it. */
+    def storable(vector: Seq[Double]): Boolean = vector.forall(value => value.isFinite && value.toFloat.isFinite) && vector.exists(_.toFloat!=0.0f)
+    /** The one conversion of the server, of both sides of every distance of the space (SV.R15; SV.R4 as amended,
+      * A14): a vector that a publication stores, and a query's vector. The vector scaled to unit length, computed
+      * in 8-byte floats; then each component rounded as the stored type rounds ([[half]]). Of a vector of the
+      * space's dimensions that has a direction ([[storable]]), which the caller has checked by its own check,
+      * with its own code: else `internal`. So the conversion does not fail: no component of the result is beyond
+      * the type's range, and one is at least 1/√`dimensions` in magnitude, which no rounding makes zero. A cosine
+      * distance is of the two vectors' directions, so the scaling changes no answer; and the space's index, which
+      * holds each value scaled to unit length and rounded again, is given one that is of unit length already, as
+      * the index of a space of the form `piece` is (`l2_normalize(embedding)::halfvec`). */
+    def unit(values: Seq[Double]): Vector[Float] = {
+      Check(values.size==dimensions && storable(values),"internal","a vector that an embedding space of the form text converts is of its dimensions and has a direction")
       val norm=math.sqrt(values.map(value => value*value).sum)
       values.map(value => half(value/norm)).toVector
     }
+    /** A query's vector as the statements of this space compare it (SV.R15): the check of a query's vector first
+      * (the space's dimensions; every component finite as a 4-byte float; not all zero as 4-byte floats: else
+      * `invalid`, [[SearchPolicy.queryVector]]); then the conversion ([[unit]]). */
+    def query(values: List[Double]): Vector[Float] = { SearchPolicy.queryVector(values,dimensions); unit(values) }
   }
   object Text {
     val form = "text"

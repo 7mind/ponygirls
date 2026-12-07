@@ -454,7 +454,9 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
         // entries: those all of whose pieces are hidden lie within 0.09 rad of the query, as the hidden rows of a
         // `piece` space do, and every entry with a visible piece beyond 0.3 rad. The space's vectors are written
         // again in that order, with the references as they were; the keys that the removal of the references queued
-        // for erasure are all referred again, and go.
+        // for erasure are all referred again, and go. Each is of unit length as it is computed, so that the cast
+        // alone gives what the store's conversion stores of it (the specification's section 17, A14), or a value
+        // that differs from it in a last place.
         case text: StoredVector.Text =>
           Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,NULL,ordinal FROM marked ORDER BY hidden DESC,k")
           Sql.exec(c,s"""CREATE TEMP TABLE entries ON COMMIT DROP AS SELECT owner,text_key,hidden,row_number() OVER(PARTITION BY hidden ORDER BY owner,text_key) AS k

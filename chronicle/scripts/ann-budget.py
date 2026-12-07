@@ -289,13 +289,18 @@ def background(template):
     Of the form piece a copy's vector is in its chunk and in its search row. Of the form text neither row holds one
     (SV.R5): the vector is in the space's vector table under the owner of the copy's session and the key of its text,
     and the chunk has its reference. An entry of that form's index is an owner's text, so each copy's text ends with
-    its own chunk's id: the archive has an index entry for each piece in both forms. The vector is stored scaled to
-    unit length and then cast to the stored type, which is bit for bit the value that the index over the search rows
-    is given of it in the form piece (l2_normalize(embedding)::halfvec): both forms' indexes are of the same values.
-    The stub's vectors are not of unit length. Cast as they are, the index scales their 2-byte values itself, and the
-    graph of the invisible rows' cluster (hold_invisible) is then one that a scan leaves early: of its 220,000 dead
-    entries an ordered scan reached 94,000 and went on to visible ones, so that the first pass alone was not short;
-    scaled first it reaches 209,000 or more, as in the form piece (measured 2026-12-06)."""
+    its own chunk's id: the archive has an index entry for each piece in both forms. The vector is stored as the
+    store writes one (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A14: scaled to unit
+    length, then rounded to 2-byte floats), here by PostgreSQL's arithmetic of the server's conversion and not by the
+    server: l2_normalize of the planted 4-byte value, then the cast. That is bit for bit the value that the index
+    over the search rows is given of it in the form piece (l2_normalize(embedding)::halfvec), so both forms' indexes
+    are of the same values; and it is the server's own value of the same 4-byte numbers (measured 2026-12-07: of
+    768,000 components of 1,000 such vectors none differs).
+    The stub's vectors are not of unit length, and A14 came of this check: cast as they are, which is how a space of
+    the form text stored a vector before it, the index scales their 2-byte values itself, and the graph of the
+    invisible rows' cluster (hold_invisible) is then one that a scan leaves early: of its 220,000 dead entries an
+    ordered scan reached 94,000 and went on to visible ones, so that the first pass alone was not short; scaled
+    first it reaches 209,000 or more, as in the form piece (measured 2026-12-06)."""
     with (DATA / 'centroids.tsv').open('w') as f:
         for name in ['alpha'] + [f'x{i}' for i in range(TOPICS)]: f.write(f'{name}\t{literal(centroid(name))}\n')
     chunks = {'piece': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
@@ -359,7 +364,7 @@ def hold_invisible():
     nearer the query than every visible row; each then waits. Returns the psql processes once every row is in.
     Of the form text each row is a piece with a text of its own, whose vector the transaction inserts into the space's
     vector table, with the piece's reference, as a publication in flight does: INVISIBLE entries of the space's index.
-    The vectors are stored as background's are: at unit length."""
+    The vectors are stored as background's are: as the store writes one (A14)."""
     per = INVISIBLE // HOLDERS; holders = []
     for k in range(HOLDERS):
         chunks = {'piece': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,

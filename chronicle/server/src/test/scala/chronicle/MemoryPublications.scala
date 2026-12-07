@@ -400,7 +400,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   def kept(text: StoredVector.Text,owner: String,chunk: UUID,value: String,accepted: Seq[Double]): List[Double] = {
     val key=(text.space,owner,StoredVector.key(value))
     vectorReferences(chunk)=key
-    textVectors.getOrElseUpdate(key,accepted.toList.map(component => StoredVector.half(component).toDouble))
+    textVectors.getOrElseUpdate(key,text.unit(accepted).toList.map(_.toDouble))
   }
   /** By chunk: the space, the owner and the key that the chunk's reference names (ch_text_pieces_<s>), written with
     * the piece. A chunk has its reference for as long as it is staged or has a search entry: a retirement, a purge

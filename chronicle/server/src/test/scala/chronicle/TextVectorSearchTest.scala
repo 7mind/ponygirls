@@ -387,7 +387,8 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }}
 
   test("SV.R10, SV.R15: an Archive operand's distance is the cosine distance between the stored 2-byte vector and the query's vector as the server converts it, through the index and in the exact pass, and its sessions are ranked by it") { text { (store,space) =>
-    // Stored vectors that a 2-byte float holds exactly, each in a session of its own; a query that the rounding moves.
+    // Stored vectors whose direction a 2-byte unit vector holds exactly (A14), each in a session of its own; a query
+    // that the rounding moves.
     val stored=List(List(1.0,0.0,0.0),List(0.5,0.5,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0))
     val sessions=stored.zipWithIndex.map((accepted,index) => publish(store,"a","main",List(s"a text of its own $index" -> accepted)))
     val asked=List(100000.0,33333.0,0.0)
