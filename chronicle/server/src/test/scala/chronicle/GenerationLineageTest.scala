@@ -396,7 +396,15 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     * second pass asks for twice the constant, so that its number follows the constant: 2,019 hidden rows of 2,233
     * at 1,000.
     *
-    * After the vector index is rebuilt the fixture asserts that a scan which tests no row returns every search row. */
+    * Of the form `text` a pass walks the space's own index, whose elements are the entries of the space's vector
+    * table, each an owner's text, and it tests the pieces of each entry. The hidden entries are those all of whose
+    * pieces are hidden: 407 of 615 entries with 400 extra pieces, 2,007 of 2,215 with 2,000 (the other 208 have a
+    * visible piece; the staged, retired and superseded pieces have the text, and so the entry, of a visible one).
+    * The same holds of them: with 400 the first batch is the whole index, and with twice the constant a first pass
+    * under a scan budget of one tuple ends among the hidden entries (the visibility case has the numbers).
+    *
+    * After the vector index is rebuilt the fixture asserts that a scan which tests no row returns every search row
+    * (of the form `text`: every entry of the space's vector table). */
   private final case class Hidden(s1: UUID,s2: UUID,secret: UUID,invisible: Set[UUID],otherOrigin: Long,visibleOwn: Long)
   private val hiddenWord="hiddenword"
   private val hiddenVector=List(0.0,0.0,1.0)
@@ -467,21 +475,22 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
           Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
         // Of the form `text` a search row holds no vector, and a vector is of an owner's text: a superseded or staged
         // piece has the text, and so the vector, of the visible piece that took its place. The cone is of the
-        // entries: those all of whose pieces are hidden lie within 0.09 rad of the query, as the hidden rows of a
-        // `piece` space do, and every entry with a visible piece beyond 0.3 rad. The space's vectors are written
-        // again in that order, with the references as they were; the keys that the removal of the references queued
-        // for erasure are all referred again, and go. Each is of unit length as it is computed, so that the cast
-        // alone gives what the store's conversion stores of it (the specification's section 17, A14), or a value
-        // that differs from it in a last place.
+        // entries, by the rule of the rows above: those all of whose pieces are hidden lie 0.0002 rad apart from
+        // 0.002 on while that keeps them within 0.252 rad, and a larger number is spread over that cap with an equal
+        // area an entry, as the hidden rows of a `piece` space are; every entry with a visible piece lies beyond
+        // 0.3 rad. The space's vectors are written again in that order, with the references as they were; the keys
+        // that the removal of the references queued for erasure are all referred again, and go. Each is of unit
+        // length as it is computed, so that the cast alone gives what the store's conversion stores of it (the
+        // specification's section 17, A14), or a value that differs from it in a last place.
         case text: StoredVector.Text =>
           Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,NULL,ordinal FROM marked ORDER BY hidden DESC,k")
-          Sql.exec(c,s"""CREATE TEMP TABLE entries ON COMMIT DROP AS SELECT owner,text_key,hidden,row_number() OVER(PARTITION BY hidden ORDER BY owner,text_key) AS k
+          Sql.exec(c,s"""CREATE TEMP TABLE entries ON COMMIT DROP AS SELECT owner,text_key,hidden,row_number() OVER(PARTITION BY hidden ORDER BY owner,text_key) AS k,count(*) OVER(PARTITION BY hidden) AS n
             FROM (SELECT r.owner,r.text_key,bool_and(coalesce(m.hidden,true)) AS hidden FROM ${text.pieces} r LEFT JOIN marked m ON m.id=r.chunk GROUP BY r.owner,r.text_key) e""")
           Sql.exec(c,s"CREATE TEMP TABLE referred ON COMMIT DROP AS SELECT chunk,owner,text_key FROM ${text.pieces}")
           Sql.exec(c,s"DELETE FROM ${text.pieces}")
           Sql.exec(c,s"DELETE FROM ${text.vectors}")
           Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT owner,text_key,ARRAY[sin(theta)*cos(k*2.399),sin(theta)*sin(k*2.399),cos(theta)]::${text.parameter}
-            FROM (SELECT owner,text_key,hidden,k,CASE WHEN hidden THEN 0.002+0.0002*k ELSE 0.3+0.001*k END AS theta FROM entries) placed ORDER BY hidden DESC,k""")
+            FROM (SELECT owner,text_key,hidden,k,CASE WHEN hidden AND 0.0002*n<=0.25 THEN 0.002+0.0002*k WHEN hidden THEN 0.002+0.25*sqrt(k::float8/n) ELSE 0.3+0.001*k END AS theta FROM entries) placed ORDER BY hidden DESC,k""")
           Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT chunk,owner,text_key FROM referred")
           Sql.exec(c,"DELETE FROM ch_text_erasures WHERE space=?",text.space)
       }
@@ -526,16 +535,25 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // and with 4,000 in 30 builds of 30; with 6,000 it did not, in 2 builds of 2 (6,213 of 6,233 rows returned). A
     // case that asks for more pieces, as the visibility case does when `CandidatePolicy.efSearch` is raised, may
     // fail here for that reason, before any search of it runs.
+    //
+    // Of the form `text` the rebuilt index is the space's, over its vector table, and what a scan of it returns are
+    // that table's entries, each an owner's text: the same is asserted of them, every entry to a scan that tests
+    // none, in the order of that form's leg (`StoredVector.Text.nearest`) and with the query's vector as that form
+    // converts it.
     f.db.transaction { c =>
       val dimensions=SearchPolicy.dimensions(f.config)
-      val index=s"ch_search_hnsw_d$dimensions"
-      val scan=s"SELECT sc.id FROM ch_search_chunks sc WHERE vector_dims(sc.embedding)=$dimensions ORDER BY ${CandidateSql.annDistance(dimensions,"sc.embedding")} LIMIT 1000000"
-      val nearest=SearchPolicy.vector(hiddenVector,f.config)
+      val (index,scan,nearest,indexed,what)=stored match {
+        case StoredVector.Piece =>
+          (s"ch_search_hnsw_d$dimensions",s"SELECT sc.id FROM ch_search_chunks sc WHERE vector_dims(sc.embedding)=$dimensions ORDER BY ${CandidateSql.annDistance(dimensions,"sc.embedding")} LIMIT 1000000",
+            SearchPolicy.vector(hiddenVector,f.config),"ch_search_chunks","search row")
+        case text: StoredVector.Text =>
+          (text.index,s"SELECT v.text_key FROM ${text.vectors} v ORDER BY ${text.distance("v.embedding")} LIMIT 1000000",PostgresSearch.queryVector(text,hiddenVector,f.config),text.vectors,"entry of the space's vector table")
+      }
       SearchPolicy.configure(c)
       List("enable_seqscan = off","hnsw.max_scan_tuples = 1000000","hnsw.scan_mem_multiplier = 64").foreach(setting => Sql.exec(c,s"SET LOCAL $setting"))
       val plan=Sql.rows(c,s"EXPLAIN $scan",nearest)(_.getString(1)).mkString("\n")
       assert(plan.contains(s"Index Scan using $index"),plan)
-      assertEquals(Sql.one(c,s"SELECT count(*) FROM ($scan) reached",nearest)(_.getLong(1)),Sql.one(c,"SELECT count(*) FROM ch_search_chunks")(_.getLong(1)),s"a scan of $index that tests no row, under a budget beyond the table, does not return every search row: what a search lacks on this index is no fault of a visibility rule")
+      assertEquals(Sql.one(c,s"SELECT count(*) FROM ($scan) reached",nearest)(_.getLong(1)),Sql.one(c,s"SELECT count(*) FROM $indexed")(_.getLong(1)),s"a scan of $index that tests no row, under a budget beyond the table, does not return every $what: what a search lacks on this index is no fault of a visibility rule")
     }
     Hidden(s1,s2,secret,invisible,otherOrigin,visibleOwn)
   }
@@ -572,6 +590,11 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // documents; it is more than the first batch of `hnsw.ef_search` elements (1,000, `CandidatePolicy.efSearch`),
     // which the scan reads whole before the budget is asked. The fixture has twice the constant of hidden rows nearer
     // the query than every visible one (2,019 at 1,000), and follows it: the margin is then about 660 hidden rows.
+    // Of the form `text` the index gives a pass entries of the space's vector table, and the pass tests each entry's
+    // pieces. Measured on this fixture in that form (2026-12-07, the same pass of Semantic and of Hybrid over 12
+    // rebuilt graphs): the index gave the pass 1,377 to 1,381 of the 2,007 entries all of whose pieces are hidden,
+    // no piece of any of them passed the pass's tests, and the pass returned no row: a margin of about 630 hidden
+    // entries. The same measurement in the form `piece` gave 1,358 rows in each of the 12 graphs.
     // The leg comes back short (the control below holds that), and the second pass is exact (visible set within
     // the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first pass
     // goes on to the visible rows and is whole.
@@ -606,7 +629,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       * sessions (they are bound): any scope gives the texts of a search under one. */
     def searched(label: String,budget: SemanticLegBudget,mode: SearchMode,scope: SessionScope=SessionScope.none): (SearchResult,List[String]) = {
       val search=new PostgresSearch(r.db,r.archive,r.config,budget)
-      val pages=List(LegPass.Index -> "index pass",LegPass.Exact -> "exact pass").map((pass,name) => search.pageStatement(search.statement("a",query(mode),Some(hiddenVector),pass,Option.when(!scope.isEmpty)("{}")),query(mode)).sql -> name).toMap
+      val pages=List(LegPass.Index -> "index pass",LegPass.Exact -> "exact pass").map((pass,name) => search.pageStatement(search.statement("a",query(mode),Some(hiddenVector),f.stored,pass,Option.when(!scope.isEmpty)("{}")),query(mode)).sql -> name).toMap
       val (result,sent)=traced(label,text => Option.when(text.contains("result_sessions"))(pages.getOrElse(text,text)))(search.search("a",query(mode),scope,Some(hiddenVector),ReadBudget.unrestricted))
       (result,sent.map(_._1))
     }
