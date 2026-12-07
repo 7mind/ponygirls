@@ -297,7 +297,7 @@ export class Indexer {
         // Complete: a step found nothing left, and in one state of the index every chunk without a vector is
         // one that cannot be embedded.
         const complete = !stepped.more && unembedded === stepped.counted.unavailable;
-        this.#asHolder(() => this.#ports.catalogue.setEmbeddingCount(unembedded, clock.now(), complete));
+        this.#asHolder(() => this.#ports.catalogue.setEmbeddingCount(unembedded, clock.now(), complete, this.#options.holder));
         this.#embeddingComplete = complete;
       }
       // Nothing left, or a step that saw nothing left while a chunk lacks a vector: the next look comes first.
@@ -316,7 +316,7 @@ export class Indexer {
    *  the catalogue says that the embedding is not complete, until a step has found nothing left to embed. */
   #conversationChanges(): void {
     if (!this.#embeddingIsComplete()) return;
-    this.#asHolder(() => this.#ports.catalogue.setEmbeddingComplete(false));
+    this.#asHolder(() => this.#ports.catalogue.setEmbeddingIncomplete());
     this.#embeddingComplete = false;
   }
 
