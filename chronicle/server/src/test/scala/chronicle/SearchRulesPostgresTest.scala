@@ -1297,13 +1297,13 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assert(heads.size>70 && pages>200 && ties>800 && absent>150 && units>=10,measured)
   }}
 
-  test("specified: a row's tags are ArchiveRows.tags of its head's and its publication's tags") { database { store =>
+  test("specified: a row's tags are the first ArchiveRows.shownTags of ArchiveRows.tags of its head's and its publication's tags") { database { store =>
     val heads=archiveCorpus(store)
     val rows=browse(store,"",ArchiveSort.Tags,SortDirection.Asc,None,100).rows
     val differing=new Differences
     rows.foreach { row =>
       val stored=heads(row.head.id)
-      if(row.tags!=ArchiveRows.tags(stored)) differing.add(s"of the stored ${stored.map(show)}: PostgreSQL ${row.tags.map(show)}, definition ${ArchiveRows.tags(stored).map(show)}")
+      if(row.tags!=ArchiveRows.shown(ArchiveRows.tags(stored))) differing.add(s"of the stored ${stored.map(show)}: PostgreSQL ${row.tags.map(show)}, definition ${ArchiveRows.shown(ArchiveRows.tags(stored)).map(show)}")
       // Of themselves, in whatever order they are given.
       if(row.tags!=ArchiveRows.tags(row.tags.reverse)) differing.add(s"PostgreSQL ${row.tags.map(show)}, definition of these ${ArchiveRows.tags(row.tags.reverse).map(show)}")
     }
