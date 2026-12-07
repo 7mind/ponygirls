@@ -519,6 +519,10 @@ def checkpoints_query(sid, job, run_id):
 
 
 def candidate_query(project, profile, space, dimensions, session_ids):
+    # Of an embedding space of the stored form `piece` (ch_embedding_spaces.vector_form, migration 042): the statement
+    # reads a piece's vector in the piece's own rows, sc.embedding and c.embedding. A piece of a space of the form `text`
+    # has NULL in both (its vector is its owner's text's, in the space's own tables): the statement counts no piece of
+    # such a space as eligible, and each of them in badDimensions and badVectors.
     known = ','.join(literal(sid) + '::uuid' for sid in session_ids)
     return f"""WITH /* workflow-v3:candidates */ pool AS (
       SELECT sc.id,sc.session_id,sc.embedding,vector_dims(sc.embedding) AS dims,vector_dims(c.embedding) AS source_dims,
