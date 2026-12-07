@@ -14,9 +14,15 @@
 #      nothing, where a migration of the difference says so; otherwise it starts;
 #   4  the ways back that the difference requires, the newest first, each as docs/operations.md gives it (the preflight,
 #      then the apply with the confirmation that it names);
-#   5  the previous server again: A and B (which this release wrote) read exactly through the previous CLI, the tokens
-#      as the way back's text says they come back, token 2 revoked; this tree's CLI reads A and B too (recorded);
-#   6  this tree's server again: A and B read exactly, the revoked token still revoked.
+#   5  the previous server again: A and B (which this release wrote) read exactly through the previous CLI. Tokens 1 and
+#      2 are accepted as bearer credentials: asserted for every pair, from the contract. They are listed as the text
+#      of migration 035 says they come back (the creation times; token 2's id, name and scopes, not revoked): asserted
+#      where 035 is of the difference, recorded elsewhere. Token 2 is revoked through the previous CLI. This tree's CLI
+#      reads A and B too (recorded);
+#   6  this tree's server again: A and B read exactly. Token 2 is listed revoked and token 1 is accepted: asserted for
+#      every pair, from the contract. That the revoked token 2 is refused as a bearer credential, and token 1's
+#      creation time, are of the text of migration 035 alone: asserted where 035 is of the difference, recorded
+#      elsewhere.
 # The difference is the migrations that this tree has and PREVIOUS_REV lacks. The script reads that commit's
 # chronicle/migrations/ and its chronicle/config.example.json from git and writes the previous server's configuration
 # from that example: each release gets its configuration in its own shape. The table WAYS_BACK below says, a line a
@@ -640,6 +646,7 @@ def main():
             check('step 2: token 2 (Read) is issued through this CLI (rpc MintToken with a request id)', minted.returncode == 0 and (root / 'second-token').exists(), said(minted))
             mint['reply'] = json.loads(minted.stdout)['Token']['result']  # the CLI prints it without the secret, which is in the file alone
             second = mint['token'] = mint['reply']['token']['id']
+            check('step 2: token 1, token 2 and the configured token have three distinct ids', len({first, second, ingest_id}) == 3, (first, second, ingest_id))
             check('step 2: token 2 is accepted as a bearer credential', *accepted('this', root / 'second-token'))
             at_2 = listed('this')
             check('step 2: this server lists token 1, token 2 and the configured token', all(identifier in at_2 for identifier in (first, second, ingest_id)), sorted(at_2))
@@ -710,13 +717,22 @@ def main():
             carried(5, 'previous', sessions_move)
             for name in ('A', 'B'):
                 reads(5, 'previous', name)
+            # Tokens, here and at step 6. Asserted for every pair, from CONTRACT.md: an issued token with the scope Read is
+            # a bearer credential of its owner on POST /mcp, the route of `whoami --auth bearer` ("HTTP/auth": "`POST
+            # /mcp`: bearer ONLY, Read scope"; "Account HTTP v1", `POST /tokens`: "The token is scoped to the
+            # authenticated owner"; "Job operations for tokens": MCP `whoami` carries "the token's typed scopes"), and a
+            # revoked issued token stays in its owner's list, as revoked ("Account HTTP v1", `GET` root: `revoked:boolean`,
+            # "Of an owner's revoked issued tokens the 100 newest are kept"; `POST /tokens/{id}/revoke`). Of the text of
+            # migration 035 alone, so asserted where 035 is of the difference and recorded elsewhere (told): the creation
+            # times, and that a revoked token is refused as a bearer credential on that route: CONTRACT.md says a revoked
+            # credential is 401 `unauthorized` of POST /api/jobs/v1 only.
             at_5 = listed('previous')
             told(tokens_move, 'step 5: token 1 and the configured token are listed with the creation times that this release listed at step 2',
                  all(identifier in at_5 and at_5[identifier]['createdAt'] == at_2[identifier]['createdAt'] for identifier in (first, ingest_id)), times(at_5, (first, ingest_id)))
             told(tokens_move, 'step 5: token 2 is listed with its id, its name, its scopes and its creation time of step 2, not revoked',
                  second in at_5 and named(at_5[second]) == named(at_2[second]) and not at_5[second]['revoked'], at_5.get(second))
             for number, name in ((1, 'first-token'), (2, 'second-token')):
-                told(tokens_move, f'step 5: token {number} is accepted as a bearer credential by the previous server', *accepted('previous', root / name))
+                check(f'step 5: token {number} is accepted as a bearer credential by the previous server', *accepted('previous', root / name))
             receipt(5, 'previous')
             # After a rollback the installed CLIs are this release's: no text speaks of them against the previous server.
             carried(5, 'this', False)
@@ -738,12 +754,12 @@ def main():
                 for name in ('A', 'B'):
                     reads(6, who, name)
             at_6 = listed('this')
-            told(tokens_move, 'step 6: token 2, which the previous release revoked, is listed revoked', second in at_6 and at_6[second]['revoked'], at_6.get(second))
+            check('step 6: token 2, which the previous release revoked, is listed revoked', second in at_6 and at_6[second]['revoked'], at_6.get(second))
             answer = cli('this', 'whoami', '--auth', 'bearer', '--json', token=root / 'second-token')
             told(tokens_move, 'step 6: the revoked token 2 is refused as a bearer credential (exit 3)', answer.returncode == EXIT_AUTH, said(answer))
             told(tokens_move, 'step 6: token 1 is listed, not revoked, with its creation time of step 5',
                  first in at_6 and not at_6[first]['revoked'] and at_6[first]['createdAt'] == at_5[first]['createdAt'], at_6.get(first))
-            told(tokens_move, 'step 6: token 1 is accepted as a bearer credential', *accepted('this', root / 'first-token'))
+            check('step 6: token 1 is accepted as a bearer credential', *accepted('this', root / 'first-token'))
             receipt(6, 'this')
             stop()
             status, closed_by = 'passed', []
