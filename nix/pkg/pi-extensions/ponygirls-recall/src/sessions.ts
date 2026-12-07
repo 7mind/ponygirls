@@ -201,7 +201,7 @@ function rankedNoteOf(answer: Ranked): string | null {
     said.push(`the conversation is not all embedded, so some passages rank by words alone: ${embedding.unembedded === null || embedding.countedAgo === null ? 'they are not counted yet'
       : `${embedding.unembedded} had no vector ${ageText(embedding.countedAgo)} ago`}`);
   }
-  if (answer.notRanked > 0) said.push(`${many(answer.notRanked, 'passage', 'passages')} of the sessions asked about that have a vector were not ranked by meaning yet`);
+  if (answer.notRanked > 0) said.push(`the ranking by meaning was made without ${many(answer.notRanked, 'embedded passage', 'embedded passages')} of the sessions asked about, not in the saved graph yet`);
   if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);
   if (answer.ownAmong) said.push('this session is one of the sessions of the ranking');
   return said.length === 0 ? null : said.join('; ');
