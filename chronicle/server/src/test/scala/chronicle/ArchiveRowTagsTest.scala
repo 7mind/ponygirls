@@ -58,17 +58,19 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
   private def fixture(s: PostgresStore,owner: String,counts: List[Int],tags: Boolean): Map[UUID,List[String]] =
     counts.map(count => session(s,owner,count,tags) -> (if(tags) ArchiveRows.tags(generated(count)).take(carried) else Nil)).toMap
   private val parsed=ArchiveExpression.parse(word)
-  /** The web client's default search: the newest first unless relevance orders, ten rows a page. */
-  private def query(cursor: Option[String]): ArchiveQuery = ArchiveQuery(word,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
-  private def search(s: PostgresStore,reader: String,cursor: Option[String],budget: ReadBudget): ArchiveSearchResult =
-    s.archiveIndex.sourceSearch(reader,query(cursor),parsed,parsed.textOperands.map(ArchiveVector(_,east)),budget)
+  /** The web client's default search: the newest first unless relevance orders, ten rows a page. `expression`: the
+    * word, unless a case asks for another. */
+  private def query(cursor: Option[String],expression: String=word): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
+  private def vectors(expression: String): List[ArchiveVector] = ArchiveExpression.parse(expression).textOperands.map(ArchiveVector(_,east))
+  private def search(s: PostgresStore,reader: String,cursor: Option[String],budget: ReadBudget,expression: String=word): ArchiveSearchResult =
+    s.archiveIndex.sourceSearch(reader,query(cursor,expression),ArchiveExpression.parse(expression),vectors(expression),budget)
   /** A read that is to be answered: a refusal fails the case in the refusal's own words. */
   private def answered[A](what: String)(read: => A): A = try read catch { case DomainError(code,detail) => fail(s"$what is refused: $code, \"$detail\"") }
   /** The first page of the search for `reader`, and what it was charged for its page relation: the first charge of the
     * read ([[ArchiveIndex.sourceSearch]]: the page with its lookahead, then the evidence). */
-  private def charged(s: PostgresStore,reader: String): (ArchiveSearchResult,Long) = {
+  private def charged(s: PostgresStore,reader: String,expression: String=word): (ArchiveSearchResult,Long) = {
     val charges=List.newBuilder[Long]
-    val result=answered(s"the first page of $reader")(search(s,reader,None,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes })))
+    val result=answered(s"the first page of $reader")(search(s,reader,None,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }),expression))
     (result,charges.result().headOption.getOrElse(fail("nothing was charged")))
   }
   /** The columns of the page relation that a page is not charged for, in a hybrid search of one text operand: the
@@ -77,10 +79,10 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
   /** The page relation of the first page of the search for `reader`, each row as PostgreSQL's JSON of it, read in a
     * transaction of the case's own in which the store built it ([[PostgresArchiveIndex.execute]]), and what the store
     * charged while it built it. */
-  private def relation(s: PostgresStore,reader: String): (List[Json],List[Long]) = {
+  private def relation(s: PostgresStore,reader: String,expression: String=word): (List[Json],List[Long]) = {
     val charges=List.newBuilder[Long]
     val rows=IndexedRead.transaction(s.db) { c =>
-      s.archiveIndex.execute(c,reader,query(None),parsed,parsed.textOperands.map(ArchiveVector(_,east)),Some(ReadMaterialization(ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }))))
+      s.archiveIndex.execute(c,reader,query(None,expression),ArchiveExpression.parse(expression),vectors(expression),Some(ReadMaterialization(ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }))))
       Sql.rows(c,"SELECT to_jsonb(p)::text FROM ch_archive_search_page p")(r => Wire.parse(r.getString(1)))
     }
     (rows,charges.result())
@@ -143,5 +145,32 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
     assertEquals(tagBytes(stored.values),1167L)
     assertEquals(bytes-rowsAlone,tagBytes(stored.values),s"the page is charged $bytes bytes, the page of the same sessions without tags $rowsAlone")
     assertEquals(shown(page.page.rows),stored)
+  }}
+  test("specified: the page of a search by a term of several items is charged for a row's tags once, and its whole charge is the port's measure of the rows of the page relation without the two columns that are not charged") { database { s =>
+    // «note» and the word, typed together: one term of two items, which the first passage of every session holds.
+    val term=s"note $word"
+    val asked=ArchiveExpression.parse(term)
+    assertEquals((asked.mode,asked.terms.map(_.items),asked.textOperands),(SearchMode.Hybrid,List(List("note",word)),List(term)))
+    // Four sessions a reader: of 5 tags, of 32, of 40 and of 700.
+    val counts=List(5,32,40,700)
+    val stored=fixture(s,"a",counts,true)
+    fixture(s,"b",counts,false)
+    assertEquals(stored.values.map(_.size).toList.sorted,List(5,32,32,32))
+    val (page,bytes)=charged(s,"a",term)
+    val (untagged,rowsAlone)=charged(s,"b",term)
+    assertEquals(shown(page.page.rows),stored,"every row carries the first 32 of its session's tags")
+    assertEquals(shown(untagged.page.rows).values.toSet,Set(List.empty[String]))
+    assertEquals(page.evidence.map(_.matches.headOption.map(found => (found.kind,found.operand))),List.fill(counts.size)(Some((ArchiveMatchKind.Literal,term))),"every row shows the term's word place")
+    // Once: the page of the same sessions without tags is charged the rows alone; this page that much and, for each of
+    // its four rows, the list the row carries. Lists of 5, 32, 32 and 32 tags of 13 characters: 83 and three times 542.
+    assertEquals(tagBytes(stored.values),1709L)
+    assertEquals(bytes-rowsAlone,tagBytes(stored.values),s"the page is charged $bytes bytes, the page of the same sessions without tags $rowsAlone")
+    // The whole charge, which the difference cannot see where both pages share an error.
+    val (rows,built)=relation(s,"a",term)
+    val members=rows.map(row => row.asObject.getOrElse(fail(s"a row of the page relation is no object: $row")).toList)
+    assertEquals(rows.size,counts.size,"the rows of the page relation")
+    assert(members.forall(row => uncharged.subsetOf(row.map(_._1).toSet)),s"every row has the columns that are not charged, $uncharged")
+    assertEquals(built,List(bytes),"building the page relation charges once, what the search charged first")
+    assertEquals(bytes,members.map(row => ReadBudget.bytes(Json.fromFields(row.filterNot((column,_) => uncharged(column))))).sum,s"the page's charge against the port's measure of the page relation's rows without $uncharged")
   }}
 }

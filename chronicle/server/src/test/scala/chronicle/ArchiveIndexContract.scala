@@ -535,6 +535,49 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     }
     assertEquals(ArchiveRows.key(ArchiveSort.Tags,rowOfLong),Some(ArchiveRows.Key.Text("kiwi-00")))
   }}
+  test("beside a term of several items, tag: selects a session by a tag its row does not show and NOT tag: leaves it out, in every mode; the rows carry the first 32 of their sessions' tags") { withStore { s =>
+    def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
+    // Every piece of `tagged` holds «needle» and «piece»: typed together they are one term of two items, which every
+    // session here holds in one piece.
+    val term="needle piece"
+    assertEquals(ArchiveExpression.parse(term).terms.map(_.items),List(List("needle","piece")))
+    // Forty tags, of which the row shows kiwi-01 to kiwi-32; thirty-three; exactly thirty-two; one.
+    val ownOfLong=List("zulu","yam"); val generatedOfLong=numbered("kiwi",1 to 38).reverse
+    val long=tagged(s,"long",ownOfLong,generatedOfLong)
+    val over=tagged(s,"over",List("nectar-32"),numbered("nectar",0 to 31))
+    val exact=tagged(s,"exact",Nil,numbered("melon",0 to 31).reverse)
+    val few=tagged(s,"few",List("apple"),Nil)
+    val whole=Map(long -> ArchiveRows.tags(ownOfLong++generatedOfLong),over -> ArchiveRows.tags("nectar-32"::numbered("nectar",0 to 31)),exact -> numbered("melon",0 to 31),few -> List("apple"))
+    val shown=whole.view.mapValues(ArchiveRows.shown).toMap
+    assertEquals((whole(long).size,shown(long),whole(over).size,shown(over).size),(40,numbered("kiwi",1 to 32),33,32))
+    val hidden=List("zulu" -> long,"yam" -> long,"kiwi-33" -> long,"KIWI-38" -> long,"nectar-32" -> over)
+    for((tag,session) <- hidden) assert(!shown(session).exists(TextFold.same(_,tag)) && whole(session).exists(TextFold.same(_,tag)),s"$tag is a tag of its session that the row does not show")
+    def list(expression: String): ArchiveResult = browse(s,"a",query(expression,ArchiveSort.Tags,SortDirection.Asc,None,100))
+    def tagsOf(rows: List[ArchiveRow]): List[(UUID,List[String])] = rows.map(row => row.head.id -> row.tags)
+    // The term alone selects the four sessions in every mode, each row with the first 32 of its tags.
+    val modes=List("","mode:semantic ","mode:lexical ")
+    for(mode <- modes) {
+      val rows=list(mode+term).rows
+      assertEquals(rows.map(_.head.id).toSet,whole.keySet,mode+term)
+      assertEquals(tagsOf(rows),rows.map(row => row.head.id -> shown(row.head.id)),mode+term)
+    }
+    // tag: beside the term, before it, inside its run and after a written AND: the session's whole list decides.
+    val forms=List[String => String](tag => s"$term tag:$tag",tag => s"tag:$tag $term",tag => s"needle tag:$tag piece",tag => s"$term AND tag:$tag")
+    for((tag,session) <- hidden; mode <- modes; form <- forms) {
+      val expression=mode+form(tag)
+      val found=list(expression)
+      assertEquals((tagsOf(found.rows),found.total),(List(session -> shown(session)),1L),expression)
+      assertEquals(tagsOf(cards(s,"a",card(expression)).page.rows),List(session -> shown(session)),s"$expression, searched")
+    }
+    // NOT tag: leaves that session out and no other.
+    for((tag,session) <- hidden; mode <- modes) {
+      val expression=s"$mode$term NOT tag:$tag"
+      val rest=list(expression).rows
+      assertEquals(rest.map(_.head.id).toSet,whole.keySet-session,expression)
+      assertEquals(tagsOf(rest),rest.map(row => row.head.id -> shown(row.head.id)),expression)
+      assertEquals(cards(s,"a",card(expression)).page.rows.map(_.head.id).toSet,whole.keySet-session,s"$expression, searched")
+    }
+  }}
   test("a stored start that the time rule of search does not place is to the archive the instant the JVM reads of it: a head whose last timestamp it is is listed, ordered and bounded by that instant, for its owner, for a reader it is shared with and beside a reader of another corpus, and no page fails") { withStore { s =>
     // The year 0000 and a year with a sign, an offset of 16 hours or more, a second 60 with a fraction, the last instant of
     // the JVM: starts that a release before the start's domain stored (ContractStore.ingestLegacy).
