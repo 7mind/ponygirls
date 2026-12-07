@@ -12,7 +12,9 @@ import type { Refused } from '../src/question.ts';
 import { ALL, PAGE, againstOracle, ranked, withScene } from './hybrid-support.ts';
 import { conversationParts, leaves } from './meaning-support.ts';
 import { jointFilters } from './recall-support.ts';
-import { NO_REDACTION } from './support.ts';
+import { identityOfFile, read } from '../src/asked.ts';
+import { rank } from '../src/ranked.ts';
+import { NO_REDACTION, append, user } from './support.ts';
 
 const UNBOUNDED = { over: () => false };
 /** Queries of words that passages hold, of words that mean what passages hold and stand in none, and of both. */
@@ -82,5 +84,37 @@ test('hybrid under every filter alone and joined gives the sessions of the oracl
         graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, unembedded: 0, countedAt: 1_000_000, failure: null } });
     assert.equal(service.queries().length, queries);
     assert.equal(await meaningState(join(scene.scratch, 'no-index-here'), scene.meaning), null, 'no index: nothing is made');
+  });
+});
+
+test('a hit of hybrid in a part of several passages names the passage, which read shows in its place; the session that asks is told as in the other modes', async () => {
+  await withScene(async (scene) => {
+    const { bench, files, corpus } = scene;
+    // A part of two passages: the first is of other things, the second means the question and holds none of its words.
+    const long = `${'alpha '.repeat(400)}and at the end hotel golf stand together`;
+    const own = files.find((file) => file.session === 'session-1')!;
+    append(own.path, [user(700, long)]);
+    await bench.pass('everything');
+    await bench.embed();
+    const asking = { index: bench.index, redaction: NO_REDACTION, own: identityOfFile(own.path) };
+    const question = { kind: 'rank', query: 'the fairway of the lodging', agentDirectory: corpus.agentDirectory, filter: { ...ALL, session: 'session-1' }, limit: 5, offset: 0, view: null, setting: 'everything', ownFile: own.path } as const;
+    const answer = await rank(asking, question, scene.meaning);
+    assert.ok(answer.kind === 'ranked' && answer.hits.length === 1 && answer.sessions === 1);
+    const hit = answer.hits[0]!;
+    const at = Number(hit.place.split(':')[3]);
+    assert.ok(at > 2_000 && at < long.length, `the passage begins in the part's second chunk: ${hit.place}`);
+    assert.ok(hit.excerpt!.startsWith('…') && hit.excerpt!.endsWith('and at the end hotel golf stand together'));
+    assert.deepEqual([hit.session.own, answer.ownAmong, hit.kind], [true, true, 'user']);
+    assert.match(answerText({ kind: 'answered', answer }, 0, 4_000), /are of 1 session \(this session\), each placed by its best passage/);
+    // By a word that the passage holds, the excerpt is taken around the word.
+    const worded = await rank(asking, { ...question, query: 'together' }, scene.meaning);
+    assert.ok(worded.kind === 'ranked' && long.indexOf('together') === Number(worded.hits[0]!.place.split(':')[3]) && worded.hits[0]!.excerpt!.includes('hotel golf stand together'));
+    const shown = read(asking, { kind: 'read', session: 'session-1', place: hit.place, direction: 'around', setting: 'everything', ownFile: own.path });
+    assert.ok(shown.kind === 'read' && !shown.passageGone);
+    const marked = shown.entries.flatMap((entry) => entry.parts).filter((part) => part.asked);
+    assert.ok(marked.length === 1 && marked[0]!.skippedBytes > 0 && marked[0]!.text.includes('hotel golf stand together'), 'read marks the passage and shows it');
+    // Asked from another session, the same ranking marks nothing as its own.
+    const other = await rank({ ...asking, own: null }, { ...question, ownFile: null }, scene.meaning);
+    assert.ok(other.kind === 'ranked' && !other.ownAmong && !other.hits[0]!.session.own);
   });
 });
