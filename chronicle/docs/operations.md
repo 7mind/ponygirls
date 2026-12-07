@@ -3315,13 +3315,24 @@ that says "the run" or "a run" without that name is of an earlier run.
     rejects most pieces near its query does that work for each of them. What it costs is measured by the unit's
     rehearsal, and a remedy is decided after it; none is built.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
-  - *A `text` form of leg H of the upload harness* (`chronicle/scripts/upload-bounds.py`): its legs A, B, E and H
-    state the form `piece` and plant it before their first start, and leg H's accounting of an append is of that
-    form (a chunk's update for each superseded piece, where a `text` space deletes a reference). The `text` form of
-    leg H is owed before a rollout that performs a change into a `text` space, run once on the tree to be rolled
-    out. The check of the semantic legs' budget (`chronicle/scripts/test-ann-budget.sh`) runs once for each form
-    under each of two regimes of the service role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default
-    of the repository's PostgreSQL module): four runs.
+  - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
+    forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
+    over that form's rows. (The harness's legs A, B and E are of the form `piece` and plant it before their first
+    start; its legs D and G state no form, and their space is the one that their first start registers.) In both
+    forms leg H was run at a hundredth of its size and, before the corrections of its review, at the scale just
+    above it at which four of its ten appends write pieces of an open passage again (`UPLOAD_BOUNDS_SCALE=0.01`,
+    `0.0101`), on this release's native server, the service's role with 64 MB of `work_mem`. No assertion of these
+    runs of the leg failed, and each ended `incomplete`: the split of the first indexing's phases is not run where
+    they are shorter than the 15 s between its samples. At such a scale the leg leaves open what only its own size
+    shows, such as whether it keeps its bounds on time and disk, and its comparison of the heads' approximate
+    answers where those differ. At its own size the leg was run in neither form on this release. The leg's last
+    run at that size, on a release before the stored forms and on a host shared with other work, took 13 h 30 min,
+    beyond the leg's own bound of 9 hours; whether the leg keeps that bound on a quiet host is not established.
+    The leg at its own size, once in each form on the tree to be rolled out, is owed before a rollout that
+    performs a change into a `text` space. The check of the semantic legs' budget
+    (`chronicle/scripts/test-ann-budget.sh`) runs once for each form under each of two regimes of the service
+    role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default of the repository's PostgreSQL module):
+    four runs.
   - *The storage on ClickHouse.* The two forms are of the PostgreSQL storage. Chronicle's storage on ClickHouse
     keeps a vector with each piece, and nothing of this section is built for it.
 

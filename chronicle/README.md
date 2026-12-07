@@ -120,9 +120,12 @@ On demand, not part of full verification; run them when you change what they gua
   and no earlier release is started; ≥ 4 GiB; a session growing while it is indexed; the old collector against the S2
   server; bounded heaps, the `/api/versions` probe, wall time, WAL and disk):
   [`scripts/test-upload-bounds.sh`](scripts/test-upload-bounds.sh), whose header has the invocation; run it when
-  uploads, their storage, the oversize guards or the collector's part uploads change. Its legs A, B, E and H state
-  the stored form `piece` of the embedding space's vectors and plant it before their first start; a `text` form of
-  leg H is owed before a rollout that performs a change into a `text` space;
+  uploads, their storage, the oversize guards or the collector's part uploads change. Its leg H runs in the stored
+  form of the embedding space's vectors that `UPLOAD_BOUNDS_FORM` names (`piece` or `text`, no default); its legs A,
+  B and E are of the form `piece` and plant it before their first start, and its legs D and G state none. On this
+  release leg H was run in both forms at development scales and at its own size in neither: the leg at its own
+  size, once in each form, is owed before a rollout that performs a change into a `text` space
+  (`docs/operations.md`, "Vectors of a `text` space (migration 043)", under "Not built");
 - semantic legs crowded by ≥ 200,000 invisible index entries (in-flight, then rolled back) on a 300,000-row archive,
   once for each stored form of an embedding space's vectors (`piece`, `text`) under each of two regimes of the service
   role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default of the repository's PostgreSQL module), four
