@@ -151,6 +151,13 @@ test('embedding, then complete: the worker\'s count with its age, the model, the
     assert.equal(complete.facts.Meaning, `${count} passages embedded · ${MODEL} · graph of ${count} vectors saved 3m ago`);
     assert.deepEqual(rowsOf(complete.wide), [`  Meaning  ${count} passages embedded · ${MODEL}`, `           · graph of ${count} vectors saved 3m ago`]);
     assert.deepEqual(rowsOf(complete.narrow), [`  Meaning  ${count} passages embedded`, `           · ${MODEL}`, `           · graph of ${count} vectors saved 3m ago`]);
+    // Text is put after the count that found nothing left: the record is not complete, its count is of before.
+    // Made through the catalogue's own method, as the worker's transaction that puts text makes it.
+    scene.bench.index.catalogue.holding('worker-one', () => scene.bench.index.catalogue.setEmbeddingIncomplete());
+    assert.deepEqual(recordOf(scene), { complete: false, unembedded: 0, countedAt: WORKER_NOW, failure: null });
+    const changed = await facts(h);
+    assert.equal(changed.facts.Meaning, `0 of ${count} passages not embedded 40s ago · not counted again since a change · ${MODEL} · graph of ${count} vectors saved 3m ago`);
+    assert.deepEqual(rowsOf(changed.wide), [`  Meaning  0 of ${count} passages not embedded 40s ago · not counted again since a change`, `           · ${MODEL} · graph of ${count} vectors saved 3m ago`]);
     // Complete with passages that cannot be embedded: a record made through the catalogue's own method, since
     // the fixture has no such passage.
     scene.bench.index.catalogue.holding('worker-one', () => scene.bench.index.catalogue.setEmbeddingCount(3, WORKER_NOW + 20_000, true, 'worker-one'));

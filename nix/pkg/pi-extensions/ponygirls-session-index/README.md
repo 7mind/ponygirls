@@ -112,7 +112,9 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   - how far the embedding is, by the worker's own record and never by a count of the pane's: `339,004 passages
     embedded` where the record says complete; `127,604 of 339,004 passages not embedded 40s ago` where it does
     not (the first number is the worker's last count of the passages without a vector, of 40 s ago; the second
-    is the passages now); `339,004 passages · how many have a vector is not counted yet` before the worker has
+    is the passages now; the worker counts when it adopts a model and when a look finds nothing more to embed,
+    not at every step, so while it embeds the count stays what it was), with `not counted again since a change`
+    where that count found none and text was put or removed since; `339,004 passages · how many have a vector is not counted yet` before the worker has
     counted; `embedding complete · 12 of 339,004 passages cannot be embedded` where the record says complete
     and holds a count;
   - `mode hybrid has nothing to rank with yet` while no model is adopted or no graph is saved; where the graph's
