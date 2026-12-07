@@ -33,11 +33,10 @@
 # never a short one; the leg's first pass alone (production budget, by SQL, as the service's role) shows the shortfall
 # it repairs. The budget and the assertions are the same in the four runs. Every assertion prints
 # `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
-# and a run that fails does not keep the others from running. With the native server on 2026-12-07 (N = 220,000,
-# beside other work on the host), under 64MB: 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for the form
-# text. Under 4MB, of earlier runs: about 5 minutes and 12 GB for the form piece (2026-11), and 8 GB for the form
-# text, which was not timed with the native server (2026-12). The four runs' directories together are about 45 GB.
-# From the repository root:
+# and a run that fails does not keep the others from running. The four runs with the native server on 2026-12-07
+# (N = 220,000; beside other work on the host): under 64MB 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for
+# the form text; under 4MB 473 s and 13.6 GB, 470 s and 8.4 GB. About 32 minutes and 44 GB together. From the
+# repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/ann-budget.XXXXXX)        # short: the PostgreSQL sockets live here
