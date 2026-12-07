@@ -28,7 +28,7 @@
 # nothing. A step that does not go as the texts say is a failure to be read: no line is changed to fit it.
 # Exit status: 0, the way back was open and every step went as the texts say; 3, `closed`: the texts close the way back,
 # and the previous release's refusal, where they give one, was as they say; anything else is a failure (1 an assertion,
-# 2 an input that the script does not cover).
+# 2 an input that the script refuses or does not cover).
 #
 # REHEARSED_UPGRADE says which upgrade step 2 is. It has no default:
 #   same-model    this release keeps the embedding identity of the previous one. The way back is expected open, and the
@@ -49,6 +49,18 @@
 # The rehearsal of a rollout takes `same-model` for a release that keeps the model, and `model-change` for the release
 # whose first start changes it.
 #
+# EARLIER_SPACE says in which stored form the database's first embedding space is: a property of the database that is
+# rehearsed. It is required where PREVIOUS_REV has migration 043 and has no default. Where PREVIOUS_REV lacks that
+# migration it must not be set, and a run that sets it is refused (exit 2): such a release registers its space
+# itself, and that space is `piece` whatever is said.
+#   as-registered  the previous server registers its space itself at step 1, on the script's new database in the form
+#                  `text`: a deployment after its first change of the model;
+#   piece          the space was registered before migration 043, as every deployment's is until its first change of
+#                  the model. Before step 1 the script plants the space's row as the release before the stored forms
+#                  wrote it, and asserts after step 1 that the registry holds that one space, in the form `piece`.
+# The rehearsal of a rollout takes `piece` for a deployment whose archive was registered before migration 043 and has
+# had no change of the model (the team's, today), and `as-registered` after its first change of the model.
+#
 # PREVIOUS_REV is the full id of the commit that the release deployed today was built from: the release that the
 # team's deployment runs, which its deployment repository and its Helm release name. From the repository root:
 #
@@ -62,6 +74,7 @@
 #   "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
 #     bash chronicle/scripts/test-rollback-rehearsal.sh
 #
+# with EARLIER_SPACE=piece or EARLIER_SPACE=as-registered beside them where PREVIOUS_REV has migration 043.
 # Synthetic home, sessions and credentials in a private temporary directory; each server is stopped on exit.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the server executable built from this tree}"
@@ -88,6 +101,18 @@ assert REHEARSED_UPGRADE in ('same-model', 'model-change'), REHEARSED_UPGRADE
 # embedding identity (IndexProfiles.scala, EmbeddingSpaceDescriptor.from), by which the two configurations are compared.
 MODEL_CHANGE, CHANGED_REVISION = REHEARSED_UPGRADE == 'model-change', '-rehearsed-model-change'
 DECLARED_IDENTITY = ('model', 'revision', 'dimensions', 'sendDimensions', 'queryPrefix', 'documentPrefix')
+# The stored form of the database's first embedding space, stated by the caller where the previous release has
+# migration 043 (main() refuses it elsewhere): there is no default.
+EARLIER_SPACE = os.environ.get('EARLIER_SPACE')
+# EARLIER_SPACE=piece, before step 1 on the new database: the space's row as the release before the stored forms
+# registered a space, in that release's registry (migration 007's table, which has no column of forms), by its
+# statement, which names no form (IndexProfiles.register at 1936d9ca7). The previous server's start then finds its
+# space registered, and migration 043 gives the row the form `piece`: the form of every deployed archive until its
+# first change of the model. Without the row a start of a release that has migration 043 registers the space in the
+# form `text`. The precedent: plant_piece of scripts/upload-bounds.py, and scripts/ann-budget.py.
+PLANT = """CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);
+INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'space',:'descriptor'::jsonb) ON CONFLICT DO NOTHING;
+"""
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
@@ -165,6 +190,11 @@ def not_covered(reason):
     raise SystemExit(EXIT_NOT_COVERED)
 
 
+def refused(reason):
+    print('refused -', reason, flush=True)
+    raise SystemExit(EXIT_NOT_COVERED)
+
+
 def git(*arguments):
     result = subprocess.run(['git', *arguments], capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
@@ -177,10 +207,12 @@ def numbered(names):
     return {int(found.group(1)): name for name in names if (found := re.fullmatch(r'(\d+)\w*\.sql', name)) is not None}
 
 
-def psql(*arguments):
+def psql(*arguments, script=None):
+    """psql as the service's role in the owned database. `script`: its standard input, for `-f -`: psql puts its
+    variables into the statements of a file, and not into those of `-c`."""
     env = dict(os.environ, PGPASSWORD=Path(DATABASE['passwordFile']).read_text().strip())
     return subprocess.run(['psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', JDBC.group(1), '-p', JDBC.group(2), '-U', DATABASE['user'], '-d', JDBC.group(3), *arguments],
-                          env=env, capture_output=True, text=True, timeout=60)
+                          env=env, capture_output=True, text=True, timeout=60, **({} if script is None else dict(input=script)))
 
 
 def sql(statement):
@@ -234,6 +266,14 @@ def session(name, texts):
                               startedAt=None, endedAt=None, tags=[]),
                 messages=messages, files=[dict(path=path, sha256=sha, content=content)])
     return body, [dict(path=path, sha256=sha, content=content)]
+
+
+def declared_space(configuration):
+    """The embedding space that a server's configuration declares, as the server derives it
+    (ponygirls.retrieval.EmbeddingSpace): its id, the SHA-256 of its descriptor, and the descriptor."""
+    embedding = json.loads(configuration.read_text())['embedding']
+    descriptor = json.dumps(['embedding-space-v2', *(embedding[key] for key in DECLARED_IDENTITY), 'cosine'], separators=(',', ':'))
+    return hashlib.sha256(descriptor.encode()).hexdigest(), descriptor
 
 
 def to_microsecond(instant):
@@ -336,11 +376,20 @@ def main():
     print('difference - without a line in the table and without a down- script, taken as needing none:', needing_none, flush=True)
     required = sorted((number for number in difference if number in WAYS_BACK and WAYS_BACK[number][1]), reverse=True)
     sessions_move, tokens_move = 34 in difference, 35 in difference
+    if 43 in previous and EARLIER_SPACE not in ('as-registered', 'piece'):
+        refused('the previous release has migration 043: set EARLIER_SPACE to piece (the database\'s first embedding space was registered before migration 043, as a deployment\'s '
+                'is until its first change of the model: its row is planted before step 1) or to as-registered (the previous server registers it itself, in the form text)'
+                + ('; it is not set' if EARLIER_SPACE is None else f'; it is {EARLIER_SPACE!r}'))
+    if 43 not in previous and EARLIER_SPACE is not None:
+        refused('EARLIER_SPACE must not be set: the previous release lacks migration 043, so its server registers its space itself and that space has the form piece whatever is said')
     this_example, previous_example = Path('chronicle/config.example.json').read_text(), git('show', PREVIOUS_REV + ':chronicle/config.example.json')
     if MODEL_CHANGE and not isinstance(json.loads(this_example)['embedding'].get('revision'), str):
         not_covered('REHEARSED_UPGRADE=model-change changes the revision of a declared embedding block, and the `embedding` block of this tree\'s example declares none')
     print('upgrade -', 'this release\'s first start changes the embedding model: its `embedding.revision` is the example\'s with the suffix ' + CHANGED_REVISION if MODEL_CHANGE
           else 'this release keeps the embedding identity of its example', flush=True)
+    if EARLIER_SPACE is not None:
+        print('earlier space -', 'planted before step 1 as a release before migration 043 registered it: the form piece' if EARLIER_SPACE == 'piece'
+              else 'registered by the previous server itself at step 1', flush=True)
 
     with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary:
         root = Path(temporary)
@@ -498,7 +547,14 @@ def main():
 
         try:
             # 1. The previous server on the new database.
+            if EARLIER_SPACE == 'piece':
+                earlier, descriptor = declared_space(previous_config)
+                planted = psql('-v', f'space={earlier}', '-v', f'descriptor={descriptor}', '-f', '-', script=PLANT)
+                check('step 1: the row of the previous configuration\'s embedding space is planted as a release before migration 043 registered it', planted.returncode == 0, planted.stderr)
             start(1, 'previous-1', PREVIOUS_SERVER, previous_config, 'the previous server starts on the new database')
+            if EARLIER_SPACE == 'piece':
+                check('step 1: the registry holds that one space, in the form piece', sql('SELECT id, vector_form FROM ch_embedding_spaces') == [f'{earlier}|piece'],
+                      sql('SELECT id, vector_form FROM ch_embedding_spaces'))
             sign_in(1, 'previous')
             send(1, 'A', 'the previous server', ['first é question', 'second 🙂 answer'])
             reads(1, 'previous', 'A')
@@ -637,7 +693,7 @@ def main():
         finally:
             for server in STARTED:
                 server.stop()
-    print(json.dumps(dict(status=status, rehearsedUpgrade=REHEARSED_UPGRADE, checks=len(checks), recorded=len(records), closedBy=closed_by, previousRev=PREVIOUS_REV, difference=difference,
+    print(json.dumps(dict(status=status, rehearsedUpgrade=REHEARSED_UPGRADE, earlierSpace=EARLIER_SPACE, checks=len(checks), recorded=len(records), closedBy=closed_by, previousRev=PREVIOUS_REV, difference=difference,
                           waysBack=[WAYS_BACK[number][0] for number in required], takenAsNeedingNone=needing_none, thisServer=str(THIS_SERVER), thisCli=str(THIS_CLI),
                           previousServer=str(PREVIOUS_SERVER), previousCli=str(PREVIOUS_CLI))), flush=True)
     if status == 'closed':
