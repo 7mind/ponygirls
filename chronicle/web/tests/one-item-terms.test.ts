@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { oneItemTermTexts } from '../src/expression.ts';
 
 // What a highlighted match's link asks of the submitted expression (Search.tsx, matchLink): Find starts only for an
@@ -53,4 +54,32 @@ test('specified: an item\'s text is what the server reads: a phrase without its 
 test('specified: an expression that is incomplete or that the editing gate refuses has no such term: the link then lands without Find', () => {
   for (const expression of ['', '   ', 'read AND', '"unterminated', '(read', 'read OR mode:lexical budget', 'mode:lexical mode:hybrid read', 'project:']) assert.deepEqual(oneItemTermTexts(expression), [], expression);
   assert.deepEqual(oneItemTermTexts('ab"cd"'), [], 'a quotation mark inside a word: the server refuses it');
+});
+
+// The server accepts a colon inside a field's unquoted value (ExpressionSyntax, fieldValue: "Colons inside an unquoted
+// field value retain ISO Instant and other literal syntax"); the quick-filter gate does not. The reading of the terms
+// must not ask the gate: with such a field in the expression every link of the search would lose Find.
+test('regression: a field whose unquoted value holds colons is a field like another: the terms of one item beside it are found', () => {
+  assert.deepEqual(oneItemTermTexts('budget after:2026-12-01'), ['budget'], 'a date');
+  assert.deepEqual(oneItemTermTexts('budget after:"2026-12-01T00:00:00Z"'), ['budget'], 'the Instant quoted');
+  assert.deepEqual(oneItemTermTexts('budget after:2026-12-01T00:00:00Z'), ['budget'], 'the Instant unquoted');
+  assert.deepEqual(oneItemTermTexts('"read budget" project:a:b'), ['read budget']);
+  assert.deepEqual(oneItemTermTexts('mode:lexical read budget tag:x:y'), ['read', 'budget']);
+  assert.deepEqual(oneItemTermTexts('after:2026-12-01T00:00:00Z budget deadline'), [], 'the value ends where a space stands: two items follow');
+  assert.deepEqual(oneItemTermTexts('budget tag:x:"y"'), [], 'a quoted part after a colon: the server refuses it');
+  assert.deepEqual(oneItemTermTexts('budget tag:x :y'), [], 'a colon that nothing joins: the server refuses it');
+});
+
+test('regression: a bare word with an escaped quotation mark is an item, the mark part of its text', () => {
+  assert.deepEqual(oneItemTermTexts(String.raw`a\"b`), ['a"b']);
+  assert.deepEqual(oneItemTermTexts(String.raw`\"a`), ['"a']);
+  assert.deepEqual(oneItemTermTexts(String.raw`a\\b`), [String.raw`a\b`]);
+  assert.deepEqual(oneItemTermTexts(String.raw`a\"b c`), []);
+});
+
+interface TermsCase { kind: string; expression: string; oneItemTerms: string[] }
+test('specified: the terms of one item of each expression of the fixture shared with the server (tests/archive-one-item-terms.json, which ArchiveTermExpressionTest holds the parser to)', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../tests/archive-one-item-terms.json', import.meta.url), 'utf8')) as TermsCase[];
+  assert.ok(cases.length >= 36);
+  for (const item of cases) assert.deepEqual([...oneItemTermTexts(item.expression)].sort(), [...item.oneItemTerms].sort(), `${item.kind}: «${item.expression}»`);
 });

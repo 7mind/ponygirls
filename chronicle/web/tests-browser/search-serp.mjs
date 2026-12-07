@@ -357,6 +357,9 @@ try {
     ['mode:lexical with two words', 'mode:lexical read budget', 'read', true],
     ['a term of one item beside a term of several items of the same text', '(read budget) OR "read budget"', 'read budget', true],
     ['an operand that the expression does not have at all', 'mode:semantic source', 'Separate', false],
+    ['a word beside a field whose unquoted value is an Instant', 'budget after:2026-12-01T00:00:00Z', 'budget', true],
+    ['a quoted phrase beside a field whose unquoted value has a colon', '"read budget" project:a:b', 'read budget', true],
+    ['a word that holds an escaped quotation mark', String.raw`a\"b`, 'a"b', true],
   ]) await group(`the link of a match, ${name}: ${find ? 'starts Find with the operand' : 'lands at the place without Find'}`, async () => {
     const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => withOperand(wordPlace(result), operand); }, { text: expression });
     await submit(page); await ready(page);

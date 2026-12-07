@@ -197,4 +197,23 @@ class ArchiveTermExpressionTest extends munit.FunSuite {
     assertEquals(invalid("tag:x AND "+List.fill(5)("y"*500).mkString(" ")).detail,"text term character limit exceeded at character 10")
     assertEquals(parsed("mode:lexical "+List.fill(7)("x"*511).mkString(" ")).textOperands,List("x"*511))
   }
+
+  test("specified: the terms of ONE item of each expression of the fixture shared with the web (tests/archive-one-item-terms.json): the texts a result's link may start Find with") {
+    // The web reads a submitted expression a second time (web/src/expression.ts, oneItemTermTexts): a result's link
+    // starts the conversation's Find only with the text of a term of one item. Both readings are held to this file.
+    final case class Entry(kind: String, expression: String, oneItemTerms: List[String])
+    given io.circe.Decoder[Entry] = io.circe.Decoder.forProduct3("kind","expression","oneItemTerms")(Entry.apply)
+    val entries=io.circe.parser.decode[List[Entry]](java.nio.file.Files.readString(java.nio.file.Path.of("tests/archive-one-item-terms.json"))).toTry.get
+    assert(entries.size>=36 && entries.map(_.expression).distinct.size==entries.size,"a few dozen expressions, each once")
+    entries.foreach { entry =>
+      val result=parsed(entry.expression)
+      assertEquals(result.terms.filter(_.items.size==1).map(_.text).toSet,entry.oneItemTerms.toSet,s"${entry.kind}: «${entry.expression}»")
+      assertEquals(entry.oneItemTerms.distinct,entry.oneItemTerms,s"«${entry.expression}»: each text once")
+      // In mode:lexical every item is a term of its own.
+      if(result.mode==SearchMode.Lexical) assertEquals(result.terms.map(_.items.size).distinct.filterNot(_==1),Nil,s"«${entry.expression}»: mode:lexical")
+    }
+    // The fixture has every mode, and terms of several items beside terms of one.
+    assertEquals(entries.map(entry => parsed(entry.expression).mode).toSet,Set(SearchMode.Hybrid,SearchMode.Semantic,SearchMode.Lexical))
+    assert(entries.exists(entry => parsed(entry.expression).terms.exists(_.items.size>1) && entry.oneItemTerms.nonEmpty))
+  }
 }
