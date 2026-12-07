@@ -4,12 +4,10 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { LEG_WINDOW, nodeGraphFiles, type EmbeddingConfiguration } from '@ponygirls/pi-search';
-import { groupOf } from '../src/keys.ts';
 import type { Step } from '../src/indexer.ts';
 import type { Filter, Ranked, RankedHit, Refused } from '../src/question.ts';
 import { rank, type Meaning } from '../src/ranked.ts';
-import type { SessionIndex } from '../src/session-index.ts';
-import { clientOf, configurationOf, conversationParts, leaves, oracleRanking, scriptedService, type ScannedPart, type ScriptedService } from './meaning-support.ts';
+import { clientOf, configurationOf, conversationParts, oracleRanking, scriptedService, type ScannedPart, type ScriptedService } from './meaning-support.ts';
 import { FIRST_START, VOCABULARY, jointFilters, jointFixtures, keyOfPlace, type Fixture } from './recall-support.ts';
 import { Corpus, NO_REDACTION, Random, holdingBench, user, withScratch, write, type Bench } from './support.ts';
 
@@ -88,23 +86,10 @@ async function pages(scene: Scene, query: string, filter: Filter): Promise<{ hit
   return { hits, answers };
 }
 
-/** The order of the word leg, which the oracle takes from the engine: the parts that hold every word are the
- *  scan's, and the engine names exactly those, as far as its window goes. */
-export function wordOrderOf(index: SessionIndex, files: readonly Fixture[], filter: Filter, query: string): (holding: ReadonlySet<string>) => readonly string[] {
-  return (holding) => {
-    const groups = new Set(files.filter((file) => leaves(filter, file)).map((file) => groupOf(index.catalogue.fileAt(file.path)!.id)));
-    if (groups.size === 0 || holding.size === 0) return [];
-    const order = index.conversation.words(query, { kind: 'groups', groups }, { limit: LEG_WINDOW, offset: 0 }).hits.map((hit) => hit.key);
-    assert.equal(order.length, Math.min(holding.size, LEG_WINDOW), `"${query}": the word leg is as long as the scan says`);
-    for (const key of order) assert.ok(holding.has(key), `"${query}": the word leg names a part that holds every word`);
-    return order;
-  };
-}
-
 /** One question on every page against the oracle. */
 export async function againstOracle(scene: Scene, parts: readonly ScannedPart[], query: string, filter: Filter, label: string, hasVector: (part: ScannedPart) => boolean): Promise<{ expected: ReturnType<typeof oracleRanking>; answers: Ranked[] }> {
   const { index } = scene.bench;
-  const expected = oracleRanking(parts, scene.files, filter, query, scene.service.revision, hasVector, wordOrderOf(index, scene.files, filter, query));
+  const expected = oracleRanking(parts, scene.files, filter, query, scene.service.revision, hasVector);
   const { hits, answers } = await pages(scene, query, filter);
   const textOf = new Map(parts.map((part) => [part.key, part.text]));
   assert.deepEqual(hits.map((hit) => keyOfPlace(hit.place)), expected.sessions.map((session) => session.key), `${label}: the sessions in the ranking's order, each at its best passage`);

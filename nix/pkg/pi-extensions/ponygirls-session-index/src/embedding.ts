@@ -13,9 +13,13 @@ import type { PartRead } from './session-index.ts';
 export const GRAPH_DIRECTORY = 'conversation-graph';
 
 /** What one step may do beside its one request: how many stored vectors the graph takes in, and for how long the
- *  step works. Between two steps the worker hears a stop and renews its lease. */
-export const STEP_VECTORS = 1_024;
-export const STEP_MILLISECONDS = 250;
+ *  step works. Between two steps the worker hears a stop and renews its lease, so a step is the longest it goes
+ *  without either: the time is the lease's renewal interval, half of what a stop waits before it kills. It must
+ *  be more than the engine takes to find the chunks without a vector, which reads the whole store when few are
+ *  left (0.7 s at 345,000 chunks, more under load): a step whose time ends before that read does plans no chunk.
+ *  The vectors are what a graph that is being built again takes in a step, of which the worker makes one a look. */
+export const STEP_VECTORS = 4_096;
+export const STEP_MILLISECONDS = 5_000;
 export const STEP_BUDGET: WorkBudget = { vectors: STEP_VECTORS, milliseconds: STEP_MILLISECONDS };
 /** While there is more to embed, the chunks without a vector are counted when this long has passed since the
  *  last count: the count reads every vector, and this is the interval of the engine's saves of the graph. */

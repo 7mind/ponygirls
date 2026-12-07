@@ -74,12 +74,15 @@ const SCHEMA = `
  *  embeds adds it to a catalogue that lacks it, and a version that does not know it does not look at it.
  *  `holder`: the worker that found the embedding complete. Whoever takes the lease after it, of whatever version,
  *  may put text that has no vector, and a version that does not embed says nothing of it: so the taking itself,
- *  which every version does by the same statement, ends "complete" unless the taker is that worker. */
+ *  which every version does by the same statement, ends "complete" unless the taker is that worker.
+ *  `changes` counts the writes of `complete`, whichever way: two readings that both say "complete" with the same
+ *  count have no such write between them, so no text was put between them either. */
 const EMBEDDING_TABLE = 'embedding';
 const EMBEDDING_SCHEMA = `
   CREATE TABLE IF NOT EXISTS ${EMBEDDING_TABLE}(
     only INTEGER PRIMARY KEY CHECK(only = 1),
     complete INTEGER NOT NULL,
+    changes INTEGER NOT NULL DEFAULT 0,
     holder TEXT,
     unembedded INTEGER,
     counted_at INTEGER,
@@ -89,7 +92,7 @@ const EMBEDDING_SCHEMA = `
   INSERT OR IGNORE INTO ${EMBEDDING_TABLE}(only, complete) VALUES (1, 0);
   CREATE TRIGGER IF NOT EXISTS embedding_of_another_holder AFTER INSERT ON lease
     WHEN NEW.holder IS NOT (SELECT holder FROM ${EMBEDDING_TABLE})
-    BEGIN UPDATE ${EMBEDDING_TABLE} SET complete = 0; END;
+    BEGIN UPDATE ${EMBEDDING_TABLE} SET complete = 0, changes = changes + 1; END;
 `;
 
 /** The root of an index is not the user's own, or its group or others can read, write or enter it. */
@@ -203,6 +206,9 @@ export interface EmbeddingState {
    *  false from before text of the conversation is put or removed, and from when another worker takes the lease,
    *  until a step of the worker has found nothing left to embed; and in a catalogue in which no worker has embedded. */
   readonly complete: boolean;
+  /** How often `complete` was written, whichever way: a reader that finds "complete" twice with the same count
+   *  knows that nothing was put or removed between its two readings. */
+  readonly changes: number;
   /** How many passages of the whole conversation index had no vector when the worker last counted, and when
    *  that was; null where it has not counted. Where `complete`, these are passages that cannot be embedded. */
   readonly unembedded: number | null;
@@ -210,7 +216,7 @@ export interface EmbeddingState {
   /** What the embedding failed at last; null where its last request succeeded. */
   readonly failure: Failure | null;
 }
-const NOTHING_EMBEDDED: EmbeddingState = { complete: false, unembedded: null, countedAt: null, failure: null };
+const NOTHING_EMBEDDED: EmbeddingState = { complete: false, changes: 0, unembedded: null, countedAt: null, failure: null };
 
 /** What the index does not hold yet of what it should. */
 export interface Progress {
@@ -436,12 +442,12 @@ export class Catalogue {
   }
 
   /** The embedding of the conversation is not complete: written before its text is put or removed. */
-  setEmbeddingIncomplete(): void { this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET complete = 0`); }
+  setEmbeddingIncomplete(): void { this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET complete = 0, changes = changes + 1`); }
 
   /** How many passages of the conversation had no vector at `at`, and whether `holder`, the worker that counted,
    *  found that this is all that can be embedded. */
   setEmbeddingCount(unembedded: number, at: number, complete: boolean, holder: string): void {
-    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET unembedded = ?, counted_at = ?, complete = ?, holder = ?`, unembedded, at, complete ? 1 : 0, holder);
+    this.#embedding(`UPDATE ${EMBEDDING_TABLE} SET unembedded = ?, counted_at = ?, complete = ?, changes = changes + 1, holder = ?`, unembedded, at, complete ? 1 : 0, holder);
   }
 
   /** What the embedding of the conversation failed at last; null: its last request succeeded. */
@@ -486,10 +492,10 @@ export class Catalogue {
   /** How far the embedding of the conversation is, as a worker recorded it under its lease. */
   embedding(): EmbeddingState {
     if (this.#one(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?`, EMBEDDING_TABLE) === undefined) return NOTHING_EMBEDDED;
-    const row = this.#one(`SELECT complete, unembedded, counted_at, failure, failure_at FROM ${EMBEDDING_TABLE}`);
+    const row = this.#one(`SELECT complete, changes, unembedded, counted_at, failure, failure_at FROM ${EMBEDDING_TABLE}`);
     if (row === undefined) return NOTHING_EMBEDDED;
     return {
-      complete: number(row, 'complete') === 1, unembedded: optionalNumber(row, 'unembedded'), countedAt: optionalNumber(row, 'counted_at'),
+      complete: number(row, 'complete') === 1, changes: number(row, 'changes'), unembedded: optionalNumber(row, 'unembedded'), countedAt: optionalNumber(row, 'counted_at'),
       failure: row.failure === null ? null : { at: number(row, 'failure_at'), text: text(row, 'failure') },
     };
   }

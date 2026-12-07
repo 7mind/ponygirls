@@ -173,8 +173,10 @@ export function embeddingOf(index: SessionIndex, root: string, brought: Partial<
 export interface Bench {
   readonly index: SessionIndex; readonly indexer: Indexer; readonly steps: Step[]; readonly embedding: Embedding;
   pass(setting: Setting): Promise<PassResult>;
-  /** Embeds until a step finds nothing more to do now; how many steps it took. */
+  /** Embeds, look after look, until a look makes no step: nothing is left to embed now. How many steps it took. */
   embed(): Promise<number>;
+  /** Makes this many steps of the embedding, over as many looks as they take, or fewer where nothing is left. */
+  embedSteps(count: number): Promise<void>;
   close(): void;
 }
 
@@ -208,12 +210,23 @@ export function bench(options: BenchOptions): Bench {
   };
   const indexerOptions: IndexerOptions = { agentDirectory: options.agentDirectory, holder: options.holder ?? 'worker-one', pid: process.pid, times: options.times ?? TIMES, limits: options.limits ?? LIMITS };
   const indexer = new Indexer(ports, indexerOptions);
-  const embed = async (): Promise<number> => {
-    const before = steps.filter((step) => step === 'embedded').length;
-    while (await indexer.embed(RUNNING)) { /* the time between two looks was used up: the test's clock moved */ }
-    return steps.filter((step) => step === 'embedded').length - before;
+  const made = (): number => steps.filter((step) => step === 'embedded').length;
+  const embedSteps = async (count: number): Promise<void> => {
+    const target = made() + count;
+    for (let before = -1; made() < target && made() !== before;) {
+      before = made();
+      await indexer.embed({ stopped: () => made() >= target });
+    }
   };
-  return { index, indexer, steps, embedding, pass: (setting) => indexer.pass(setting, RUNNING), embed, close: () => { embedding.close(); index.close(); } };
+  const embed = async (): Promise<number> => {
+    const first = made();
+    for (let before = -1; made() !== before;) {
+      before = made();
+      await indexer.embed(RUNNING);
+    }
+    return made() - first;
+  };
+  return { index, indexer, steps, embedding, pass: (setting) => indexer.pass(setting, RUNNING), embed, embedSteps, close: () => { embedding.close(); index.close(); } };
 }
 
 /** A bench whose worker holds the lease. */

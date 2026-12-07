@@ -223,6 +223,38 @@ test('a reader answers what the writer answers, from the saved graph and from wh
   readIndex.close();
 }));
 
+test('a writer and a reader of one store rank the same page of a vector that the writer has stored and not taken into its graph', () => withPlace(async (place) => {
+  const { index, writer, texts } = writing(place, new ScriptedService(FIRST_MANIFEST), new Texts(), NEVER_DUE);
+  texts.put(index, 'old', 'The tram to the harbour leaves the central station every ten minutes.');
+  await stepsToTheEnd(writer, WHOLE);
+  writer.save();
+  // A document of a group is put and its vector stored in the adopted space, and no step lets the graph take it in.
+  const text = 'A sponge cake needs eggs, sugar, flour and a hot oven.';
+  index.put({ key: 'new', digest: digestOf(text), text, group: 'g' });
+  openVectors(index, FIRST_SPACE).put([{ chunk: { key: 'new', digest: digestOf(text), start: 0, length: text.length }, vector: wordsVector(text, FIRST_MANIFEST) }]);
+  assert.deepEqual([writer.status().withVector, writer.status().inGraph, writer.status().graph?.unsaved], [2, 1, 0]);
+  const { index: readIndex, reader } = reading(place, new ScriptedService(FIRST_MANIFEST));
+  assert.deepEqual([reader.status().graph?.mapped?.vectors, reader.status().graph?.newer], [1, 1]);
+  // The word of the query is in neither document, so the word leg of a hybrid search is empty.
+  for (const mode of ['semantic', 'hybrid'] as const) {
+    for (const [scope, keys] of [[groupsOf('g'), ['new']], [{ kind: 'keys', keys: new Set(['new']) }, ['new']], [EVERYWHERE, ['new', 'old']], [groupsOf('h'), []]] as const) {
+      const fromReader = await reader[mode]('bakery', scope, TEN, NEVER_ABORTED);
+      const fromWriter = await writer[mode]('bakery', scope, TEN, NEVER_ABORTED);
+      assert.deepEqual(fromWriter, fromReader, `${mode}: the writer's page is the reader's`);
+      assert.deepEqual([fromReader.hits.map((hit) => hit.key).sort(), fromReader.pending, fromReader.partial, reader.unembedded(scope)], [[...keys], 0, false, 0]);
+    }
+  }
+  // A chunk without a vector is the one difference of the two pages: the writer counts it, the reader says it apart.
+  texts.answerWith('unread', null);
+  index.put({ key: 'unread', digest: 'u', text: 'a cake that no step can embed', group: 'g' });
+  const fromReader = await reader.hybrid('bakery', groupsOf('g'), TEN, NEVER_ABORTED);
+  const fromWriter = await writer.hybrid('bakery', groupsOf('g'), TEN, NEVER_ABORTED);
+  assert.deepEqual([fromReader.pending, reader.unembedded(groupsOf('g')), fromWriter.pending], [0, 1, 1]);
+  assert.deepEqual(fromWriter.hits, fromReader.hits);
+  index.close();
+  readIndex.close();
+}));
+
 test('a page of a reader counts as pending the stored vectors that its ranking lacked: those beyond the bound of what is newer than the saved graph', () => withPlace(async (place) => {
   const { index, writer, texts } = writing(place, new ScriptedService(FIRST_MANIFEST), new Texts(), NEVER_DUE);
   putSentences(index, texts);

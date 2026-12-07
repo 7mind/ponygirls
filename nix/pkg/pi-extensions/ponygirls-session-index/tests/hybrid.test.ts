@@ -34,7 +34,7 @@ test('hybrid under every filter alone and joined gives the sessions of the oracl
     const parts = conversationParts(bench.index, files, NO_REDACTION);
     assert.ok(parts.length > LEG_WINDOW && parts.length < SMALL_SCOPE_VECTORS && steps > parts.length / 16);
     assert.deepEqual([...service.documents()].sort(), parts.map((part) => part.text).sort(), 'the worker embedded every part of the conversation, each once, and no other text');
-    assert.deepEqual(bench.index.catalogue.embedding(), { complete: true, unembedded: 0, countedAt: 1_000_000, failure: null });
+    assert.deepEqual({ ...bench.index.catalogue.embedding(), changes: 0 }, { changes: 0, complete: true, unembedded: 0, countedAt: 1_000_000, failure: null });
     assert.deepEqual(landed(), before, 'words and literal give the same text as before');
 
     const asked = service.asked.length;
@@ -74,15 +74,38 @@ test('hybrid under every filter alone and joined gives the sessions of the oracl
     // What a query is refused for, before it is sent anywhere.
     const queries = service.queries().length;
     assert.equal(((await ranked(scene, '?!', ALL, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query has no word: a word is a run of letters or digits');
-    assert.equal(service.queries().length, queries);
+    // A filter that leaves no session: a first page is empty, and the same query and the same pages are refused
+    // as under any other filter.
+    const none = { ...ALL, session: 'does-not-exist' };
+    const empty = await ranked(scene, 'alpha', none, { limit: PAGE, offset: 0, view: null });
+    assert.ok(empty.kind === 'ranked');
+    assert.deepEqual([empty.hits, empty.sessions, empty.passages], [[], 0, 0]);
+    assert.equal(((await ranked(scene, 'alpha', none, { limit: PAGE, offset: 5, view: empty.view })) as Refused).reason, `the ranking holds 0 sessions, those of its best 0 passages, and it ranks ${LEG_WINDOW} passages at most: there is no page at offset 5`);
+    const beyondTheWindow = `a ranking holds ${LEG_WINDOW} passages at most, and no more sessions than passages: there is no page at offset ${LEG_WINDOW}`;
+    assert.equal(((await ranked(scene, 'alpha', none, { limit: PAGE, offset: LEG_WINDOW, view: empty.view })) as Refused).reason, beyondTheWindow);
+    assert.equal(((await ranked(scene, '?!', none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query has no word: a word is a run of letters or digits');
+    assert.equal(((await ranked(scene, '   ', none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query has no word: a word is a run of letters or digits');
+    assert.equal(((await ranked(scene, 'a'.repeat(1_025), none, { limit: PAGE, offset: 0, view: null })) as Refused).reason, 'the query is longer than 1024 characters');
+    assert.equal(service.queries().length, queries, 'none of these asked the service anything');
+    // A page at or beyond the window, under a filter that leaves sessions: it is refused for the window before
+    // the query is sent, so a service that fails then is not what the answer says. Below the window the query
+    // is sent, and the service's failure is the reason.
+    service.failing = 500;
+    assert.equal(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW, view: first.view })) as Refused).reason, beyondTheWindow);
+    assert.equal(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW + 50, view: null })) as Refused).reason, beyondTheWindow.replace(/offset \d+$/, `offset ${LEG_WINDOW + 50}`));
+    assert.equal(service.queries().length, queries, 'no request was sent');
+    assert.match(((await ranked(scene, 'alpha bravo', ALL, { limit: PAGE, offset: LEG_WINDOW - 1, view: first.view })) as Refused).reason, /^the query could not be embedded: the embedding service answered with status 500/);
+    assert.equal(service.queries().length, queries + 1);
+    service.failing = null;
 
     // The state as a pane reads it: no request, and nothing made.
+    const askedBefore = service.asked.length;
     const state = await meaningState(scene.root, scene.meaning);
     assert.ok(state !== null && state.graph !== null && state.graph.saved !== null);
-    assert.deepEqual({ ...state, model: { ...state.model, adoptedAt: 0 }, graph: { ...state.graph, saved: { ...state.graph.saved, bytes: 0, frontier: 0 } } },
+    assert.deepEqual({ ...state, model: { ...state.model, adoptedAt: 0 }, graph: { ...state.graph, saved: { ...state.graph.saved, bytes: 0, frontier: 0 } }, recorded: { ...state.recorded, changes: 0 } },
       { service: true, unavailable: null, model: { name: 'scripted/model', revision: 'r1', dimensions: 256, adoptedAt: 0 }, chunks: parts.length, withVector: parts.length,
-        graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, unembedded: 0, countedAt: 1_000_000, failure: null } });
-    assert.equal(service.queries().length, queries);
+        graph: { saved: { generation: 1, vectors: parts.length, bytes: 0, frontier: 0 }, unusable: null, newer: 0, lacking: 0 }, recorded: { complete: true, changes: 0, unembedded: 0, countedAt: 1_000_000, failure: null } });
+    assert.equal(service.asked.length, askedBefore);
     assert.equal(await meaningState(join(scene.scratch, 'no-index-here'), scene.meaning), null, 'no index: nothing is made');
   });
 });
@@ -113,6 +136,19 @@ test('a hit of hybrid in a part of several passages names the passage, which rea
     assert.ok(shown.kind === 'read' && !shown.passageGone);
     const marked = shown.entries.flatMap((entry) => entry.parts).filter((part) => part.asked);
     assert.ok(marked.length === 1 && marked[0]!.skippedBytes > 0 && marked[0]!.text.includes('hotel golf stand together'), 'read marks the passage and shows it');
+    // A word is found where it stands in the text as written. Lowered, each of these capital letters is two
+    // units long: a place counted in a lowered copy would lie beyond the passage that was ranked.
+    const dotted = `${'İ '.repeat(650)}needle ${'tail '.repeat(300)}`;
+    append(own.path, [user(701, dotted)]);
+    await bench.pass('everything');
+    await bench.embed();
+    const needle = await rank(asking, { ...question, query: 'needle' }, scene.meaning);
+    assert.ok(needle.kind === 'ranked');
+    assert.equal(Number(needle.hits[0]!.place.split(':')[3]), dotted.indexOf('needle'), 'the place is that of the word in the text as it is written');
+    assert.ok(needle.hits[0]!.excerpt!.includes('İ needle tail'), needle.hits[0]!.excerpt!);
+    const there = read(asking, { kind: 'read', session: 'session-1', place: needle.hits[0]!.place, direction: 'around', setting: 'everything', ownFile: own.path });
+    assert.ok(there.kind === 'read' && there.entries.flatMap((entry) => entry.parts).some((part) => part.asked && part.text.includes('needle')), 'read shows the passage at that place');
+
     // Asked from another session, the same ranking marks nothing as its own.
     const other = await rank({ ...asking, own: null }, { ...question, ownFile: null }, scene.meaning);
     assert.ok(other.kind === 'ranked' && !other.ownAmong && !other.hits[0]!.session.own);

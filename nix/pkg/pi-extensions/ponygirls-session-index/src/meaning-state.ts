@@ -7,8 +7,8 @@ import { nodeMeaning, type Meaning } from './ranked.ts';
 import { INDEX_DIRECTORIES } from './session-index.ts';
 
 // How far the search by meaning of an index is, as data for whoever shows it. It is read from the search
-// settings, the catalogue, the conversation index and the saved graph: nothing is made, and the embedding
-// service is not asked.
+// settings, the catalogue, the conversation index and the saved graph: where there is no index nothing is
+// opened, and the embedding service is not asked.
 
 export interface MeaningState {
   /** Whether the account's search settings name an embedding service; null where they cannot be read. */
@@ -35,7 +35,9 @@ export interface MeaningState {
 }
 
 /** The state of the search by meaning of the index under `root`, or null where there is no index there: no
- *  catalogue, or no conversation index. It opens the catalogue for reading and makes nothing. */
+ *  catalogue, or no conversation index. It opens the catalogue for reading only, and the conversation index as
+ *  a question does: the engine's opening adds its own tables to an index that lacks them and empties an index of
+ *  other versions. */
 export async function meaningState(root: string, sources: Pick<Meaning, 'configured' | 'service' | 'files'>): Promise<MeaningState | null> {
   const directory = join(root, INDEX_DIRECTORIES.conversation);
   // Opening an index makes its directory: one that is not there is not opened.
@@ -92,5 +94,5 @@ export const MEANING_THREAD = new URL('./meaning-thread.ts', import.meta.url);
 /** The state as a Node process reads it: the count of the passages with a vector reads every chunk, so it runs
  *  where a pane's reading of the index runs, and not in a session's process. */
 export function readMeaning(asked: MeaningAsked): Promise<MeaningState | null> {
-  return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal));
+  return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal, () => Date.now()));
 }

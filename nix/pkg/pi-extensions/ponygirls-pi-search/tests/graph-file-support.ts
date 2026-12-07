@@ -10,7 +10,9 @@ import {
 } from '../src/index.ts';
 import { STOPPED_CLOCK, nameOf } from './graph-support.ts';
 
-export type SaveStep = 'token' | 'sync' | 'syncDirectory' | 'list' | 'remove';
+export type SaveStep = 'token' | 'append' | 'sync' | 'syncDirectory' | 'list' | 'remove';
+/** A call of the file system that a reader makes too. */
+export type FileStep = SaveStep | 'size' | 'tail';
 
 /** What a writer's process ends with when a test lets it die. */
 export class Died extends Error {
@@ -18,25 +20,51 @@ export class Died extends Error {
 }
 
 /** The file system of a writer that dies when it comes to the step `dieAt`. `cut`: the file it was writing is
- *  half there, as when it died while writing. */
+ *  half there, as when it died while writing. `meanwhile`: what another process does, once, when this one comes to
+ *  the step `at`; `after`: when it has made that step. */
 export class DyingFiles implements GraphFiles {
   dieAt: SaveStep | null = null;
   cut = false;
+  meanwhile: { readonly at: FileStep; readonly after: boolean; readonly act: () => void } | null = null;
   private readonly files = nodeGraphFiles();
 
   token(): string { this.reached('token'); return this.files.token(); }
+  append(path: string, bytes: Uint8Array): void { this.reached('append'); this.files.append(path, bytes); }
+  tail(path: string, length: number): Uint8Array | null {
+    this.reached('tail');
+    const bytes = this.files.tail(path, length);
+    this.made('tail');
+    return bytes;
+  }
   sync(path: string): void {
     if (this.dieAt === 'sync' && this.cut) truncateSync(path, Math.floor(statSync(path).size / 2));
     this.reached('sync');
     this.files.sync(path);
   }
   syncDirectory(directory: string): void { this.reached('syncDirectory'); this.files.syncDirectory(directory); }
-  size(path: string): number | null { return this.files.size(path); }
+  size(path: string): number | null {
+    this.reached('size');
+    const size = this.files.size(path);
+    this.made('size');
+    return size;
+  }
   list(directory: string): readonly string[] { this.reached('list'); return this.files.list(directory); }
   remove(path: string): void { this.reached('remove'); this.files.remove(path); }
 
-  private reached(step: SaveStep): void {
-    if (this.dieAt === step) throw new Died(step);
+  private reached(step: FileStep): void {
+    this.acted(step, false);
+    if (this.dieAt === step) throw new Died(this.dieAt);
+  }
+
+  private made(step: FileStep): void {
+    this.acted(step, true);
+  }
+
+  private acted(step: FileStep, after: boolean): void {
+    const meanwhile = this.meanwhile;
+    if (meanwhile === null || meanwhile.at !== step || meanwhile.after !== after) return;
+    this.meanwhile = null;
+    meanwhile.act();
   }
 }
 
@@ -62,6 +90,10 @@ export function writerOf(place: Place, connection: Connection, files: GraphFiles
 
 export function readerOf(place: Place, connection: Connection): VectorGraphReader {
   return openVectorGraphReader(connection.index, connection.vectors, place.graph, { files: nodeGraphFiles() });
+}
+
+export function readerWith(place: Place, connection: Connection, files: GraphFiles): VectorGraphReader {
+  return openVectorGraphReader(connection.index, connection.vectors, place.graph, { files });
 }
 
 /** The files of saved graphs in the graph's directory. */
