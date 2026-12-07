@@ -117,6 +117,36 @@ export function splitGlobalMode(expression: string): ExpressionParts {
   validateStructure(tokens(body, true), false);
   return { body, modeDirective: expression.slice(first.start, last.end), mode };
 }
+// An item as the server reads it (ExpressionSyntax): a quoted phrase is its JSON value, a bare word the word without
+// its escapes. Null for a token that is neither (a quotation mark inside a word), which the server refuses.
+function itemText(token: Token): string | null {
+  if (!token.literal) return token.text;
+  if (token.text.startsWith('"')) { try { return quotedValue(token.text); } catch { return null; } }
+  return token.text.includes('"') ? null : token.text.replace(/\\(.)/gsu, '$1');
+}
+// The texts of the terms of ONE item (one bare word or one quoted phrase) of a conversation expression, each once, in
+// the order typed. The server's reading (ExpressionSyntax.Dialect.Archive): the items that stand together without a
+// written operator are one term; a written AND, OR or NOT and a group end such a run, the operand of a NOT stands by
+// itself, and a field or the mode directive is no item and ends no run. In mode:lexical every item is a term of its
+// own. A result's link starts the conversation's Find only with the text of such a term (Search.tsx, matchLink): the
+// text of a term of several items need not occur anywhere. None for an expression the editing gate refuses.
+export function oneItemTermTexts(expression: string): string[] {
+  let scanned: Token[], lexical: boolean;
+  try { lexical = splitGlobalMode(expression).mode === 'Lexical'; scanned = tokens(expression, true); } catch { return []; }
+  const texts = new Set<string>();
+  let run: (string | null)[] = [], negated = false;
+  const end = () => { if (lexical || run.length === 1) for (const text of run) if (text !== null) texts.add(text); run = []; };
+  for (let index = 0; index < scanned.length; index++) {
+    const token = scanned[index]!;
+    if (!token.literal && ['(', ')', '{', '}'].includes(token.text)) { end(); negated = false; continue; }
+    if (operatorOf(token, 'AND', false) || operatorOf(token, 'OR', false)) { end(); continue; }
+    if (operatorOf(token, 'NOT', false)) { end(); negated = true; continue; }
+    if (scanned[index + 1]?.text === ':') index += 2; else run.push(itemText(token));
+    if (negated) { end(); negated = false; }
+  }
+  end();
+  return [...texts];
+}
 function filterAttribute(attribute: string): string {
   if (!/^[a-z][a-z0-9_-]*$/i.test(attribute)) throw new Error('Invalid quick-filter attribute.');
   return attribute;
