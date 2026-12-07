@@ -806,18 +806,14 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(selected(s,window,"mode:lexical copper zinc").keySet,Set(together,apart,phrase,titled),"mode:lexical: every item an operand, as before")
     val page=browse(s,"a",card("copper zinc"))
     assertEquals((page.total,page.textScope,page.annChunkLimitPerOperand,page.relevanceOrdered),(4L,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true))
-    // A session whose words stand in two pieces is selected when a piece of it lies in the term's window.
-    val near=publish(s,"a",source(List("copper in one piece","zinc in another")))
-    assertEquals(selected(s,window,"absent").keySet,Set(near),"the window alone selects it")
-    assertEquals(selected(s,window,"copper zinc").keySet,Set(together,phrase,titled,near))
     // One vector a term, found by the term's text: the read fails without it, and needs no vector of an item.
     val q=card("copper zinc"); val parsed=ArchiveExpression.parse(q.expression)
     assertEquals(parsed.textOperands,List("copper zinc"))
     assertEquals(intercept[DomainError](s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper",east),ArchiveVector("zinc",east)))).code,"unavailable")
-    assertEquals(s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper zinc",east))).total,5L)
+    assertEquals(s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper zinc",east))).total,4L)
   }}
   test("specified: a term has one place of evidence, in the piece of the lowest ordinal that holds all its items: the first item, in typed order, that stands there; the operand shown is the term's text") { withStore { s =>
-    val request=source(List("copper only","zinc then copper","copper zinc"))
+    val request=source(List("copper bridge","zinc then copper","copper zinc"))
     val id=publish(s,"a",request)
     val published=s.archive.session("a",id).view
     def matches(expression: String): List[ArchiveSourceMatch] = cards(s,"a",card(expression)).evidence.find(_.sessionId==id).get.matches
@@ -828,13 +824,21 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(term.tail.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc" && found.view==published && found.span.messageId!="m1"),term.toString)
     assertEquals(matches("zinc copper").head,place("zinc copper",1,0,4),"the first item in typed order")
     assertEquals(matches("copper AND zinc"),List(place("copper",0,0,6),place("zinc",1,0,4)),"written operators keep making terms of their own, a place each")
-    assertEquals(matches("copper zinc OR only"),List(place("copper zinc",1,10,16),place("only",0,7,11)),"one place a term, in the terms' order")
+    assertEquals(matches("copper zinc OR bridge"),List(place("copper zinc",1,10,16),place("bridge",0,7,13)),"one place a term, in the terms' order")
     val semantic=matches("mode:semantic copper zinc")
     assert(semantic.nonEmpty && semantic.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc"),semantic.toString)
     // Two terms of one text and other items are told apart: each has its place, under the text they share.
     val twice=matches("(copper zinc) OR \"copper zinc\"")
     assertEquals(twice.map(found => (found.kind,found.operand)),List.fill(2)((ArchiveMatchKind.Literal,"copper zinc")))
     assertEquals(twice.head,place("copper zinc",1,10,16))
+    // A session that holds the words in two pieces is no word match of the term. Its pieces lie in the term's window, as
+    // every piece of a corpus smaller than a window does: the window selects it, and it has no word place.
+    val apart=publish(s,"a",source(List("copper in one piece","zinc in another")))
+    val both=cards(s,"a",card("copper zinc"))
+    assertEquals(both.page.rows.map(_.head.id).toSet,Set(id,apart))
+    assertEquals(both.page.rows.find(_.head.id==apart).map(row => row.matchedView==row.publishedView),Some(true))
+    assertEquals(both.evidence.find(_.sessionId==apart).map(_.matches.map(_.kind).distinct),Some(List(ArchiveMatchKind.Semantic)))
+    assertEquals(cards(s,"a",card("copper AND zinc")).evidence.find(_.sessionId==apart).map(_.matches.map(found => (found.kind,found.operand))),Some(List((ArchiveMatchKind.Literal,"copper"),(ArchiveMatchKind.Literal,"zinc"))))
   }}
 
   test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>

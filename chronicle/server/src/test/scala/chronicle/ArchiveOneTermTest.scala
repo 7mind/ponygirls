@@ -94,12 +94,14 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     stored(s,"lenses and subagents")
     val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
-    def asked(expression: String,operation: ArchiveQuery => Operation): List[String] = {
+    // The list as the browser's operation, the search as the source read it is (its dispatch needs a browser session).
+    def asked(expression: String,search: Boolean): List[String] = {
       embedder.queries=Nil
-      app.operation(reader,ClientEnvelope(UUID.randomUUID(),operation(query(expression,relevance=true,limit=10)))).unsafeRunSync()
+      val q=query(expression,relevance=true,limit=10)
+      if(search) app.read(ReadAccess.current(reader),Operation.ArchiveSearch(q)).unsafeRunSync() else app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q))).unsafeRunSync()
       embedder.queries
     }
-    for(operation <- List[ArchiveQuery => Operation](Operation.Archive(_),Operation.ArchiveSearch(_))) {
+    for(operation <- List(false,true)) {
       assertEquals(asked(sentence,operation),List(sentence),"the default mode")
       assertEquals(asked("mode:semantic "+sentence,operation),List(sentence),"mode:semantic")
       assertEquals(asked(sentence+" mode:hybrid project:project",operation),List(sentence),"a directive and a field are not part of the text")
@@ -156,13 +158,14 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     assertEquals(found("phrase "+literal("alpha beta")),Set(phrase),"a quoted item of a run is a phrase, the run's other items anywhere in the passage")
     assertEquals(found("phrase "+literal("beta alpha")),Set.empty[UUID])
     assertEquals(found("mode:lexical alpha beta"),Set(together,apart,phrase,value,valuePhrase),"mode:lexical as before: each item a substring of the head")
+    // In mode:lexical too `or` in small letters is a word: three substrings, of which the title "stored" holds `or`.
+    assertEquals(found("mode:lexical alpha or beta"),Set(together,apart,phrase))
+    assertEquals(found("mode:lexical (alpha OR beta)"),Set(together,apart,phrase,value,valuePhrase,one))
     // The view a row was matched in: the published one for a passage, the head's for a metadata value.
     assertEquals(corpus.row("alpha beta",together).matchedView,corpus.row("alpha beta",together).publishedView)
     assertEquals(corpus.row("alpha beta",value).matchedView,Some(ContentView(1,None)))
-    // A session whose words stand in two passages is returned when a passage of it lies in the term's window.
-    val near=publish(s,"a",snapshot("stored",List("alpha in one passage","beta in another")),_ => west)
-    assertEquals(found(absent),Set(near),"the window alone selects it")
-    assertEquals(found("alpha beta"),Set(together,phrase,value,valuePhrase,near))
+    // That a session whose words stand in two passages is returned when a passage of it lies in the term's window is
+    // the next case but one's, on a corpus smaller than a window.
   }}
 
   test("specified: an item without a word of its own, and one that the store drops as a stop word, add nothing to a term's word part; a term of such items only has none") { database { s =>
@@ -190,6 +193,8 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     // The piece of ordinal 2 is at every term's vector, the others farther from it in their order.
     val id=publish(s,"a",request,ordinal => if(ordinal==2) west else List(-1.0,0.1*(ordinal+1),0.0))
     val view=s.postgres.session("a",id).view
+    // A session that holds the words of `alpha beta` in two passages; its pieces are farther from every term's vector.
+    val apart=publish(s,"a",snapshot("stored",List("alpha in one passage","beta in another")),_ => List(-1.0,0.9,0.0))
     def whole(position: Int): Span = Span(s"m$position",0,request.messages(position).text.getBytes(UTF_8).length)
     def evidence(expression: String): List[ArchiveSourceMatch] = search(s,query(expression,relevance=true,limit=10)).evidence.head.matches
     def word(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
@@ -202,6 +207,13 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     assertEquals(evidence("alpha beta OR bridge"),List(word("alpha beta",1,10,15),word("bridge",3,4,10)),"one place a term, in the terms' order, two in all")
     assertEquals(evidence("alpha AND beta"),List(word("alpha",0,0,5),word("beta",1,0,4)),"terms of one item, as before")
     assertEquals(evidence("mode:semantic alpha beta"),List(piece("alpha beta",2),piece("alpha beta",0)))
+    // The session whose words stand in two passages is no word match of the term: its pieces lie in the term's window
+    // (every piece of a corpus smaller than a window does), which returns it, with no word place.
+    val both=search(s,query("alpha beta",relevance=true,limit=10))
+    assertEquals(both.page.rows.map(_.head.id),List(id,apart))
+    assertEquals(both.page.rows(1).matchedView,both.page.rows(1).publishedView)
+    assertEquals(both.evidence(1).matches.map(_.kind).distinct,List(ArchiveMatchKind.Semantic))
+    assertEquals(search(s,query("alpha AND beta",relevance=true,limit=10)).evidence(1).matches.map(found => (found.kind,found.operand)),List((ArchiveMatchKind.Literal,"alpha"),(ArchiveMatchKind.Literal,"beta")),"each word by itself has its place there")
   }}
 
   test("specified: a term adds one constant for its word match and one reciprocal of its rank in its window; the rule is postgres-terms-1, and a cursor of the earlier rule is refused") { database { s =>

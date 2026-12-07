@@ -130,6 +130,10 @@ class ArchiveTermExpressionTest extends munit.FunSuite {
     assertEquals(tree("mode:lexical (a b) AND tag:\"x\""),And(And(Text("a"),Text("b")),tag))
     assertEquals(tree("mode:lexical a NOT b c"),And(And(Text("a"),Not(Text("b"))),Text("c")))
     assertEquals(parsed("mode:lexical "+sentence).textOperands,sentence.split(' ').toList)
+    // The operators' spelling is the same in every mode: a word in small or mixed letters is a literal operand here.
+    assertEquals(tree("mode:lexical AND A oR B"),And(And(Text("A"),Text("oR")),Text("B")))
+    assertEquals(tree("MODE:LEXICAL AND (A oR B aNd nOt C)"),List("oR","B","aNd","nOt","C").foldLeft[ArchiveExpression](Text("A"))((left,word) => And(left,Text(word))))
+    assertEquals(tree("mode:lexical (A OR B AND NOT C)"),Or(Text("A"),And(Text("B"),Not(Text("C")))))
   }
 
   test("specified: an expression whose every term has one item has the tree and the operands it had") {
@@ -185,5 +189,12 @@ class ArchiveTermExpressionTest extends munit.FunSuite {
     // Each item is within the bound of a literal: the same words are four operands in mode:lexical, and four terms with AND.
     assertEquals(parsed("mode:lexical "+over).textOperands.size,4)
     assertEquals(parsed(over.replace(" "," AND ")).textOperands.size,4)
+    // An expression of exactly the expression's bound, eight words that stand together: within the bound of an
+    // expression and of a literal, and one term over the term's bound, refused in that bound's words where the term begins.
+    val eight=List.fill(8)("x"*511).mkString(" ")+" "
+    assertEquals(eight.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,4096)
+    assertEquals(invalid(eight).detail,"text term character limit exceeded at character 0")
+    assertEquals(invalid("tag:x AND "+List.fill(5)("y"*500).mkString(" ")).detail,"text term character limit exceeded at character 10")
+    assertEquals(parsed("mode:lexical "+List.fill(7)("x"*511).mkString(" ")).textOperands,List("x"*511))
   }
 }
