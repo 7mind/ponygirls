@@ -105,29 +105,30 @@ The words, in the order of the segments:
   `the account's search settings cannot be read (not-json)`
 - not counted yet:
   `N passages · how many have a vector is not counted yet · mode hybrid has nothing to rank with yet`
-- counted, no graph saved:
-  `U of N passages not embedded 40s ago · mode hybrid has nothing to rank with yet · model M, D wide`
+- counted, no file of a graph on disk:
+  `N passages · U not embedded 40s ago · mode hybrid has nothing to rank with yet`
 - embedding:
-  `U of N passages not embedded 40s ago · model M, D wide · graph of G vectors saved 30s ago · K not in it yet`
+  `N passages · U not embedded 40s ago · model M, D wide · graph of G vectors saved 30s ago · K not in it yet`
 - complete: `N passages embedded · model M, D wide · graph of G vectors saved 3m ago`
+- complete, but the worker wrote its record while the pane read:
+  `N passages · 0 not embedded 40s ago · model … · graph …`
 - complete, some cannot be embedded:
-  `embedding complete · U of N passages cannot be embedded · model … · graph …`
+  `embedding complete · N passages · U could not be embedded 40s ago · model … · graph …`
 - a failure stands: first an `Error` fact `embedding failed 2m ago: <reason>`, the title `attention`;
   `Meaning` as above
 - the reading of it failed: `could not be read · <reason>`
 
 Differences from the mockup, each with its reason:
 
-1. **The count.** The mockup: `211,400 of 339,004 passages embedded`. Built: `127,604 of 339,004 passages not
+1. **The count.** The mockup: `211,400 of 339,004 passages embedded`. Built: `339,004 passages · 127,604 not
    embedded 40s ago`. The owner chose the worker's last count; the record is of the passages without a vector
-   and of when, and "embedded" by subtraction would state more than the record supports. `40s ago` stands for
-   the brief's `yet, counted 40s ago`, to keep the mockup's length: the count and the model fit one line at 100
-   columns.
+   and of when, and "embedded" by subtraction would state more than the record supports. The passages of now
+   and the count of then are two segments, the age with the count: the count is no part of the passages, and
+   after session files were removed the fact can read `88 passages · 178 not embedded 40s ago`. The length is
+   the mockup's: the passages, the count and the model fit one line at 100 columns.
 2. **The count is up to a minute behind.** While it embeds, the worker counts again at most once a minute; where
    no worker embeds (a failing service, no session) the count keeps its age. The graph's segments say what is
-   there now. A count of 0 in a record that is not complete (text was put after the count) reads `0 of N
-   passages not embedded 15s ago`; a count above the passages now (session files were removed after it) reads
-   `178 of 88 passages not embedded 40s ago`. Both are the record as it is.
+   there now.
 3. **Before the worker has counted**: `N passages · how many have a vector is not counted yet`, where the
    mockup's state 2 read `0 of 84,512 passages embedded`: nothing is counted then.
 4. **Complete with a saved graph that lacks vectors**: `… · graph of 1,024 vectors saved 13s ago · 9,776 not in it
@@ -139,7 +140,10 @@ Differences from the mockup, each with its reason:
    adopted`; when the worker has adopted the model the fact reads as for any index with no graph saved yet.
 6. **The failure's reason** is the worker's recorded text (`the embedding service answered with status 503`),
    not the mockup's invented one.
-7. **Not in the mockup**: `embedding complete · U of N passages cannot be embedded`; `the saved graph cannot be
+7. **Not in the mockup**: `embedding complete · N passages · U could not be embedded 40s ago`; `N passages · 0
+   not embedded 40s ago` where the record says complete but did not say so throughout the pane's reading
+   (`N passages embedded` is said only where the record said complete before the passages were counted and
+   after, with no write between, as a question of the tool checks it); `the saved graph cannot be
    used (<reason>)`; the reason why the service or the graph's addon is unavailable, in the place of `mode
    hybrid has nothing to rank with yet`; `could not be read`.
 8. **The Worker fact's word `embedding`** is shown as the mockup has it, with no change of the pane: a word of
@@ -148,7 +152,13 @@ Differences from the mockup, each with its reason:
 9. **The ages of this fact have one unit from an hour on** (`2h ago`, where the pane's other facts read `2h 13m
    ago`): the count with its age then stays one line of 60 columns. With the mockup's figures the fact is two
    lines at 100 columns at any age; a model's name of over 21 characters with a width of four digits, or counts
-   of a million and more, make it three.
+   of a million and more, or the reason why the service cannot be asked as the adopted model, make it three.
+11. **No model while no file of a graph is on disk.** The engine tells the adopted model only together with a
+   count of the vectors newer than the mapped graph, which without a graph is every vector (0.7 s at the
+   owner's size). The pane does not pay that: in that state the fact ends with `mode hybrid has nothing to rank
+   with yet`, as the mockup's state 2 did. Where a file is on disk and cannot be used, the engine is asked and
+   the count is paid: the pane cannot tell that state before the engine has looked.
+12. **The settings pane** asks for nothing of the search by meaning and reads the catalogue alone, as before.
 10. **The fact does not say how many of the vectors outside the saved graph a question leaves out** (those beyond
    4,096; the function's `lacking`): `M not in it yet` is all of them.
 
@@ -157,11 +167,9 @@ size that the engine's reader asks of that file before it maps it, and takes the
 the reader asked the size of no file or of several, the age is left out and the fact reads `graph of N vectors
 saved`. The engine is not changed.
 
-The reading: the search settings, the catalogue's record (read after the passages are counted), the engine
-reader's `status()`. The engine's count of the passages without a vector is not called. `status()` itself
-counts the vectors newer than the mapped graph: while no graph is mapped (none saved yet, or one that cannot
-be used) that is every vector, and the reading then costs about what the engine's count would (a reviewer
-measured 71 ms against 11 ms on a fixture of 40,000 passages).
+The reading: the search settings, the catalogue's record (before the passages are counted and again after),
+and, only where a file of a graph is on disk, the engine reader's `status()`. The engine's count of the passages
+without a vector is not called. `status()` counts the vectors newer than the mapped graph.
 
 On the evidence's fixture (10,800 passages, 31 MiB on disk, a graph of 1,024 vectors mapped and 9,776 vectors
 newer than it), 20 openings: the session's own process busy 1.2 ms (median; 4.7 ms longest); the facts after

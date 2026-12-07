@@ -18,11 +18,12 @@ STEPS = [
      "The worker has indexed the fixture's session files. One short fact, and nothing else."),
     ("2-nothing-to-rank", "A service is configured and its requests for vectors are held",
      "The worker adopted the service's model and counted: no passage has a vector, and the mode <code>hybrid</code> has "
-     "nothing to rank with."),
+     "nothing to rank with. The fact names no model while no file of a graph is on disk: the engine tells the model "
+     "only with a count of every vector, which a pane does not pay."),
     ("3-embedding", "Embedding in progress, held again after a graph was saved",
-     "The count is the worker's last, made when it adopted the model: while it embeds the worker counts again at most "
-     "once a minute, and the fact says no more embedded than that record does. The saved graph and the vectors newer "
-     "than it are of now."),
+     "The passages are of now. The count beside them is the worker's last, with its age, made when it adopted the "
+     "model: while it embeds the worker counts again at most once a minute. The saved graph and the vectors newer "
+     "than it are of now. The script captures this step only where the pane says <em>not embedded</em>."),
     ("4-complete", "Complete",
      "The worker's record says complete. The graph on disk is the one the worker last saved. Of the vectors newer "
      "than it a question ranks up to 4,096 one by one and is made without the rest, until the worker saves again; the "
@@ -69,7 +70,8 @@ from a new account, so the numbers of the two widths differ where the worker was
 <pre>{printed}</pre>
 <h2>What a pane's reading costs on this fixture's index</h2>
 <p>Twenty openings after step 4, by the trial's script of unit X4, with the search by meaning read and a saved
-graph mapped. While no graph is mapped the reading also counts every vector, which these figures do not show.</p>
+graph mapped. While no file of a graph is on disk the reading asks the engine for no count of vectors; where a
+file is there and cannot be used, it counts every vector, which these figures do not show.</p>
 <pre>{cost}</pre>
 <h2>Limits</h2>
 <ul>

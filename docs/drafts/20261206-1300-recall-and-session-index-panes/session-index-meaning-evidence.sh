@@ -133,7 +133,9 @@ for width in 100 60; do
   # 3. Let go until a graph is saved, then held again: embedding in progress.
   rm "$control/hold"
   status_until 'graph of' 180; touch "$control/hold"; key Escape
-  command '/session-index' 'graph of'; shot 3-embedding; key Escape
+  command '/session-index' 'graph of'
+  grep -Fq -- 'not embedded' "$run/current.flat" || { echo "evidence: the embedding was complete before it was held" >&2; cat "$run/current.txt" >&2; exit 1; }
+  shot 3-embedding; key Escape
   # 4. Let go to its end: complete.
   rm "$control/hold"
   status_until 'passages embedded ·' 600; shot 4-complete; key Escape
