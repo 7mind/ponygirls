@@ -92,7 +92,7 @@ test('the texts a model reads name every source, every status and every mode tha
   assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, sessions, chronicle, archive, manure, blabber (default: every one)');
   // What each source can apply is in the texts as it is in the code: a mode or a date that no source has says so.
   assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, sessions, chronicle, archive, manure, blabber), semantic (by meaning; haystack, chronicle, manure, blabber), ' +
-    "hybrid (by words and meaning; haystack, historian, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
+    "hybrid (by words and meaning; haystack, historian, sessions, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
   assert.ok(properties.after.description.endsWith('A source that cannot apply a date is not searched; those that can: sessions, chronicle'));
   assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, sessions, chronicle, manure); every heading says what was searched');
   assert.equal(properties.limit.description, 'Hits a source (default 3, at most 10)');
