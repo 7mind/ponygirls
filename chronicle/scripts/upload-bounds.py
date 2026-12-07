@@ -2677,7 +2677,9 @@ def conversion_probes(session, space, probes):
 # owner, no filters, one profile) ordered by the ORIGINAL-vector distance with the tie-break, LIMIT candidatesPerLeg — and,
 # for hybrid, the production lexical leg (the piece's word list @@ websearch_to_tsquery, ts_rank_cd DESC, tie-break,
 # LIMIT) in a UNION. A row's `document` is its word list (ch_search_words, by id), and :'arg2' is the query as the product
-# rewrites it (websearch_rewrite).
+# rewrites it (websearch_rewrite). That join leaves out a search row that has no word list, in both forms and for the
+# semantic answers too: the leg holds at each head, before these statements, that the head has none (provenance's
+# `withWordList`; run_h, measure), so that "every visible row" is every visible piece.
 # The visible rows with their vectors, and the distance, are of the stored form of the space (EXACT_VISIBLE, Space.cast).
 # `piece`: the rows that hold a vector of the space's dimensions, by the vector in the row, against the query's vector
 # as it was given. `text`: a row holds none; each row is joined to its piece's reference and, by the reference's owner
@@ -2887,7 +2889,10 @@ def provenance(session):
     """From EVERY visible piece (each chunk inside a piece segment of the published head valid at its version): its search
     row must exist and carry the chunk's origin generation, ordinal and session, and the writer's revision (the published
     revision for own rows, the origin generation's for retained rows). `checked` counts the pieces passing all of it; it
-    must equal the visible pieces and the published piece count, and be nonzero."""
+    must equal the visible pieces and the published piece count, and be nonzero. `withWordList` counts the visible pieces
+    whose search row has its word list (ch_search_words; migration 036 writes a list with every search row): the exact
+    statements take a piece's document from that table by an inner join (EXACT_VISIBLE), so the leg holds at each head,
+    before it uses them, that no visible piece is without one (run_h, measure)."""
     row = one("""WITH g AS (SELECT gg.id, gg.revision, gg.lineage, gg.lineage_version AS v, (SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=gg.id) AS pieces
                   FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
         held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
@@ -2898,10 +2903,11 @@ def provenance(session):
              count(*) FILTER (WHERE v.generation<>g.id), count(*) FILTER (WHERE v.generation<>g.id AND sc.revision IS DISTINCT FROM o.revision),
              count(*) FILTER (WHERE sc.generation=v.generation AND sc.ordinal=v.ordinal AND sc.session_id=:'arg0'
                               AND sc.revision=CASE WHEN v.generation=g.id THEN g.revision ELSE o.revision END),
-             max(g.pieces)
-      FROM g CROSS JOIN visible v JOIN ch_generations o ON o.id=v.generation LEFT JOIN ch_search_chunks sc ON sc.id=v.id""", session)
+             max(g.pieces), count(w.id)
+      FROM g CROSS JOIN visible v JOIN ch_generations o ON o.id=v.generation LEFT JOIN ch_search_chunks sc ON sc.id=v.id
+        LEFT JOIN ch_search_words w ON w.id=sc.id""", session)
     keys = ['visiblePieces', 'withSearchRow', 'wrongOrigin', 'wrongOrdinal', 'wrongSession', 'own', 'ownWrongRevision', 'retained', 'retainedWrongRevision',
-            'checked', 'publishedPieces']
+            'checked', 'publishedPieces', 'withWordList']
     return dict(zip(keys, (int(v) for v in row)))
 
 
@@ -3175,6 +3181,12 @@ def run_h(root):
             # keys: the head is measured once the maintenance has taken them off the queue (as after each append).
             h.wait(f'{label} erasure', lambda: space.queued() == 0, period=1)
         result = dict(stored=None, provenance=provenance(session), indexRows=index_rows(session, space))
+        # Before the exact statements are used on this head: their universe is the visible search rows that have a word
+        # list (EXACT_VISIBLE's join), which is every visible piece only where none is without one. Not deferred: the
+        # statements are not used where it does not hold.
+        check(f'{label}: no visible piece of the head is outside the exact statements for want of its word list: {result["provenance"]["withWordList"]:,} of the '
+              f'{result["provenance"]["visiblePieces"]:,} visible pieces have their search row\'s word list (ch_search_words, which those statements join)',
+              0 < result['provenance']['visiblePieces'] == result['provenance']['withWordList'], result['provenance'])
         if space.form == 'text':
             result['references'] = references(session, space)
         result['stored'], result['pieces'] = stored_content(session, space)
