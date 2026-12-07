@@ -2727,7 +2727,12 @@ retargeting's own statement and with a job's own read of a published decision, o
   published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
   job's reads of a published decision read that whole stored snapshot again for each window of published content
   (not measured on a server; the model-change specification's amendment B12 has the sizes read on the team's
-  database).
+  database). Of what bounds it the timed rehearsal ("Vectors of a `text` space" below) has one figure, and none of a
+  change (measured on 2026-12-07 before the old search columns stopped being written; not measured again): batches of
+  309 pieces of texts new to their owner were written into a `text` space in 1.8 to 2.2 s each, the time for which a
+  batch held its owner's lock (142 to 170 pieces a second by that quotient), into an index that held 1.6 million
+  vectors of 768 dimensions, the vectors given at once by a stub, on a synced disk and a host under load. A change
+  writes into a space whose index is empty when it begins, which no run measured.
 
 - **Space.** A change writes every piece of every session that it embeds again as new rows of `ch_chunks` and of
   `ch_search_chunks`, with their entries in the indexes and their word lists. Into a space of the form `text` those
