@@ -78,7 +78,8 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     generation
   }
   /** The chunks numbered [from, until) and their search rows, the search rows by the statement of the release before
-    * migration 036 (PassageStorage.writeSearchRows at 5ec217235, which this release still has). */
+    * migration 036 (PassageStorage.writeSearchRows at 5ec217235; this release's no longer names the old `document`
+    * column). */
   private val earlierSearchRows="INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING"
   private def plant(c: Connection,generation: UUID,from: Int,until: Int): Unit = {
     Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)

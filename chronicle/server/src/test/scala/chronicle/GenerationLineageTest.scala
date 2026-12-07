@@ -418,12 +418,25 @@ final class GenerationLineageTest extends munit.FunSuite {
         FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden THEN 0.002+0.0002*k ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
-      Sql.exec(c,"DELETE FROM ch_search_chunks")
+      // The search rows go with their lists, and the heap is left empty: no row of before lies among the rows below.
+      Sql.exec(c,"TRUNCATE ch_search_chunks,ch_search_words")
       // The hidden rows' chunks hold the word in their summary before their search rows are inserted again: the lists are made from the
       // chunks. Not in their text, which stays the bytes of its one span, as a publication stores a piece.
       Sql.exec(c,s"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{summary}',to_jsonb((ch.value->>'summary')||' $hiddenWord')) FROM marked WHERE marked.id=ch.id AND marked.hidden")
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT id,generation,session_id,revision,profile,document,embedding,ordinal FROM marked ORDER BY hidden DESC,k")
       assertEquals(Sql.rows(c,s"SELECT id FROM ch_search_words WHERE words @@ to_tsquery('english','$hiddenWord')")(uuid(_,1)).toSet,invisible)
+      // The hidden rows lie before the visible ones in the heap, which the index is rebuilt over (below): the table is
+      // written again in the order of the rows' distance from the query, and every hidden row is nearer than every
+      // visible one. The order of the INSERT does not give that, on an empty heap either: a row that does not fit the
+      // page being filled goes to an earlier page with room for it, and since the product writes no `document`
+      // (word-search specification R24) its rows, most of the visible ones, are shorter than the rows this fixture
+      // gives one. Visible rows then lay among the hidden ones, and the index built over that order left visible rows
+      // out of reach of any scan.
+      Sql.exec(c,s"CREATE INDEX ch_test_nearest ON ch_search_chunks((embedding <=> '${hiddenVector.mkString("[",",","]")}'::vector))")
+      Sql.exec(c,"CLUSTER ch_search_chunks USING ch_test_nearest")
+      Sql.exec(c,"DROP INDEX ch_test_nearest")
+      assertEquals(Sql.one(c,"SELECT (SELECT max(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE m.hidden)<(SELECT min(sc.ctid) FROM ch_search_chunks sc JOIN marked m ON m.id=sc.id WHERE NOT m.hidden)")(_.getBoolean(1)),
+        Some(true),"the hidden rows lie before the visible ones")
       (invisible,Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation<>s.published")(_.getLong(1)).get,
         Sql.one(c,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id WHERE sc.generation=s.published AND s.owner='a'")(_.getLong(1)).get)
     }

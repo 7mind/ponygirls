@@ -722,7 +722,8 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
   }}
 
   /** A published session of owner `a` (a source of its own, `namespace`) whose one piece is `chunk`'s text, summary
-    * and tags. The fixture stores the piece's `document` as the product does, from the same three fields. */
+    * and tags. The fixture stores the piece's `document` as the product did while it wrote that column, from the same
+    * three fields; the statement of the releases before the word lists ([[foundBefore]]) reads it. */
   private def piece(store: PostgresStore,namespace: String,text: String,summary: String,tags: List[String]): UUID = {
     val session=store.archive.ingest("a",snapshot(namespace,plain,List("synthetic"))).sessionId
     val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
@@ -939,7 +940,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
       assertEquals(before.size,3*texts.size*3)
       assert(before.exists((read,answer) => read=="Lexical [copper bridge] no scope" && answer.contains("total 2 ")) && before.exists((read,answer) => read=="Semantic [] scope" && answer.contains("total 4 ")),before.mkString("\n"))
       OwnedDatabase.connected(config) { c =>
-        List("DROP INDEX ch_search_fts","ALTER TABLE ch_search_chunks DROP COLUMN document","ALTER TABLE ch_chunks DROP COLUMN document").foreach(Sql.exec(c,_))
+        List("ALTER TABLE ch_search_chunks DROP COLUMN document","ALTER TABLE ch_chunks DROP COLUMN document").foreach(Sql.exec(c,_))
       }
       assertEquals(answers(),before)
     }}

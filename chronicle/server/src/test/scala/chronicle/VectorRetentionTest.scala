@@ -96,7 +96,7 @@ private[chronicle] object VectorRetentionFixtures {
     chunks(c).filter(row => row.vector.nonEmpty && row.searchVector.isEmpty && row.generation.exists(generation => !staged(generation)) && !pieces(row.id))
   }
   /** The statement with which the release before migration 039 wrote the search rows of a staged generation's chunks
-    * (PassageStorage.writeSearchRows at ba396b417; this release has it unchanged). */
+    * (PassageStorage.writeSearchRows at ba396b417; this release's no longer names the old `document` column). */
   val earlierSearchRows="INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING"
   /** The retirements of search rows that the switches of the source queued, completed as the release before migration
     * 039 completed them (PassageStorage.retireStep and retireRangeStep at ba396b417, each queue row in one statement):

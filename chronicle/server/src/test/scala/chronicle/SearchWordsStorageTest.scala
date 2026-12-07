@@ -187,7 +187,8 @@ final class SearchWordsStorageTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,''::tsvector,'[1,0,0]'::vector,?)",id,generation,value,ordinal); id
     }
     db.transaction(c => Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,'ContextAwareProblems',0,?)",generation,receipt.sessionId,receipt.revision,config.profile,UUID.randomUUID()))
-    // The statement of PassageStorage.writeSearchRows, for the chunks of the given ordinals.
+    // The statement of PassageStorage.writeSearchRows as it was while it copied the old `document` column (this
+    // release's no longer names that column), for the chunks of the given ordinals.
     def search(from: Int,until: Int): Unit = db.transaction { c =>
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING",generation,from,until); ()
     }

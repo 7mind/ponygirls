@@ -114,9 +114,10 @@ object ProblemsPublication {
   def empty(horizon: Int): Builder = new Builder(Map.empty,Map.empty,Vector.empty,None,Vector.empty,horizon,Vector.empty,Vector.empty)
   def info(passage: ProblemPassages.Passage): PassageInfo = PassageStorage.info(passage)
   /** The release's PassageStorage.persist and publication chunk loop, unchanged but for the tables' names (`prefix` + the
-    * table): the generation's rows exactly as it wrote them. */
+    * table) and for the old `document` column, which gets no value since no publication writes it (word-search
+    * specification R24): the generation's rows exactly as it wrote them. */
   def persist(c: java.sql.Connection,prefix: String,generation: UUID,publication: ProblemsPublication): Unit = {
-    publication.chunks.zipWithIndex.foreach { case (x,ordinal) => Sql.exec(c,s"INSERT INTO ${prefix}ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),?::vector,?)",x.chunk.id,generation,Wire.encode(Chunk.codecJson,x.chunk).noSpaces,s"${x.chunk.text} ${x.chunk.summary} ${x.chunk.tags.mkString(" ")}",x.vector.mkString("[",",","]"),ordinal) }
+    publication.chunks.zipWithIndex.foreach { case (x,ordinal) => Sql.exec(c,s"INSERT INTO ${prefix}ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,?::vector,?)",x.chunk.id,generation,Wire.encode(Chunk.codecJson,x.chunk).noSpaces,x.vector.mkString("[",",","]"),ordinal) }
     publication.context.zipWithIndex.foreach { (span,ordinal) =>
       Sql.exec(c,s"INSERT INTO ${prefix}ch_context_spans VALUES(?,?,?,?,?,?)",generation,ordinal.toLong,span.messageId,span.messagePosition,span.start,span.end)
     }
