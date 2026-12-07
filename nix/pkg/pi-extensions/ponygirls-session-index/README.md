@@ -559,7 +559,10 @@ then one transaction of the catalogue records the new offset, the counts and the
 of these leaves parts in an index beyond the recorded offset; the next worker reads those lines again and puts
 the same keys with the same digests, which changes nothing. Documents are removed only of a file that the
 catalogue already calls retired, or whose activity it has first stopped promising. A pass over unchanged files
-opens no file and writes nothing.
+opens no file and writes nothing. Before a batch's conversation parts are put, and before a retired file's
+documents are removed, the catalogue is told that the embedding is not complete. Between two passes the holder
+embeds, where the account has an embedding service and the embedding is not complete (above, Search by
+meaning); otherwise it waits.
 
 **Locks.** Each write transaction is one batch (about a third of a second at 2.8 MB of text a second) or one call
 of the engine's `removeGroup`, which removes the documents of a bounded number of chunks (the engine's
@@ -614,6 +617,12 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - The settings' files (`src/settings.ts`): `indexedSetting`, `savedIndexedSetting`, `indexedPlace`,
   `writeIndexedSetting`; `registerSessionIndexPanes(pi, parts)` (`src/pane-command.ts`) registers the command
   and the overview's entry over a session's half.
+- The search by meaning: `rank(asking, question, meaning)` and `nodeMeaning(agentDirectory, root, expired)`
+  (`src/ranked.ts`); `meaningState`, `readMeaning`, `MEANING_THREAD` (`src/meaning-state.ts`);
+  `conversationEmbedding(ports)` and `GRAPH_DIRECTORY` (`src/embedding.ts`); `Catalogue.embedding()`. A call's
+  `details` in the mode `hybrid` is a `Ranked` (`src/question.ts`): `hits` with `passages`, `sessions`,
+  `passages`, `window`, `ownAmong`, `view`, `notRanked`, `embedding` (`complete`, `unembedded`, `countedAgo`),
+  `model`, `state`.
 - `addressOf(key)`, `keyOf(address)`, `groupOf(fileId)` (`src/keys.ts`): a hit's key names its file, and a set of
   file ids is a scope of groups for the engine's searches. `partDocuments(index)` (`src/engine.ts`): how many
   documents of an index are parts.
@@ -635,6 +644,16 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - A page after the first is refused where the sessions before it changed; by words that can also be a change of
   the ranking that new documents caused. The pages are then asked again from the first.
 
+- The mode `hybrid` ranks 100 passages at most, so a session whose best passage stands below them is not in
+  the ranking, however far the pages are followed; a narrower question (a project, a session, a span of time)
+  ranks within what the filters leave.
+- A worker that embeds holds the whole graph in memory while it holds the lease, also at rest (above, What the
+  search by meaning costs).
+- A change of the embedding model is noticed by a worker only when it opens a writer or sends a request (above,
+  A change of the model).
+- Without an embedding service configured, `meaningState` says nothing of vectors that an earlier service left
+  in the index: the engine's reader looks at them only with a service.
+
 ## Tests
 
 `nix build .#checks.x86_64-linux.ponygirls-session-index`: the reader on a file with every entry type; redaction
@@ -652,6 +671,23 @@ that it does, with the production bound): how long a question's process takes to
 real sessions of Pi with the switch off and on, with a worker that cannot work, and with the session's own file
 in the index. The trial on a host's real session files is
 `scripts/experiments/session-index/worker-trial.mjs`.
+
+The search by meaning is tested with a scripted embedding service: a local HTTP server that the engine's own
+client asks, whose vectors are a fixed function of a text and exact in the store's 2-byte floats, so that an
+oracle's order is the engine's, ties too (`tests/meaning-support.ts`). `tests/hybrid.test.ts`: every question
+under every filter alone and joined against the oracle's ranking over a plain scan of the files (the sessions,
+their order, one hit a session, the pages, one request a question), and the same text of `words` and `literal`
+before and after the embedding. The oracle takes the order within the word leg from the engine, whose BM25 it
+does not make again; which passages are in that leg it finds itself. `tests/hybrid-states.test.ts`: each
+refusal's words, a ranking while passages have no vector, the order of the two writes (text put, no step), a
+part that cannot be read back, and the question's own process. `tests/embedding.test.ts`: the worker with and
+without a service, without the lease, what is appended while it embeds, a stop, a restart, a lost lease,
+another model between two workers and under a running one, a replaced file and other rules of redaction, a
+failing service and the engine's wait by a controlled clock, settings that break, come back and go.
+`tests/embedding-process.test.ts`: the worker's own process, and the state read in a process of its own.
+`tests/tool-hybrid.test.ts`: the call, the declaration's words, every line of a ranking's text.
+`tests/session.test.mjs`: real sessions of Pi with and without a service. The trial on a host's real session
+files is `scripts/experiments/session-index/meaning-trial.mjs`.
 
 These tests keep real time, and are the first place to look when the check fails under load. In
 `tests/asking.test.ts`: "a question that takes longer than the bound…" (a bound of 300 ms against a thread that
