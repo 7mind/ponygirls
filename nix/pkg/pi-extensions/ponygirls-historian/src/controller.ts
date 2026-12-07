@@ -13,7 +13,7 @@ import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ProjectApplyResult, type ScopedApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore, LockHeld, type JournalReader } from './store.ts';
+import { acquireSessionLock, JournalStore, LockHeld, type JournalBrowser, type JournalReader } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
 import { MAX_RESPONSE_FAILURES, WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCode } from './attempt.ts';
@@ -60,7 +60,8 @@ export class HistorianController {
   private readonly pi: ExtensionAPI;
   private readonly preferences: PreferenceStore;
   private readonly ctx: ExtensionContext;
-  private readonly owner: string;
+  /** The session that this controller journals for: what it commits is recorded as this session's. */
+  readonly owner: string;
   readonly directory: string;
   private readonly project: string;
   private readonly changed: () => void;
@@ -532,7 +533,7 @@ export class HistorianController {
     const state = this.store === null ? null : this.store.state(this.owner);
     const wait = this.retryWaitMs(config.enabled);
     return `Historian ${config.enabled ? 'ON' : 'OFF'} (${config.enabledSource})\n` +
-      `Project: ${this.project}\nJournal: ${join(this.directory, 'journal.md')}\n` +
+      `Project: ${this.project}\nJournal: ${this.journalMarkdown}\n` +
       `Model origin: ${config.modelOrigin}\nFocus source: ${config.focusSource}\n` +
       `Model: ${config.model === null ? 'unconfigured' : `${config.model.provider}/${config.model.id} (${config.model.thinking})`} (${config.modelSource})\n` +
       `Activity: ${this.working !== null ? 'journaling' : this.worker.busy ? 'cancelled; waiting for provider drain' : 'idle'}; pending events: ${this.store === null ? 0 : this.store.pending(this.owner)}\n` +
@@ -559,7 +560,7 @@ export class HistorianController {
     const state = this.store === null ? null : this.store.state(this.owner);
     return {
       kind: 'ready', enabled: config.enabled, enabledSource: config.enabledSource, model: config.model,
-      project: this.project, journal: join(this.directory, 'journal.md'), projectDigest: digest(this.project),
+      project: this.project, journal: this.journalMarkdown, projectDigest: digest(this.project),
       capturing: config.enabled && state !== null && state.enabled, coverageNotices: state === null ? 0 : state.gaps.length,
       activity: this.working !== null ? 'journaling' : this.worker.busy ? 'draining' : 'idle',
       pendingEvents: this.store === null ? 0 : this.store.pending(this.owner), lastCommit: this.lastCommit,
@@ -578,9 +579,10 @@ export class HistorianController {
     if (!config.enabled) return null;
     return this.working === null ? 'idle' : 'working';
   }
-  journal(): string { return this.open().render(); }
+  /** Where the journal's Markdown projection is, whether or not it was written yet. */
+  get journalMarkdown(): string { return join(this.directory, 'journal.md'); }
   /** The project's journal as this session has it open, for a reader of its episodes; null while the project has none. Nothing is opened or created for a reader. */
-  journalReader(): JournalReader | null {
+  journalReader(): (JournalReader & JournalBrowser) | null {
     if (this.store !== null) return this.store;
     if (!existsSync(join(this.directory, 'journal.sqlite'))) return null;
     throw new Error("the project journal is not open in this session; the Historian's status reports why");

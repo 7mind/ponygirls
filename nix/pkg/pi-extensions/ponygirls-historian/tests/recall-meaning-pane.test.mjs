@@ -9,7 +9,8 @@ import { PLAIN_THEME } from '@ponygirls/pi-ui';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { systemSemanticPorts } from '../src/journal-hybrid.ts';
 import { DEFAULT_FOCUS, PreferenceStore } from '../src/preferences.ts';
-import { historianStatusView, meaningFact } from '../src/presentation.ts';
+import { HistorianPane, REFRESH_MS } from '../src/pane.ts';
+import { meaningFact } from '../src/presentation.ts';
 import { ScriptedService, instance, journalDirectory, journalIn, manualClock, scratch, watchedPorts, watchedSemantic, withoutSettings } from './recall-fixtures.mjs';
 
 const HOST = 'embed.example.net';
@@ -85,7 +86,10 @@ test('the fact says each state of the mode in its words and its colour, and show
 test('a pane that shows a fault of the Historian shows that fault alone, and a pane that is given nothing of the mode has no fact of it', () => {
   const host = { theme: PLAIN_THEME, keys: KEYS, rows: () => 40, requestRender() {}, close() {} };
   const fault = { status: { kind: 'fault', message: 'the preferences cannot be read' }, text: 'Historian ERROR', home: '/home/u', nowMs: 0 };
-  const lines = content => historianStatusView(content, host).render(WIDE).map(line => line.trimEnd());
+  const lines = content => {
+    const pane = new HistorianPane({ tab: 'status', status: content, journal: () => null, session: 'root', now: () => 0, refreshEveryMs: REFRESH_MS, ...host });
+    try { return pane.render(WIDE).map(line => line.trimEnd()); } finally { pane.dispose(); }
+  };
   assert.deepEqual(lines({ ...fault, meaning: { kind: 'unavailable', fault: null } }), lines(fault));
   assert.equal(lines(fault).some(line => line.includes('Hybrid')), false);
 });

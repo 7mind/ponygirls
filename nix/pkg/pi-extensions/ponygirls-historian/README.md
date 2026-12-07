@@ -107,11 +107,14 @@ independent of task goals, verification, and other extensions' permissions.
 
 Command arguments autocomplete subcommands, defaults, available providers/models,
 and thinking levels. Focus remains free text (with session `inherit` completion).
-In the TUI, `/historian`, `/historian status` and a badge click open the same
-state-first pane:
+In the TUI, `/historian`, `/historian status`, `/historian journal` and a badge
+click open one pane with two tabs: `Status`, what the Historian does for the
+session, and `Journal`, what it recorded for the project. `/historian journal`
+(`j` in `/pony`) opens it on `Journal`, the others on `Status`; `tab`,
+`shift+tab` or a click on a tab shows the other one. `esc` or `q` closes.
 
 ```text
-── Historian ──────────────────────────────────────────── off · global ──
+── Historian   Status   Journal  ──────────────────────── off · global ──
   State      off (global setting) · not capturing this session
   Model      openai-codex/gpt-6.1-sol · medium
   Project    ~/work/flakes/ponygirls
@@ -121,7 +124,7 @@ state-first pane:
   Chronicle  upload on → chronicle.example · idle · nothing pending
   Attempts   none this session
 ─────────────────────────────────────────────────────────────────────────
-↑↓ scroll  d details  esc close
+↑↓ scroll  d details  tab journal  esc close
 ```
 
 The title's right side reads `on`/`off` and the scope that decides it, or
@@ -136,12 +139,67 @@ decides the upload switch when that is not the global scope: `session setting`,
 (`upload on → chronicle.example · project setting`). `d` switches to
 the complete status text (full paths and identifiers, setting origins, every
 counter, the latest attempt receipts, coverage notices and the standing
-explanations) and back. Outside the TUI (print/RPC) `status` prints that
-complete text.
+explanations) and back. The `Status` tab is the state at the time the pane was
+opened. Outside the TUI the complete text is the notification of `status`: a
+client of RPC mode receives it, and print mode, where Pi shows no notification
+of an extension, shows nothing.
 
-Journal headings, evidence metadata and coverage notices are visually distinct
-in the journal pane. Use arrows/Page Up/Page Down/Home/End to scroll and Escape
-or `q` to close. Stored Markdown and non-TUI output remain unstyled.
+The `Journal` tab lists the episodes of the project's journal by their latest
+revision, the newest first, and shows the latest revision of the selected one
+under the list:
+
+```text
+── Historian   Status   Journal  ───────────────────────────────────────────────── on · session ──
+  EPISODE                                               STATUS        KIND           REV  WHEN
+▌ Export of the Lark index times out                    ongoing       investigation    3  3m ago
+  Chunk size 16 passes the F-22 fixture                 succeeded     experiment       1  15m ago
+  Rollout of the KESTREL gateway waits for a registry…  blocked       deployment       2  1h 6m ago
+──────────────────────────────────────────────────────────────────────────────────────────────────
+  Export of the Lark index times out
+  episode 1 of 3 · investigation · 3 revisions
+
+  Revision 3 · ongoing · 3m ago · this session
+
+  observation (observed)
+  ./lark-export --chunk 62 --sample "lilac" ended with "deadline exceeded" after 600 s; the same
+  command with --chunk 16 finished in 41 s.
+
+  2 earlier revisions (⏎ read)
+──────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ select  ⏎ read  s this session  tab status  esc close
+```
+
+- **The list.** `↑`/`↓` (or `k`/`j`), Page Up/Page Down, Home/End, the wheel and
+  a click select an episode. `s` narrows the list to the episodes that this
+  session wrote a revision of, and back. A column that does not fit is dropped
+  whole and named in the footer (`hidden at this width: KIND, REV`); the title
+  gives way last. A terminal too short for both has the list alone.
+- **One episode.** `⏎` or a double click reads the selected episode: every
+  revision, the newest first, each claim under its section and basis; a revision
+  whose title was another says `titled then: …`. There the arrows, Page Up/Page
+  Down, Home/End and the wheel scroll, `←`/`→` read the neighbours in the order of
+  the list, and `esc` goes back to the list. `e` shows the time of each revision
+  in full and, under each claim, where its evidence came from: time, actor and
+  session, as `historian_recall` gives them, never the evidence itself.
+- **It follows the journal.** Once a second an open `Journal` tab looks whether
+  the journal gained a revision, of this session or another, and whether the
+  ages moved on; only then is it drawn again, with the selection on its episode.
+  An episode that is being read stays as it was opened.
+- **It reads and writes nothing else.** The tab reads the journal that the
+  session has open and creates none: a project without a journal says so. A
+  journal or an episode that cannot be read is said in its place, with the
+  reason, and read again a second later. A revision with a value that this build
+  does not know (a status of a later build) is refused, not drawn as something
+  else.
+- **A model's text is drawn as text.** In titles, claims, actors and sessions,
+  control characters (an escape sequence, a control that reorders text) are
+  drawn as visible escapes such as `\u{1b}`.
+
+The Markdown file that the `Journal` fact names stays the complete projection:
+every revision, the oldest first, with the entry ID, the digest and the coverage
+notes of each piece of evidence. Outside the TUI the notification of
+`/historian journal` is the newest 20 episodes, a line each, and the path of
+that file, to a client of RPC mode; print mode shows nothing.
 
 A global ON requires a global model, managed or writable; a session ON requires an
 effective one. A fork gets a new session identity and does not inherit the session
@@ -390,12 +448,12 @@ with this mode.
   `mode: "hybrid"` is refused with the reason that no embedding service is
   configured. A faulty file is no service: the refusal is the same, and the status
   line of the index ends with `Search by meaning: no embedding service (…)` and the
-  reader's reason. There is no setting, switch or command for the mode. The status
-  pane says how it stands in the session (the fact `Hybrid`, below).
-- **The fact `Hybrid` of the status pane.** `/historian` shows it last, after
+  reader's reason. There is no setting, switch or command for the mode. The `Status`
+  tab of the pane says how it stands in the session (the fact `Hybrid`, below).
+- **The fact `Hybrid` of the `Status` tab.** `/historian` shows it last, after
   `Attempts`, once the session has read the host's settings. It is display only: it
-  shows what the session already holds, and opening the pane reads no file, asks no
-  service and changes nothing. It reads `unavailable · no embedding service is
+  shows what the session already holds, and opening the pane on that tab reads no
+  file, asks no service and changes nothing. It reads `unavailable · no embedding service is
   configured (programs.pi.search.embedding)`, or `unavailable · the search settings
   are refused: …` with the reader's reason; `available · <host> · not used in this
   session`; `available · <host> · the last find was ranked`, with `· N passages
@@ -905,6 +963,8 @@ scripts: no socket is opened. Local equivalents are `tsc -p tsconfig.json`
 and `PI_OFFLINE=1 PI_TELEMETRY=0 node --test tests/*.test.mjs` with the same pinned
 SDK links. Store contracts exercise memory/real SQLite; process tests exercise
 ownership, process death, shared publication and bounded settings contention.
+The pane (`tests/pane*.test.mjs`) is drawn from journals written through the store,
+with the clock of the test for its ages and its once-a-second look.
 Runtime tests use isolated scripted providers with no live network, including two
 independent Pi SDK processes sharing a project and agent directory. The supervisor suite includes real SDK
 checkpoint/reload/migration and reconstruction-boundary checks.
