@@ -341,7 +341,9 @@ no graph was ever saved, so that a small index can be asked at once, and when it
 was appended to the session files is put before a step is spent on vectors. Then, until the next look is due
 (5 s by the worker's clock), the worker makes steps of the engine's semantic writer: each is at most one
 request to the service (at most 16 passages), the storing of its vectors, and the graph's taking in of stored
-vectors within 1,024 vectors and 250 ms (`STEP_VECTORS`, `STEP_MILLISECONDS`). Before each step it renews the
+vectors within 1,024 vectors and 5 s of work (`STEP_VECTORS`, `STEP_MILLISECONDS`; a step with a request of
+16 passages takes about 0.15 s, and the 5 s are for a graph that is being built again and for the engine's read
+of the chunks without a vector, which must end within a step: below, What the search by meaning costs). Before each step it renews the
 lease when that is due, and the holder's word in the lease is `embedding`; after each it hears a stop. A stop
 also ends a request that is out, of which nothing is kept. A worker that finds the lease gone makes no further
 step and closes its writer without a save. A worker that waits for the lease has no writer open.

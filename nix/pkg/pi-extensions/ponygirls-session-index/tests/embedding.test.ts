@@ -13,6 +13,7 @@ import { meaningState } from '../src/meaning-state.ts';
 import { ALL, againstOracle, ranked, withScene, type Scene } from './hybrid-support.ts';
 import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
 import { ACTIVITY_WORD } from './recall-support.ts';
+import { STOP_GRACE_MILLISECONDS } from '../src/worker-host.ts';
 import { ManualClock, NO_REDACTION, append, bench, user, write, type Bench } from './support.ts';
 
 const START = 2_000_000;
@@ -38,8 +39,9 @@ const sources = (scene: Scene) => ({ configured: () => Promise.resolve(scene.con
 const documentsOf = (scene: Scene, revision: string): string[] => scene.service.asked.flatMap((asked) => asked.kind === 'documents' && asked.revision === revision ? asked.texts : []);
 const graphFiles = (scene: Scene): string[] => { try { return readdirSync(join(scene.root, GRAPH_DIRECTORY)); } catch { return []; } };
 
-test('the constants of the embedding: a step of at most 1,024 vectors and 250 ms, a count at the pace of the graph\'s saves, a graph of its own directory', () => {
-  assert.deepEqual([STEP_VECTORS, STEP_MILLISECONDS, STEP_BUDGET, COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY], [1_024, 250, { vectors: 1_024, milliseconds: 250 }, 60_000, 'conversation-graph']);
+test('the constants of the embedding: a step of at most 1,024 vectors and 5 s, which is a renewal of the lease and half of a stop\'s grace; a count at the pace of the graph\'s saves; a graph of its own directory', () => {
+  assert.deepEqual([STEP_VECTORS, STEP_MILLISECONDS, STEP_BUDGET, COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY], [1_024, 5_000, { vectors: 1_024, milliseconds: 5_000 }, 60_000, 'conversation-graph']);
+  assert.ok(STEP_MILLISECONDS === TIMES.leaseRenewal && 2 * STEP_MILLISECONDS <= STOP_GRACE_MILLISECONDS);
 });
 
 test('without a service a worker embeds nothing, asks nothing and makes no directory; with one it embeds every part of the conversation, each once, and nothing of the activity, only after it has indexed, and says so in the lease', async () => {
