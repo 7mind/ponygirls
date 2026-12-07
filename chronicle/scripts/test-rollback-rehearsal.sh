@@ -148,15 +148,27 @@ GATE = ('chronicle failure stage=migrate code=migration-required error=DomainErr
 TEXT_SPACE = "SELECT id FROM ch_embedding_spaces WHERE vector_form='text'"
 SECOND_SPACE = "SELECT policy,descriptor,count(DISTINCT embedding_space) FROM ch_index_profiles GROUP BY 1,2 HAVING count(DISTINCT embedding_space)>1"
 RETARGETINGS = 'SELECT count(*) FROM ch_embedding_space_changes'
-# What a start that "leaves nothing" leaves as it was: the relations, columns, triggers, functions and constraints of
-# the schema public (and, beside them, the row count of every table).
-SHAPE = """SELECT 'relation', c.relname::text, c.relkind::text FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+# What a start that "leaves nothing" leaves as it was, all of it of the schema public: the relations with their kinds;
+# the columns with their types and whether they are not null; the columns' defaults (pg_get_expr); the constraints
+# (pg_get_constraintdef); and the definitions of the views and materialized views (pg_get_viewdef), of the indexes
+# (pg_get_indexdef), of the triggers (pg_get_triggerdef) and of the functions (the MD5 of pg_get_functiondef; of an
+# aggregate, which has no such definition, the MD5 of its row of pg_aggregate). Beside them shape() takes the row count
+# of every table. A definition is compared whole: its backslashes and line breaks are written as two characters each,
+# so that a row is one line. Not compared: a sequence's value, an object's owner and privileges, and what is outside
+# the schema public.
+SHAPE = """SELECT kind, name, replace(replace(what, chr(92), chr(92)||chr(92)), chr(10), chr(92)||'n') FROM (
+SELECT 'relation' AS kind, c.relname::text AS name, c.relkind::text AS what FROM pg_class c WHERE c.relnamespace='public'::regnamespace
 UNION ALL SELECT 'column', c.relname||'.'||a.attname, format_type(a.atttypid,a.atttypmod)||CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
   FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE c.relnamespace='public'::regnamespace AND a.attnum>0 AND NOT a.attisdropped
-UNION ALL SELECT 'trigger', c.relname||'.'||t.tgname, '' FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE c.relnamespace='public'::regnamespace AND NOT t.tgisinternal
-UNION ALL SELECT 'function', p.oid::regprocedure::text, '' FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
+UNION ALL SELECT 'default', c.relname||'.'||a.attname, pg_get_expr(d.adbin,d.adrelid)
+  FROM pg_attrdef d JOIN pg_class c ON c.oid=d.adrelid JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE c.relnamespace='public'::regnamespace
+UNION ALL SELECT 'view', c.relname::text, pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('v','m')
+UNION ALL SELECT 'index', c.relname::text, pg_get_indexdef(c.oid) FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('i','I')
+UNION ALL SELECT 'trigger', c.relname||'.'||t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE c.relnamespace='public'::regnamespace AND NOT t.tgisinternal
+UNION ALL SELECT 'function', p.oid::regprocedure::text, md5(CASE WHEN p.prokind='a' THEN (SELECT 'aggregate '||row_to_json(a)::text FROM pg_aggregate a WHERE a.aggfnoid=p.oid) ELSE pg_get_functiondef(p.oid) END)
+  FROM pg_proc p WHERE p.pronamespace='public'::regnamespace
 UNION ALL SELECT 'constraint', c.relname||'.'||k.conname, pg_get_constraintdef(k.oid) FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE k.connamespace='public'::regnamespace
-ORDER BY 1,2,3"""
+) shape ORDER BY 1,2,3"""
 checks, records = [], []
 
 
@@ -543,7 +555,8 @@ def main():
                   outcome == 'exited' and refused.process.returncode != 0, f'{outcome}, status {refused.process.returncode}: {refused.output()[-2000:]}')
             check(f'{step}: its output has the line of the texts, whole: {line}', line in refused.output().splitlines(), refused.output()[-2000:])
             after = shape()
-            check(f'{step}: it leaves nothing: the schema public and the row count of every table are as they were', after == before, changed(before, after))
+            check(f'{step}: it leaves nothing: of the schema public the relations, columns, defaults and constraints and the definitions of the views, indexes, triggers and functions, '
+                  'and the row count of every table, are as they were', after == before, changed(before, after))
 
         try:
             # 1. The previous server on the new database.
@@ -632,7 +645,8 @@ def main():
                 start(3, 'previous-2', PREVIOUS_SERVER, previous_config, 'the previous server starts on the upgraded database, with no way back applied')
                 stop()
                 after = recorded_shape()
-                record('step 3: what the previous release\'s start changed of the schema public and of the tables\' row counts',
+                record('step 3: what the previous release\'s start changed of the schema public (relations, columns, defaults, constraints; the definitions of views, indexes, triggers '
+                       'and functions) and of the tables\' row counts',
                        changed(before, after) if isinstance(before, list) and isinstance(after, list) else f'not read: {before if isinstance(before, str) else after}')
                 ledger('step 3: the ledger of migrations after the previous release\'s start')
                 if MODEL_CHANGE:
