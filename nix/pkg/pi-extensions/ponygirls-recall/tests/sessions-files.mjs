@@ -70,3 +70,13 @@ export function writeFixtureSessions(agentDir, cwd, elsewhere) {
   ];
   return Object.fromEntries(sessions.map(session => [session.id, writeSession(agentDir, session)]));
 }
+
+// Two more sessions, for a ranking by meaning: under the scripted embedding service of the session index's tests the
+// words golf and hotel mean what fairway and lodging mean, so a question of the latter two finds these without
+// sharing a word with them. One is of the asking session's project, one of another.
+export const MEANT = 'weekend-plan', MEANT_ELSEWHERE = 'links-booking';
+export function writeMeaningSessions(agentDir, cwd, elsewhere) {
+  mkdirSync(elsewhere, { recursive: true });
+  return { [MEANT]: writeSession(agentDir, { id: MEANT, cwd, started: '2026-12-06T12:00:00.000Z', name: 'Weekend plan', parts: [user('The golf course by the hotel was the plan for the weekend.'), assistant('Booked: golf on Saturday, the hotel for two nights.')] }),
+    [MEANT_ELSEWHERE]: writeSession(agentDir, { id: MEANT_ELSEWHERE, cwd: elsewhere, started: '2026-12-06T13:00:00.000Z', parts: [user('Another project booked a hotel near the golf links.')] }) };
+}
