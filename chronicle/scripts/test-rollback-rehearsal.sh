@@ -6,7 +6,7 @@
 #      token: the CLI has no command that sends one) and read back exactly through the previous CLI; token 1 is issued;
 #   2  this tree's server on the same database (the upgrade): both CLIs read A exactly and token 1 is accepted; session B
 #      is sent and token 2 issued (rpc MintToken with a request id) through this release. The way back must still be
-#      open: where migration 043 is of the difference no embedding space of the form `text` is registered, and where 040
+#      open: where migration 044 is of the difference no embedding space of the form `text` is registered, and where 040
 #      is no start retargeted. A row there ends the run `closed`: the texts close the way back. A previous release that
 #      has the gate of the stored form is then started once more, for the refusal that the texts give of it; one that
 #      has none is not started, as the texts say. Whether it has the gate is read from its source at PREVIOUS_REV (the
@@ -63,7 +63,7 @@
 #                 normalization: ponygirls.retrieval.EmbeddingSpace) the revision is the one that names other vectors
 #                 of the same shape, so the two servers differ in no width, no index of other dimensions and no request.
 #                 Such a start registers the new space in the form `text` and retargets the owners. What the texts say
-#                 of the way back then depends on the previous release. Where it is a release before migration 043
+#                 of the way back then depends on the previous release. Where it is a release before migration 044
 #                 (or, for the retargeting, before 040) they close the way back, and the expected end is `closed`,
 #                 exit 3: the texts' answer, and no failure. Where it has those migrations too they close nothing:
 #                 the previous server's first start under its own identity, at step 3, is a return to the earlier
@@ -78,15 +78,15 @@
 # whose first start changes it.
 #
 # EARLIER_SPACE says in which stored form the database's first embedding space is: a property of the database that is
-# rehearsed. It is required where PREVIOUS_REV has migration 043 and has no default. Where PREVIOUS_REV lacks that
+# rehearsed. It is required where PREVIOUS_REV has migration 044 and has no default. Where PREVIOUS_REV lacks that
 # migration it must not be set, and a run that sets it is refused (exit 2): such a release registers its space
 # itself, and that space is `piece` whatever is said.
 #   as-registered  the previous server registers its space itself at step 1, on the script's new database in the form
 #                  `text`: a deployment after its first change of the model;
-#   piece          the space was registered before migration 043, as every deployment's is until its first change of
+#   piece          the space was registered before migration 044, as every deployment's is until its first change of
 #                  the model. Before step 1 the script plants the space's row as the release before the stored forms
 #                  wrote it, and asserts after step 1 that the registry holds that one space, in the form `piece`.
-# The rehearsal of a rollout takes `piece` for a deployment whose archive was registered before migration 043 and has
+# The rehearsal of a rollout takes `piece` for a deployment whose archive was registered before migration 044 and has
 # had no change of the model (the team's, today), and `as-registered` after its first change of the model.
 #
 # PREVIOUS_REV is the full id of the commit that the release deployed today was built from: the release that the
@@ -102,7 +102,7 @@
 #   "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
 #     bash chronicle/scripts/test-rollback-rehearsal.sh
 #
-# with EARLIER_SPACE=piece or EARLIER_SPACE=as-registered beside them where PREVIOUS_REV has migration 043.
+# with EARLIER_SPACE=piece or EARLIER_SPACE=as-registered beside them where PREVIOUS_REV has migration 044.
 # Synthetic home, sessions and credentials in a private temporary directory; each server is stopped on exit.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the server executable built from this tree}"
@@ -130,13 +130,13 @@ assert REHEARSED_UPGRADE in ('same-model', 'model-change'), REHEARSED_UPGRADE
 MODEL_CHANGE, CHANGED_REVISION = REHEARSED_UPGRADE == 'model-change', '-rehearsed-model-change'
 DECLARED_IDENTITY = ('model', 'revision', 'dimensions', 'sendDimensions', 'queryPrefix', 'documentPrefix')
 # The stored form of the database's first embedding space, stated by the caller where the previous release has
-# migration 043 (main() refuses it elsewhere): there is no default.
+# migration 044 (main() refuses it elsewhere): there is no default.
 EARLIER_SPACE = os.environ.get('EARLIER_SPACE')
 # EARLIER_SPACE=piece, before step 1 on the new database: the space's row as the release before the stored forms
 # registered a space, in that release's registry (migration 007's table, which has no column of forms), by its
 # statement, which names no form (IndexProfiles.register at 1936d9ca7). The previous server's start then finds its
-# space registered, and migration 043 gives the row the form `piece`: the form of every deployed archive until its
-# first change of the model. Without the row a start of a release that has migration 043 registers the space in the
+# space registered, and migration 044 gives the row the form `piece`: the form of every deployed archive until its
+# first change of the model. Without the row a start of a release that has migration 044 registers the space in the
 # form `text`. The precedent: plant_piece of scripts/upload-bounds.py, and scripts/ann-budget.py.
 PLANT = """CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);
 INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'space',:'descriptor'::jsonb) ON CONFLICT DO NOTHING;
@@ -183,24 +183,25 @@ WAYS_BACK = {
     40: (None, False, 'A change of the embedding model (migration 040): "The one-way step" (no script while no start retargeted)'),
     41: (None, False, 'The Models view (migration 041): "Where it is kept, and for how long" (no rollback script)'),
     42: (None, False, 'The place index of the word lists (migration 042): "The way back" (the earlier release needs nothing)'),
-    43: (None, False, 'Vectors of a `text` space (migration 043): "The one-way step" (no script while no space of the form `text` is registered)'),
+    43: (None, False, 'The old search columns and their index (migration 043): "Rollback" (no down-script; the release before builds the index ch_search_fts inside its start, and before such a start on a large archive an operator builds it)'),
+    44: (None, False, 'Vectors of a `text` space (migration 044): "The one-way step" (no script while no space of the form `text` is registered)'),
 }
 # The one line of the previous release where it cannot start on a moved database (the sections of 034 and of 035).
 REFUSAL = 'chronicle failure stage=migrate code=jdbc-42809 error=JdbcFailure message="database-unavailable"'
 # The one line of a previous release that has the gate of the stored form, on a database with a space of the form `text`
-# ("The one-way step" of migration 043), and the sentence of it that a release's source holds. Whether PREVIOUS_REV has
+# ("The one-way step" of migration 044), and the sentence of it that a release's source holds. Whether PREVIOUS_REV has
 # the gate is read from its source: main() looks for that sentence under chronicle/server/src/main of the commit. No
 # migration number says it: 0180e0218 has migration 041 and no gate.
 GATE_SENTENCE = 'this database holds an embedding space whose vectors are stored in a form that this release does not know'
 GATE = f'chronicle failure stage=migrate code=migration-required error=DomainError message="{GATE_SENTENCE} (text); start the release that registered it, or a later one"'
-# Whether the way back is still open: the statement of "The one-way step" of migration 043, and the statement and the
+# Whether the way back is still open: the statement of "The one-way step" of migration 044, and the statement and the
 # record of the one of migration 040. Each binds where its migration is of the difference.
 TEXT_SPACE = "SELECT id FROM ch_embedding_spaces WHERE vector_form='text'"
 SECOND_SPACE = "SELECT policy,descriptor,count(DISTINCT embedding_space) FROM ch_index_profiles GROUP BY 1,2 HAVING count(DISTINCT embedding_space)>1"
 RETARGETINGS = 'SELECT count(*) FROM ch_embedding_space_changes'
 # The owners' targets, each by the embedding space of its profile and that space's stored form. What a start does to
 # them is the texts': "Who is retargeted" and "A return to the earlier model" (migration 040), "Which form a space has"
-# and "A return, and a change into a `text` space" (migration 043).
+# and "A return, and a change into a `text` space" (migration 044).
 TARGETS = ('SELECT t.owner,p.embedding_space,e.vector_form FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile '
            'JOIN ch_embedding_spaces e ON e.id=p.embedding_space ORDER BY 1')
 # What a start that "leaves nothing" leaves as it was, all of it of the schema public: the relations with their kinds;
@@ -455,19 +456,19 @@ def main():
     if gate.returncode not in (0, 1):
         not_covered(f'git grep of the gate\'s refusal in the source of PREVIOUS_REV: {gate.stderr.strip()[:300]}')
     gated = gate.returncode == 0
-    if 43 in previous and EARLIER_SPACE not in ('as-registered', 'piece'):
-        refused('the previous release has migration 043: set EARLIER_SPACE to piece (the database\'s first embedding space was registered before migration 043, as a deployment\'s '
+    if 44 in previous and EARLIER_SPACE not in ('as-registered', 'piece'):
+        refused('the previous release has migration 044: set EARLIER_SPACE to piece (the database\'s first embedding space was registered before migration 044, as a deployment\'s '
                 'is until its first change of the model: its row is planted before step 1) or to as-registered (the previous server registers it itself, in the form text)'
                 + ('; it is not set' if EARLIER_SPACE is None else f'; it is {EARLIER_SPACE!r}'))
-    if 43 not in previous and EARLIER_SPACE is not None:
-        refused('EARLIER_SPACE must not be set: the previous release lacks migration 043, so its server registers its space itself and that space has the form piece whatever is said')
+    if 44 not in previous and EARLIER_SPACE is not None:
+        refused('EARLIER_SPACE must not be set: the previous release lacks migration 044, so its server registers its space itself and that space has the form piece whatever is said')
     this_example, previous_example = Path('chronicle/config.example.json').read_text(), git('show', PREVIOUS_REV + ':chronicle/config.example.json')
     if MODEL_CHANGE and not isinstance(json.loads(this_example)['embedding'].get('revision'), str):
         not_covered('REHEARSED_UPGRADE=model-change changes the revision of a declared embedding block, and the `embedding` block of this tree\'s example declares none')
     print('upgrade -', 'this release\'s first start changes the embedding model: its `embedding.revision` is the example\'s with the suffix ' + CHANGED_REVISION if MODEL_CHANGE
           else 'this release keeps the embedding identity of its example', flush=True)
     if EARLIER_SPACE is not None:
-        print('earlier space -', 'planted before step 1 as a release before migration 043 registered it: the form piece' if EARLIER_SPACE == 'piece'
+        print('earlier space -', 'planted before step 1 as a release before migration 044 registered it: the form piece' if EARLIER_SPACE == 'piece'
               else 'registered by the previous server itself at step 1', flush=True)
 
     with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary:
@@ -660,7 +661,7 @@ def main():
             if EARLIER_SPACE == 'piece':
                 earlier, descriptor = declared_space(previous_config)
                 planted = psql('-v', f'space={earlier}', '-v', f'descriptor={descriptor}', '-f', '-', script=PLANT)
-                check('step 1: the row of the previous configuration\'s embedding space is planted as a release before migration 043 registered it', planted.returncode == 0, planted.stderr)
+                check('step 1: the row of the previous configuration\'s embedding space is planted as a release before migration 044 registered it', planted.returncode == 0, planted.stderr)
             start(1, 'previous-1', PREVIOUS_SERVER, previous_config, 'the previous server starts on the new database')
             if EARLIER_SPACE == 'piece':
                 check('step 1: the registry holds that one space, in the form piece', sql('SELECT id, vector_form FROM ch_embedding_spaces') == [f'{earlier}|piece'],
@@ -713,7 +714,7 @@ def main():
                 retargetings = psql('-At', '-c', RETARGETINGS)
                 record('step 2: how many retargetings the database records (the rows of ch_embedding_space_changes)',
                        retargetings.stdout.strip() if retargetings.returncode == 0 else retargetings.stderr.strip()[:300])
-            text_spaces = sql(TEXT_SPACE) if 43 in difference else []
+            text_spaces = sql(TEXT_SPACE) if 44 in difference else []
             closed = [f'an embedding space of the form text is registered: {row}' for row in text_spaces]
             if 40 in difference:
                 closed += [f'a second embedding space of an annotation identity is registered: {row}' for row in sql(SECOND_SPACE)]
@@ -728,12 +729,12 @@ def main():
                     print('closed - the previous server is not started: ' + ('it has no gate of the stored form (its source at PREVIOUS_REV has no such refusal), and the texts alone keep it from this database'
                                                                          if text_spaces else 'after a start that retargets no process of an earlier release is started'), flush=True)
                 raise Closed(closed)
-            if 43 in difference:
+            if 44 in difference:
                 check('step 2: the way back is open: no embedding space of the form text is registered', True)
             if 40 in difference:
                 check('step 2: the way back is open: no second embedding space of an annotation identity is registered, and no start retargeted', True)
-            if 43 not in difference and 40 not in difference:
-                record('step 2: the way back', 'no check of the texts binds: neither migration 040 nor 043 is of the difference')
+            if 44 not in difference and 40 not in difference:
+                record('step 2: the way back', 'no check of the texts binds: neither migration 040 nor 044 is of the difference')
 
             # 3. The previous server on the upgraded database, no way back applied.
             if required:
