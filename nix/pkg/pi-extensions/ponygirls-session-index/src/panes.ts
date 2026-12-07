@@ -25,7 +25,7 @@ const WORKER_TEXT_CHARACTERS = 300;
 const DOING_WAITING = 'waiting';
 const DOING_INDEXING = 'indexing';
 /** The words for what else a worker of this version does; another version's word is shown as it is. */
-const DOING_WORDS: ReadonlyMap<string, string> = new Map([['starting', 'starting'], ['listing', 'looking at the session files'], ['removing', 'removing'], ['embedding', 'embedding']]);
+const DOING_WORDS: ReadonlyMap<string, string> = new Map([['starting', 'starting'], ['listing', 'looking at the session files'], ['removing', 'removing']]);
 
 /** This session's half of the index, as `index.ts` holds it. */
 export interface SessionHalf {

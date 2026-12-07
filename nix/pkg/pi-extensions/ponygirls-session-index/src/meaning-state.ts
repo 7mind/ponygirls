@@ -69,36 +69,43 @@ export async function meaningState(root: string, sources: Pick<Meaning, 'configu
   }
   const catalogue = readCatalogue(root);
   if (catalogue === null) return null;
-  let recorded: EmbeddingState;
-  try { recorded = catalogue.embedding(); } finally { catalogue.close(); }
-  const conversation = openSearchIndex({ directory });
   try {
-    const none = { model: null, chunks: conversation.counts().chunks, graph: null, recorded };
-    if (unreadable !== null) return { ...none, service: null, unavailable: unreadable };
-    if (configuration === null) return { ...none, service: false, unavailable: null };
-    let reader;
-    const graphFiles = watched(sources.files);
+    const conversation = openSearchIndex({ directory });
     try {
-      reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: graphFiles.files } });
-    } catch (error) {
-      if (!(error instanceof VectorGraphUnavailable)) throw error;
-      return { ...none, service: true, unavailable: 'the addon of the vector graph cannot be loaded' };
-    }
-    try {
-      const status = reader.status();
-      if (status.adopted === null) return { ...none, service: true, unavailable: status.failure === null ? null : `the configured embedding service cannot be asked as the model that the index adopted (${status.failure.kind})` };
-      const { space } = status.adopted.manifest;
-      return {
-        service: true, unavailable: null, model: { name: space.model, revision: space.revision, dimensions: space.dimensions, adoptedAt: status.adopted.adoptedAt },
-        chunks: status.chunks, recorded,
-        graph: status.graph === null ? null : { saved: status.graph.mapped, savedAt: status.graph.mapped === null ? null : writtenAt(graphFiles.sized),
-          unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
+      // The worker's record is read after the passages are counted, never before: the worker says "not complete"
+      // before it puts text, so a record read later than the count says no more embedded than there is.
+      const none = (): Pick<MeaningState, 'model' | 'chunks' | 'graph' | 'recorded'> => {
+        const { chunks } = conversation.counts();
+        return { model: null, chunks, graph: null, recorded: catalogue.embedding() };
       };
+      if (unreadable !== null) return { ...none(), service: null, unavailable: unreadable };
+      if (configuration === null) return { ...none(), service: false, unavailable: null };
+      let reader;
+      const graphFiles = watched(sources.files);
+      try {
+        reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: graphFiles.files } });
+      } catch (error) {
+        if (!(error instanceof VectorGraphUnavailable)) throw error;
+        return { ...none(), service: true, unavailable: 'the addon of the vector graph cannot be loaded' };
+      }
+      try {
+        const status = reader.status();
+        if (status.adopted === null) return { ...none(), service: true, unavailable: status.failure === null ? null : `the configured embedding service cannot be asked as the model that the index adopted (${status.failure.kind})` };
+        const { space } = status.adopted.manifest;
+        return {
+          service: true, unavailable: null, model: { name: space.model, revision: space.revision, dimensions: space.dimensions, adoptedAt: status.adopted.adoptedAt },
+          chunks: status.chunks, recorded: catalogue.embedding(),
+          graph: status.graph === null ? null : { saved: status.graph.mapped, savedAt: status.graph.mapped === null ? null : writtenAt(graphFiles.sized),
+            unusable: status.graph.unmapped, newer: status.graph.newer, lacking: status.graph.lacking },
+        };
+      } finally {
+        reader.close();
+      }
     } finally {
-      reader.close();
+      conversation.close();
     }
   } finally {
-    conversation.close();
+    catalogue.close();
   }
 }
 

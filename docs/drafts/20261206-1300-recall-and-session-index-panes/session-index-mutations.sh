@@ -62,7 +62,13 @@ mutation 'the text outside the terminal leaves the reason of a faulty file out' 
 mutation 'a session reads the setting also when its switch goes off' index.ts \
   's.replace("indexed = wanted ? indexedSetting(agentDirectory) : setting;", "indexed = indexedSetting(agentDirectory);")' tests/pane-session.test.mjs
 mutation 'the reading of the search by meaning counts through the engine again' src/meaning-state.ts \
-  's.replace("chunks: status.chunks, recorded,", "chunks: status.chunks - reader.unembedded({ kind: \x27all\x27 }) + reader.unembedded({ kind: \x27all\x27 }), recorded,")' tests/pane-meaning.test.mjs
+  's.replace("chunks: status.chunks, recorded: catalogue.embedding(),", "chunks: status.chunks - reader.unembedded({ kind: \x27all\x27 }) + reader.unembedded({ kind: \x27all\x27 }), recorded: catalogue.embedding(),")' tests/pane-meaning.test.mjs
+mutation "the worker's record is read before the passages are counted" src/meaning-state.ts \
+  's.replace("    const conversation = openSearchIndex({ directory });", "    const early = catalogue.embedding();\n    const conversation = openSearchIndex({ directory });").replace("chunks: status.chunks, recorded: catalogue.embedding(),", "chunks: status.chunks, recorded: early,")' tests/pane-meaning.test.mjs
+mutation 'an age of the fact keeps two units from an hour on' src/panes.ts \
+  's.replace("return elapsed >= HOUR_MILLISECONDS ? `${Math.floor(elapsed / HOUR_MILLISECONDS)}h ago` : ago(instant, now);", "return ago(instant, now);")' tests/pane-meaning.test.mjs
+mutation 'a reading of the search by meaning that throws is no fact' src/panes.ts \
+  's.replace("if (meaning.kind === \x27failed\x27) return {", "if (meaning.kind === \x27failed\x27) return null; if (false) return {")' tests/pane-meaning.test.mjs
 mutation 'the fact says embedded what the record does not: the passages now less the count of then' src/panes.ts \
   's.replace("`${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${ago(recorded.countedAt, at)}`", "`${formatCount(chunks - recorded.unembedded)} of ${passages(chunks)} embedded`")' tests/pane-meaning.test.mjs
 mutation 'a failure of embedding is no Error fact' src/panes.ts \

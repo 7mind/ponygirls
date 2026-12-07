@@ -114,7 +114,8 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
     not (the first number is the worker's last count of the passages without a vector, of 40 s ago; the second
     is the passages now; while it embeds, the worker counts again at most once a minute, so the count is up
     to a minute behind, and older where no worker embeds; a count of 0 in a record that is not complete means
-    that text was put or removed, or another worker took the lease, after that count);
+    that text was put or removed, or another worker took the lease, after that count; a count above the
+    passages now, `178 of 88`, means that session files were removed after it);
     `339,004 passages · how many have a vector is not counted yet` before the worker has counted;
     `embedding complete · 12 of 339,004 passages cannot be embedded` where the record says complete and holds
     a count;
@@ -451,7 +452,10 @@ of the conversation now, what the saved graph holds (generation, vectors, bytes)
 written, how many vectors are newer than it and how many of those a question would not rank, and what the
 worker recorded (complete, its last count of the chunks without a vector and when, its last failure). It
 counts nothing itself: the engine's count of the chunks without a vector is a join over every vector (0.7 s at
-this host's size), which the worker pays when it counts and no reading does. The engine names the file of a
+this host's size), which the worker pays when it counts and no reading does. The record is read after the
+chunks are counted: the worker says "not complete" before it puts text. The reader's `status()` counts the
+vectors newer than the mapped graph, which is every vector while no graph is mapped (none saved yet, or one
+that cannot be used): in those states a reading costs about what the engine's count would. The engine names the file of a
 saved graph to nobody; the function is told it by the size that the engine's reader asks of that one file
 before it maps it, and gives no time where the reader asked of none or of several. Where the catalogue or the
 conversation index's directory is not there it opens nothing and gives null. Otherwise it reads the catalogue

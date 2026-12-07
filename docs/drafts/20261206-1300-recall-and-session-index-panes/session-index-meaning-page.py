@@ -3,7 +3,7 @@
 
 usage: session-index-meaning-page.py CAPTURES SITE
 
-SITE gains index.html and img/NAME.png, the panes alone. The page loads nothing from outside and runs no script.
+SITE gains index.html and img/NAME.png, each from the pane's title to the end of the screen. The page loads nothing from outside and runs no script.
 Under each picture the page has the same pane as text, as tmux captured it.
 """
 import html
@@ -20,12 +20,13 @@ STEPS = [
      "The worker adopted the service's model and counted: no passage has a vector, and the mode <code>hybrid</code> has "
      "nothing to rank with."),
     ("3-embedding", "Embedding in progress, held again after a graph was saved",
-     "The count is the worker's last, made when it adopted the model: the worker counts again only when a look finds "
-     "nothing more to embed, so the fact says no more embedded than that record does. The saved graph and the vectors "
-     "newer than it are of now."),
+     "The count is the worker's last, made when it adopted the model: while it embeds the worker counts again at most "
+     "once a minute, and the fact says no more embedded than that record does. The saved graph and the vectors newer "
+     "than it are of now."),
     ("4-complete", "Complete",
-     "The worker's record says complete. The graph on disk is the one the worker last saved; the vectors newer than it "
-     "are ranked one by one until the worker saves again, which it does when it stops."),
+     "The worker's record says complete. The graph on disk is the one the worker last saved. Of the vectors newer "
+     "than it a question ranks up to 4,096 one by one and is made without the rest, until the worker saves again; the "
+     "fact does not say how many those are."),
     ("5-failing", "The service answers 503 to a request for vectors",
      "A session file was written after the service began to fail. The failure is an <em>Error</em> fact, first, and the "
      "title reads <em>attention</em>. The record is not complete any more and its count is of before the new passage: "
@@ -67,12 +68,14 @@ from a new account, so the numbers of the two widths differ where the worker was
 <p>A print run in the same account after step 4, while the session of the pane held the lease.</p>
 <pre>{printed}</pre>
 <h2>What a pane's reading costs on this fixture's index</h2>
-<p>Twenty openings after step 4, by the trial's script of unit X4, with the search by meaning read.</p>
+<p>Twenty openings after step 4, by the trial's script of unit X4, with the search by meaning read and a saved
+graph mapped. While no graph is mapped the reading also counts every vector, which these figures do not show.</p>
 <pre>{cost}</pre>
 <h2>Limits</h2>
 <ul>
 <li>A picture is tmux's grid of cells drawn in DejaVu Sans Mono, not a terminal's pixels; the colours are Pi's
-built-in dark theme.</li>
+built-in dark theme. Each picture runs from the pane's title to the end of the screen, so it also holds Pi's
+footer with the fixture's working directory, a temporary one under the runtime directory.</li>
 <li>The author read the text of each capture and could not look at the pictures.</li>
 <li>The fixture's index holds about 10,800 passages; the reading on the owner's index was not measured here.</li>
 <li>The Worker fact with the word <em>embedding</em> is not in these captures: the worker renews its lease with

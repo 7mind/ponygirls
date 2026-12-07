@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { SEARCH_SETTINGS_FILE, openSearchIndex, openSemanticReader } from '@ponygirls/pi-search';
 import { GRAPH_DIRECTORY } from '../src/embedding.ts';
+import { meaningState } from '../src/meaning-state.ts';
 import { SWITCH_FILE } from '../src/settings.ts';
 import { withScene } from './hybrid-support.ts';
 import { conversationParts, writeSettings } from './meaning-support.ts';
@@ -159,6 +160,16 @@ test('embedding, then complete: the worker\'s count with its age, the model, the
     assert.equal(complete.facts.Meaning, `${count} passages embedded · ${MODEL} · graph of ${count} vectors saved 3m ago`);
     assert.deepEqual(rowsOf(complete.wide), [`  Meaning  ${count} passages embedded · ${MODEL}`, `           · graph of ${count} vectors saved 3m ago`]);
     assert.deepEqual(rowsOf(complete.narrow), [`  Meaning  ${count} passages embedded`, `           · ${MODEL}`, `           · graph of ${count} vectors saved 3m ago`]);
+    // The worker says "not complete", as it does before it puts text, while a reading maps the graph: the
+    // reading has the later record, and the pane does not say `embedded` of passages that were put meanwhile.
+    let said = 0;
+    const meanwhile = { ...scene.meaning, files: { ...scene.meaning.files, size: (path) => {
+      if (said === 0) scene.bench.index.catalogue.holding('worker-one', () => scene.bench.index.catalogue.setEmbeddingIncomplete());
+      said += 1;
+      return scene.meaning.files.size(path);
+    } } };
+    const during = await meaningState(scene.root, meanwhile);
+    assert.deepEqual([said > 0, during.recorded.complete, during.recorded.unembedded], [true, false, 0]);
     // Text is put after the count that found nothing left: the record is not complete, its count is of before.
     // Made through the catalogue's own method, as the worker's transaction that puts text makes it.
     scene.bench.index.catalogue.holding('worker-one', () => scene.bench.index.catalogue.setEmbeddingIncomplete());

@@ -80,14 +80,17 @@ if (mode === 'measure') {
   if (options.root === null) throw new Error(USAGE);
   const { readInProcess, PANE_READ_BOUND_MILLISECONDS, PANE_THREAD } = await moduleOf('pane-command.ts');
   const { WALL_CLOCK } = await moduleOf('asking.ts');
-  const { readIndex } = await moduleOf('pane-reading.ts');
+  const { readPane } = await moduleOf('pane-reading.ts');
+  const { readMeaning } = await moduleOf('meaning-state.ts');
   const { SYSTEM_CLOCK } = await moduleOf('indexer.ts');
   const { measured, statusFacts, statusText, valueLines, countedIn } = await moduleOf('panes.ts');
   const { indexedPlace, sessionIndexSwitch, SWITCH_FILE } = await moduleOf('settings.ts');
   const runtime = process.env.XDG_RUNTIME_DIR;
   if (runtime === undefined || runtime === '') throw new Error('XDG_RUNTIME_DIR is not set');
-  // A fixture account for the settings files: the owner's own are not read. With --account it is a fixture's
-  // agent directory that exists, whose search settings then say whether the search by meaning is read too.
+  // A fixture account for the settings files: the owner's own are not read. With --account it is an agent
+  // directory that exists. The search by meaning is read as far as that account's search settings name an
+  // embedding service (`search-defaults.json`): without one the reading opens no vector and no graph, and the
+  // figures are not those of an account that has one.
   const made = options.account === null;
   const account = made ? mkdtempSync(join(runtime, 'session-index-pane-trial-account-')) : options.account;
   if (made) {
@@ -122,7 +125,7 @@ if (mode === 'measure') {
     last = { state, switchOn };
     // For comparison, the same reading in this process: what a pane would hold a session by if it read itself.
     const before = performance.now();
-    readIndex(asked, SYSTEM_CLOCK);
+    await readPane(asked, SYSTEM_CLOCK, readMeaning);
     inside.push(performance.now() - before);
   }
   const { reading } = last.state.index;
