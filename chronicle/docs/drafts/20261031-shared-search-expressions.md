@@ -12,6 +12,11 @@ Both editors share field shortcuts, authorized value completion, syntax help, cl
 
 Fields are `project`, `branch`, `tag`/`tags`, `user`, `producer`, `format`, `model`, `agent`, `yolo-profile`, `status`, `after` and `before`. Boolean AND/OR/NOT, adjacency, parentheses, braces and quoting have Archive semantics. Dates follow the same server grammar: `after` is inclusive and `before` exclusive, not the previous separate Search form's inclusive-through-day conversion.
 
+Since 2026-12-07 (unit U11 of the word-search specification) `AND`, `OR` and `NOT` are operators of these expressions
+only when written in capitals, and in Hybrid and Semantic the words and quoted phrases that stand together without one
+are ONE text operand, a term, with one query embedding and one bounded candidate set, so that "adjacency" above and
+"operands" below mean what `chronicle/CONTRACT.md` says of a term ("A text operand is a *term* …").
+
 ## Execution and counts
 
 Archive retains its live 350ms debounce and remembered column/relevance order. Search submits only on Enter/Search. Its shortcuts and completion edit the draft without executing retrieval; clearing Search clears the draft/results without submitting another query. Suggestions themselves do not invoke models. Explicit semantic/Hybrid text execution can invoke query embeddings.

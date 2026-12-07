@@ -1000,9 +1000,18 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   search of the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages,
   with `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows
   such a request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission
-  is64KiB". What the bound still refuses is a page of very large rows, and a row is large by its tags, which it
-  carries twice: one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359. Three or
-  four of these on one page are refused. The bound is a constant of the release, not configuration.
+  is64KiB". Until the release that bounds a row's tags (unit U11 of the word-search specification) the bound also
+  refused a page of very large rows, whatever was asked. A row carried all of its conversation's tags, twice, and was
+  large by them: one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359, and three or
+  four of these on one page were refused. On 2026-12-07 a sentence typed into the search view was refused in those
+  words: the record shows `ArchiveSearch` with `read-budget` after 20.1, 21.7 and 21.0 s, and once after 1.8 s. That its
+  page held such conversations is inferred from the sizes of their rows; the page was not observed. From that release on
+  a row carries the first 32 of its conversation's tags, once, and `tag:` still finds a conversation by any of its tags.
+  In that release's test, whose eleven conversations have the tag counts of production's eleven with the most passages,
+  the page's rows are charged 24,666 bytes (the test's figure, not production's) and the search is answered; the release
+  has not run on production. A page is still refused when its rows and the passages it shows read more than the bound,
+  or when its result is over 128 KiB ("archive search result byte budget exceeded"). The bound is a constant of the
+  release, not configuration.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
