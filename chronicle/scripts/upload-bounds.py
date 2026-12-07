@@ -1422,9 +1422,10 @@ class Harness:
                        "JOIN ch_generations g ON g.id=r.generation WHERE g.session_id=:'arg0')", session)) == 0
 
     def reader_answers(self, session, queries):
-        """What readers see of the session's published head, normalized up to ids: lexical, semantic and hybrid search for
-        each query, chunk pages at the start, middle and end, the session's metadata, passage pages at the start and end of
-        the published view."""
+        """What readers see of the session's published head, as they get it, ids and all: lexical, semantic and hybrid
+        search for each query, chunk pages at the start, middle and end, the session's metadata, passage pages at the start
+        and end of the published view. A comparison of heads numbers the ids of the answers that it compares, over those
+        answers alone (normalized; H7 (4))."""
         answers = {}
         for query in queries:
             for mode in ('lexical', 'semantic', 'hybrid'):
@@ -1439,7 +1440,7 @@ class Harness:
         for offset in sorted({0, max(0, passages - PAGE)}):
             answers[f'passages @{offset}'] = self.reader().result('passages', session, '--revision', str(revision), '--generation', generation, '--offset', str(offset),
                                                                   '--limit', str(PAGE))[0]
-        return normalized(answers, session)
+        return answers
 
     def search_outcome(self, mode, query):
         """One CLI search: ok (with the result), unavailable, or another failure; its latency."""
@@ -2697,7 +2698,8 @@ def preserve(label):
 
 
 def normalized(answers, session):
-    """Answers up to ids: every UUID but the session's replaced by its rank of first appearance in the sorted dump."""
+    """Answers up to ids: every UUID but the session's replaced by its rank of first appearance in the sorted dump. An
+    id's number so depends on every answer given: the answers that a comparison compares are given alone."""
     ids = {}
     return json.loads(re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
                              lambda m: m[0] if m[0] == session else ids.setdefault(m[0], f'<id{len(ids)}>'), json.dumps(answers, sort_keys=True)))
@@ -2840,8 +2842,8 @@ def run_h(root):
 
     def measure(name, label):
         """One head: its stored content and revision provenance, the index rows no reader sees, the readers' answers
-        (normalized), each product semantic/hybrid answer's best chunk judged against the exact answer (index scans off;
-        the HNSW index must record no scan), and a preserved dump of the database."""
+        (as they got them), each product semantic/hybrid answer's best chunk judged against the exact answer (index scans
+        off; the HNSW index must record no scan), and a preserved dump of the database."""
         result = dict(stored=None, provenance=provenance(session), indexRows=index_rows(session))
         result['stored'], result['pieces'] = stored_content(session)
         result['answers'] = h.reader_answers(session, queries)
@@ -2898,6 +2900,9 @@ def run_h(root):
             measure(name, label)
         servers_seen.append(h.stop())
     heads = list(measured)
+    # Kept with the run's evidence: each head's answers as the readers got them, ids as they are (so that a reader of
+    # the file can redo comparison (4): `normalized` over a head's answers but its semantic and hybrid ones, then
+    # equality of the three; and can look an id up in the head's preserved dump), its exact answers and judged chunks.
     (root / 'index-H-answers.jsonl').write_text(json.dumps({name: dict(answers=m['answers'], exact={f'{k[0]} {k[1]}': v for k, v in m['exact'].items()},
                                                                         chunks={f'{k[0]} {k[1]}': v for k, v in m['chunks'].items()}) for name, m in measured.items()}) + '\n')
     # (1) stored content, after the provenance that allows excluding the search rows' revision
@@ -2955,9 +2960,12 @@ def run_h(root):
     check(f'H7: the incremental head\'s answer hit@{EXACT_TOP} {recalls["incremental"]} is not below the two roots\' range ({recalls["root"]}, {recalls["root2"]}); index rows no '
           f'reader sees: {json.dumps({name: m["indexRows"] for name, m in measured.items()})}', at_least(hits['incremental'], hits['root']) or at_least(hits['incremental'], hits['root2']),
           dict(recalls=recalls, differences=differences), defer=True)
-    # (4) lexical answers, pages, session
+    # (4) lexical answers, pages, session: equal up to ids, the ids numbered over these answers alone. A semantic or
+    # hybrid answer of one head may show another piece first, which (3) judges; numbered with them, an id of a compared
+    # answer would take its number from an answer that is not compared.
     others = [key for key in measured['incremental']['answers'] if not key.startswith(('search semantic', 'search hybrid'))]
-    plain = sorted(key for key in others if not measured['incremental']['answers'][key] == measured['root']['answers'][key] == measured['root2']['answers'][key])
+    compared = {name: normalized({key: m['answers'][key] for key in others}, session) for name, m in measured.items()}
+    plain = sorted(key for key in others if not compared['incremental'][key] == compared['root'][key] == compared['root2'][key])
     check(f'H7: {len(others)} lexical answers, chunk and passage pages and the session are identical up to ids on the incremental head and both roots'
           + (f'; differing: {plain}' if plain else ''), not plain, plain, defer=True)
     note(f'H: the {H_APPENDS} appends and their publications took {growth_seconds / 60:.1f} min')
