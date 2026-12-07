@@ -219,6 +219,60 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     assertEquals(search(s,query("alpha AND beta",relevance=true,limit=10)).evidence(1).matches.map(found => (found.kind,found.operand)),List((ArchiveMatchKind.Literal,"alpha"),(ArchiveMatchKind.Literal,"beta")),"each word by itself has its place there")
   }}
 
+  test("specified: a term's word place is that of the first item the word match asks for: not of an item without a word, and not of one whose words the store drops") { database { s =>
+    val passages=List("ünïcödé — quince comes first and then, much later, a zebra stands","see which sessions worked on code quality reviews, through lenses and subagents","the bridge works")
+    val request=snapshot("stored",passages)
+    val id=publish(s,"a",request,_ => west)
+    val view=s.postgres.session("a",id).view
+    def place(expression: String): ArchiveSourceMatch = search(s,query(expression,relevance=true,limit=10)).evidence.find(_.sessionId==id).get.matches.head
+    def marked(found: ArchiveSourceMatch): String = new String(passages(found.span.messageId.drop(1).toInt).getBytes(UTF_8).slice(found.span.start,found.span.end),UTF_8)
+    def word(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
+    // `a` and `and` are stop words of the store: the word match asks for zebra and quince, and zebra is typed first.
+    assertEquals(place("a zebra and a quince"),word("a zebra and a quince",0,59,64)); assertEquals(marked(place("a zebra and a quince")),"zebra")
+    assertEquals(place("then the zebra or quince"),word("then the zebra or quince",0,59,64),"not «then», which stands in the passage")
+    assertEquals(place("quince and a zebra"),word("quince and a zebra",0,16,22),"the first asked-for item in typed order")
+    assertEquals(place("-> a zebra"),word("-> a zebra",0,59,64),"an item without a word is not asked for")
+    // The owner's sentence, on a passage that holds `which` before `sessions`.
+    assertEquals(place(sentence),word(sentence,1,10,18)); assertEquals(marked(place(sentence)),"sessions")
+    // The asked-for items are held by their stems only, and a stop word of the term stands in the passage as typed: the passage.
+    assertEquals(place("the bridges working"),word("the bridges working",2,0,16)); assertEquals(marked(place("the bridges working")),"the bridge works")
+    // A term of one item is asked for whole, as it was: its place, or its passage.
+    assertEquals((place("zebra"),place("bridges")),(word("zebra",0,59,64),word("bridges",2,0,16)))
+    assertEquals(place(literal("a zebra")),word("a zebra",0,57,64),"a quoted item is one item: its phrase as typed")
+  }}
+  test("specified: a metadata value that holds one item of a term and no other is no word match of the term") { database { s =>
+    val corpus=new Corpus(s); import corpus.found
+    // A title with the first item and nothing else of the term anywhere; a title with one item and a passage with the
+    // other; a title with both.
+    val titled=publish(s,"a",snapshot("alpha ledger",List("unrelated text")),_ => east)
+    val split=publish(s,"a",snapshot("alpha notes",List("the beta inside")),_ => east)
+    val whole=publish(s,"a",snapshot("beta beside alpha",List("unrelated text")),_ => east)
+    corpus.windowAlone()
+    assertEquals((found("alpha"),found("beta")),(Set(titled,split,whole),Set(split,whole)))
+    assertEquals(found("alpha beta"),Set(whole),"one metadata value, or one passage, holds every item")
+    assertEquals(found("beta alpha"),Set(whole))
+    assertEquals(found("alpha AND beta"),Set(split,whole))
+    assertEquals(found("alpha ledger"),Set(titled))
+  }}
+  test("specified: a session whose title holds one item of a term has no word part in its score: it is ranked by the term's window alone") { database { s =>
+    // The nearest piece and a title with the first item only; the second nearest and no word; the third nearest and a
+    // title with both items.
+    val titled=publish(s,"a",snapshot("alpha ledger",List("unrelated text")),_ => west)
+    val plain=publish(s,"a",snapshot("plain",List("something else")),_ => List(-1.0,0.1,0.0))
+    val whole=publish(s,"a",snapshot("beta beside alpha",List("other text")),_ => List(-1.0,0.2,0.0))
+    val q=query("alpha beta",relevance=true,limit=1)
+    val first=browse(s,q); val second=browse(s,q.copy(cursor=first.nextCursor)); val third=browse(s,q.copy(cursor=second.nextCursor))
+    assertEquals((first.rows.map(_.head.id),second.rows.map(_.head.id),third.rows.map(_.head.id)),(List(whole),List(titled),List(plain)))
+    def score(cursor: Option[String]): String = cursorJson(cursor.get).hcursor.downField("last").as[List[Json]].toOption.get.head.asString.get
+    assertEquals(score(first.nextCursor),text(s,"SELECT (0::numeric+1::numeric/(60+1)+1::numeric/(60+3))::text"),"the words in one value, and the third rank")
+    assertEquals(score(second.nextCursor),text(s,"SELECT (0::numeric+0+1::numeric/(60+1))::text"),"the first rank, and nothing for a word")
+    // Its row is matched in the published view, by the piece in the window; it has no word place.
+    val found=search(s,query("alpha beta",relevance=true,limit=10))
+    assertEquals(found.page.rows.find(_.head.id==titled).map(row => row.matchedView==row.publishedView),Some(true))
+    assertEquals(found.evidence.find(_.sessionId==titled).map(_.matches.map(_.kind).distinct),Some(List(ArchiveMatchKind.Semantic)))
+    assertEquals(found.page.rows.find(_.head.id==whole).map(_.matchedView),Some(found.page.rows.find(_.head.id==whole).get.publishedView),"a value and a piece in the window: the published view")
+  }}
+
   test("specified: a term adds one constant for its word match and one reciprocal of its rank in its window; the rule is postgres-terms-1, and a cursor of the earlier rule is refused") { database { s =>
     val index=s.archiveIndex
     assertEquals((index.ranking.name,index.ranking.cursorVersion),(Some("postgres-terms-1"),ArchiveRanking.namedCursorVersion))

@@ -812,6 +812,18 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(intercept[DomainError](s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper",east),ArchiveVector("zinc",east)))).code,"unavailable")
     assertEquals(s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper zinc",east))).total,4L)
   }}
+  test("specified: a metadata value that holds one item of a term and no other is no word match of the term") { withStore { s =>
+    val window=filler(s)
+    def titled(title: String,text: String): UUID = publish(s,"a",source(List(text)).copy(metadata=Fixtures.snapshot().metadata.copy(title=title)),_ => far)
+    // A title with the first item and nothing else of the term anywhere; a title with one item and a piece with the
+    // other; a title with both.
+    val one=titled("copper ledger","unrelated"); val split=titled("copper notes","the zinc inside"); val whole=titled("zinc beside copper","unrelated")
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    assertEquals((selected(s,window,"copper").keySet,selected(s,window,"zinc").keySet),(Set(one,split,whole),Set(split,whole)))
+    assertEquals(selected(s,window,"copper zinc"),Map(whole -> Option(ContentView(1,None))),"one metadata value, or one piece, holds every item")
+    assertEquals(selected(s,window,"zinc copper").keySet,Set(whole))
+    assertEquals(selected(s,window,"copper AND zinc").keySet,Set(split,whole))
+  }}
   test("specified: a term has one place of evidence, in the piece of the lowest ordinal that holds all its items: the first item, in typed order, that stands there; the operand shown is the term's text") { withStore { s =>
     val request=source(List("copper bridge","zinc then copper","copper zinc"))
     val id=publish(s,"a",request)
