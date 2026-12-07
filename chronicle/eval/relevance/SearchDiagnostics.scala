@@ -77,10 +77,15 @@ object SearchDiagnostics {
       r.getLong("n")
     }.get
     Check(count <= corpusBound && count <= remainingRows, "diagnostic-corpus", "corpus capture bound exceeded")
-    val mismatches = Sql.one(c, oracle.sql + """ SELECT count(*) FROM corpus ch
-      LEFT JOIN ch_search_chunks live ON live.id=ch.id JOIN ch_generations g ON g.id=ch.generation
+    // What a search of this mode reads of each oracle chunk: its search row, and in Hybrid its word list, which must be
+    // the list the oracle computes (`corpus.document`). The Semantic statement reads no list, so a Semantic case asks
+    // for none. The old `document` column of a search row is read by no search and is not compared.
+    val (listJoin, listDiffers) = if(q.mode == SearchMode.Hybrid)
+      (" LEFT JOIN ch_search_words list ON list.id=ch.id", " OR list.id IS NULL OR list.words<>ch.document") else ("", "")
+    val mismatches = Sql.one(c, oracle.sql + s""" SELECT count(*) FROM corpus ch
+      LEFT JOIN ch_search_chunks live ON live.id=ch.id$listJoin JOIN ch_generations g ON g.id=ch.generation
       WHERE live.id IS NULL OR live.generation<>ch.generation OR live.session_id<>ch.session_id
-      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding OR live.document<>ch.document""", oracle.args*)(_.getLong(1)).get
+      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding$listDiffers""", oracle.args*)(_.getLong(1)).get
     Check(mismatches == 0, "diagnostic-corpus", "live search projection differs from oracle")
     // Keep the legacy cosine oracle, but observe the current full-match lexical credit policy.
     val exhaustive = rows(c, oracle, s""",diagnostic_lexical AS(
