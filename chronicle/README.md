@@ -124,8 +124,9 @@ On demand, not part of full verification; run them when you change what they gua
   the stored form `piece` of the embedding space's vectors and plant it before their first start; a `text` form of
   leg H is owed before a rollout that performs a change into a `text` space;
 - semantic legs crowded by ≥ 200,000 invisible index entries (in-flight, then rolled back) on a 300,000-row archive,
-  once for each stored form of an embedding space's vectors (`piece`, `text`),
-  through MCP and the browser protocol: complete windows or `unavailable`, never short:
+  once for each stored form of an embedding space's vectors (`piece`, `text`) under each of two regimes of the service
+  role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default of the repository's PostgreSQL module), four
+  runs, through MCP and the browser protocol: complete windows or `unavailable`, never short:
   [`scripts/test-ann-budget.sh`](scripts/test-ann-budget.sh), whose header has the invocation; run it when the semantic
   legs, their budgets or their second pass change;
 - the CUDA embedding runtime: [`docs/cuda-validation.md`](docs/cuda-validation.md) (`scripts/test-cuda.sh`);
