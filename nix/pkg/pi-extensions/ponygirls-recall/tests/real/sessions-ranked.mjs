@@ -86,7 +86,16 @@ try {
   const later = index => `Later note ${index}: ${index === CHANGED_MESSAGE ? 'MARKED' : 'copied'} the tide tables of the week into the harbour log, each row with its height and its hour, and the keeper signed the page before the evening watch began.`;
   const laterPath = writeSession(session.agentDir, { id: 'written-later', cwd: session.cwd, started: '2026-12-07T09:00:00.000Z', parts: Array.from({ length: LATER_MESSAGES }, (_unused, index) => user(later(index))) });
   const asksFor = text => service.asked.some(each => each.kind === 'documents' && each.texts.some(one => one.includes(text)));
-  await until('the worker asks for the vectors of the later session', async () => asksFor('Later note 0:') ? true : null);
+  const before = service.asked.length;
+  try { await until('the worker asks for the vectors of the later session', async () => asksFor('Later note 0:') ? true : null); }
+  catch (error) {
+    console.log(`DIAGNOSTIC asked before ${before}, now ${service.asked.length}: ${JSON.stringify(service.asked.slice(before).map(each => [each.kind, each.texts.length, (each.texts[0] ?? '').slice(0, 60)]).slice(0, 12))}`);
+    const listed = await session.timed(SESSIONS_TOOL, { action: 'list', scope: 'all', limit: 1 });
+    console.log(`DIAGNOSTIC list ${JSON.stringify(listed.outcome.details).slice(0, 600)}`);
+    const now = await session.timed(SESSIONS_TOOL, { action: 'find', query: 'tide tables harbour', mode: 'hybrid', scope: 'project', limit: 2 });
+    console.log(`DIAGNOSTIC find ${now.outcome.text.slice(0, 900)}`);
+    throw error;
+  }
   assert.ok(!asksFor('MARKED'), 'the passage that changes is not asked for yet');
   const incomplete = await rankedWhen(session, 'the embedding of the conversation is not complete', details => !details.embedding.complete);
   verifyRanked(incomplete, incomplete.query);
