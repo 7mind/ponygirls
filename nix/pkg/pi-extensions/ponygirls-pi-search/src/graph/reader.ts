@@ -5,13 +5,13 @@ import { VectorRefusal } from '../vectors/errors.ts';
 import { unit } from '../vectors/stored-form.ts';
 import { MAX_NEAREST, MIN_NEAREST, type Vectors } from '../vectors/vectors.ts';
 import { emptyGraph, loadAddon, type AddonIndex, type GraphAddon } from './addon.ts';
-import { GraphCounts, scopeNames } from './counts.ts';
+import { GraphCounts } from './counts.ts';
 import { VectorGraphRefusal } from './errors.ts';
 import type { GraphFiles } from './files.ts';
 import type { Nearest } from './graph.ts';
-import { askedOfGraph, inOrder } from './ranking.ts';
+import { nearestWithNewer } from './ranking.ts';
 import { SavedGraphs, openedFile, type NamedGraph, type SavedGraph, type UnusableGraphFile } from './saved.ts';
-import { GRAPH_FILE_FORMAT, MAP_ATTEMPTS, SMALL_SCOPE_VECTORS, TAIL_EXACT_VECTORS } from './settings.ts';
+import { GRAPH_FILE_FORMAT, MAP_ATTEMPTS, TAIL_EXACT_VECTORS } from './settings.ts';
 
 /** What a reader touches besides the store and the addon: the file system of the files it maps. */
 export interface GraphReaderDependencies { readonly files: GraphFiles }
@@ -105,18 +105,9 @@ class MappedVectorGraph implements VectorGraphReader {
     const direction = unit(query, this.vectors.space.dimensions, NO_QUERY_PLACE);
     this.look();
     return this.counts.reading(() => {
-      const names = scopeNames(scope);
-      const space = this.counts.space();
-      if (names !== null && (space === null || this.counts.liveInScope(space, names, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS)) {
-        return { hits: this.vectors.exact(query, k, scope), lacking: 0, method: 'exact' as const };
-      }
       const mapped = this.mapped;
-      // An id is live once: every live vector that the mapped graph does not hold has an id above its last one.
-      const tail = this.vectors.exactAfter(query, k, scope, mapped === null ? BEFORE_EVERY_ID : mapped.named.saved.frontier, TAIL_EXACT_VECTORS);
-      const lacking = space === null || tail.ranked < TAIL_EXACT_VECTORS ? 0 : this.counts.liveAbove(space, tail.lastId, names);
-      if (mapped === null) return { hits: tail.hits, lacking, method: 'graph' as const };
-      const fromFile = askedOfGraph(mapped.graph, this.vectors, this.counts, space, direction, k, scope, names).hits;
-      return { hits: [...fromFile, ...tail.hits].sort(inOrder).slice(0, k), lacking, method: 'graph' as const };
+      const frontier = mapped === null ? BEFORE_EVERY_ID : mapped.named.saved.frontier;
+      return nearestWithNewer(mapped === null ? null : mapped.graph, frontier, this.vectors, this.counts, query, direction, k, scope).nearest;
     });
   }
 

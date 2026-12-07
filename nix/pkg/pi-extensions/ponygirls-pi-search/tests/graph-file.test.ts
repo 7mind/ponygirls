@@ -1,7 +1,7 @@
 // A graph as a file: what one writer saves and resumes from, what a reader maps, and what a reader finds whatever
 // the writer was doing when it died.
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -15,7 +15,7 @@ import { openVectorGraphReaderOfFormat } from '../src/graph/reader.ts';
 import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions } from '../src/search-index.ts';
 import { EVERYWHERE, Random } from './support.ts';
 import {
-  STOPPED_CLOCK, TO_THE_END, assertHitsRight, clusteredVectors, graphRefusal, keyOf, putCorpus, putDocumentInGroup, scoresOf, vectorsOnly,
+  STOPPED_CLOCK, TO_THE_END, assertHitsRight, chunkOf, clusteredVectors, graphRefusal, keyOf, putCorpus, putDocument, putDocumentInGroup, scoresOf, vectorsOnly,
 } from './graph-support.ts';
 import {
   Died, DyingFiles, agreementOf, connect, fileOf, graphFiles, readerOf, readerWith, withPlace, writerOf, type Connection, type Place, type SaveStep,
@@ -66,7 +66,7 @@ const MORE = 200;
 /** Each step at which a writer can die in a save, and the generation that a reader finds afterwards. `cut`: the
  *  file it was writing is half there. */
 const DEATHS: readonly { readonly step: SaveStep; readonly cut: boolean; readonly found: 1 | 2 }[] = [
-  { step: 'token', cut: false, found: 1 }, { step: 'sync', cut: true, found: 1 }, { step: 'sync', cut: false, found: 1 }, { step: 'syncDirectory', cut: false, found: 1 },
+  { step: 'token', cut: false, found: 1 }, { step: 'append', cut: false, found: 1 }, { step: 'sync', cut: true, found: 1 }, { step: 'sync', cut: false, found: 1 }, { step: 'syncDirectory', cut: false, found: 1 },
   { step: 'list', cut: false, found: 2 }, { step: 'remove', cut: false, found: 2 },
 ];
 
@@ -173,6 +173,60 @@ test('a reader maps what the store names for its space and nothing else: no grap
   assert.deepEqual([present.state().saved?.generation, present.state().notResumed, present.state().behind], [3, 'another-format', false]);
   assert.equal(present.advance(vectorsOnly(100)), 300);
   assert.equal(present.state().unsaved, 100, 'it builds from the first vector');
+  writing.index.close();
+}));
+
+test('a whole file of another space or of another generation, of the same size and with as many keys, is not taken for the file that the store names', () => withPlace((place) => {
+  const other = { id: 'other space', dimensions: DIMENSIONS };
+  const given = clusteredVectors(new Random(12), 3, DIMENSIONS, CLUSTERS);
+  const writing = connect(place, SPACE);
+  const otherVectors = openVectors(writing.index, other);
+  putDocument(writing.index, 0, 0);
+  writing.vectors.put([{ chunk: chunkOf(0, 0), vector: given[0] as Float32Array }]);
+  otherVectors.put([{ chunk: chunkOf(0, 0), vector: given[1] as Float32Array }]);
+  const writer = writerOf(place, writing, nodeGraphFiles());
+  const otherWriter = writerOf(place, { index: writing.index, vectors: otherVectors }, nodeGraphFiles());
+  writer.advance(TO_THE_END);
+  otherWriter.advance(TO_THE_END);
+  const saved = writer.save();
+  const firstFile = fileOf(place, 1);
+  const otherSaved = otherWriter.save();
+  const otherFile = graphFiles(place).map((name) => join(place.graph, name)).find((path) => path !== firstFile);
+  assert.ok(otherFile !== undefined);
+  assert.deepEqual([saved?.generation, saved?.vectors, otherSaved?.generation, otherSaved?.vectors], [1, 1, 1, 1]);
+  assert.deepEqual([statSync(firstFile).size, statSync(otherFile).size], [saved?.bytes, saved?.bytes], 'two files of one size');
+  const query = given[0] as Float32Array;
+  assert.equal(writing.vectors.exact(query, K, EVERYWHERE).length, 1);
+
+  /** Puts the bytes of `from` under the name of `to`, and says what a new reader and a new writer of the space make of it. */
+  const substituted = (from: Buffer, to: string, why: string): void => {
+    const whole = readFileSync(to);
+    assert.ok(from.length === whole.length && !from.equals(whole), `${why}: another file of the same size`);
+    writeFileSync(to, from);
+    const reading = connect(place, SPACE);
+    const reader = readerOf(place, reading);
+    assert.deepEqual(reader.state(), { mapped: null, unmapped: 'another-graph', newer: 1, lacking: 0 }, why);
+    assert.deepEqual(reader.nearest(query, K, EVERYWHERE), { hits: reading.vectors.exact(query, K, EVERYWHERE), lacking: 0, method: 'graph' }, `${why}: the vector of the space is ranked, and nothing is lacking`);
+    const resumed = writerOf(place, reading, nodeGraphFiles());
+    assert.deepEqual([resumed.state().notResumed, resumed.advance(TO_THE_END), resumed.state().unsaved], ['another-graph', 0, 1], `${why}: a writer does not resume from it`);
+    resumed.close();
+    reading.index.close();
+    writeFileSync(to, whole);
+    assert.equal(readerOf(place, connect(place, SPACE)).state().mapped?.vectors, 1);
+  };
+  substituted(readFileSync(otherFile), firstFile, 'the file of another space');
+
+  // Another generation of the same space with one key, as the first has: the document is replaced by another.
+  const first = readFileSync(firstFile);
+  writing.index.remove(keyOf(0));
+  // The writer meets the key of the vector that is gone, and takes it out of its graph; the next one takes its place.
+  assert.deepEqual(writer.nearest(query, K, EVERYWHERE).hits, []);
+  putDocument(writing.index, 1, 0);
+  writing.vectors.put([{ chunk: chunkOf(1, 0), vector: given[2] as Float32Array }]);
+  writer.advance(TO_THE_END);
+  const second = writer.save();
+  assert.deepEqual([second?.generation, second?.vectors, second?.bytes], [2, 1, saved?.bytes]);
+  substituted(first, fileOf(place, 2), 'the file of the generation before');
   writing.index.close();
 }));
 
@@ -357,6 +411,61 @@ test('the vectors put after the last save are ranked exactly up to the bound, an
   assert.equal(firstFor(reader, given[total - 1] as Float32Array), keyOf(total - 1));
 }));
 
+test('a reader whose named file is removed while it is being mapped reads the row again and maps the next generation at that call', () => {
+  // The writer names the next generation and removes the file after the reader has looked at the file's size, and
+  // after it has read its last bytes: the last look before the addon maps it.
+  for (const step of ['size', 'tail'] as const) {
+    withPlace((place) => {
+      const dimensions = 8;
+      const space = { id: 'space', dimensions };
+      const count = TAIL_EXACT_VECTORS + 1;
+      const given = clusteredVectors(new Random(53), count, dimensions, 40);
+      const writing = connect(place, space);
+      putCorpus(writing.index, writing.vectors, 0, given);
+      const writer = writerOf(place, writing, nodeGraphFiles());
+      writer.advance(TO_THE_END);
+      writer.save();
+      const files = new DyingFiles();
+      files.meanwhile = { at: step, after: true, act: () => assert.equal(writer.save()?.generation, 2) };
+      const reader = readerWith(place, connect(place, space), files);
+      const answer = reader.nearest(given[count - 1] as Float32Array, K, EVERYWHERE);
+      assert.equal(files.meanwhile, null);
+      assert.deepEqual([answer.hits[0]?.chunk.key, answer.lacking], [keyOf(count - 1), 0], `${step}: the first answer is made from the whole graph`);
+      assert.deepEqual(reader.state(), { mapped: writer.state().saved, unmapped: null, newer: 0, lacking: 0 });
+      writing.index.close();
+    });
+  }
+});
+
+test('a graph that is built again after the vectors of its highest ids went is saved when it lacks nothing, without a new vector', () => withPlace((place) => {
+  const given = clusteredVectors(new Random(54), 4, DIMENSIONS, CLUSTERS);
+  const writing = connect(place, SPACE);
+  putCorpus(writing.index, writing.vectors, 0, given);
+  const writer = writerOf(place, writing, nodeGraphFiles());
+  writer.advance(TO_THE_END);
+  assert.deepEqual([writer.save()?.frontier, writer.state().behind], [4, false]);
+  // Two keys of four are dead, the highest two: the save discards the graph, and the graph built again ends at
+  // the id 2, below the last id of the saved one.
+  writing.index.remove(keyOf(2));
+  writing.index.remove(keyOf(3));
+  assert.equal(writer.save(), null);
+  assert.deepEqual([writer.state().behind, writer.state().unsaved], [true, 0]);
+  assert.equal(writer.advance(vectorsOnly(1)), 1);
+  assert.deepEqual([writer.state().behind, writer.save()], [true, null]);
+  assert.equal(writer.advance(TO_THE_END), 0);
+  assert.deepEqual([writer.state().behind, writer.state().unsaved], [false, 2]);
+  assert.deepEqual(writer.save(), { generation: 2, frontier: 2, vectors: 2, bytes: statSync(fileOf(place, 2)).size });
+  const reading = connect(place, SPACE);
+  const reader = readerOf(place, reading);
+  assert.deepEqual(reader.state(), { mapped: writer.state().saved, unmapped: null, newer: 0, lacking: 0 });
+  assert.deepEqual(reader.nearest(given[1] as Float32Array, K, EVERYWHERE).hits, reading.vectors.exact(given[1] as Float32Array, K, EVERYWHERE));
+  // What is put later is newer than that graph, whose last id is below ids that were given before.
+  putCorpus(writing.index, writing.vectors, 4, clusteredVectors(new Random(55), 1, DIMENSIONS, CLUSTERS));
+  assert.deepEqual([reader.state().newer, reader.nearest(given[1] as Float32Array, K, EVERYWHERE).hits.length], [1, 3]);
+  writing.index.close();
+  reading.index.close();
+}));
+
 test('a second writer is found out at its save and at its next advance, and writes over no file', () => withPlace((place) => {
   const given = clusteredVectors(new Random(51), 260, DIMENSIONS, CLUSTERS);
   const one = connect(place, SPACE);
@@ -388,7 +497,7 @@ test('a second writer is found out at its save and at its next advance, and writ
   const racing = new DyingFiles();
   const third = writerOf(place, connect(place, SPACE), racing);
   assert.equal(third.state().saved?.generation, 3);
-  racing.meanwhile = { at: 'syncDirectory', act: () => assert.equal(second.save()?.generation, 4) };
+  racing.meanwhile = { at: 'syncDirectory', after: false, act: () => assert.equal(second.save()?.generation, 4) };
   assert.deepEqual(graphRefusal(() => third.save()), { kind: 'another-writer', expected: 3, found: 4 });
   assert.deepEqual([reader.state().mapped?.generation, reader.state().unmapped], [4, null]);
   assert.deepEqual(graphFiles(place), [fileOf(place, 4).slice(place.graph.length + 1)], 'the file of the refused save is one that no row names: the other writer removed it');
@@ -407,7 +516,7 @@ test('a reader that finds the named file gone because a writer saved meanwhile r
   // Between the reader's reading of the row and its looking for the file, the writer names the next generation
   // and removes the file of the first.
   const files = new DyingFiles();
-  files.meanwhile = { at: 'size', act: () => assert.equal(writer.save()?.generation, 2) };
+  files.meanwhile = { at: 'size', after: false, act: () => assert.equal(writer.save()?.generation, 2) };
   const reader = readerWith(place, connect(place, SPACE), files);
   assert.deepEqual(reader.state(), { mapped: writer.state().saved, unmapped: null, newer: 0, lacking: 0 });
   assert.equal(files.meanwhile, null);
