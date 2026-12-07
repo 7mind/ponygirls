@@ -3492,6 +3492,41 @@ run" or "a run" without one of the two names is of an earlier run.
   and no vector, and not the registry of spaces. So neither shows what a space's two tables hold or how many keys wait
   to be erased: "The tables of a `text` space" has the statement for the tables' sizes and "The erasure" the one for
   the queue.
+- **What the timed rehearsal measured.**
+  - *What was asked.* The MCP tool `search_sessions` in the semantic mode, 20 hits a search: 1,435 searches with every
+    session of the reader visible; 287 with half of the sessions visible and 287 with a fiftieth (33,402 pieces), each
+    by a `project` filter; 144 with a 250th and 144 with a 1000th visible by that filter (16 sessions with 4,375
+    pieces; 4 sessions with 2,232); and each of the three smaller shares named as a scope of sessions as well. A
+    *first pass* below is the first statement of a search's semantic leg, the one through the vector index. The hybrid
+    mode sends the same leg (read in the code) and was not asked; nor were the lexical mode and the archive search.
+  - *Every session visible, and half.* With every session visible a first pass took 58.0 and 59.4 ms at the median in
+    the `text` space and 53.0 and 56.8 ms in the `piece` space, 1.08 and 1.02 times by the rounds' totals; with half
+    visible, 104 and 114 ms against 84.4 and 91.8 ms, 1.26 and 1.25 times. No first pass of the `text` space came back
+    short. One of the `piece` space did, with every session visible, in both rounds: its scan ended for want of a
+    candidate with 340 pieces, the pass was run again through the index under the wider budget and returned 340 again,
+    and the search was refused `unavailable`.
+  - *A filter that leaves a fiftieth.* Under the `project` filter that left 33,402 pieces visible a first pass took
+    1.74 and 1.85 s at the median in the `text` space and 0.95 and 1.08 s in the `piece` space, 1.87 and 1.71 times,
+    and at most 3.98 s and 2.11 s. The scan walked to the 200,000 entries that a first pass may visit, which under 64
+    MB of `work_mem` end a walk before the scan's memory does (told by the pages of the index that a pass read: in
+    every search of the `text` space and in 286 of the 287 of the `piece` space), and examined about 59,000 pieces
+    before 1,000 had passed the filter; the `text` space's pass read 1.64 times the buffers of the other, by the
+    references and search rows that it reads before the filter rejects a piece ("Not built" below). Every first pass
+    returned its 1,000 pieces: none was run again, and no search was refused. Of the first ten sessions of the exact
+    ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
+    of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
+    which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
+  - *A filter that leaves too few pieces for a first pass.* Where so few pieces are visible that a first pass ends its
+    walk at its 200,000 entries before 1,000 of them have passed, the leg is short: the server counts the leg's
+    visible set and, where that holds at most 20,000 pieces, ranks it exactly (`CONTRACT.md`; a larger set is asked of
+    the index again under the wider budget, as for the one search of the `piece` space above). With 4,375 and with
+    2,232 pieces visible by the `project` filter this happened in 143 and in 144 of the 144 searches, in each form and
+    round. A search of those sets, as the client timed it, took 28.6 to 31.3 s at the median in the `text` space and
+    22.2 to 23.9 s in the `piece` space, at most 39.6 s and 29.2 s: at the median, the forms in that order, a first
+    pass of 6.0 to 6.7 s and of 2.8 to 3.1 s, a count of 4.3 to 4.5 s and of 9.8 to 10.6 s, and an exact pass of 18.2
+    to 20.0 s and of 9.6 to 10.4 s. No search was refused and no statement was cancelled: the longest statement, an
+    exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
+    that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
 - **Not built.**
   - *An index for each owner.* All owners' vectors of a space are entries of the space's one index, as the owner
     decided. Its stated limits: a scan passes other owners' entries, which spend its budget, so its reach and its
