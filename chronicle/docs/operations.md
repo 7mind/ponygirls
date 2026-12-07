@@ -3060,13 +3060,26 @@ run" or "a run" without one of the two names is of an earlier run.
 
   psql's `\d ch_text_vectors_<s>` and `\d ch_text_pieces_<s>` show them. A vector row holds its owner's id, the 32
   bytes of the key and 2 bytes for each of the vector's components beside the type's header; a reference holds a
-  chunk's id, its owner's id and the key. What they occupy on a deployment is read there, since no size of them
-  was measured on the built code:
+  chunk's id, its owner's id and the key. What they occupy on a deployment is read there:
 
   ```sql
   SELECT c.relname, pg_size_pretty(pg_total_relation_size(c.oid)) AS with_indexes, pg_size_pretty(pg_relation_size(c.oid)) AS heap
   FROM pg_class c WHERE c.relname IN ('ch_text_vectors_<s>','ch_text_pieces_<s>') ORDER BY 1;
   ```
+
+  The one measurement of it is of neither a deployment nor the timed rehearsal, which measured no size and built no
+  table at 256 dimensions, but of that rehearsal's first run (measured on 2026-12-07 before the old search columns
+  stopped being written; not measured again;
+  `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS.md`, section 7): tables of these
+  definitions that a start of an earlier build of this release's code had made, filled by SQL with the sample as one
+  owner's and indexed at once, with no dead row, once at 768 dimensions and once at 256, beside search rows that held
+  the loader's invented documents at the archive's mean width. For 1,598,613 texts at 768 dimensions the vector table
+  held 3.05 GiB (2,048.0 bytes a row, four rows a page; with an owner's id of 22 bytes five rows fit a page and it is
+  2.44 GiB, by that document's arithmetic), its vector index 3.05 GiB and the index of its key 0.19 GiB, and the
+  reference table 0.20 GiB with indexes of 0.19 and 0.07 GiB: 6.75 GiB together, where the same pieces' vectors in the
+  rows of a `piece` space, with their index, held 13.73 GiB. At 256 dimensions the vector table held 0.94 GiB (630.2
+  bytes a row) and its vector index 1.24 GiB, with keys and references of the same sizes: 2.83 GiB together, where the
+  `piece` space's vectors with their index held 4.82 GiB.
 
   The reference's foreign key to its vector takes no action: a statement that would delete a vector to which a
   reference exists fails as a whole (`ERROR:  update or delete on table "ch_text_vectors_<s>" violates foreign key
