@@ -82,7 +82,8 @@ trait StorageMaintenance {
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): an owner's vector of a text
     * that no piece of that owner refers to any more, whichever statement removed the last reference. No port
     * returns such a vector from the commit that removed that reference on (SV.R17), so the step changes no answer;
-    * nothing is promised of when it reaches one. */
+    * nothing is promised of when it reaches one. Where that erasure fails, the step removes the purged sources'
+    * stored content all the same, and then fails (the specification's section 17, A18). */
   def deletePurged: IO[Unit]
   /** Part uploads: an attempt whose lease has passed by the store's clock, and which no operation of its own has
     * found so yet, ends Expired at the step; one whose lease has not passed is left as it is. Of an attempt that
