@@ -196,8 +196,10 @@ function rankedNoteOf(answer: Ranked): string | null {
   if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
   if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
   if (!embedding.complete) {
-    said.push(embedding.unembedded === null || embedding.countedAgo === null ? 'the conversation is not all embedded, and what is missing has not been counted yet: it is ranked by words alone'
-      : `the conversation is not all embedded: ${many(embedding.unembedded, 'passage', 'passages')} had no vector ${ageText(embedding.countedAgo)} ago and are ranked by words alone`);
+    // The worker's record is of its last count, which is older than what it has read since: the count may be 0.
+    // The words are few: with the two clauses before, and every figure at its longest, the note's bound holds them.
+    said.push(`the conversation is not all embedded, so some passages rank by words alone: ${embedding.unembedded === null || embedding.countedAgo === null ? 'they are not counted yet'
+      : `${embedding.unembedded} had no vector ${ageText(embedding.countedAgo)} ago`}`);
   }
   if (answer.notRanked > 0) said.push(`${many(answer.notRanked, 'passage', 'passages')} of the sessions asked about that have a vector were not ranked by meaning yet`);
   if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);
