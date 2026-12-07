@@ -444,7 +444,7 @@ test('a reading that is late or fails stands in place of the facts, in both pane
     await first.status();
     assert.equal(first.readings.length, 1);
     const { asked, thread, bound, clock, signal } = first.readings[0];
-    assert.deepEqual(asked, { root: first.root, setting: MAIN, agentDirectory: first.agentDir });
+    assert.deepEqual(asked, { root: first.root, setting: MAIN, agentDirectory: first.agentDir, meaning: true });
     assert.equal(thread, PANE_THREAD);
     assert.equal(bound, PANE_READ_BOUND_MILLISECONDS);
     assert.equal(PANE_READ_BOUND_MILLISECONDS, 2_000);
@@ -500,10 +500,10 @@ test('the reading\'s own process reads what the reader reads, of a catalogue tha
     try {
       assert.equal(made.indexer.acquire(), true);
       await made.pass(MAIN);
-      const outcome = await inOwnProcess({ root: h.root, setting: EVERY, agentDirectory: h.agentDir }, new AbortController().signal);
+      const outcome = await inOwnProcess({ root: h.root, setting: EVERY, agentDirectory: h.agentDir, meaning: true }, new AbortController().signal);
       assert.equal(outcome.kind, 'answered');
       const { at: _at, leaseExpired: _expired, ...read } = outcome.answer.reading;
-      const { at: _other, leaseExpired: _stale, ...direct } = (await readPane({ root: h.root, setting: EVERY, agentDirectory: h.agentDir }, { now: () => 0 }, readMeaning)).reading;
+      const { at: _other, leaseExpired: _stale, ...direct } = (await readPane({ root: h.root, setting: EVERY, agentDirectory: h.agentDir, meaning: true }, { now: () => 0 }, readMeaning)).reading;
       assert.deepEqual(direct.meaning.state.service, false, 'the process read the state of the search by meaning too');
       assert.deepEqual(read, direct);
       assert.equal(read.files, 4);
@@ -511,7 +511,7 @@ test('the reading\'s own process reads what the reader reads, of a catalogue tha
       await settled('the process of the reading is gone', () => children() === NO_READING);
       // A reading whose asker gives up is ended with its process.
       const abort = new AbortController();
-      const cancelled = inProcess({ root: h.root, setting: MAIN, agentDirectory: h.agentDir }, SLOW_THREAD, PANE_READ_BOUND_MILLISECONDS, movedClock().clock, abort.signal);
+      const cancelled = inProcess({ root: h.root, setting: MAIN, agentDirectory: h.agentDir, meaning: true }, SLOW_THREAD, PANE_READ_BOUND_MILLISECONDS, movedClock().clock, abort.signal);
       abort.abort();
       assert.deepEqual(await cancelled, { kind: 'failed', reason: 'the call was cancelled' });
       await settled('the process of the cancelled reading is gone', () => children() === NO_READING);
@@ -773,7 +773,7 @@ test('the account\'s file of the setting is faulty and the session has not been 
     const kept = await facts(h);
     assert.equal(kept.facts.State, 'on (global setting) · session_recall is offered');
     assert.equal(kept.facts.Indexes, `the conversation of every session · the activity of every session · ${INDEXED_FILE} is faulty: ${reason}`);
-    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY, agentDirectory: h.agentDir }, 'what waits is asked under the value this session last gave its worker');
+    assert.deepEqual(h.asked.at(-1), { root: h.root, setting: EVERY, agentDirectory: h.agentDir, meaning: true }, 'what waits is asked under the value this session last gave its worker');
     // With the file in order the promise stands: the session follows at the end of its next turn.
     rmSync(join(corpus.agentDirectory, INDEXED_FILE));
     h.state.half = { ...h.state.half, offered: false, setting: MAIN };

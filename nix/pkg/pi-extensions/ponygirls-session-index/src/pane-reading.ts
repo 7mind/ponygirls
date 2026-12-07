@@ -11,7 +11,9 @@ import type { Origin, Setting } from './setting.ts';
 
 /** What a pane asks: the index's directory, the setting whose progress is wanted, and the agent directory whose
  *  search settings name the embedding service. */
-export interface ReadingAsked { readonly root: string; readonly setting: Setting; readonly agentDirectory: string }
+/** `meaning`: whether the state of the search by meaning is read too. The status pane asks for it; the settings
+ *  pane shows nothing of it and reads the catalogue alone. */
+export interface ReadingAsked { readonly root: string; readonly setting: Setting; readonly agentDirectory: string; readonly meaning: boolean }
 
 /** The state of the search by meaning as a pane has it: none where the index has no conversation index yet; the
  *  reader's own words where its reading failed, which leaves the other facts as they are. */
@@ -61,12 +63,13 @@ function bytesUnder(directory: string): number {
   return bytes;
 }
 
-/** Everything a pane reads of an index: its catalogue and directory, and then, only where there is a catalogue,
- *  the state of the search by meaning through `meaning` (`readMeaning` of `meaning-state.ts`), which opens the
- *  conversation index and asks no service. */
+/** Everything a pane reads of an index: its catalogue and directory, and then, only where that is asked and
+ *  there is a catalogue, the state of the search by meaning through `meaning` (`readMeaning` of
+ *  `meaning-state.ts`), which opens the conversation index and asks no service. */
 export async function readPane(asked: ReadingAsked, clock: Clock, meaning: (asked: MeaningAsked) => Promise<MeaningState | null>): Promise<IndexRead> {
   const read = readIndex(asked, clock);
   if (read.kind === 'none') return read;
+  if (!asked.meaning) return { kind: 'read', reading: { ...read.reading, meaning: { kind: 'none' } } };
   let state: MeaningRead;
   try {
     const found = await meaning({ root: asked.root, agentDirectory: asked.agentDirectory });
