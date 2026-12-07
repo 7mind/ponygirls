@@ -93,7 +93,8 @@ and could not look at the pictures.
 The owner confirmed the mockup with the label `Meaning`, the worker's last count with its age, and no words of
 its own for a change of model. The fact is built in `src/panes.ts` of the session index (`meaningFact`), read by
 `readPane` of `src/pane-reading.ts`. Evidence of the real pane in a fixture account, at both widths, with the
-print run's text and the reading's cost: Manure artifact `312aa7b5527878acf6085d660a4632e2` (public; made by
+print run's text and the reading's cost: Manure artifact `e6e9d26bee888d1ace295e9d61f410df` (public; it
+supersedes `312aa7b5527878acf6085d660a4632e2`, made before the review's corrections; made by
 `session-index-meaning-evidence.sh` and `session-index-meaning-page.py` of
 `20261206-1300-recall-and-session-index-panes/`).
 
@@ -160,6 +161,11 @@ The reading: the search settings, the catalogue's record (read after the passage
 reader's `status()`. The engine's count of the passages without a vector is not called. `status()` itself
 counts the vectors newer than the mapped graph: while no graph is mapped (none saved yet, or one that cannot
 be used) that is every vector, and the reading then costs about what the engine's count would (a reviewer
-measured 71 ms against 11 ms on a fixture of 40,000 passages). On the evidence's fixture (10,800 passages, 31 MiB on disk), 20
-openings: the session's own process busy 1.2 ms (median; 4.9 ms longest); the facts after 242 ms (286 ms
-longest), the reading's process included. The reading on the owner's index is the coordinator's to measure.
+measured 71 ms against 11 ms on a fixture of 40,000 passages).
+
+On the evidence's fixture (10,800 passages, 31 MiB on disk, a graph of 1,024 vectors mapped and 9,776 vectors
+newer than it), 20 openings: the session's own process busy 1.2 ms (median; 4.7 ms longest); the facts after
+245 ms (255 ms longest), the reading's process included; the same reading inside one process 24 ms (34 ms
+longest), against 1.3 ms for the catalogue alone. The reading on the owner's index is the coordinator's to
+measure: `session-index-trial.mjs measure` reads the search by meaning only with `--account` naming an agent
+directory whose search settings name the embedding service.
