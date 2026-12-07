@@ -714,12 +714,13 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
   every bearer request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
   token and calls none invalid, so a collector retries), as it answers every browser request since migration 034.
-  A start states no isolation level for its transactions: where `default_transaction_isolation` is repeatable read
-  or serializable for the server, the database, the role or the connection, its first transaction reads the tokens
-  (and, at migration 034, the sessions) as they were at its first statement, before it holds their table, so that
-  what an earlier server committed in between would be carried as it was before (a token revoked then, as active)
-  or lost with the table (a token issued then), and the stop of the earlier release, not the migration's lock, is
-  then what the move rests on.
+  A start sets its first transaction to READ COMMITTED itself, whatever `default_transaction_isolation` is for the
+  server, the database, the role or the connection, so that each of its statements reads what is committed when it
+  begins. The migration locks the table before the statements that check and carry the tokens (as migration 034 locks
+  `ch_sessions` before the one that carries the sessions): they read the rows as they are once the start holds the
+  table, with what an earlier server committed while the start waited for it, and nothing is written to the table
+  afterwards. So the move rests on the migration's lock; the earlier release is stopped for the wait above and for
+  what it answers afterwards.
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
   adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
   code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
@@ -844,9 +845,11 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   database holds. A mint is 15 statements in its two transactions on the account route where it was 16, and 13 over
   the WebSocket where it was 10; a revocation 16 where it was 16, and 14 where it was 10. A mint reads its user's
   token rows once and a revocation twice (the limit; the removal of the revoked tokens beyond the 100 newest), where a
-  count was read. A start that changes nothing sends no more statements than before (80 where it sent 94 with three
-  configured tokens, and 80 without any, as before): it reads the shared token table once, whole, where the
-  reconciliation locked `ch_tokens` and read and wrote each configured token. Measured on the test host with one caller
+  count was read. A start that changes nothing sent no more statements with this migration than before it (80 where it
+  had sent 94 with three configured tokens, and 80 without any, as before): it reads the shared token table once,
+  whole, where the reconciliation locked `ch_tokens` and read and wrote each configured token. The two counts, like
+  the start's times below, are of the commit that brought this migration: the start of a later release sends the
+  statements of later units beside them, and no count was taken of one. Measured on the test host with one caller
   (medians of three pairs of runs): a resolution took 0.3 to 0.4 ms before and 0.4 to 0.6 ms after, and 3 ms with 1,000
   imperative accounts stored; a mint or a revocation 1.0 to 1.6 ms before and 1.5 to 2.1 ms after; a job operation's
   mutation 2.9 to 4.0 ms before and 3.3 to 4.2 ms after; a start that changes nothing 29 to 35 ms before and 31 to 37 ms
