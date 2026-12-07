@@ -346,11 +346,18 @@ final class ArchiveOneTermTest extends munit.FunSuite {
   private val pageColumns="matched AS MATERIALIZED(SELECT "
   private val pageKey=",c.last_timestamp_order AS sort_key,"
   private val pageCharge="SELECT coalesce(sum(octet_length(convert_to("
+  /** The check of the configured space's descriptor as the tree before terms sent it (IndexProfiles.semantic at
+    * `aff4db316`). On this tree the same read of the same row also answers the form in which the space's vectors are
+    * stored ([[PieceSearchStatements.space]]): of the statements that a search of a space of the form `piece` sends,
+    * the one that is not that tree's, by a ruling of the unit of the stored vectors
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A1). In a digest it stands under
+    * that tree's text, with its two bound values, which are the same. */
+  private val spaceCheckBeforeTerms="SELECT 1 FROM ch_embedding_spaces WHERE id=? AND descriptor=?::jsonb"
   /** A sent statement without what is not this case's subject: the columns a page row carries of the corpus and the
     * statement that charges a page (what a row carries and is charged is ArchiveRows' and the page's own, and changes
     * with it); and every UUID, which a run makes. */
   private def subject(sql: String,bound: List[String]): String = {
-    val text=if(sql.startsWith(pageCharge)) pageCharge+"…" else sql.indexOf(pageColumns) match {
+    val text=if(sql==PieceSearchStatements.space) spaceCheckBeforeTerms else if(sql.startsWith(pageCharge)) pageCharge+"…" else sql.indexOf(pageColumns) match {
       case -1 => sql
       case at =>
         val from=at+pageColumns.length; val to=sql.indexOf(pageKey,from)
@@ -372,7 +379,10 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     Wire.hash(sent.map((sql,bound) => subject(sql,bound)).mkString("\u0001"))
   }
   /** Expressions whose every term has one item, with the digest of what the tree before terms (aff4db316) sent for each
-    * over this case's corpus. A digest that differs is printed with its expression. */
+    * over this case's corpus. A digest that differs is printed with its expression. That tree's statements are of
+    * vectors stored with each piece, so the case's store states the stored form `piece`: in a space of the form
+    * `text`, as a new database's is on this tree, the window of a term is another statement
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
   private val oneItemTerms=List(
     "needle" -> "7c67f0bde08a144278374eeffd9062845e14634d1f0e1e6af275f0df2fd1da87",
     "\"copper bridge\"" -> "f1c543e5c4abe877e661a693eb423882782b60def3c89c31497f60d60b71f6a3",
@@ -389,7 +399,7 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     "mode:lexical (ne OR \"copper bridge\")" -> "e051403d4000281bf74f42774735ef6822612252e4e15a7bd4947624ec8ca72e",
     "project:project" -> "c5431441821a00736ba68857789ba9efa3360fd399609d11af74e02bb54ed55b",
     "" -> "5e4fd507e5049148182e04d3df72e741d63ae3b60ac9e947d77c11ca01edef80")
-  test("specified: for an expression whose every term has one item every statement sent is the one that was sent before terms") { database { s =>
+  test("specified: for an expression whose every term has one item every statement sent is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
     val request=snapshot("needle ledger",List("a needle here","amber and a copper bridge","the ArchiveIndex of needles"))
     publish(s,"a",request,ordinal => List(-1.0,0.1*ordinal,0.0))
     val recorded=new Recorded(s)
