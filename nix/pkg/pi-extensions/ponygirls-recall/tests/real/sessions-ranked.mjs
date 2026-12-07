@@ -13,8 +13,9 @@ import { overwrite, switchOn, user, writeFixtureSessions, writeMeaningSessions, 
 import { FIXTURES, checkoutIdentity, finish, piSession, until } from './support.mjs';
 
 const EXTENSION = 'nix/pkg/pi-extensions/ponygirls-session-index';
-/** The messages of the session that is written while the service holds its answers back, and the one whose line is changed: a passage of a later request than the first. */
-const LATER_MESSAGES = 60, CHANGED_MESSAGE = 45;
+/** The messages of the session that is written while the service holds its answers back, each with a word of its own that is written over to change its line. */
+const LATER_MESSAGES = 60;
+const marker = index => `mark-${String(index).padStart(2, '0')}`;
 /** The messages of the session that outruns the saved graph: more than the 4,096 vectors a question ranks exactly beside it, and the 1,024 after which a graph is saved. */
 const MANY_MESSAGES = 6_400;
 const asked = (text, overrides = {}) => ({ query: text, mode: 'hybrid', scope: 'project', project: ASKING_PROJECT, after: null, before: null, limit: 10, ...overrides });
@@ -83,23 +84,17 @@ try {
   let release = () => {};
   const held = new Promise(resolve => { release = resolve; });
   service.coming = each => each.kind === 'documents' ? held : undefined;
-  const later = index => `Later note ${index}: ${index === CHANGED_MESSAGE ? 'MARKED' : 'copied'} the tide tables of the week into the harbour log, each row with its height and its hour, and the keeper signed the page before the evening watch began.`;
+  const later = index => `Later note ${index}, ${marker(index)}: copied the tide tables of the week into the harbour log, each row with its height and its hour, and the keeper signed the page before the evening watch began.`;
   const laterPath = writeSession(session.agentDir, { id: 'written-later', cwd: session.cwd, started: '2026-12-07T09:00:00.000Z', parts: Array.from({ length: LATER_MESSAGES }, (_unused, index) => user(later(index))) });
-  const asksFor = text => service.asked.some(each => each.kind === 'documents' && each.texts.some(one => one.includes(text)));
-  const before = service.asked.length;
-  try { await until('the worker asks for the vectors of the later session', async () => asksFor('Later note 0:') ? true : null); }
-  catch (error) {
-    console.log(`DIAGNOSTIC asked before ${before}, now ${service.asked.length}: ${JSON.stringify(service.asked.slice(before).map(each => [each.kind, each.texts.length, (each.texts[0] ?? '').slice(0, 60)]).slice(0, 12))}`);
-    const listed = await session.timed(SESSIONS_TOOL, { action: 'list', scope: 'all', limit: 1 });
-    console.log(`DIAGNOSTIC list ${JSON.stringify(listed.outcome.details).slice(0, 600)}`);
-    const now = await session.timed(SESSIONS_TOOL, { action: 'find', query: 'tide tables harbour', mode: 'hybrid', scope: 'project', limit: 2 });
-    console.log(`DIAGNOSTIC find ${now.outcome.text.slice(0, 900)}`);
-    throw error;
-  }
-  assert.ok(!asksFor('MARKED'), 'the passage that changes is not asked for yet');
+  const askedOfLater = () => service.asked.filter(each => each.kind === 'documents').flatMap(each => each.texts).filter(text => text.includes('Later note '));
+  await until('the worker asks for the vectors of the later session', async () => askedOfLater().length > 0 ? true : null);
   const incomplete = await rankedWhen(session, 'the embedding of the conversation is not complete', details => !details.embedding.complete);
   verifyRanked(incomplete, incomplete.query);
-  overwrite(laterPath, 'MARKED', 'CHANGE');
+  // A passage that the worker has not asked for yet, and that is in neither end of the file.
+  const requested = askedOfLater();
+  const changed = Array.from({ length: LATER_MESSAGES }, (_unused, index) => index).find(index => index >= LATER_MESSAGES / 3 && index < 2 * LATER_MESSAGES / 3 && !requested.some(text => text.includes(marker(index))));
+  assert.ok(changed !== undefined, 'a passage of the middle of the file is not asked for yet');
+  overwrite(laterPath, marker(changed), marker(changed).replace('mark', 'gone'));
   service.coming = () => {};
   release();
   const unembeddable = await rankedWhen(session, 'the embedding is complete with a passage that cannot be embedded', details => details.embedding.complete && details.embedding.unembedded > 0);
