@@ -79,7 +79,7 @@ private[chronicle] object ExpressionSyntax {
   private enum Syntax[+P] {
     /** No operand: the mode directive, and the empty expression. */
     case Empty extends Syntax[Nothing]
-    case Item(text: String, quoted: Boolean, start: Int) extends Syntax[Nothing]
+    case Item(text: String, start: Int) extends Syntax[Nothing]
     case Atom(predicate: P, start: Int)
     case Negation(value: Syntax[P], start: Int)
     /** What parentheses or braces enclose. */
@@ -326,7 +326,7 @@ private[chronicle] object ExpressionSyntax {
             itemTexts+=value
             if(itemTexts.size>maximumTextOperands) refuse(token.start,"distinct text operand limit exceeded")
             node(token.start)
-            Syntax.Item(value,quoted,token.start)
+            Syntax.Item(value,token.start)
           }
         case _ => invalid(offset,"expected operand")
       }
@@ -393,7 +393,7 @@ private[chronicle] object ExpressionSyntax {
       }
       private def term(items: List[Syntax.Item]): BooleanExpression[P] = {
         val location=items.head.start
-        val value=TextTerm(items.map(item => TextItem(item.text,item.quoted)))
+        val value=TextTerm(items.map(_.text))
         if(runs && value.text.length>maximumTermCharacters) invalid(location,"text term character limit exceeded")
         if(!terms.contains(value.name)) {
           terms(value.name)=value
@@ -431,7 +431,7 @@ private[chronicle] object ExpressionSyntax {
         links.foreach { link =>
           if(link.written) end()
           link.operand match {
-            case Syntax.Empty | Syntax.Item(_,_,_) | Syntax.Atom(_,_) => run+=link
+            case Syntax.Empty | Syntax.Item(_,_) | Syntax.Atom(_,_) => run+=link
             case other => end(); result=conjunction(result,tree(other),link.start)
           }
         }

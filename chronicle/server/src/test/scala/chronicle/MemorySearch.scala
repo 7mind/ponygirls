@@ -369,7 +369,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
       Check(piece.chunk.sessionId==head.id && piece.chunk.spans.size==1,"projection","invalid archive word witness")
       val span=piece.chunk.spans.head
       Check(span.start>=0 && span.end>span.start && piece.chunk.text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length==span.end-span.start,"projection","invalid archive word span")
-      val place=term.items.iterator.filter(item => Words.of(item.text).nonEmpty).flatMap(item => WordRule.place(piece.chunk.text,item.text)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
+      val place=term.items.iterator.filter(item => Words.of(item).nonEmpty).flatMap(item => WordRule.place(piece.chunk.text,item)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
       ArchiveSourceMatch(published.view,place,ArchiveMatchKind.Literal,term.text,None)
     }
     val literal=if(parsed.mode!=SearchMode.Lexical || positives.isEmpty) worded else {

@@ -60,8 +60,8 @@ class ArchiveExpressionTest extends munit.FunSuite {
   }
 
   test("BA: quoted and escaped operators and separators are literal text") {
-    assertEquals(parsed("\"AND\" \\OR N\\OT").terms.map(_.items.map(_.text)),List(List("AND","OR","NOT")))
-    assertEquals(parsed("a\\ b c\\:d e\\(f\\) g\\{h\\} i\\\"j k\\\\l").terms.map(_.items.map(_.text)),List(List("a b","c:d","e(f)","g{h}","i\"j","k\\l")))
+    assertEquals(parsed("\"AND\" \\OR N\\OT").terms.map(_.items),List(List("AND","OR","NOT")))
+    assertEquals(parsed("a\\ b c\\:d e\\(f\\) g\\{h\\} i\\\"j k\\\\l").terms.map(_.items),List(List("a b","c:d","e(f)","g{h}","i\"j","k\\l")))
     assertEquals(parsed("\"user:a OR b\"").expression,Text("user:a OR b"))
     assertEquals(parsed("project:\"a:b (c) OR d\"").expression,Field(ArchivePredicate.Project("a:b (c) OR d")))
   }
@@ -176,7 +176,7 @@ class ArchiveExpressionTest extends munit.FunSuite {
     List('\u000b','\f','\u001c','\u0085').foreach { control =>
       invalidAt("a" + control + "b",1)
     }
-    assertEquals(parsed("a\tb\nc\rd").terms.map(_.items.map(_.text)),List(List("a","b","c","d")))
+    assertEquals(parsed("a\tb\nc\rd").terms.map(_.items),List(List("a","b","c","d")))
     assertEquals(parsed("a\tb\nc\rd").textOperands,List("a b c d"))
   }
 

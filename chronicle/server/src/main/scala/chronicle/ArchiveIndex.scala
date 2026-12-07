@@ -238,7 +238,7 @@ private[chronicle] object OperandWords {
     * adds nothing, and an item typed twice is asked once. An item all of whose words the `english` configuration drops
     * has a query that is empty, and PostgreSQL's `&&` with an empty query is its other side: such an item adds nothing
     * either, and a term of such items alone has a query that no list matches. */
-  def query(term: TextTerm): Option[ArchiveSql] = term.items.map(_.text).distinct.flatMap(query(_: String)) match {
+  def query(term: TextTerm): Option[ArchiveSql] = term.items.distinct.flatMap(query(_: String)) match {
     case Nil => None
     case List(one) => Some(one)
     case several => Some(ArchiveSql(several.map(item => s"(${item.text})").mkString("&&"),several.flatMap(_.args)))
@@ -557,8 +557,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       // items the store is asked once a search, in one statement, and only when a row of the page has the word place of
       // such a term; what it answers is not charged: it is no row of a source.
       val several=selected.flatMap(_.wordWitnesses.map(_.operand)).distinct.filter(index => parsed.terms(index).items.size>1)
-      val asked=if(several.isEmpty) Set.empty[String] else OperandWords.asked(c,several.flatMap(index => parsed.terms(index).items.map(_.text)))
-      def sought(term: Int): List[String] = { val items=parsed.terms(term).items.map(_.text); if(items.size==1) items else items.filter(asked) }
+      val asked=if(several.isEmpty) Set.empty[String] else OperandWords.asked(c,several.flatMap(index => parsed.terms(index).items))
+      def sought(term: Int): List[String] = { val items=parsed.terms(term).items; if(items.size==1) items else items.filter(asked) }
       val evidence=selected.map { value =>
         ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.wordWitnesses.map(witness => ArchiveWordPlace(witness,sought(witness.operand))),value.indexingAllowed,bounded))
       }
