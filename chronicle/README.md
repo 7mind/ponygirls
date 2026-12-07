@@ -99,12 +99,26 @@ On demand, not part of full verification; run them when you change what they gua
   session, append, rewrite, a body above the server's bound) and the tree's CLI reading every revision back:
   [`scripts/test-main-collector.sh`](scripts/test-main-collector.sh), whose header has the invocation; run it when
   the ingest path or its storage changes;
+- the rollback rehearsal against the release deployed before this one ("the previous release, this release, and
+  back"): on one owned database that release's server, then the tree's and, where the operator texts leave the way
+  back open, that release's again (refused first with the line that `docs/operations.md` gives, where a migration
+  between the two says so, and started after the ways back that it gives for them), then the tree's once more. Two
+  synthetic sessions are read back exactly; two tokens are accepted after the way back, and the one that the previous
+  release then revokes is listed revoked under the tree's server. The caller names the commit of the deployed release
+  (`PREVIOUS_REV`), says which upgrade is rehearsed (`REHEARSED_UPGRADE`, no default: `same-model`, this release keeps
+  the embedding model, or `model-change`, its first start changes it) and, where that release has migration 043, in
+  which stored form the database's first embedding space is (`EARLIER_SPACE`: `piece` or `as-registered`). It ends
+  with status 0 where the way back was open and every step went as the operator texts say, and with 3 (`closed`) where
+  the texts close the way back, which is their answer and no failure:
+  [`scripts/test-rollback-rehearsal.sh`](scripts/test-rollback-rehearsal.sh), whose header has the invocation, the
+  values of the two inputs and where the deployed release's commit is found; run it before a rollout;
 - the heap of indexing jobs: synthetic sessions up to the owner's 556 MB shape, each indexed alone by the native server
   in `serve`, with the job's measured live heap against the claim estimate of the indexing budget:
   [`scripts/measure-index-heap.sh`](scripts/measure-index-heap.sh), whose header has the invocation; run it when the
   estimate or what an indexing job retains changes;
-- the S2 acceptance runs of part uploads (1 GB with the S2 → S1 rollback, ≥ 4 GiB, a session growing while it is
-  indexed, the old collector against the S2 server; bounded heaps, the `/api/versions` probe, wall time, WAL and disk):
+- the S2 acceptance runs of part uploads (1 GB, after which the scripts of the S2 → S1 way back of 2026-11 are applied
+  and no earlier release is started; ≥ 4 GiB; a session growing while it is indexed; the old collector against the S2
+  server; bounded heaps, the `/api/versions` probe, wall time, WAL and disk):
   [`scripts/test-upload-bounds.sh`](scripts/test-upload-bounds.sh), whose header has the invocation; run it when
   uploads, their storage, the oversize guards or the collector's part uploads change. Its legs A, B, E and H state
   the stored form `piece` of the embedding space's vectors and plant it before their first start; a `text` form of
