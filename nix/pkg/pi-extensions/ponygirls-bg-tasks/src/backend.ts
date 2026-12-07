@@ -52,10 +52,19 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 interface SupervisorTransport {
   input: Writable;
   output: Readable;
-  exited: Promise<void>;
-  onError: (listener: (error: Error) => void) => void;
+  closed: AbortSignal;
+  onError: (listener: (error: Error) => void) => () => void;
+  ref: () => void;
+  stderrTail: string[];
   unref: () => void;
 }
+// Pi retains the session manager when it replaces extension modules on reload.
+const pipeHandoff = Symbol.for("ponygirls-bg-tasks.pipe-handoff.v1");
+export interface PipeSession {
+  getSessionId(): string;
+  [pipeHandoff]?: { sessionId: string; sidecar: string; activation: string; transport: SupervisorTransport; buffer: string; nextId: number };
+}
+
 const STDERR_LINES_KEPT = 20;
 
 const ERROR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
@@ -85,10 +94,13 @@ export function supervisorSocketAddress(sidecar: string): string {
 export class SupervisorBackend implements TaskBackend {
   private readonly transport: SupervisorTransport;
   private readonly launch: SupervisorLaunch;
+  private readonly pipeSession?: PipeSession;
   private readonly pending = new Map<number, Pending>();
   private readonly listeners = new Set<(terminal: boolean) => void>();
   private readonly lossListeners = new Set<(error: BgTaskError) => void>();
-  private readonly stderrTail: string[] = [];
+  private readonly receive = (text: string) => this.onData(text);
+  private releaseClient!: () => void;
+  private relinquished = false;
   private nextId = 1;
   private buffer = "";
   private lost: BgTaskError | null = null;
@@ -97,41 +109,58 @@ export class SupervisorBackend implements TaskBackend {
   private activationIdValue: string;
   private recoveredIds: readonly string[] = [];
 
-  private constructor(launch: SupervisorLaunch, activationId: string, transport: SupervisorTransport) {
+  private constructor(launch: SupervisorLaunch, activationId: string, transport: SupervisorTransport, pipeSession?: PipeSession) {
     this.launch = launch;
+    this.pipeSession = pipeSession;
     this.activationIdValue = activationId;
     this.transport = transport;
-    // One permanent listener per stream; setEncoding keeps multibyte characters intact across chunks.
-    transport.output.setEncoding("utf8");
-    transport.output.on("data", (text: string) => this.onData(text));
-    transport.input.on("error", () => {});
-    this.exited = transport.exited;
-    void this.exited.then(() => this.markLost(new BgTaskError("SUPERVISOR_LOST", `the task supervisor connection closed${this.stderrTail.length ? `: ${this.stderrTail.join(" | ")}` : ""}`)));
+    if (transport.output.readableEncoding !== "utf8") transport.output.setEncoding("utf8");
+    transport.output.on("data", this.receive);
+    this.exited = new Promise<void>((resolve) => {
+      const closed = () => {
+        this.markLost(new BgTaskError("SUPERVISOR_LOST", `the task supervisor connection closed${this.diagnostics ? `: ${this.diagnostics}` : ""}`));
+        resolve();
+      };
+      this.releaseClient = () => {
+        transport.output.pause();
+        transport.output.off("data", this.receive);
+        transport.closed.removeEventListener("abort", closed);
+        this.relinquished = true;
+        this.markLost(new BgTaskError("ACTIVATION_DISPOSED", "the supervisor client handed off its pipes"));
+        resolve();
+      };
+      if (transport.closed.aborted) closed();
+      else transport.closed.addEventListener("abort", closed, { once: true });
+    });
   }
 
-  private static launchProcess(launch: SupervisorLaunch, extraArgs: string[]): SupervisorBackend {
+  private static launchProcess(launch: SupervisorLaunch, extraArgs: string[], pipeSession?: PipeSession): SupervisorBackend {
     const activationId = randomUUID();
     const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(launch.python,
       [launch.script, "--sidecar", launch.sidecar, "--session-id", launch.sessionId,
         "--activation", activationId, "--shell", launch.shell, "--handoff-wait-ms", String(launch.handoffWaitMs), ...extraArgs],
       { detached: true, stdio: ["pipe", "pipe", "pipe"] });
-    const backend = new SupervisorBackend(launch, activationId, {
-      input: child.stdin, output: child.stdout,
-      exited: new Promise<void>((resolve) => child.once("exit", () => resolve())),
-      onError: (listener) => child.once("error", listener),
-      unref: () => {
-        child.unref();
-        for (const pipe of [child.stdin, child.stdout, child.stderr]) {
-          if (!(pipe instanceof Socket)) throw new BgTaskError("PLATFORM_UNSUPPORTED", "supervisor stdio must support unref");
-          pipe.unref();
-        }
-      },
-    });
+    const closed = new AbortController();
+    child.once("exit", () => closed.abort());
+    child.stdin.on("error", () => {}); // Process closure reports pipe loss to the active client.
+    const stderrTail: string[] = [];
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (text: string) => {
-      for (const line of text.split("\n").filter(Boolean)) backend.remember(line);
+      stderrTail.push(...text.split("\n").filter(Boolean));
+      if (stderrTail.length > STDERR_LINES_KEPT) stderrTail.splice(0, stderrTail.length - STDERR_LINES_KEPT);
     });
-    return backend;
+    const reference = (method: "ref" | "unref") => {
+      child[method]();
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) {
+        if (!(pipe instanceof Socket)) throw new BgTaskError("PLATFORM_UNSUPPORTED", "supervisor stdio must support ref/unref");
+        pipe[method]();
+      }
+    };
+    return new SupervisorBackend(launch, activationId, {
+      input: child.stdin, output: child.stdout, closed: closed.signal, stderrTail,
+      onError: (listener) => { child.once("error", listener); return () => { child.off("error", listener); }; },
+      unref: () => reference("unref"), ref: () => reference("ref"),
+    }, pipeSession);
   }
 
   static async start(launch: SupervisorLaunch): Promise<SupervisorBackend> {
@@ -139,7 +168,32 @@ export class SupervisorBackend implements TaskBackend {
   }
 
   /** Reload replaces clients, not task ownership. The socket is scoped to this Pi process and session. */
-  static async attachOrStart(launch: SupervisorLaunch): Promise<SupervisorBackend> {
+  static async attachOrStart(launch: SupervisorLaunch, pipeSession?: PipeSession): Promise<SupervisorBackend> {
+    if (pipeSession) {
+      if (pipeSession.getSessionId() !== launch.sessionId) throw new BgTaskError("ACTIVATION_DISPOSED", "the session manager changed sessions");
+      const saved = pipeSession[pipeHandoff];
+      delete pipeSession[pipeHandoff];
+      if (saved && !saved.transport.closed.aborted) {
+        if (saved.sessionId !== launch.sessionId || saved.sidecar !== launch.sidecar) {
+          saved.transport.input.end();
+        } else {
+          saved.transport.ref();
+          const backend = new SupervisorBackend(launch, saved.activation, saved.transport, pipeSession);
+          backend.buffer = saved.buffer;
+          backend.nextId = saved.nextId;
+          saved.transport.output.resume();
+          try {
+            await backend.request("reattach", {}, DetachReplySchema);
+            return backend;
+          } catch (error) {
+            saved.transport.input.end();
+            await backend.exited;
+            if (!(error instanceof BgTaskError && (error.code === "SUPERVISOR_LOST" || error.code === "SHUTTING_DOWN"))) throw error;
+          }
+        }
+      }
+      return SupervisorBackend.greet(SupervisorBackend.launchProcess(launch, [], pipeSession));
+    }
     const address = supervisorSocketAddress(launch.sidecar);
     let socket: Socket;
     try {
@@ -154,11 +208,13 @@ export class SupervisorBackend implements TaskBackend {
       startup.transport.unref();
       socket = await SupervisorBackend.connect(address);
     }
+    const closed = new AbortController();
+    socket.once("close", () => closed.abort());
+    socket.on("error", () => {}); // Socket closure reports loss after the greeting.
     return SupervisorBackend.greet(new SupervisorBackend(launch, randomUUID(), {
-      input: socket, output: socket,
-      exited: new Promise<void>((resolve) => socket.once("close", () => resolve())),
-      onError: (listener) => socket.once("error", listener),
-      unref: () => { socket.unref(); },
+      input: socket, output: socket, closed: closed.signal, stderrTail: [],
+      onError: (listener) => { socket.once("error", listener); return () => { socket.off("error", listener); }; },
+      unref: () => { socket.unref(); }, ref: () => { socket.ref(); },
     }));
   }
 
@@ -196,11 +252,12 @@ export class SupervisorBackend implements TaskBackend {
   }
 
   private static async readGreeting(backend: SupervisorBackend): Promise<SupervisorBackend> {
+    let offError: (() => void) | undefined;
     const line = await new Promise<string>((resolve, reject) => {
       backend.greeting = { resolve, reject };
-      backend.transport.onError((e) => reject(new BgTaskError("CONFIG_MISSING", `cannot connect to supervisor: ${e.message}`)));
+      offError = backend.transport.onError((e) => reject(new BgTaskError("CONFIG_MISSING", `cannot connect to supervisor: ${e.message}`)));
       if (backend.lost) reject(backend.lost);
-    });
+    }).finally(() => offError?.());
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -227,7 +284,7 @@ export class SupervisorBackend implements TaskBackend {
   }
 
   get diagnostics(): string {
-    return this.stderrTail.join("\n");
+    return this.transport.stderrTail.join("\n");
   }
 
   get isLost(): boolean {
@@ -235,8 +292,8 @@ export class SupervisorBackend implements TaskBackend {
   }
 
   private remember(line: string): void {
-    this.stderrTail.push(line);
-    if (this.stderrTail.length > STDERR_LINES_KEPT) this.stderrTail.shift();
+    this.transport.stderrTail.push(line);
+    if (this.transport.stderrTail.length > STDERR_LINES_KEPT) this.transport.stderrTail.shift();
   }
 
   private markLost(error: BgTaskError): void {
@@ -366,18 +423,29 @@ export class SupervisorBackend implements TaskBackend {
 
   /** Explicit reload handoff; an unannounced connection loss still stops owned tasks. */
   async detach(): Promise<void> {
+    if (this.relinquished) throw this.lost;
+    this.listeners.clear();
+    this.lossListeners.clear();
     try {
       await this.request("detach", {}, DetachReplySchema);
+      if (this.pipeSession) {
+        this.releaseClient();
+        this.transport.unref();
+        const handoff = { sessionId: this.launch.sessionId, sidecar: this.launch.sidecar, activation: this.activationId,
+          transport: this.transport, buffer: this.buffer, nextId: this.nextId };
+        Object.defineProperty(this.pipeSession, pipeHandoff, { value: handoff, configurable: true });
+      }
     } finally {
-      this.listeners.clear();
-      this.lossListeners.clear();
-      this.transport.input.end();
-      await this.exited;
+      if (!this.relinquished) {
+        this.transport.input.end();
+        await this.exited;
+      }
     }
   }
 
   /** Graceful teardown: the supervisor stops owned tasks, commits outcomes, releases its lock, exits. */
   async shutdown(reason: ShutdownReason): Promise<void> {
+    if (this.relinquished) return;
     if (!this.lost) {
       try {
         await this.request("shutdown", { reason }, ShutdownReplySchema);

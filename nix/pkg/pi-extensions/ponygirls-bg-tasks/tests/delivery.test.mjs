@@ -435,11 +435,13 @@ test("switching or forking sessions never transfers task authority or notices", 
   assert.equal(forkedNotices.length, 0);
 });
 
-test("/reload preserves active tasks, their logs, and completion delivery", async (t) => {
+async function reloadPreservesActiveTasks(t) {
   const release = join(tempDir(t, "bg-reload-"), "release");
   const f = await setup(t, (r) => (r.index === 1 ? reply(spawnCall("s", `echo before; while [ ! -f '${release}' ]; do sleep 0.05; done; echo after`)) : isNotice(r) ? text("ack") : text("ok")));
   await f.rt.session.prompt("go");
   const [id] = taskIdsFromResults(f.rt.session);
+  const spawnResult = f.rt.session.sessionManager.getEntries().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "s");
+  assert.ok(id, JSON.stringify(spawnResult?.message.content));
   await waitFor(() => registry(f.rt.session)[id].logBytes > 0 || readFileSync(join(sidecarOf(f.rt.session), "tasks", id, "terminal.log"), "utf8").includes("before"), { message: "output" });
   for (let i = 0; i < 2; i++) {
     await f.rt.session.reload();
@@ -456,7 +458,25 @@ test("/reload preserves active tasks, their logs, and completion delivery", asyn
   assert.equal(deliveredEvents(f.rt.session).length, 1);
   assert.match(readFileSync(join(sidecarOf(f.rt.session), "tasks", id, "terminal.log"), "utf8"), /after/);
   assert.deepEqual(f.rt.errors, []);
-});
+}
+test("/reload preserves active tasks, their logs, and completion delivery", reloadPreservesActiveTasks);
+
+if (process.platform === "darwin") {
+  test("Darwin yolo reload uses inherited pipes when a pathname socket cannot fit", async (t) => {
+    const tmp = tempDir(t, "a".repeat(104));
+    const { TMPDIR, SMIND_SANDBOXED } = process.env;
+    try {
+      process.env.TMPDIR = tmp;
+      process.env.SMIND_SANDBOXED = "1";
+      await reloadPreservesActiveTasks(t);
+    } finally {
+      for (const [key, value] of Object.entries({ TMPDIR, SMIND_SANDBOXED })) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+}
 
 test("a task completing during reload is delivered by the replacement runtime", async (t) => {
   const release = join(tempDir(t, "bg-handoff-"), "release");
