@@ -9,7 +9,8 @@
 #      open: where migration 043 is of the difference no embedding space of the form `text` is registered, and where 040
 #      is no start retargeted. A row there ends the run `closed`: the texts close the way back. A previous release that
 #      has the gate of the stored form is then started once more, for the refusal that the texts give of it; one that
-#      has none is not started, as the texts say;
+#      has none is not started, as the texts say. Whether it has the gate is read from its source at PREVIOUS_REV (the
+#      sentence of that refusal, under chronicle/server/src/main) and from no migration number;
 #   3  the previous server on the upgraded database with no way back applied: refused with the texts' line, leaving
 #      nothing, where a migration of the difference says so; otherwise it starts;
 #   4  the ways back that the difference requires, the newest first, each as docs/operations.md gives it (the preflight,
@@ -153,9 +154,11 @@ WAYS_BACK = {
 # The one line of the previous release where it cannot start on a moved database (the sections of 034 and of 035).
 REFUSAL = 'chronicle failure stage=migrate code=jdbc-42809 error=JdbcFailure message="database-unavailable"'
 # The one line of a previous release that has the gate of the stored form, on a database with a space of the form `text`
-# ("The one-way step" of migration 043). Built from main, a release has the gate exactly when it has migration 041.
-GATE = ('chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an embedding space whose vectors are stored '
-        'in a form that this release does not know (text); start the release that registered it, or a later one"')
+# ("The one-way step" of migration 043), and the sentence of it that a release's source holds. Whether PREVIOUS_REV has
+# the gate is read from its source: main() looks for that sentence under chronicle/server/src/main of the commit. No
+# migration number says it: 0180e0218 has migration 041 and no gate.
+GATE_SENTENCE = 'this database holds an embedding space whose vectors are stored in a form that this release does not know'
+GATE = f'chronicle failure stage=migrate code=migration-required error=DomainError message="{GATE_SENTENCE} (text); start the release that registered it, or a later one"'
 # Whether the way back is still open: the statement of "The one-way step" of migration 043, and the statement and the
 # record of the one of migration 040. Each binds where its migration is of the difference.
 TEXT_SPACE = "SELECT id FROM ch_embedding_spaces WHERE vector_form='text'"
@@ -406,6 +409,11 @@ def main():
     print('difference - without a line in the table and without a down- script, taken as needing none:', needing_none, flush=True)
     required = sorted((number for number in difference if number in WAYS_BACK and WAYS_BACK[number][1]), reverse=True)
     sessions_move, tokens_move = 34 in difference, 35 in difference
+    # Whether the previous release has the gate of the stored form: its source has the refusal's sentence, or has not.
+    gate = subprocess.run(['git', 'grep', '-q', '-F', GATE_SENTENCE, PREVIOUS_REV, '--', 'chronicle/server/src/main'], capture_output=True, text=True, timeout=60)
+    if gate.returncode not in (0, 1):
+        not_covered(f'git grep of the gate\'s refusal in the source of PREVIOUS_REV: {gate.stderr.strip()[:300]}')
+    gated = gate.returncode == 0
     if 43 in previous and EARLIER_SPACE not in ('as-registered', 'piece'):
         refused('the previous release has migration 043: set EARLIER_SPACE to piece (the database\'s first embedding space was registered before migration 043, as a deployment\'s '
                 'is until its first change of the model: its row is planted before step 1) or to as-registered (the previous server registers it itself, in the form text)'
@@ -672,10 +680,10 @@ def main():
             if closed:
                 for reason in closed:
                     print('closed -', reason, flush=True)
-                if text_spaces and 41 in previous:
-                    refusal('step 2, closed', 'on a database with a space of the form text (it has the gate of the stored form)', GATE)
+                if text_spaces and gated:
+                    refusal('step 2, closed', 'on a database with a space of the form text (its source at PREVIOUS_REV has the refusal of the gate of the stored form)', GATE)
                 else:
-                    print('closed - the previous server is not started: ' + ('it has no gate of the stored form (it lacks migration 041), and the texts alone keep it from this database'
+                    print('closed - the previous server is not started: ' + ('it has no gate of the stored form (its source at PREVIOUS_REV has no such refusal), and the texts alone keep it from this database'
                                                                          if text_spaces else 'after a start that retargets no process of an earlier release is started'), flush=True)
                 raise Closed(closed)
             if 43 in difference:
