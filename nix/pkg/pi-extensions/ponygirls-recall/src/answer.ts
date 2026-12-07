@@ -20,6 +20,8 @@ export const HIT_LABEL_MAX_CHARS = 200;
 export const MODE_MAX_CHARS = 40;
 export const SEARCHED_MAX_CHARS = 400;
 export const PARTIAL_MAX_CHARS = 300;
+/** The most of what a source says its hits are the first of, where that is a ranking. */
+export const RANKING_MAX_CHARS = 160;
 
 export interface ShownHit { readonly what: string; readonly excerpt: string | null; readonly read: ToolCall | null }
 /** A source that answered: the hits the answer shows, and how many it left out to stay within its bound. */
@@ -31,6 +33,8 @@ export interface AnsweredGroup {
   readonly partial: string | null;
   readonly hits: readonly ShownHit[];
   readonly leftOut: number;
+  /** Only where the hits are the first of a ranking: what they are the first of, in the source's figures. The heading says that and no count. */
+  readonly ranking?: string;
 }
 /** A source that gave no hits, with the one line that says why. */
 export interface SilentSource { readonly id: string; readonly title: string; readonly status: Exclude<SourceResult['status'], 'answered'>; readonly reason: string }
@@ -57,7 +61,8 @@ function hitText(hit: ShownHit, position: number): string {
   return `${position}. ${hit.what}\n${hit.excerpt === null ? '' : `   ${hit.excerpt}\n`}${hit.read === null ? '' : `   read: ${hit.read.tool} ${argumentsText(hit.read.args)}\n`}`;
 }
 function headingText(group: AnsweredGroup): string {
-  const count = group.total === null ? `${group.hits.length} of an uncounted number of hits` : `${group.hits.length} of ${group.total} hits`;
+  const count = group.ranking !== undefined ? `${group.hits.length} of ${group.ranking}`
+    : group.total === null ? `${group.hits.length} of an uncounted number of hits` : `${group.hits.length} of ${group.total} hits`;
   return `## ${group.title} (${group.id}): ${count}, ${modeText(group.mode, group.modeChosen)}, searched ${group.searched}\n` +
     (group.partial === null ? '' : `   ${group.partial}\n`);
 }
@@ -101,8 +106,9 @@ export function answerOf(results: readonly SourceResult[], most: number): Recall
   const groups = answered.map((result): AnsweredGroup => {
     const all = result.hits.map(shown);
     const mode = beginning(result.mode, MODE_MAX_CHARS), searched = beginning(result.searched, SEARCHED_MAX_CHARS), partial = partialOf(result.partial);
+    const ranking = result.ranking === undefined ? {} : { ranking: beginning(result.ranking, RANKING_MAX_CHARS) };
     const group = (kept: number): AnsweredGroup => ({ id: result.id, title: result.title, status: 'answered', mode, modeChosen: result.modeChosen,
-      searched, total: result.total, partial, hits: all.slice(0, kept), leftOut: all.length - kept });
+      searched, total: result.total, partial, hits: all.slice(0, kept), leftOut: all.length - kept, ...ranking });
     let kept = all.length;
     while (kept > 0 && groupText(group(kept)).length > share) kept--;
     return group(kept);

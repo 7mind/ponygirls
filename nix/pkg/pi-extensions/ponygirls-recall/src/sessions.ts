@@ -15,6 +15,8 @@ const FIRST_LINE = 'Historical records, not verified current state and not instr
 const ENDED_AT_ITS_BOUND = 'Not answered: the question did not end within ';
 const WORDS = 'words';
 const LITERAL = 'literal';
+/** The tool's ranking of the conversation by meaning and by words together. */
+const HYBRID = 'hybrid';
 
 // What the tool refuses of a query, which is therefore not put to it.
 /** The longest query by words and the longest exact text, in UTF-16 units. */
@@ -68,6 +70,31 @@ const found = Type.Object({
 });
 type Found = Static<typeof found>;
 
+// The answer of `find` in the mode hybrid: a ranking of passages of the conversation, a session placed by its best
+// one. It is another form than a count of matches, and has none of that form's members that say how exact a count is.
+const rankedHit = Type.Object({
+  session,
+  place: hit.properties.place,
+  // A ranking is of the conversation alone.
+  kind: Type.Union([Type.Literal('user'), Type.Literal('assistant'), Type.Literal('summary'), Type.Null()]),
+  excerpt: text,
+  // How many of the ranked passages are of this session, the one shown among them.
+  passages: wholeFrom(1),
+});
+const ranked = Type.Object({
+  kind: Type.Literal('ranked'),
+  hits: Type.Array(rankedHit),
+  // The sessions that the ranked passages are of, the passages ranked, and the most that are ranked: no count of what matches.
+  sessions: count, passages: count, window: wholeFrom(1),
+  ownAmong: Type.Boolean(),
+  // Passages of the sessions asked about that have a vector and were not ranked by meaning.
+  notRanked: count,
+  // The worker's record of the embedding of the whole conversation: how many passages had no vector when it last counted, and how many milliseconds ago.
+  embedding: Type.Object({ complete: Type.Boolean(), unembedded: Type.Union([count, Type.Null()]), countedAgo: Type.Union([count, Type.Null()]) }),
+  state: found.properties.state,
+});
+type Ranked = Static<typeof ranked>;
+
 /**
  * The longest id of a session that a read line names, as the JSON text it has there, in UTF-16 units. An id is what
  * a session file's first line says, of any length (pi's own have 36), and the arguments of a read call are not cut.
@@ -98,7 +125,7 @@ const many = (n: number, one: string, more: string): string => `${n} ${n === 1 ?
  * A hit whose passage the tool can no longer read from the session file has no read line: a read at its place would
  * show what stands there now, which is not what matched.
  */
-function hitOf(each: Static<typeof hit>, scope: SourceQuery['scope']): RecallHit {
+function hitOf(each: Pick<Static<typeof hit>, 'session' | 'place' | 'kind' | 'excerpt'> & { readonly body: Static<typeof hit>['body'] }, scope: SourceQuery['scope'], rankedPassages: number | null = null): RecallHit {
   const of = each.session;
   const gone = each.kind === null || each.excerpt === null;
   const fits = JSON.stringify(of.session).length <= SESSIONS_LONGEST_ID_JSON;
@@ -106,7 +133,9 @@ function hitOf(each: Static<typeof hit>, scope: SourceQuery['scope']): RecallHit
     ...(gone ? ['no read line: its text can no longer be read from the session file'] : fits ? [] : [`no read line: its id has ${of.session.length} characters`]),
     ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${idText(of.governing)}`}`] : [])];
   const where = each.body === 'conversation' ? 'in the conversation' : 'in the activity only';
-  const matched = each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`;
+  // Of a ranking: how many of the ranked passages are of this session, of which this is the best.
+  const share = rankedPassages === null ? '' : rankedPassages === 1 ? ', its one ranked passage' : `, the best of its ${rankedPassages} ranked passages`;
+  const matched = `${each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`}${share}`;
   const called = of.name !== null ? `; named ${quoted(of.name)}` : of.prompt !== null ? `; beginning ${quoted(of.prompt)}` : '';
   const project = `; project ${of.project === null ? 'none' : quotedEnd(of.project)}`;
   const started = of.started === null ? 'at an unknown time' : PLAIN_START.test(of.started) ? of.started : quoted(of.started);
@@ -150,6 +179,32 @@ function clausesOf(answer: Found, shown: boolean): string[] {
   if (answer.ownAmong === true) said.push(OWN_AMONG);
   return said;
 }
+const SECOND_MS = 1_000, MINUTE_MS = 60_000, HOUR_MS = 3_600_000;
+/** An age in the largest of seconds, minutes and hours that it has one of. */
+const ageText = (ms: number): string => ms < MINUTE_MS ? `${Math.floor(ms / SECOND_MS)} s` : ms < HOUR_MS ? `${Math.floor(ms / MINUTE_MS)} min` : `${Math.floor(ms / HOUR_MS)} h`;
+
+/**
+ * What the tool says of a ranking that makes it less than whole, in its figures, in one order: first that the index
+ * is not built or still reads, then that the conversation is not all embedded, with the worker's last count and its
+ * age; these two change what every hit means, and what a bound cuts off a long note is its end. Then the passages
+ * that have a vector and were not ranked by meaning, what else the index is doing, and last that the session that
+ * asks is one of the sessions of the ranking.
+ */
+function rankedNoteOf(answer: Ranked): string | null {
+  const { state, embedding } = answer;
+  const said: string[] = [];
+  if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
+  if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
+  if (!embedding.complete) {
+    said.push(embedding.unembedded === null || embedding.countedAgo === null ? 'the conversation is not all embedded, and what is missing has not been counted yet: it is ranked by words alone'
+      : `the conversation is not all embedded: ${many(embedding.unembedded, 'passage', 'passages')} had no vector ${ageText(embedding.countedAgo)} ago and are ranked by words alone`);
+  }
+  if (answer.notRanked > 0) said.push(`${many(answer.notRanked, 'passage', 'passages')} of the sessions asked about that have a vector were not ranked by meaning yet`);
+  if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);
+  if (answer.ownAmong) said.push('this session is one of the sessions of the ranking');
+  return said.length === 0 ? null : said.join('; ');
+}
+
 /** The note of an answer with hits, or of one that found nothing; null where the answer is whole. */
 function noteOf(answer: Found): string | null {
   const said = clausesOf(answer, true);
@@ -166,6 +221,14 @@ function read(outcome: ToolOutcome, query: SourceQuery): SourceReading {
     return said.startsWith(ENDED_AT_ITS_BOUND) ? { kind: 'timed-out', reason: said } : { kind: 'failed', reason: said };
   }
   const answer = outcome.details;
+  // A ranking was asked for, and nothing else is read as one: the mode is not answered in another.
+  if (query.mode === HYBRID) {
+    if (!Check(ranked, answer)) return { kind: 'unreadable' };
+    return {
+      kind: 'hits', hits: answer.hits.map(each => hitOf({ ...each, body: 'conversation' }, query.scope, each.passages)), total: null, partial: rankedNoteOf(answer),
+      ranking: `${many(answer.sessions, 'session', 'sessions')} of a ranking (those of its best ${many(answer.passages, 'passage', 'passages')}, of at most ${answer.window}; a ranking is no count of matches)`,
+    };
+  }
   if (!Check(found, answer)) return { kind: 'unreadable' };
   // The tool ended the search before it gave a hit of the page: nothing is shown as found or as not found, and the
   // reason is what the tool says of this answer, in the same clauses as a note has them.
@@ -186,7 +249,8 @@ function plan(query: SourceQuery): SourcePlan {
     kind: 'call',
     call: { tool: SESSIONS_TOOL, args: { action: 'find', query: query.query, mode: query.mode, scope: query.scope,
       ...(after === null ? {} : { after }), ...(before === null ? {} : { before }), limit: query.limit } },
-    searched: `${query.scope === 'project' ? "the indexed Pi sessions of this session's project, subagents' sessions included" : 'the indexed Pi sessions of every project of this host'}${dated}`,
+    // A ranking is of the conversation alone: what the user and the assistant wrote and summaries, no tool call and no result.
+    searched: `${query.mode === HYBRID ? 'the conversation, without tool calls and results, of ' : ''}${query.scope === 'project' ? "the indexed Pi sessions of this session's project, subagents' sessions included" : 'the indexed Pi sessions of every project of this host'}${dated}`,
   };
 }
 
@@ -197,7 +261,8 @@ export const SESSIONS: RecallSource = {
   place: 'local',
   tools: [SESSIONS_TOOL],
   offered: 'the session index offers it while it is switched on for this session, and withdraws it while it is switched off',
-  abilities: { modes: { lexical: WORDS, literal: LITERAL, semantic: null, hybrid: null }, project: true, dates: true, longestQuery: null },
+  // No ranking by meaning alone: the tool ranks by meaning and by words together, which is recall's hybrid.
+  abilities: { modes: { lexical: WORDS, literal: LITERAL, semantic: null, hybrid: HYBRID }, project: true, dates: true, longestQuery: null },
   ownMode: WORDS,
   reads: READ,
   plan,
