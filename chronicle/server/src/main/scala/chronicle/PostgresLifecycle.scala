@@ -37,7 +37,7 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
   * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them.
   *
-  * The first phase also makes the index of a list's place (migration 041, `placeIndex`) on a table of lists within
+  * The first phase also makes the index of a list's place (migration 042, `placeIndex`) on a table of lists within
   * `startupPlaceIndexBytes`, and leaves its expression without planner statistics: where it finds the index with
   * another statistics target, or with statistics that an `ANALYZE` stored, it sets the target and removes the
   * statistics, and `report` receives a line for each once the whole start succeeded, as it receives the start's
@@ -279,7 +279,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       val rows=PostgresLifecycle.notCarriableRows.findFirstMatchIn(String.valueOf(refused.getMessage)).map(_.group(1)).getOrElse(throw refused)
       throw DomainError("migration-required",PostgresLifecycle.tokensRefused(rows))
     }
-  /** Migration 041 builds [[Database.placeIndex]] inside the start's transaction only on a heap of at most
+  /** Migration 042 builds [[Database.placeIndex]] inside the start's transaction only on a heap of at most
     * `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an invalid one (an
     * interrupted concurrent build) at any size, refuse the start with the operator's psql commands, which are the
     * build and the statistics target of the index's expression ([[Database.placeIndexUnmeasured]]). The table is
@@ -292,7 +292,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(index!="invalid","migration-required",s"index ${Database.placeIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.placeIndex}; $build")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_words has $bytes bytes, more than the $inlineBytes a start builds index ${Database.placeIndex} on; before starting this release, $psql $build")
   }
-  /** The index of a list's place (migration 041) and the state the statements that read through it need of it: no
+  /** The index of a list's place (migration 042) and the state the statements that read through it need of it: no
     * planner statistics of its expression, now and after any `ANALYZE`. Returns the lines of what it corrected.
     *
     * The gate ([[requirePlaceIndex]]) was asked once before the start's first migration; it is asked here again, for
@@ -324,10 +324,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     def state(): (Boolean,Option[Int],Int) = Sql.one(c,s"SELECT coalesce((SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid=$own),false),(SELECT a.attstattarget FROM pg_attribute a WHERE a.attrelid=$own AND a.attnum=1),(SELECT count(*) FROM pg_stats st WHERE st.schemaname=current_schema() AND st.tablename=?)",
       Database.placeIndex,Database.placeIndex,Database.placeIndex)(r => (r.getBoolean(1),Option(r.getObject(2)).map(_ => r.getInt(2)),r.getInt(3))).get
     requirePlaceIndex(c,startupPlaceIndexBytes)
-    if(state()==(true,Some(0),0)) { migrate(c,"041_search_words_place.sql"); Nil } else {
+    if(state()==(true,Some(0),0)) { migrate(c,"042_search_words_place.sql"); Nil } else {
       Sql.exec(c,"LOCK TABLE ch_search_words IN SHARE MODE")
       requirePlaceIndex(c,startupPlaceIndexBytes)
-      migrate(c,"041_search_words_place.sql")
+      migrate(c,"042_search_words_place.sql")
       val (_,target,stored)=state()
       val retargeted=if(target.contains(0)) Nil else {
         Sql.exec(c,Database.placeIndexUnmeasured)

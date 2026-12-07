@@ -177,7 +177,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     val byScript=state(config)
     assertEquals(headsWithoutLists(config),0)
     db.initialize()
-    // What the script builds is what a start builds of migration 036. The index of a list's place (migration 041)
+    // What the script builds is what a start builds of migration 036. The index of a list's place (migration 042)
     // stands on 036's table and went with it; the script does not build it, the start that follows does (unit U10).
     assertEquals(byStart.objects.count(_==placeBuilt),1)
     assertEquals(byScript,byStart.copy(objects=byStart.objects.filterNot(_==placeBuilt)))
@@ -642,7 +642,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     complete(config,130)
     val applied=downScript(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan.value("DOWN036.plan"))
     assertEquals((applied.exit,applied.last),(0,"DOWN036.result|applied"),applied.all)
-    // The table took the index of a list's place (migration 041) with it; the ledger keeps its row 41, and the
+    // The table took the index of a list's place (migration 042) with it; the ledger keeps its row 42, and the
     // start below builds the index again (unit U10).
     val place="CREATE INDEX ch_search_words_place ON public.ch_search_words USING btree (uuid_send(session_id), ordinal)"
     assert(without("indexes")(place))
@@ -657,7 +657,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     complete(config,135)
   }}
 
-  // The index on a list's place (migration 041; the word-search specification, section 11): the start's gate, the
+  // The index on a list's place (migration 042; the word-search specification, section 11): the start's gate, the
   // operator's commands, and the expression without planner statistics.
 
   /** A start of `db` with `bound` for the index of a list's place and the production's other bounds; the lines it
@@ -694,7 +694,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
   test("specified: a start builds the index of a list's place with the statistics target 0 of its expression, and an ANALYZE stores no statistics of it") { started { (config,db) =>
     assertEquals(Database.placeIndex,"ch_search_words_place")
     // On an empty database: built by the start, in the start's transaction, with the target.
-    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=41")),(placeSettled,1))
+    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=42")),(placeSettled,1))
     planted(config,generation(config,db),1,401)
     complete(config,400)
     admin(config,"ANALYZE ch_search_words")
@@ -708,7 +708,7 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     // The index gone and the ledger's row there (the down-script of migration 036 leaves that: it drops the table):
     // a start builds it again within the bound.
     operator(config,"DROP INDEX CONCURRENTLY ch_search_words_place")
-    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=41")),(None,1))
+    assertEquals((place(config),count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=42")),(None,1))
     assertEquals(placeStart(config,db,Database.startupPlaceIndexBytes),Nil)
     assertEquals(place(config),placeSettled)
     admin(config,"ANALYZE ch_search_words")

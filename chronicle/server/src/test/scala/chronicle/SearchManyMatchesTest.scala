@@ -1284,7 +1284,7 @@ final class SearchManyMatchesTest extends munit.FunSuite {
     assertEquals(searches.unchanged("a",lexical(word))(List((0,2)),windows)((0,2))._1,16)
   }}
 
-  // The index on a list's place (owner decision Q93; migration 041): the forms of the statement for many matches
+  // The index on a list's place (owner decision Q93; migration 042): the forms of the statement for many matches
   // that read the lists through it ([[Ranked.Placed]]), the scoped statement for few matches, the working memory.
 
   /** A generated archive whose matching rows hold further words, for texts of two and of three words: every

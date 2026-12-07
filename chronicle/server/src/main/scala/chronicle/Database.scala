@@ -100,7 +100,7 @@ object Database {
     * a passage, the metadata lists of 50,000 heads about 7 s at 0.14 ms. */
   val startupWordRows: Int = 10000
   val startupWordHeads: Int = 50000
-  /** The index of migration 041 on a list's place: its session, as the bytes `uuid_send` gives the id, and its
+  /** The index of migration 042 on a list's place: its session, as the bytes `uuid_send` gives the id, and its
     * ordinal. The statements for many matches of the MCP search read through it ([[PostgresSearch.statement]],
     * [[Ranked.Placed]]). It is on the expression and not on `session_id` so that no statement of a release before it
     * can use it: the operator builds it beside the serving release, and an index on the column itself changed the

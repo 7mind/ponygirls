@@ -373,7 +373,7 @@ final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: 
   Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0,"config","invalid lexical ranking")
 }
 /** Whether a search whose text takes the statement for many matches is sent the forms of that statement that read
-  * the lists through the index of a list's place ([[Ranked.Placed]]; [[Database.placeIndex]], migration 041).
+  * the lists through the index of a list's place ([[Ranked.Placed]]; [[Database.placeIndex]], migration 042).
   * `Sent`: the product ([[LexicalRanking.production]]; nothing of a configuration or of a request sets it).
   * `Withheld`: every such search is sent the statement that reads every matching row ([[Ranked.Many]]), which the
   * product keeps for a text with a phrase and for one without an indexable part; a suite takes it as the oracle of
@@ -569,7 +569,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * `ranked` ([[Ranked]]; `many` above is `Many`). What is said of the statement for many matches so far is `Many`:
     * it reads the row of every matching list, which for a word in most lists is most rows of the table. `Placed`
     * reads the lists of the reader's sessions through the index of a list's place ([[Database.placeIndex]],
-    * migration 041), intersected with the word index, and picks the same pieces (owner decision Q93):
+    * migration 042), intersected with the word index, and picks the same pieces (owner decision Q93):
     *
     *  - Without a scope, for a text without a phrase: the first step comes first and is one read through both
     *    indexes: `below` is the matching rows at an ordinal below W of the corpus' sessions. Then a gate (owner
