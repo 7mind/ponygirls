@@ -105,7 +105,7 @@ export const size = formatBytes;
  * change out; any member of pi that is not scripted here throws. `home` is the user's home as the panes are given
  * it: by default one that holds nothing of a test, so that a pane shows the paths of the test whole.
  */
-export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME, meaning = readMeaning }) {
+export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DAY }, index = null, home = NO_HOME, meaning = readMeaning, root = join(agentDir, ROOT_NAME) }) {
   const manager = SessionManager.inMemory();
   const commands = new Map(), handlers = new Map(), notices = [], panes = [], written = [], asked = [], readings = [], entriesAppended = [], selections = [];
   const bus = new EventEmitter();
@@ -126,7 +126,6 @@ export function harness({ agentDir, cwd, trusted = true, clock = { now: () => DA
     used.push(name);
     return target[name];
   } });
-  const root = join(agentDir, ROOT_NAME);
   registerSessionIndexPanes(pi, {
     configuration: sessionIndexSwitch(pi, agentDir), agentDirectory: agentDir, root, home,
     half: () => state.half, found: () => state.found,
