@@ -529,6 +529,12 @@ test('real Pi, the session index switched on: one recall has its group with hits
   const meaning = await recallOf(f, 'meaning', { mode: 'semantic' });
   assert.deepEqual(meaning.details.silent, [{ id: 'sessions', title: 'Session index', status: 'not-applicable', reason: 'it cannot search in mode semantic; it has lexical, hybrid, literal' }]);
   assert.deepEqual(f.seen.slice(before).map(call => call.tool), [RECALL_TOOL], 'no nested call');
+  // The tool's ranking by meaning and words, in an account that names no embedding service: the real tool refuses, and
+  // the source could not be searched, with the tool's reason; the hits that the same words have in mode words are not shown.
+  const ranked = await recallOf(f, 'ranked', { mode: 'hybrid' });
+  assert.deepEqual(f.seen.filter(call => call.parent === ranked.toolCallId).map(call => [call.tool, call.input]), [[SESSIONS_TOOL, { action: 'find', query: 'kestrel gateway', mode: 'hybrid', scope: 'project', limit: 10 }]]);
+  assert.equal(ranked.content[0].text, `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): failed; Not answered: mode "hybrid" is not available: no embedding service is configured in this account's search settings; modes "words" and "literal" need no embedding service.\n`);
+  assert.deepEqual([ranked.isError, ranked.details.groups], [false, []]);
   // The pane's row of this source, and the same as text: one more row, by the pane's own model.
   const model = recallPaneModel(SOURCES, toolsNow(api), SOURCES.map(source => ({ id: source.id, calls: NO_CALLS, hits: 0, last: null })), 0);
   assert.deepEqual(model.sources.map(row => row.title), ['Haystack', 'Historian', 'Session index', 'Chronicle', 'Context archive', 'Manure', 'Blabber']);
