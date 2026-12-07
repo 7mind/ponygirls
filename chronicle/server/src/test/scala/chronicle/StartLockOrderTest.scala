@@ -313,14 +313,17 @@ final class StartLockOrderTest extends munit.FunSuite {
   test(s"A10: an Archive read with operands that are ranked by meaning, on a space of the form ${form.toString.toLowerCase}, asks for the tables that a start locks in the order of the release before the forms: a browse and a source search, with one operand and with two, in semantic and in hybrid mode, with a restriction, under the production budget and with a first pass of one tuple") { reading(form) { (store,db,transactions) =>
     searchable(store,db)
     val vector=turned(0.0,0.0)
-    val expressions=List("mode:semantic needle" -> browseSemanticOrder,"project:project mode:semantic needle" -> browseSemanticOrder,"needle" -> browseHybridOrder,"needle own" -> browseHybridOrder)
-    val obtained=for((budget,value) <- budgets; index=new PostgresArchiveIndex(db,store.postgres,store.config,value); (expression,_) <- expressions; source <- List(false,true)) yield {
+    // Each expression with the number of its operands, which the case asserts of it. Since the word search's terms
+    // what is typed together is one operand, with one leg; two operands are joined by a written operator.
+    val expressions=List(("mode:semantic needle",1,browseSemanticOrder),("project:project mode:semantic needle",1,browseSemanticOrder),("needle",1,browseHybridOrder),("needle AND own",2,browseHybridOrder))
+    val obtained=for((budget,value) <- budgets; index=new PostgresArchiveIndex(db,store.postgres,store.config,value); (expression,operands,_) <- expressions; source <- List(false,true)) yield {
       val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      assertEquals(parsed.textOperands.size,operands,s"the operands of `$expression`")
       val vectors=parsed.textOperands.map(ArchiveVector(_,vector))
       val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,vectors,ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> taken
     }
-    val pinned=for((budget,_) <- budgets; (expression,order) <- expressions; source <- List(false,true)) yield
+    val pinned=for((budget,_) <- budgets; (expression,_,order) <- expressions; source <- List(false,true)) yield
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
     assertEquals(obtained.toMap,pinned.toMap)
   }}
