@@ -220,7 +220,7 @@ try {
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
       await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
+      await page.getByText('Up to 1000 published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
       await page.keyboard.press('Escape');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
@@ -289,7 +289,7 @@ try {
     assert.equal(await link(first, TITLE(1)).getAttribute('href'), `#/session/${fixture.session.id}?rev=${fixture.session.revision}`); await context.close();
   });
   await group('mixed HEAD literals and published semantic witnesses keep independent context reads and session links', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = mixedPins; });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = mixedPins; }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first();
     const literal = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), published = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
@@ -302,7 +302,7 @@ try {
     assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
   });
   await group('the place of a word in a published piece is a text match: its hint names it, its context is read at the published pin and its link lands on the span in the published view', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = wordPlace; });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = wordPlace; }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first(), word = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), piece = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
     await word.locator('mark').first().waitFor(); assert.equal(await word.locator('mark').first().textContent(), 'Separate ');
@@ -317,7 +317,7 @@ try {
     assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
   });
   await group('session links keep the complete pin: published and archive-only views of one revision stay distinct and decode back', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => mixedPins(result.with({ page: result.page.with({ rows: result.page.rows.map(row => row.with({ head: row.head.with({ revision: 1, indexedRevision: 1, view: new api.ContentView(1, undefined) }) })) }) })); });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => mixedPins(result.with({ page: result.page.with({ rows: result.page.rows.map(row => row.with({ head: row.head.with({ revision: 1, indexedRevision: 1, view: new api.ContentView(1, undefined) }) })) }) })); }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first(), published = await hits(first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`)).getAttribute('href'), archiveOnly = await hits(first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`)).getAttribute('href');
     assert.notEqual(published.replace(/at=[^&]*&find=[^&]*&/, ''), archiveOnly.replace(/at=[^&]*&find=[^&]*&/, ''), 'the same revision with and without a generation gives different links');

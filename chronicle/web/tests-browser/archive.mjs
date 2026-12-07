@@ -277,11 +277,11 @@ try {
     assert.equal(await query(page).inputValue(), 'yolo-profile:');
     await button(page, 'Search syntax').click();
     const help = await page.locator('.expression-help-content:visible').innerText();
-    for (const pattern of [/NOT text/, /literal substring/, /not proof/, /recorded subagent ID/, /yolo-profile:.*case-sensitive.*recorded source-root claim, not launch attestation/s]) assert.match(help, pattern);
+    for (const pattern of [/NOT term/, /literal substring/, /not proof/, /recorded subagent ID/, /yolo-profile:.*case-sensitive.*recorded source-root claim, not launch attestation/s]) assert.match(help, pattern);
     await page.keyboard.press('Escape');
     await archiveRead(page, fixture, () => submit(page, '(original source) mode:hybrid'));
     await counter(page).filter({ hasText: /^1 conversation · all loaded$/ }).waitFor();
-    await button(page, 'Search syntax').click(); await page.getByText(/This result uses up to 1000 authorized published chunks per distinct text operand/).waitFor();
+    await button(page, 'Search syntax').click(); await page.getByText(/This result uses up to 1000 authorized published chunks per distinct term/).waitFor();
     assert.match(await page.locator('.expression-help-content:visible').textContent(), /not a row limit.*total is exact under those bounded candidate sets/);
     await page.keyboard.press('Escape');
     await archiveRead(page, fixture, () => submit(page, '(original source) mode:lexical'));
@@ -426,7 +426,7 @@ try {
     fixture.archiveRows = []; await submit(page, 'project:"atlantis"'); await listState(page, 'empty').waitFor();
     assert.equal(await main(page).getByRole('button', { name: 'Search syntax', exact: true }).count(), 1, 'one Search syntax control');
     await listState(page, 'empty').getByRole('button', { name: 'Show search syntax', exact: true }).click();
-    assert.match(await page.locator('.expression-help-content:visible').innerText(), /NOT text/); await page.keyboard.press('Escape');
+    assert.match(await page.locator('.expression-help-content:visible').innerText(), /NOT term/); await page.keyboard.press('Escape');
     fixture.archiveFailure = 'Synthetic archive outage'; await button(page, 'Refresh archive').click();
     const notice = main(page).getByRole('alert').filter({ hasText: 'Synthetic archive outage' }); await notice.waitFor();
     await notice.getByRole('button', { name: 'Connection details', exact: true }).click();
