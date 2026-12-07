@@ -567,7 +567,7 @@ class ProviderBackoffClassificationTest extends munit.FunSuite {
     for(backoff <- List(false,true)) scenario(backoff=backoff) { s =>
       s.stub.chat=_ => 503
       val http=ProviderBackoffFixtures.http(s.client,s.config)
-      val error=http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),s.config.annotation.endpoint,s.config.annotation.credentialFile,1,65536,io.circe.Json.obj()).attempt.unsafeRunSync().left.toOption.get
+      val error=http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),s.config.annotation.endpoint,s.config.annotation.credentialFile,1,65536,io.circe.Json.obj()).attempt.unsafeRunSync().left.toOption.get
       val (code,detail)=error match { case DomainError(code,detail) => (code,detail); case other => fail(s"not a DomainError: $other") }
       assertEquals((code,detail),("model-http","model returned HTTP 503"))
       if(backoff) assertEquals(ProviderBackoff.status(error),Some(503)) else assertEquals(error.getClass,classOf[DomainError])

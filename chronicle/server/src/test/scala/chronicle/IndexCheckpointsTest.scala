@@ -336,7 +336,7 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     val stored=store.db.transaction(c => Sql.one(c,"SELECT input_hash FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Annotation' AND window_ordinal=2 AND part=0",claim.jobId,claim.runId)(_.getString(1))).get
     assertEquals(stored,own.inputHash)
     val decision=PublishedDecisions.Stored(claim.jobId,claim.runId,2,stored)
-    def verified(of: Claim,named: PublishedDecisions.Stored,input: Json): Boolean = store.db.transaction(PublishedDecisions.verified(_,of,named,input))
+    def verified(of: Claim,named: PublishedDecisions.Stored,input: Json): Boolean = store.db.transaction(c => PublishedDecisions.verified(PublishedDecisions.asking(c),of.sessionId,of.profile,PublishedDecisions.noCandidates,named,input))
     val space=IndexProfileCatalog.current(fixture.copy(embedding=fixture.embedding.copy(revision="another-space")))
     val identity=IndexProfileCatalog.current(fixture.copy(annotation=fixture.annotation.copy(model="another-annotation-model")))
     store.db.transaction { c => space.register(c); identity.register(c) }

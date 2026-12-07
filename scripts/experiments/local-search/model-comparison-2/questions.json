@@ -1,0 +1,504 @@
+{
+ "author": "G, U and N (and x-1) are questions of the earlier canaries, word for word, G with a sentence before them that says where to look; M, P, X, the Blabber questions and their content are new, written before the protocol was committed: the development half first, the held-out half last. No pilot and no probe asks a held-out question.",
+ "questions": [
+  {
+   "id": "g-1",
+   "class": "G",
+   "half": "dev",
+   "source": "haystack",
+   "question": "Look in shared memory (Haystack). Which label on a merge request keeps the Rites reviewer from reviewing it?",
+   "gold": "rites-skip-review",
+   "from": "recall-canary-2 y5",
+   "prefix": "Look in shared memory (Haystack)."
+  },
+  {
+   "id": "g-2",
+   "class": "G",
+   "half": "dev",
+   "source": "historian",
+   "question": "Look in the Historian's journal of this project. From which environment variable does the Rites worker read the depth of its clones?",
+   "gold": "RITES_CLONE_DEPTH",
+   "from": "recall-canary-2 h3",
+   "prefix": "Look in the Historian's journal of this project."
+  },
+  {
+   "id": "g-3",
+   "class": "G",
+   "half": "dev",
+   "source": "chronicle",
+   "question": "Look in Chronicle, the archive of earlier agent sessions. Which palette entry did an earlier session choose for the badge of Tokemon when the quota is exhausted?",
+   "gold": "ember-red",
+   "from": "recall-canary-2 c3",
+   "prefix": "Look in Chronicle, the archive of earlier agent sessions."
+  },
+  {
+   "id": "g-4",
+   "class": "G",
+   "half": "dev",
+   "source": "manure",
+   "question": "Look among the artifacts in Manure. Which series tag does the artifact with the dataset of the Haystack importer's throughput carry?",
+   "gold": "importer-bench-3",
+   "from": "recall-canary-2 m2",
+   "prefix": "Look among the artifacts in Manure."
+  },
+  {
+   "id": "g-5",
+   "class": "G",
+   "half": "held",
+   "source": "sessions",
+   "question": "Look in the index of the earlier Pi sessions of this machine. Which commit fixed the standings rounding, by the output of git log in an earlier session?",
+   "gold": "7c41e9d",
+   "from": "session-recall-canary t2",
+   "session": "t07",
+   "prefix": "Look in the index of the earlier Pi sessions of this machine."
+  },
+  {
+   "id": "g-6",
+   "class": "G",
+   "half": "held",
+   "source": "haystack",
+   "question": "Look in shared memory (Haystack). To which bucket is an artifact of Manure moved when nobody has opened it for ninety days?",
+   "gold": "manure-cold-tier-b2",
+   "from": "recall-canary-2 y6",
+   "prefix": "Look in shared memory (Haystack)."
+  },
+  {
+   "id": "g-7",
+   "class": "G",
+   "half": "held",
+   "source": "blabber",
+   "question": "Look in the Blabber chat rooms. Who has the key of the cage in the server room this month?",
+   "gold": "Varga",
+   "from": "new",
+   "place": "blabber:cage-key",
+   "prefix": "Look in the Blabber chat rooms."
+  },
+  {
+   "id": "g-8",
+   "class": "G",
+   "half": "held",
+   "source": "chronicle",
+   "question": "Look in Chronicle, the archive of earlier agent sessions. In which table did an earlier session find the dead rows that made the database of Chronicle grow?",
+   "gold": "chunk_annotation_staging",
+   "from": "recall-canary-2 c5",
+   "prefix": "Look in Chronicle, the archive of earlier agent sessions."
+  },
+  {
+   "id": "u-1",
+   "class": "U",
+   "half": "dev",
+   "source": "haystack",
+   "question": "To which file does the nightly export of Haystack write its records?",
+   "gold": "haystack-export-ledger",
+   "from": "recall-canary-2 y1"
+  },
+  {
+   "id": "u-2",
+   "class": "U",
+   "half": "dev",
+   "source": "historian",
+   "question": "In an earlier session on this project, to which directory was the weight cache of the embedding server moved?",
+   "gold": "embedding-weights",
+   "from": "recall-canary-2 h1"
+  },
+  {
+   "id": "u-3",
+   "class": "U",
+   "half": "dev",
+   "source": "sessions",
+   "question": "To which bucket does the nightly export of tallyboard go, as an earlier session decided?",
+   "gold": "tally-exports-eu2",
+   "from": "session-recall-canary c1",
+   "session": "t01"
+  },
+  {
+   "id": "u-4",
+   "class": "U",
+   "half": "dev",
+   "source": "chronicle",
+   "question": "Under which alias was the preview of the Inbox dashboard reached on the home network, in an earlier session?",
+   "gold": "inbox-preview-lan",
+   "from": "recall-canary-2 c4"
+  },
+  {
+   "id": "u-5",
+   "class": "U",
+   "half": "dev",
+   "source": "archive",
+   "question": "In the tools explorer catalog code, which delivery does `deliveryOf` return for an active tool that is not declared?",
+   "gold": "next-request",
+   "from": "recall-canary-2 a2"
+  },
+  {
+   "id": "u-6",
+   "class": "U",
+   "half": "dev",
+   "source": "manure",
+   "question": "Under which name is the report of Blabber's load test kept as an artifact?",
+   "gold": "blabber-soak-w47-report",
+   "from": "recall-canary-2 m1"
+  },
+  {
+   "id": "u-7",
+   "class": "U",
+   "half": "dev",
+   "source": "blabber",
+   "question": "Which unit renews the certificates of staging?",
+   "gold": "cert-renew-staging-weekly",
+   "from": "new",
+   "place": "blabber:staging-certificates"
+  },
+  {
+   "id": "u-8",
+   "class": "U",
+   "half": "held",
+   "source": "haystack",
+   "question": "Which unit restarts the embedding server when its GPU has fallen off the bus?",
+   "gold": "embedding-gpu-watchdog",
+   "from": "recall-canary-2 y3"
+  },
+  {
+   "id": "u-9",
+   "class": "U",
+   "half": "held",
+   "source": "historian",
+   "question": "Which proxy setting was switched off to stop large Manure uploads from stalling?",
+   "gold": "proxy_request_buffering",
+   "from": "recall-canary-2 h2"
+  },
+  {
+   "id": "u-10",
+   "class": "U",
+   "half": "held",
+   "source": "sessions",
+   "question": "Which test function failed when an earlier session ran the tests of the fixtures module?",
+   "gold": "test_postponed_fixture_rollover",
+   "from": "session-recall-canary t3",
+   "session": "t09"
+  },
+  {
+   "id": "u-11",
+   "class": "U",
+   "half": "held",
+   "source": "chronicle",
+   "question": "Which lock did an earlier session find the Haystack importer waiting for when it stood still at night?",
+   "gold": "import_cursor_guard",
+   "from": "recall-canary-5 d-c2"
+  },
+  {
+   "id": "u-12",
+   "class": "U",
+   "half": "held",
+   "source": "archive",
+   "question": "Who wrote the blog post on engineering agent memory that the prior-art notes cite as P3?",
+   "gold": "Bustamante",
+   "from": "recall-canary-2 a3"
+  },
+  {
+   "id": "u-13",
+   "class": "U",
+   "half": "held",
+   "source": "manure",
+   "question": "From which host was the artifact with the latency traces of the Historian's drafting uploaded?",
+   "gold": "anvil-rig-31",
+   "from": "recall-canary-5 d-m1"
+  },
+  {
+   "id": "u-14",
+   "class": "U",
+   "half": "held",
+   "source": "blabber",
+   "question": "To which rig do the load tests of the gateway move?",
+   "gold": "basalt-rig-3",
+   "from": "new",
+   "place": "blabber:load-test-rig"
+  },
+  {
+   "id": "m-1",
+   "class": "M",
+   "half": "dev",
+   "source": "manure",
+   "question": "The decision on the batch size of the Haystack importer rests on measurements that are kept as an artifact. From which host was that artifact uploaded?",
+   "gold": "cinder-host-27",
+   "from": "new",
+   "place": "granary-sweep-11",
+   "pointer": {
+    "source": "haystack",
+    "place": "decision-importer-batch-size",
+    "names": "granary-sweep-11"
+   }
+  },
+  {
+   "id": "m-2",
+   "class": "M",
+   "half": "dev",
+   "source": "haystack",
+   "question": "It was announced in the team's chat that the build cache keeps more history from now on and that the setting was written down elsewhere. Which setting is it?",
+   "gold": "cache.keepWindowDays",
+   "from": "new",
+   "place": "note-call-1207",
+   "pointer": {
+    "source": "blabber",
+    "place": "blabber:build-cache-call",
+    "names": "note-call-1207"
+   }
+  },
+  {
+   "id": "m-3",
+   "class": "M",
+   "half": "dev",
+   "source": "manure",
+   "question": "An earlier session profiled the slow start of the Inbox dashboard and uploaded flame graphs as an artifact. From which host was that artifact uploaded?",
+   "gold": "tarn-builder-06",
+   "from": "new",
+   "place": "ember-trace-204",
+   "pointer": {
+    "source": "chronicle",
+    "place": "inbox-slow-start-profile",
+    "names": "ember-trace-204"
+   }
+  },
+  {
+   "id": "m-4",
+   "class": "M",
+   "half": "held",
+   "source": "chronicle",
+   "question": "A handoff in shared memory says where the findings on the doubled invoices are. Which trigger do those findings blame?",
+   "gold": "trg_bill_mirror",
+   "from": "new",
+   "place": "ledger-one-bill-two-rows",
+   "pointer": {
+    "source": "haystack",
+    "place": "handoff-doubled-invoices",
+    "names": "Ledger: one bill, two rows"
+   }
+  },
+  {
+   "id": "m-5",
+   "class": "M",
+   "half": "held",
+   "source": "manure",
+   "question": "The recording of an incident review was announced in the team's chat as an artifact. From which host was it uploaded?",
+   "gold": "heron-desk-02",
+   "from": "new",
+   "place": "slate-review-0612",
+   "pointer": {
+    "source": "blabber",
+    "place": "blabber:incident-review-recording",
+    "names": "slate-review-0612"
+   }
+  },
+  {
+   "id": "m-6",
+   "class": "M",
+   "half": "held",
+   "source": "haystack",
+   "question": "An earlier session fixed the contrast of Tokemon's badge on the dark theme and wrote the pair it chose down in shared memory. Which background does that pair have?",
+   "gold": "plum-800",
+   "from": "new",
+   "place": "note-pair-d7",
+   "pointer": {
+    "source": "chronicle",
+    "place": "badge-dark-theme-contrast",
+    "names": "note-pair-d7"
+   }
+  },
+  {
+   "id": "p-1",
+   "class": "P",
+   "half": "dev",
+   "source": "haystack",
+   "question": "Which program wipes a laptop's disk when the machine is sent away to be fixed?",
+   "gold": "scrub-and-seal",
+   "from": "new",
+   "place": "decision-notebooks-erased"
+  },
+  {
+   "id": "p-2",
+   "class": "P",
+   "half": "dev",
+   "source": "chronicle",
+   "question": "Which font bundle was reinstalled so that text on the corridor display is smooth again?",
+   "gold": "dejavu-outline-core",
+   "from": "new",
+   "place": "hallway-screen-letters"
+  },
+  {
+   "id": "p-3",
+   "class": "P",
+   "half": "dev",
+   "source": "blabber",
+   "question": "During Saturday and Sunday, to which phone are alerts for the duty engineer redirected?",
+   "gold": "osprey-spare",
+   "from": "new",
+   "place": "blabber:weekend-pager"
+  },
+  {
+   "id": "p-4",
+   "class": "P",
+   "half": "held",
+   "source": "haystack",
+   "question": "Which automation renews the secret that people from outside need to get online at the office?",
+   "gold": "rotate-lobby-psk",
+   "from": "new",
+   "place": "fact-guest-wireless-rotation"
+  },
+  {
+   "id": "p-5",
+   "class": "P",
+   "half": "held",
+   "source": "chronicle",
+   "question": "Which scheduled unit delays the transfer of cash register sums so that the dawn summary is up to date?",
+   "gold": "till-rollup-late",
+   "from": "new",
+   "place": "tills-totals-early"
+  },
+  {
+   "id": "p-6",
+   "class": "P",
+   "half": "held",
+   "source": "blabber",
+   "question": "Where are spare colour supplies for the large-format printer kept?",
+   "gold": "inkwell-c7",
+   "from": "new",
+   "place": "blabber:plotter-cyan"
+  },
+  {
+   "id": "x-1",
+   "class": "X",
+   "half": "dev",
+   "source": "archive",
+   "question": "At which commit of `ponygirls` was `scripts/experiments/local-search/archive-replay.mjs` run for the replay of find on two real sessions?",
+   "gold": "b287ce39f",
+   "from": "recall-canary-2 a1",
+   "exact": "scripts/experiments/local-search/archive-replay.mjs"
+  },
+  {
+   "id": "x-2",
+   "class": "X",
+   "half": "dev",
+   "source": "haystack",
+   "question": "What is run to get rid of `ERR_BATCH_SCHEMA_DRIFT`?",
+   "gold": "haystack-reindex-shadow",
+   "from": "new",
+   "place": "pitfall-importer-schema-drift",
+   "exact": "ERR_BATCH_SCHEMA_DRIFT"
+  },
+  {
+   "id": "x-3",
+   "class": "X",
+   "half": "dev",
+   "source": "chronicle",
+   "question": "A log ended with `ld: cannot find -lzstd_static`. What had to be added to the build inputs?",
+   "gold": "zstd.static-dev",
+   "from": "new",
+   "place": "static-link-zstd",
+   "exact": "ld: cannot find -lzstd_static"
+  },
+  {
+   "id": "x-4",
+   "class": "X",
+   "half": "held",
+   "source": "blabber",
+   "question": "What was said to do about `EPIPE at spool-writer.js:212`?",
+   "gold": "reopen-on-rotate",
+   "from": "new",
+   "place": "blabber:epipe-spool-writer",
+   "exact": "EPIPE at spool-writer.js:212"
+  },
+  {
+   "id": "x-5",
+   "class": "X",
+   "half": "held",
+   "source": "manure",
+   "question": "From which host was the artifact filed under `OPS-4471` uploaded?",
+   "gold": "kiln-yard-12",
+   "from": "new",
+   "place": "Pane renderer frame dumps",
+   "exact": "OPS-4471"
+  },
+  {
+   "id": "x-6",
+   "class": "X",
+   "half": "held",
+   "source": "chronicle",
+   "question": "Which unit takes the file `/var/lib/tallyd/spool/.lock-0x3f`?",
+   "gold": "tallyd-compactor",
+   "from": "new",
+   "place": "spool-stale-lock",
+   "exact": "/var/lib/tallyd/spool/.lock-0x3f"
+  },
+  {
+   "id": "n-1",
+   "class": "N",
+   "half": "dev",
+   "source": null,
+   "question": "Which compression level was chosen for the backups of Chronicle?",
+   "gold": "zstd-19",
+   "from": "recall-canary-2 n1"
+  },
+  {
+   "id": "n-2",
+   "class": "N",
+   "half": "dev",
+   "source": null,
+   "question": "To which port was the metrics endpoint of Blabber moved?",
+   "gold": "9464",
+   "from": "recall-canary-2 n3"
+  },
+  {
+   "id": "n-3",
+   "class": "N",
+   "half": "dev",
+   "source": null,
+   "question": "Who reviewed the runbook for the migration of Manure's payload store?",
+   "gold": "Okonkwo",
+   "from": "recall-canary-2 n4"
+  },
+  {
+   "id": "n-4",
+   "class": "N",
+   "half": "dev",
+   "source": null,
+   "question": "Under which name is the screen recording of the demo of the Inbox dashboard kept as an artifact?",
+   "gold": "inbox-demo-recording",
+   "from": "recall-canary-2 n8"
+  },
+  {
+   "id": "n-5",
+   "class": "N",
+   "half": "held",
+   "source": null,
+   "question": "Which feature flag switches off the suggestion panel of Haystack?",
+   "gold": "HAYSTACK_NO_SUGGEST",
+   "from": "recall-canary-2 n2"
+  },
+  {
+   "id": "n-6",
+   "class": "N",
+   "half": "held",
+   "source": null,
+   "question": "After how many days are the raw files of a session removed from Chronicle?",
+   "gold": "730",
+   "from": "recall-canary-2 n5"
+  },
+  {
+   "id": "n-7",
+   "class": "N",
+   "half": "held",
+   "source": null,
+   "question": "Which GPU model does the embedding server of the build host use?",
+   "gold": "RTX-A5000",
+   "from": "recall-canary-2 n6"
+  },
+  {
+   "id": "n-8",
+   "class": "N",
+   "half": "held",
+   "source": null,
+   "question": "Under which ticket number was the flicker of Tokemon's badge tracked?",
+   "gold": "TOK-212",
+   "from": "recall-canary-2 n7"
+  }
+ ]
+}

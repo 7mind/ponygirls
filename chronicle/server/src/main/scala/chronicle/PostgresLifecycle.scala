@@ -47,6 +47,11 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
   * profile of another embedding space says so in a second line. An earlier release ignores the table.
   *
+  * The first phase also makes the three tables of the models' readings (migration 041, [[ModelMeasurements]]): tables
+  * without a foreign key, which no start reads or writes. An earlier release ignores them. And the first phase reads
+  * the adoption of the ledger that the start is bound under ([[EmbeddingLedger.bound]]), which [[adopted]] answers
+  * once the whole start has succeeded.
+  *
   * The first phase also retargets ([[EmbeddingSpaceChange.retarget]];
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 3): once the declaration's profiles
   * are registered and every user has a target, the owners whose target is a profile of the preferred profile's
@@ -67,6 +72,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit) = this(db,config,identity,told,Database.startupCandidateIndexBytes)
+  private val handed=new java.util.concurrent.atomic.AtomicReference(Option.empty[ponygirls.retrieval.AdoptedManifest])
+  /** The adoption of the ledger that this process is bound under, as the last start of this object that succeeded
+    * read it in its first transaction; none before such a start, and none of a start that failed. The readings of
+    * the process's models are written and answered under its key ([[ServingModels]]). */
+  def adopted: Option[ponygirls.retrieval.AdoptedManifest] = handed.get
   private def migrate(c: Connection,name: String): Unit = {
     val stream=getClass.getResourceAsStream(s"/$name")
     Check(stream!=null,"config","missing migration resource")
@@ -89,6 +99,43 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val checked=Sql.one(c,"SELECT 1 FROM pg_constraint WHERE conrelid='ch_generations'::regclass AND conname='ch_generations_current_format_check'")(_ => true).nonEmpty
     val remaining= !checked && Sql.one(c,s"SELECT 1 FROM ch_generations WHERE NOT retired AND (passage_format IS NULL OR passage_format NOT IN ${GenerationRows.formatsSql}) LIMIT 1")(_ => true).nonEmpty
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
+  }
+  /** The stored forms of the registered embedding spaces. A release later than this one records the form in which a
+    * space's vectors are stored in the space's row, in a column `vector_form` of ch_embedding_spaces that no release
+    * makes yet (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1). On a database where such a
+    * release has registered a space of a form that this release does not know, this release would, as that
+    * specification reads its code (SV.R23, read and not observed), answer semantic searches from the vectors of its
+    * own form alone, with no failure, and write vectors that nothing refers to. So a start refuses a database in
+    * which a space is registered whose row names a form outside [[StoredVector.forms]], whatever the name, or names
+    * none (a NULL, which the column as specified excludes and a release that this one knows nothing of may allow):
+    * it accepts exactly the forms that this release knows. Its text names what it found: the forms' names, which are
+    * the only values of the database in it and a release's own words, and fixed words for a row that names none.
+    *
+    * Asked once, as the first statement after the start lock, before the first gate and the first migration: the
+    * start that it refuses has run no statement of a migration and has asked for no other table, and its
+    * transaction, rolled back, leaves nothing. First the catalogue is asked whether the table of the name has the
+    * column, in the schema where a start makes its relations and not along the search path, as [[indexAndSize]]
+    * looks: a table of the name in a later schema is another archive's. That reads the catalogue alone and takes no
+    * lock of the table. Without the column, as on every database on which no such release has started, nothing more
+    * is asked. With it, the forms are read from the table, as text whatever the column's type is and compared byte
+    * for byte whatever its collation is (`COLLATE "C"`: two names are one form only where they are the same bytes;
+    * `"C"` is PostgreSQL's own collation, named without its schema as every statement of this server names
+    * PostgreSQL's own objects, and a search path on which another schema's object of such a name comes before
+    * `pg_catalog` is not supported: docs/operations.md, "One archive per database"); the statement that names the
+    * column is sent only then, because one that names a missing column fails. That read takes the table's
+    * `ACCESS SHARE` lock, which the transaction keeps to its end: it waits only for a transaction that holds the
+    * table exclusively, and every start reads and writes the table in any case, where it registers its profiles
+    * (IndexProfiles.register). */
+  private def requireKnownVectorForms(c: Connection): Unit = {
+    val (table,column)=("ch_embedding_spaces","vector_form")
+    val recorded=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema() AND a.attname=?)",table,column)(_.getBoolean(1)).contains(true)
+    if(recorded) {
+      val known=StoredVector.forms
+      val unrecorded="no form recorded"
+      val form=s"""$column::text COLLATE "C""""
+      val unknown=Sql.rows(c,s"SELECT DISTINCT $form FROM $table WHERE $column IS NULL OR $form NOT IN(${known.map(_ => "?").mkString(",")})",known*)(r => Option(r.getString(1)).getOrElse(unrecorded)).sorted
+      Check(unknown.isEmpty,"migration-required",s"this database holds an embedding space whose vectors are stored in a form that this release does not know (${unknown.mkString(", ")}); start the release that registered it, or a later one")
+    }
   }
   /** What a gate of an index that a start builds decides on: the state of the index `index` (`valid`, `invalid`,
     * `missing`) and the bytes of the table `table` as PostgreSQL's function `size` measures a relation (0 where there
@@ -246,6 +293,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     var filled=Option.empty[String]
     var settled=Option.empty[EmbeddingLedger.Settled]
     var changed=Option.empty[EmbeddingSpaceChange.Record]
+    var bound=Option.empty[ponygirls.retrieval.AdoptedManifest]
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
@@ -254,6 +302,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // database or the role is; the runtime's reset at the next borrow gives the connection its default back.
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+    requireKnownVectorForms(c)
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     val dimensions=SearchPolicy.dimensions(config)
@@ -280,6 +329,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"038_embedding_part_index.sql")
     migrate(c,"039_chunk_vector_nullable.sql")
     migrate(c,"040_embedding_space_change.sql")
+    migrate(c,"041_model_readings.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -290,6 +340,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
+    bound=Some(EmbeddingLedger.bound(c,identity))
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
@@ -358,6 +409,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     filled.foreach(report)
     settled.foreach(_.lines.foreach(told))
     changed.foreach(record => told(record.line))
+    handed.set(bound)
   }
   /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
   def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
@@ -386,13 +438,14 @@ object PostgresLifecycle {
   /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
     * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
-    * Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration) extends AutoCloseable {
+    * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
+    * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
   }
 }

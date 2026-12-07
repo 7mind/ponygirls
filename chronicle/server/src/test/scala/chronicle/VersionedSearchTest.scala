@@ -43,7 +43,7 @@ class VersionedSearchTest extends munit.FunSuite {
       runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(db,auth),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-    } yield new Http(config,auth,app,archive,new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new PostgresUploads(db,config,UploadPolicy.production),new RawStream(archive,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))).use { http =>
+    } yield new Http(config,auth,app,archive,new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new PostgresUploads(db,config,UploadPolicy.production),new RawStream(archive,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)).use { http =>
     http.accountPlane.use { plane =>
       EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
         val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))

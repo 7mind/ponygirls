@@ -186,8 +186,8 @@ test('reported and verified: the manifest\'s name, the cut width, the prompts as
   assert.deepEqual(described.roles, ['embedding', 'annotation']);
   assert.deepEqual(described.sub, ['The models this service calls, what its index holds of the embedding model and how the calls went.', 'The figures cover the whole service, not only your conversations.']);
   assert.deepEqual(described.index.figures.map(figure => [figure.status, figure.count, figure.text]),
-    [['ok', '5,812,440', ' passages embedded with this model'], ['idle', '0', ' waiting'], ['danger', '3', ' failed'], ['total', null, 'of 5,812,443 passages']]);
-  assert.equal(described.index.bar.label, '5,812,440 of 5,812,443 passages embedded, 0 waiting, 3 failed');
+    [['ok', '5,812,440', ' pieces embedded with this model'], ['idle', '0', ' waiting'], ['danger', '3', ' failed'], ['total', null, 'of 5,812,443 pieces']]);
+  assert.equal(described.index.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 failed');
   assert.equal(barWidth(described.index.bar.share), '1000', 'three of 5.8 million are less than a tenth of a unit of the bar');
   assert.equal(barWidth(0.31), '310');
 });
@@ -218,13 +218,13 @@ test('the hold: a warning with both manifests above the parts, the card keeps th
 test('a model change being worked off: the notice needs `rebuilding`; its rate comes from the hour\'s history', () => {
   const described = describeSummary(CHANGE.summary, CHANGE.history['1h'], 'chronicle'), notice = described.index.notice;
   assert.equal(described.rebuilding, true);
-  assert.deepEqual([notice.kind, notice.variant, notice.role, notice.title], ['change', 'info', 'status', 'The embedding model changed: every passage is being embedded again']);
+  assert.deepEqual([notice.kind, notice.variant, notice.role, notice.title], ['change', 'info', 'status', 'The embedding model changed: every piece is being embedded again']);
   assert.deepEqual(notice.paragraphs.map(texts), ['Since 2026-12-04 22:00 UTC (<change> ago) the index is built with EmbeddingGemma 2 at 256 of 768 dimensions on vLLM 0.33.0. Before, it was 768 dimensions on vLLM 0.32.0; the weights are the same (914f7f89).']);
   assert.equal(described.ages.change, '16 h');
-  assert.equal(texts(notice.progress.line), '1,801,857 of 5,812,443 passages embedded again · 31 %');
-  assert.equal(notice.progress.pace, '1,880 passages per minute over the last hour · about 36 h left at this rate');
-  assert.deepEqual([notice.progress.bar.label, barWidth(notice.progress.bar.share), notice.progress.bar.done], ['1,801,857 of 5,812,443 passages embedded again, 31 per cent', '310', 'bar-again']);
-  assert.deepEqual(notice.after.map(texts), ['Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected.']);
+  assert.equal(texts(notice.progress.line), '1,801,857 of 5,812,443 pieces embedded again · 31 %');
+  assert.equal(notice.progress.pace, '1,880 pieces per minute over the last hour · about 36 h left at this rate');
+  assert.deepEqual([notice.progress.bar.label, barWidth(notice.progress.bar.share), notice.progress.bar.done], ['1,801,857 of 5,812,443 pieces embedded again, 31 per cent', '310', 'bar-again']);
+  assert.deepEqual(notice.after.map(texts), ['A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.']);
   assert.equal(described.index.bar, null, 'the one bar is the notice\'s');
   assert.deepEqual(described.earlier.rows.map(row => row.embedded), ['5,811,960', '5,204,118']);
   // Without the member the same answer shows no notice: nothing is derived in its place.
@@ -238,13 +238,13 @@ test('the rate of a change: neither a rate nor a time left where the hour has fe
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((count, index) => (index === 59 ? count : null)); })), null, 'one reading');
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map(() => 1_801_857); })), null, 'no growth');
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map(() => null); })), null, 'no reading');
-  // One more passage in the hour: the rate would read "0 passages per minute" beside a time left of centuries.
+  // One more piece in the hour: the rate would read "0 pieces per minute" beside a time left of centuries.
   assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((_, index) => (index === 59 ? 1_801_857 : 1_801_856)); })), null, 'a rate that reads 0');
-  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((_, index) => 1_801_857 - (59 - index)); })), '1 passage per minute over the last hour · about 2785 d left at this rate', 'one a minute is a rate, of one passage');
+  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((_, index) => 1_801_857 - (59 - index)); })), '1 piece per minute over the last hour · about 2785 d left at this rate', 'one a minute is a rate, of one piece');
   // Readings of the last 20 minutes only: the rate is of those minutes and says so.
-  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((count, index) => (index < 39 ? null : count)); })), '1,880 passages per minute over the last 20 minutes · about 36 h left at this rate');
+  assert.equal(pace(edited(CHANGE.history['1h'], value => { value.index.embedded = value.index.embedded.map((count, index) => (index < 39 ? null : count)); })), '1,880 pieces per minute over the last 20 minutes · about 36 h left at this rate');
   const done = describeSummary(edited(CHANGE.summary, value => { value.index.embedded = value.index.sources; }), CHANGE.history['1h'], 'chronicle').index.notice.progress;
-  assert.deepEqual([texts(done.line), done.pace], ['5,812,443 of 5,812,443 passages embedded again · 100 %', '1,880 passages per minute over the last hour']);
+  assert.deepEqual([texts(done.line), done.pace], ['5,812,443 of 5,812,443 pieces embedded again · 100 %', '1,880 pieces per minute over the last hour']);
 });
 test('"what changed" of a change: the two manifests\' differences; with a declared identity no runtime and no weights', () => {
   const sentence = summary => texts(describeSummary(summary, null, 'chronicle').index.notice.paragraphs[0]);
@@ -273,7 +273,7 @@ test('an index not read yet, earlier models without a count, and more than the a
   assert.deepEqual([unread.index.missing, unread.index.figures, unread.index.bar], ['The index has not been read yet.', null, null]);
   assert.equal(unread.earlier.none, 'No earlier model: this index has been built with one model since the first was recorded.');
   const bare = describeSummary(edited(CHRONICLE.summary, value => { delete value.embedding.earlier[0].embedded; value.embedding.earlierTruncated = true; }), null, 'chronicle');
-  assert.deepEqual([bare.earlier.rows[0].embedded, bare.earlier.none, bare.earlier.truncated, bare.earlier.unit], [null, null, 'The 1 most recent are shown; the index has had more.', 'Passages']);
+  assert.deepEqual([bare.earlier.rows[0].embedded, bare.earlier.none, bare.earlier.truncated, bare.earlier.unit], [null, null, 'The 1 most recent are shown; the index has had more.', 'Pieces']);
   const empty = describeSummary(edited(HAYSTACK.summary, value => { value.index = { minute: value.index.minute, sources: 0, embedded: 0, pending: 0, failed: 0 }; }), null, 'haystack');
   assert.equal(barWidth(empty.index.bar.share), '0');
 });
@@ -602,7 +602,7 @@ test('the series: latency of `total` in milliseconds, texts by the recorded seco
   assert.deepEqual(failures.series.map(stack => stack.key), ['timeout', 'transport', 'http', 'invalid', 'busy']);
   assert.equal(failures.series.find(stack => stack.key === 'invalid').values[201], 1);
   assert.equal(failures.unit, 'failed calls per 5 minutes');
-  assert.deepEqual([chartOf(day, 'backlog').unit, chartOf(day, 'backlog').legend[0].label, chartOf(day, 'backlog').whole], ['passages · not narrowed by Calls', 'Passages waiting', true]);
+  assert.deepEqual([chartOf(day, 'backlog').unit, chartOf(day, 'backlog').legend[0].label, chartOf(day, 'backlog').whole], ['pieces · not narrowed by Calls', 'Pieces waiting', true]);
   assert.deepEqual(chartOf(day, 'backlog').series[0].values, CHRONICLE.history['24h'].index.pendingMax);
   const folded = edited(CHRONICLE.history['24h'], value => { const entry = value.calls[2]; entry.failed['model-json'] = entry.completed.map((_, index) => (index === 5 ? 2 : 0)); entry.failed['model-response-bound'] = entry.completed.map((_, index) => (index === 5 ? 3 : 0)); entry.range.failed['model-json'] = 2; entry.range.failed['model-response-bound'] = 3; });
   assert.equal(chartOf(describeHistory(folded, ALL, 'chronicle'), 'failures').series.find(stack => stack.key === 'invalid').values[5], 5, 'three names are one kind');

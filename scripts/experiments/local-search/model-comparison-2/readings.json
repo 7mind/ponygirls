@@ -1,0 +1,4 @@
+{
+ "reader": "the agent that ran the comparison, after the counted runs: every answer that is not right by the tokens (three, all plain \"not found\" answers of one subject on p-2) and every answer on N (64: each ends in NOT FOUND and states no value as the answer; where a related record is named, it is named as a different thing)",
+ "codings": []
+}

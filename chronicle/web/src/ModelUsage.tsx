@@ -49,11 +49,16 @@ function Clock({ value }: { value: string }) { return <time dateTime={value} tit
 function reports(value: TokenRateWindow): string {
   return `${value.reportedCalls.toString()} reported calls · last sample ${value.sampleAgeMillis === undefined ? 'age unavailable' : `${value.sampleAgeMillis.toString()} ms ago`}`;
 }
-/** The Model usage sub-view (spec §3.1): the measures per purpose as a table, the explanation in a popover, the settings as a list. */
-export function ModelUsageView({ usage, connected }: { usage: ModelUsageState; connected: boolean }) {
+/**
+ * The live table of the model calls (spec §3.1): the measures per purpose as a table, the explanation in a popover, the
+ * settings as a list; the blocks of one stack, which the caller gives. `place` says where it stands: `page`, a section of
+ * its own under its title "Model usage"; `under-models`, under the shared Models view in the section Models, where the
+ * title, the sub-line and the explanation's button are the heading row "Right now".
+ */
+export function ModelUsageView({ usage, connected, place }: { usage: ModelUsageState; connected: boolean; place: 'page' | 'under-models' }) {
   const data = usage.data;
-  return <div className="stack-lg">
-    <div className="page-head"><div><h1 className="page-title">Model usage</h1><p className="page-sub">{data === null ? 'Completed model calls reported by providers.' : <>Observed <Clock value={data.observedAt}/> · window <Clock value={data.windowStartAt}/> – <Clock value={data.windowEndAt}/> · covered {data.coveredMillis} ms · basis {data.basis} · process started <Clock value={data.processStartedAt}/></>}</p></div>
+  return <>
+    <div className={place === 'page' ? 'page-head' : 'page-head models-now-head'}><div>{place === 'page' ? <h1 className="page-title">Model usage</h1> : <h2 className="section-title">Right now</h2>}<p className="page-sub">{data === null ? 'Completed model calls reported by providers.' : <>Observed <Clock value={data.observedAt}/> · window <Clock value={data.windowStartAt}/> – <Clock value={data.windowEndAt}/> · covered {data.coveredMillis} ms · basis {data.basis} · process started <Clock value={data.processStartedAt}/></>}</p></div>
       <Anchored className="usage-about" buttonClassName="btn" buttonState={undefined} label={<><Glyph name="info"/>About usage measurements</>} ariaLabel={undefined} describedBy={undefined} panel="dialog" panelClassName="popover usage-about-panel" panelLabel="About usage measurements">
         <p>In flight counts local requests now. Tokens and rates use provider reports from completed attempts in the displayed window, not live throughput or billing totals. Token counts are the known (provider-reported) tokens; calls reported without usage are counted as unknown and make the rate Unknown. Reasoning is included in output.</p>
         <p>Finished includes failed and cancelled calls. Invalid usage means malformed provider usage, not annotation validation. Unknown is unavailable, not zero; N/A is not applicable. No reports means no usage samples in the window. Last reported samples may be older than the window.</p>
@@ -68,5 +73,5 @@ export function ModelUsageView({ usage, connected }: { usage: ModelUsageState; c
       <section className="card" aria-labelledby="usage-settings-heading"><div className="card-head"><h2 id="usage-settings-heading">Indexing settings</h2><span className="xs muted">read-only · operator configuration</span></div>
         <div className="card-body"><dl className="dl usage-settings"><dt>Annotation sessions</dt><dd>{data.settings.annotationSessions}</dd><dt>Embedding requests</dt><dd>{data.settings.embeddingRequests}</dd><dt>Embedding batch size</dt><dd>{data.settings.embeddingBatchSize}</dd></dl></div></section>
     </>}
-  </div>;
+  </>;
 }

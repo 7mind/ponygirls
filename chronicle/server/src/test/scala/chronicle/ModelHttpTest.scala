@@ -89,7 +89,7 @@ class ModelHttpTest extends munit.FunSuite {
   }
   test("BG-GoodCommunication: HTTP429 malformed JSON and bounded response fail observably") {
     List((Status.TooManyRequests,"{}",65536),(Status.Ok,"not-json",65536),(Status.Ok," "*100,10)).foreach { case (status,response,bound) => simulator(status,response,(http,url) => {
-      val c=Fixtures.config(); http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),url,c.annotation.credentialFile,1,bound,Json.obj()).attempt.map(r => assert(r.isLeft))
+      val c=Fixtures.config(); http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),url,c.annotation.credentialFile,1,bound,Json.obj()).attempt.map(r => assert(r.isLeft))
     }) }
   }
 }

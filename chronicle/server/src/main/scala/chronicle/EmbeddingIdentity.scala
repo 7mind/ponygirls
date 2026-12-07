@@ -109,6 +109,15 @@ object EmbeddingLedger {
     translated(Adoption.record(ledger.on(c),resolution.saved,resolution.decision,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get))
   }
   val readCommitted = "the ledger of embedding manifests is recorded in a read-committed transaction"
+  /** The adoption that a start is bound under, read in the start's first transaction once [[record]] has succeeded:
+    * the ledger's current one, which is the adoption the start made, or the saved one it kept, verified or not, and
+    * is of the resolution's manifest. Under the start lock no other start has adopted since `record` compared; once
+    * that transaction has ended, the ledger's current adoption can be another process's. `internal` where the ledger
+    * holds no adoption or one of another manifest: `record` did not run before in this transaction. */
+  def bound(c: Connection,resolution: EmbeddingResolution): AdoptedManifest =
+    translated(ledger.on(c).current).filter(_.manifest.id==resolution.manifest.id).getOrElse(throw DomainError("internal","the ledger's current adoption is not of the manifest that the start recorded"))
+  /** The adoptions, the last one first, at most `limit`, in the caller's transaction (`ManifestLedger.history`). */
+  def history(c: Connection,limit: Int): List[AdoptedManifest] = translated(ledger.on(c).history(limit))
   /** The owners whose target is a profile of another embedding space than `manifest`'s, or no registered profile,
     * read once the start has given every user a target and has retargeted: the owners that the retargeting does not
     * move, whose sessions are embedded again only by their own rebuild. */

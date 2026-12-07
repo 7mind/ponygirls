@@ -26,12 +26,12 @@ class ModelTransportTest extends ModelTransportFixture {
   test("Blackbox-GoodCommunication regression: configured deadline permits headers after Ember default idle timeout") {
     val config=configured()
     val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.sleep(65.seconds).as(Response[IO](Status.Ok).withEntity("{}")))
-    run(config,app,(http,url) => http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,config.annotation.timeoutSeconds,1024,Json.obj()).map(json => assertEquals(json,Json.obj())))
+    run(config,app,(http,url) => http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,config.annotation.timeoutSeconds,1024,Json.obj()).map(json => assertEquals(json,Json.obj())))
   }
   test("Blackbox-GoodCommunication: shorter embedding whole-request deadline remains enforced") {
     val config=configured()
     val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.sleep(3.seconds).as(Response[IO](Status.Ok).withEntity("{}")))
-    run(config,app,(http,url) => http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.embedding.credentialFile,config.embedding.timeoutSeconds,1024,Json.obj()).attempt.map {
+    run(config,app,(http,url) => http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.embedding.credentialFile,config.embedding.timeoutSeconds,1024,Json.obj()).attempt.map {
       case Left(error: DomainError) => assertEquals(error.code,"model-timeout")
       case result => fail(s"expected model-timeout, got $result")
     })
@@ -40,7 +40,7 @@ class ModelTransportTest extends ModelTransportFixture {
     val config=configured()
     val body=fs2.Stream.emit('{'.toByte).covary[IO] ++ fs2.Stream.awakeEvery[IO](200.millis).as(' '.toByte)
     val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withBodyStream(body)))
-    run(config,app,(http,url) => http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,1,1024,Json.obj()).attempt.map {
+    run(config,app,(http,url) => http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,1,1024,Json.obj()).attempt.map {
       case Left(error: DomainError) => assertEquals(error.code,"model-timeout")
       case result => fail(s"expected model-timeout, got $result")
     })
@@ -51,6 +51,6 @@ class ModelTransportBodyGapTest extends ModelTransportFixture {
     val config=configured()
     val body=fs2.Stream.emit('{'.toByte).covary[IO] ++ fs2.Stream.sleep_[IO](65.seconds) ++ fs2.Stream.emit('}'.toByte).covary[IO]
     val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withBodyStream(body)))
-    run(config,app,(http,url) => http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,config.annotation.timeoutSeconds,1024,Json.obj()).map(json => assertEquals(json,Json.obj())))
+    run(config,app,(http,url) => http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),url,config.annotation.credentialFile,config.annotation.timeoutSeconds,1024,Json.obj()).map(json => assertEquals(json,Json.obj())))
   }
 }
