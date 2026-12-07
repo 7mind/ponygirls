@@ -89,15 +89,18 @@ object SearchDiagnostics {
     Check(mismatches == 0, "diagnostic-corpus", "live search projection differs from oracle")
     // Keep the legacy cosine oracle, but observe the current full-match lexical credit policy: against the text the
     // product binds, the typed text rewritten term by term as the word lists are cut (WordRule.websearch).
+    // In Semantic mode the product's candidates have no word list and their `lex` is 0: the oracle observes the same.
+    val (credit, creditArgs) = if(q.mode == SearchMode.Hybrid)
+      ("CASE WHEN document @@ websearch_to_tsquery('english',?) THEN lex ELSE 0 END", List[Sql.Param](WordRule.websearch(q.query))) else ("0::real", Nil)
     val exhaustive = rows(c, oracle, s""",diagnostic_lexical AS(
-      SELECT *,CASE WHEN document @@ websearch_to_tsquery('english',?) THEN lex ELSE 0 END AS matched_lex FROM scored),
+      SELECT *,$credit AS matched_lex FROM scored),
       diagnostic_ranked AS(SELECT *,row_number() OVER(ORDER BY matched_lex DESC,id) AS matched_lr FROM diagnostic_lexical)
       SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,
       'generation',x.generation,'revision',x.revision,'lex',x.matched_lex,'distance',x.distance,
       'halfDistance',l2_normalize(x.embedding)::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions),
       'lr',x.matched_lr,'vr',x.vr,'score',x.score,'scoreExact',x.score::text,'sessionWinner',winner.id=x.id,'sessionRank',winner.session_rank) AS value
       FROM diagnostic_ranked x JOIN (SELECT *,row_number() OVER(ORDER BY score DESC,session_id) AS session_rank FROM sessions) winner USING(session_id)
-      ORDER BY x.id""", List(WordRule.websearch(q.query),vector))
+      ORDER BY x.id""", creditArgs ++ List[Sql.Param](vector))
     Check(exhaustive.size == count, "diagnostic-corpus", "oracle count mismatch")
     val plan = search.statement(request.principal, q, Some(request.vector))
     val hasLexical = q.mode == SearchMode.Hybrid && q.query.nonEmpty
