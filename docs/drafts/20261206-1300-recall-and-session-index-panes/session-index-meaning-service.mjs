@@ -22,8 +22,8 @@ const service = await scriptedService();
 service.coming = async (asked) => {
   if (asked.kind !== 'documents') return;
   while (existsSync(join(control, 'hold'))) await new Promise((resolve) => { setTimeout(resolve, POLL_MILLISECONDS); });
-  service.failing = existsSync(join(control, 'fail')) ? 503 : null;
 };
+setInterval(() => { service.failing = existsSync(join(control, 'fail')) ? 503 : null; }, POLL_MILLISECONDS);
 writeSettings(control, service);
 console.log(`serving at ${service.origin}`);
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { void service.close().then(() => process.exit(0)); });

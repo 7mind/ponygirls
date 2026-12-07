@@ -61,4 +61,10 @@ mutation 'the text outside the terminal leaves the reason of a faulty file out' 
   's.replace("    if (fault !== \x27\x27) lines.push(fault);\n", "")' tests/pane-settings.test.mjs
 mutation 'a session reads the setting also when its switch goes off' index.ts \
   's.replace("indexed = wanted ? indexedSetting(agentDirectory) : setting;", "indexed = indexedSetting(agentDirectory);")' tests/pane-session.test.mjs
+mutation 'the reading of the search by meaning counts through the engine again' src/meaning-state.ts \
+  's.replace("chunks: status.chunks, recorded,", "chunks: status.chunks - reader.unembedded({ kind: \x27all\x27 }) + reader.unembedded({ kind: \x27all\x27 }), recorded,")' tests/pane-meaning.test.mjs
+mutation 'the fact says embedded what the record does not: the passages now less the count of then' src/panes.ts \
+  's.replace("`${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${ago(recorded.countedAt, at)}`", "`${formatCount(chunks - recorded.unembedded)} of ${passages(chunks)} embedded`")' tests/pane-meaning.test.mjs
+mutation 'a failure of embedding is no Error fact' src/panes.ts \
+  's.replace("if (index.kind === \x27read\x27 && embedding !== null) {", "if (false) {")' tests/pane-meaning.test.mjs
 [ "$survived" -eq 0 ] || { echo "$survived changes left every test passing" >&2; exit 1; }

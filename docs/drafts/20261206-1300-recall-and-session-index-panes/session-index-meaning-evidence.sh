@@ -146,7 +146,7 @@ for width in 100 60; do
     PATH="$tools/bin:$PATH" "$tools/bin/node" "$here/session-index-trial.mjs" measure --extensions "$run/layout" --root "$root" --account "$agent" --rounds 20 2>&1 | grep -v Warning > "$out/cost.txt"
   fi
   # 5. The service fails: a session is written after it began to, and the worker's request for its vectors fails.
-  touch "$control/fail"
+  touch "$control/fail"; sleep 1
   "$tools/bin/node" -e 'const fs = require("node:fs"); const [path, cwd] = process.argv.slice(1); fs.writeFileSync(path, [{ type: "session", version: 3, id: "written-later", timestamp: "2026-12-02T10:00:00.000Z", cwd }, { type: "message", id: "00000001", parentId: null, timestamp: "2026-12-02T10:00:01.000Z", message: { role: "user", content: "Where is the lantern of the quay?", timestamp: 1 } }].map((entry) => JSON.stringify(entry) + "\n").join(""));' \
     "$agent/sessions/--fixture--/2026-12-02T10-00-00-000Z_written-later.jsonl" "$run/demo"
   status_until 'embedding failed' 60; shot 5-failing; key Escape
