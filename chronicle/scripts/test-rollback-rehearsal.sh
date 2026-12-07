@@ -30,10 +30,25 @@
 # and the previous release's refusal, where they give one, was as they say; anything else is a failure (1 an assertion,
 # 2 an input that the script does not cover).
 #
+# REHEARSED_UPGRADE says which upgrade step 2 is. It has no default:
+#   same-model    this release keeps the embedding identity of the previous one. The way back is expected open, and the
+#                 run goes on to step 6;
+#   model-change  this release's first start changes the embedding model. This server's configuration declares another
+#                 embedding identity than the previous server's at step 1: the script gives the `revision` of the
+#                 example's `embedding` block a suffix and changes nothing else. Of the seven values that an embedding
+#                 space is (the model, its revision, the dimensions, whether they are sent, the two prefixes, the
+#                 normalization: ponygirls.retrieval.EmbeddingSpace) the revision is the one that names other vectors
+#                 of the same shape, so the two servers differ in no width, no index of other dimensions and no request.
+#                 Such a start registers the new space in the form `text` and retargets the owners. The texts then close
+#                 the way back, and the expected end is `closed`, exit 3: the texts' answer, and no failure.
+# The rehearsal of a rollout takes `same-model` for a release that keeps the model, and `model-change` for the release
+# whose first start changes it.
+#
 # PREVIOUS_REV is the full id of the commit that the release deployed today was built from: the release that the
 # team's deployment runs, which its deployment repository and its Helm release name. From the repository root:
 #
 #   PREVIOUS_REV=<that commit>
+#   REHEARSED_UPGRADE=same-model \
 #   CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #   CHRONICLE_CLI="$(nix build --no-link --print-out-paths .#chronicle-cli)/bin/chronicle" \
 #   PREVIOUS_REV="$PREVIOUS_REV" \
@@ -49,6 +64,8 @@ set -euo pipefail
 : "${PREVIOUS_REV:?set PREVIOUS_REV to the full id of the commit of the release deployed before this one}"
 : "${PREVIOUS_SERVER:?set PREVIOUS_SERVER to the server executable built from PREVIOUS_REV}"
 : "${PREVIOUS_CLI:?set PREVIOUS_CLI to the chronicle CLI built from PREVIOUS_REV}"
+: "${REHEARSED_UPGRADE:?set REHEARSED_UPGRADE to same-model (this release keeps the embedding model) or model-change (its first start changes it)}"
+[[ $REHEARSED_UPGRADE == same-model || $REHEARSED_UPGRADE == model-change ]] || { echo "REHEARSED_UPGRADE must be same-model or model-change, not '$REHEARSED_UPGRADE'" >&2; exit 2; }
 : "${PONYGIRLS_OWNED_FIXTURE_ROOT:?run via the owned with-service-postgres wrapper}"
 command -v psql >/dev/null || { echo 'psql (the with-service-postgres wrapper) is required' >&2; exit 2; }
 command -v git >/dev/null || { echo 'git is required: the script reads PREVIOUS_REV from the repository' >&2; exit 2; }
@@ -60,6 +77,12 @@ from pathlib import Path
 THIS_SERVER, THIS_CLI = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True), Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
 PREVIOUS_SERVER, PREVIOUS_CLI = Path(os.environ['PREVIOUS_SERVER']).resolve(strict=True), Path(os.environ['PREVIOUS_CLI']).resolve(strict=True)
 PREVIOUS_REV = os.environ['PREVIOUS_REV']
+REHEARSED_UPGRADE = os.environ['REHEARSED_UPGRADE']
+assert REHEARSED_UPGRADE in ('same-model', 'model-change'), REHEARSED_UPGRADE
+# model-change: what this server's `embedding.revision` gets beside the example's text, and the keys of a declared
+# embedding identity (IndexProfiles.scala, EmbeddingSpaceDescriptor.from), by which the two configurations are compared.
+MODEL_CHANGE, CHANGED_REVISION = REHEARSED_UPGRADE == 'model-change', '-rehearsed-model-change'
+DECLARED_IDENTITY = ('model', 'revision', 'dimensions', 'sendDimensions', 'queryPrefix', 'documentPrefix')
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
@@ -309,6 +332,10 @@ def main():
     required = sorted((number for number in difference if number in WAYS_BACK and WAYS_BACK[number][1]), reverse=True)
     sessions_move, tokens_move = 34 in difference, 35 in difference
     this_example, previous_example = Path('chronicle/config.example.json').read_text(), git('show', PREVIOUS_REV + ':chronicle/config.example.json')
+    if MODEL_CHANGE and not isinstance(json.loads(this_example)['embedding'].get('revision'), str):
+        not_covered('REHEARSED_UPGRADE=model-change changes the revision of a declared embedding block, and the `embedding` block of this tree\'s example declares none')
+    print('upgrade -', 'this release\'s first start changes the embedding model: its `embedding.revision` is the example\'s with the suffix ' + CHANGED_REVISION if MODEL_CHANGE
+          else 'this release keeps the embedding identity of its example', flush=True)
 
     with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary:
         root = Path(temporary)
@@ -328,9 +355,12 @@ def main():
             port = candidate.getsockname()[1]
         origin = f'http://127.0.0.1:{port}'
 
-        def config(label, example):
-            """A server's configuration from its own release's example: the same keys set in both."""
+        def config(label, example, revision):
+            """A server's configuration from its own release's example: the same keys set in both. `revision`: a suffix
+            to the text of `embedding.revision`, which makes the declared identity another embedding space."""
             value = json.loads(example)
+            if revision:
+                value['embedding']['revision'] += revision
             value.update(listenPort=port, allowedOrigin=origin, secureCookies=False, allowInsecureHttp=False,
                          jdbcUrl=DATABASE['jdbcUrl'], databaseUser=DATABASE['user'], databasePasswordFile=DATABASE['passwordFile'], databaseLimits=DATABASE['limits'],
                          users=[dict(id='alice', login='alice', passwordHashFile=str(root / 'password-hash'), enabled=True)],
@@ -427,7 +457,7 @@ def main():
                    said(result) if read is None else f'it names token 2: {read.get("token", {}).get("id") == mint["token"]}; it holds no secret: {read.get("secret") is None}; '
                                                      f'it is the mint\'s reply: {read == mint["reply"]}')
 
-        previous_config, this_config = config('previous', previous_example), config('this', this_example)
+        previous_config, this_config = config('previous', previous_example, ''), config('this', this_example, CHANGED_REVISION if MODEL_CHANGE else '')
 
         def refusal(step, where, line):
             """The previous server, started where the texts say that it refuses: its process ends with a status that is
@@ -483,6 +513,19 @@ def main():
             spaces = psql('-At', '-F', '|', '-c', 'SELECT id, vector_form FROM ch_embedding_spaces ORDER BY 1')
             record('step 2: the registered embedding spaces (id|form)', spaces.stdout.split() if spaces.returncode == 0 else spaces.stderr.strip()[:300])
             ledger('step 2: the ledger of migrations after this release\'s start')
+            if MODEL_CHANGE:
+                declared = [json.loads(path.read_text())['embedding'] for path in (previous_config, this_config)]
+                record('step 2: the keys in which this server\'s declared embedding identity is another than the previous server\'s',
+                       [key for key in DECLARED_IDENTITY if declared[0].get(key) != declared[1].get(key)])
+                for label, statement in (
+                        ('the retargetings that the database records (earlier profiles|owners|jobs ended|jobs queued|failures carried|runs continued|chains dropped)',
+                         'SELECT earlier_profiles,owners,jobs_ended,jobs_queued,failures_carried,runs_continued,chains_dropped FROM ch_embedding_space_changes ORDER BY id'),
+                        ('the owners\' targets (owner|the embedding space of the target profile|its form|the target\'s epoch)',
+                         'SELECT t.owner,p.embedding_space,e.vector_form,t.epoch FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile '
+                         'JOIN ch_embedding_spaces e ON e.id=p.embedding_space ORDER BY 1'),
+                        ('the jobs (state|error|how many)', "SELECT state,coalesce(error,''),count(*) FROM ch_jobs GROUP BY 1,2 ORDER BY 1,2")):
+                    read = psql('-At', '-F', '|', '-c', statement)
+                    record(f'step 2: {label}', read.stdout.split('\n')[:-1] if read.returncode == 0 else read.stderr.strip()[:300])
             text_spaces = sql(TEXT_SPACE) if 43 in difference else []
             closed = [f'an embedding space of the form text is registered: {row}' for row in text_spaces]
             if 40 in difference:
@@ -570,7 +613,7 @@ def main():
         finally:
             for server in STARTED:
                 server.stop()
-    print(json.dumps(dict(status=status, checks=len(checks), recorded=len(records), closedBy=closed_by, previousRev=PREVIOUS_REV, difference=difference,
+    print(json.dumps(dict(status=status, rehearsedUpgrade=REHEARSED_UPGRADE, checks=len(checks), recorded=len(records), closedBy=closed_by, previousRev=PREVIOUS_REV, difference=difference,
                           waysBack=[WAYS_BACK[number][0] for number in required], takenAsNeedingNone=needing_none, thisServer=str(THIS_SERVER), thisCli=str(THIS_CLI),
                           previousServer=str(PREVIOUS_SERVER), previousCli=str(PREVIOUS_CLI))), flush=True)
     if status == 'closed':
