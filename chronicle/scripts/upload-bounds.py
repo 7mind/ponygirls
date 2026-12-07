@@ -2955,6 +2955,23 @@ def erasure_lines(log, space):
     return dict(lines=len(found), erased=sum(int(line[1]) for line in found), referred=sum(int(line[2]) for line in found), passedOver=sum(int(line[3]) for line in found))
 
 
+# The session's retirements that are still to be made, read by one statement and so in one snapshot: its superseded
+# lineages (ch_lineage_retirements), its replaced generations and the superseded ranges of its search rows. A root's
+# switch queues, with the job's completion, the generation that it replaces and that generation's lineage
+# (Database.publishProblems, PassageStorage.switchRoot); the lineage's other generations are queued only by the
+# lineage's retirement (PassageStorage.retireLineageStep, which then deletes the lineage's row), in the job's own
+# retirement or in a later maintenance pass. Read one table after another, or the two without the first
+# (Harness.retired), the generations' can be none while a lineage still has its generations to queue.
+RETIREMENTS_SQL = """SELECT (SELECT count(*) FROM ch_lineage_retirements r JOIN ch_generations g ON g.id=r.lineage WHERE g.session_id=:'arg0'),
+  (SELECT count(*) FROM ch_generation_retirements r JOIN ch_generations g ON g.id=r.generation WHERE g.session_id=:'arg0'),
+  (SELECT count(*) FROM ch_search_retirements WHERE session_id=:'arg0')"""
+
+
+def retirements(session):
+    """RETIREMENTS_SQL's counts for the session: its lineages, its generations and its ranges of search rows to retire."""
+    return dict(zip(('lineages', 'generations', 'searchRanges'), (int(value) for value in one(RETIREMENTS_SQL, session))))
+
+
 def preserve(label):
     """A logical dump of the chronicle database as it is now (directory format, the cluster's administrator), kept outside
     the run's directory (under the data root) for offline comparisons: never removed by the run."""
@@ -3245,11 +3262,24 @@ def run_h(root):
             kinds = h.publications(session).get(head['revision'])
             full = dict(head=name, seconds=round(full_seconds, 1), walBytes=full_wal, calls=calls, kinds=kinds, **rows)
             if space.form == 'text':
-                # The retirement queued the key of each reference of the generation that the root replaced: the counters
-                # are read once the maintenance has taken them off the queue, as after an append.
+                # The window's end, in this order. The job is Complete, and its switch queued in that transaction the
+                # generation that the root replaced and its lineage. Nothing of the session is left to retire, the
+                # lineage, the generations and the search rows read in one snapshot (retirements; the states that the
+                # wait saw are kept): the retirement of the lineage's last generation has then deleted the last
+                # reference and queued its key. Then the queue has no key of the space, as after an append. Then the
+                # counters.
+                seen = []
+
+                def retired_whole():
+                    now = retirements(session)
+                    if not seen or seen[-1] != now:
+                        seen.append(now)
+                    return not any(now.values())
+                h.wait(f'{label} retirement of the replaced lineage', retired_whole, period=1)
                 h.wait(f'{label} erasure', lambda: space.queued() == 0, period=1)
                 writes = writes_between(writes_before, table_writes(space.tables))
                 full['writes'] = {table: writes[table] for table in (space.vectors, space.references, space.queue)}
+                full['retirements'] = seen
             republications.append(full)
             note(f'{label}: {json.dumps(full)}')
             check(f'{label}: the retry republished revision {head["revision"]} as a root ({rows["pieces"]:,} pieces, {full_seconds:.0f} s, log {kinds}) reusing every '
@@ -3263,7 +3293,8 @@ def run_h(root):
                 check(f'{label}: in the text space the root\'s republication, through its retirement and the empty queue after it, inserted, updated and deleted no '
                       f'vector row ({vectors_written["ins"]:,} inserted, {vectors_written["upd"]:,} updated, {vectors_written["dele"]:,} deleted; its '
                       f'{rows["pieces"]:,} pieces were embedded again, {calls["inputs"]:,} inputs; references inserted {references_written["ins"]:,} and deleted '
-                      f'{references_written["dele"]:,}; keys queued {queue["ins"]:,} and taken off {queue["dele"]:,})',
+                      f'{references_written["dele"]:,}; keys queued {queue["ins"]:,} and taken off {queue["dele"]:,}; the window ended once the session had no '
+                      f'lineage, no generation and no search rows left to retire, in one read of the three, and the queue no key: that wait saw {seen})',
                       vectors_written == dict(ins=0, upd=0, dele=0), full)
             measure(name, label)
         servers_seen.append(h.stop())
