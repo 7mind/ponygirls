@@ -1161,6 +1161,9 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   the lists' table and with it this index, and leaves ledger row 42; the next start of this release builds the lists and
   the index again on a small archive, whatever the ledger says (a case holds both), and on a large one is refused twice,
   as under "The lists first".
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Embedding parts of ended runs (migration 038)
 
@@ -3080,25 +3083,27 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     that does not. The places that a search found, and that were read, carry it. In this document: the paragraphs
     headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038 and 039 and under "Session
     start times and the time filters of search"), "Rollback past OPS" (migration 030), "Rollback to a release before
-    the tables" under "The shared account tables, before the credential store moves", "Switching it off" under
-    "Provider back-off" (rolling back the image) and "Where it is kept, and for how long" under "The Models view"
-    (migration 041 has no rollback script). In the README and the contract: a clause at each rollback that they give.
-    A place that names an earlier release without sending an operator to one has no such sentence, as where a section
-    says that an earlier release ignores what its migration made. On a database that has no space of the form `text`
-    this unit adds no restriction to those instructions: what restricted them before it still does (a start that
-    retargets: "The one-way step" of "A change of the embedding model" above). The statement above tells which of the
-    two a database is: a new database has a space of the form `text` from its first start, an existing one from the
-    start that registered another space. None of the scripts that those instructions name (`down-024` to `down-036` in
-    `chronicle/scripts`) names the registry of spaces, a space's form or a table of a `text` space: none is refused
-    for the form, and none takes a registration back. `chronicle/scripts/down-035-shared-tokens.sql`, for one, puts
-    `ch_tokens` back as the release before migration 035 has it, copies the tokens back, empties the shared table of
-    tokens, removes the ledger's row 35 and commits, and touches no row of `ch_embedding_spaces`. After it the space
-    is registered as `text` as before, and the release that the script made the database ready for is one that is not
-    started there. The release that such an instruction leads to lacks the migration or the change that the
-    instruction goes back past, and with it migration 041: built from `main` it has no gate, so its start is not
-    refused for the space, and nothing but this text keeps it from being started. The rows of "A release without the
-    gate" above are of one build, which has every migration before 041; what an older build does on such a database
-    was not read.
+    the tables" under "The shared account tables, before the credential store moves", "The way back" under "The place
+    index of the word lists" (migration 042), "Switching it off" under "Provider back-off" (rolling back the image)
+    and "Where it is kept, and for how long" under "The Models view" (migration 041 has no rollback script). In the
+    README and the contract: a clause at each rollback that they give. A place that names an earlier release without
+    sending an operator to one has no such sentence, as where a section says that an earlier release ignores what its
+    migration made. On a database that has no space of the form `text` this unit adds no restriction to those
+    instructions: what restricted them before it still does (a start that retargets: "The one-way step" of "A change
+    of the embedding model" above). The statement above tells which of the two a database is: a new database has a
+    space of the form `text` from its first start, an existing one from the start that registered another space. None
+    of the scripts that those instructions name (`down-024` to `down-036` in `chronicle/scripts`) names the registry
+    of spaces, a space's form or a table of a `text` space: none is refused for the form, and none takes a
+    registration back. `chronicle/scripts/down-035-shared-tokens.sql`, for one, puts `ch_tokens` back as the release
+    before migration 035 has it, copies the tokens back, empties the shared table of tokens, removes the ledger's row
+    35 and commits, and touches no row of `ch_embedding_spaces`. After it the space is registered as `text` as before,
+    and the release that the script made the database ready for is one that is not started there. Which release such
+    an instruction leads to decides what happens there. The way back of migration 042 leads to the release before that
+    migration: built from `main` it has migration 041 and the gate, and its start is refused. Every other of these
+    instructions leads to a release that lacks the migration or the change that the instruction goes back past, and
+    with it migration 041: built from `main` it has no gate, so its start is not refused for the space, and nothing
+    but this text keeps it from being started. The rows of "A release without the gate" above are of one build, which
+    has every migration before 041; what an older build does on such a database was not read.
 - **A return, and a change into a `text` space.** A space that is adopted again has the form of its row.
   - A return to a space that a release before this one registered writes 4-byte vectors in rows again, for the
     sessions that it embeds again: the form is the space's, and the owner decided that an earlier space keeps its
