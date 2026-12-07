@@ -45,7 +45,8 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    whose owner's indexing is on when every word of every item of the term is a word of the document of one piece of
   *    its publication, or of one metadata value of its head ([[ArchiveProjection.metadataValues]]). No phrase (a quoted
   *    item asks for its words like any other), no stemming, no stop words, no cut at a change of case; a term without a
-  *    word selects nothing by words.
+  *    word selects nothing by words. With no stop word, the word match asks for every item that has a word: the
+  *    place of a term is that of the first such item, in typed order, that stands in its piece as typed.
   *  - '''The scores of search.''' Lexical: the lexical score. Semantic: one less the cosine distance. Hybrid: the
   *    reciprocal of 60 plus the piece's rank by distance in the window, plus, for a piece that matches the text, the
   *    reciprocal of 60 plus its rank by lexical score.
@@ -358,7 +359,8 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   private def witnesses(candidate: PageRow,parsed: ParsedArchiveExpression,positives: List[String],budget: ReadBudget): List[ArchiveSourceMatch] = if(!candidate.head.indexing) Nil else {
     val head=candidate.head
     // A term's word place: its piece is read and charged as a semantic witness is; the place is that of the first of
-    // the term's items, in typed order, that stands in the piece's text, else the piece.
+    // the term's items that the word match asks for (here every item with a word), in typed order, that stands in the
+    // piece's text, else the piece.
     val worded=candidate.words.map { (index,piece) =>
       val term=parsed.terms(index)
       val published=head.indexed.getOrElse(throw DomainError("projection","archive word witness missing"))
@@ -367,7 +369,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
       Check(piece.chunk.sessionId==head.id && piece.chunk.spans.size==1,"projection","invalid archive word witness")
       val span=piece.chunk.spans.head
       Check(span.start>=0 && span.end>span.start && piece.chunk.text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length==span.end-span.start,"projection","invalid archive word span")
-      val place=term.items.iterator.flatMap(item => WordRule.place(piece.chunk.text,item.text)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
+      val place=term.items.iterator.filter(item => Words.of(item.text).nonEmpty).flatMap(item => WordRule.place(piece.chunk.text,item.text)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
       ArchiveSourceMatch(published.view,place,ArchiveMatchKind.Literal,term.text,None)
     }
     val literal=if(parsed.mode!=SearchMode.Lexical || positives.isEmpty) worded else {

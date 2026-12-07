@@ -653,10 +653,15 @@ strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
 projection invariant fails rather than returning an unrelated preview. In
 Hybrid, `Literal` evidence is a term's word match: the published view and, in the
-piece of the lowest ordinal that holds every item of the term, the bytes where
-the first item, in typed order, that stands in the piece's text as typed stands;
-else that piece's whole span (every item held by stem, or in the piece's summary
-or tags).
+piece of the lowest ordinal that holds every item of the term, the bytes of the
+first item, in typed order, that the word match asks for and that stands in the
+piece's text as typed; else that piece's whole span (every asked-for item held by
+stem, or in the piece's summary or tags). An item is asked for when its own word
+query is not empty: not an item without a word, and not one all of whose words
+the store drops (on PostgreSQL the stop words of the `english` configuration):
+`a zebra and a quince` shows `zebra`, never an `a` or `and` that stands in the
+piece. Which items the store drops is asked of the store, once a search and only
+for a term of several items that has a word place on the page.
 
 Semantic evidence comes only from retained positive-term ANN candidate IDs,
 ordered deterministically by original full distance, term order, the chunk's

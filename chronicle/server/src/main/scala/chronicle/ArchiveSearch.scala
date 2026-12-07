@@ -43,6 +43,9 @@ private[chronicle] final case class ArchiveSemanticWitness(operand: Int,id: UUID
 /** The piece of the lowest ordinal of a page row's published generation whose word list holds every item of the term
   * of index `operand`. */
 private[chronicle] final case class ArchiveWordWitness(operand: Int,ordinal: Int)
+/** A word witness with the items of its term whose place in the piece is sought, in typed order: the items that the
+  * word match asks for (OperandWords.asked). */
+private[chronicle] final case class ArchiveWordPlace(witness: ArchiveWordWitness,sought: List[String])
 private[chronicle] object ArchiveSearchWitnesses {
   def decode(json: Json): List[ArchiveSemanticWitness] = json.asArray.getOrElse(throw DomainError("projection","invalid archive witnesses")).toList.map { value =>
     val c=value.hcursor
@@ -64,19 +67,20 @@ private[chronicle] object ArchiveSearchWitnesses {
     values
   }
   /** `literal`: by term index, the first matching message positions of the head's epoch (PageRow). `words`: the
-    * row's word witnesses (PageRow). The places of the terms come first, literal in `Lexical` mode and of words in
-    * `Hybrid`, then the semantic pieces that are not shown as a word's place already. A witness names its term by the
-    * term's index; the operand a place shows is the term's text. */
-  def read(c: Connection,archive: PostgresArchive,reader: String,row: ArchiveRow,parsed: ParsedArchiveExpression,semantic: List[ArchiveSemanticWitness],literal: Map[Int,List[Int]],words: List[ArchiveWordWitness],indexingAllowed: Boolean,materialization: ReadMaterialization): List[ArchiveSourceMatch] = {
+    * row's word witnesses (PageRow), each with the items whose place is sought. The places of the terms come first,
+    * literal in `Lexical` mode and of words in `Hybrid`, then the semantic pieces that are not shown as a word's place
+    * already. A witness names its term by the term's index; the operand a place shows is the term's text. */
+  def read(c: Connection,archive: PostgresArchive,reader: String,row: ArchiveRow,parsed: ParsedArchiveExpression,semantic: List[ArchiveSemanticWitness],literal: Map[Int,List[Int]],words: List[ArchiveWordPlace],indexingAllowed: Boolean,materialization: ReadMaterialization): List[ArchiveSourceMatch] = {
     // A disabled source can still appear via a metadata branch. Do not scan its raw revision for evidence.
     if(!indexingAllowed) return Nil
     val positives=ArchiveExpression.positiveTerms(parsed)
     val shown=Set.newBuilder[UUID]
     // A term's word place: its piece is read through the row's published view and validated as a semantic witness is. A
     // piece's text is the bytes of its one span. The place is that of the first item of the term, in typed order, that
-    // stands in the text, moved by the span's start; a piece that holds every item by a stem only, or in its summary or
-    // tags, is shown whole.
-    val worded=words.map { witness =>
+    // the word match asks for and that stands in the text as typed, moved by the span's start: an item without a word
+    // and an item that the store drops (a stop word) has no place, though it may stand in the text. A piece that holds
+    // every asked-for item by a stem only, or in its summary or tags, is shown whole.
+    val worded=words.map { case ArchiveWordPlace(witness,sought) =>
       Check(positives.contains(witness.operand),"projection","invalid archive word operand")
       val term=parsed.terms(witness.operand)
       val published=row.publishedView.getOrElse(throw DomainError("projection","archive word witness without a published view"))
@@ -87,7 +91,7 @@ private[chronicle] object ArchiveSearchWitnesses {
       val span=chunk.spans.head
       Check(span.start>=0 && span.end>span.start && chunk.text.getBytes(UTF_8).length==span.end-span.start,"projection","invalid archive word span")
       shown+=chunk.id
-      val place=term.items.iterator.flatMap(item => WordRule.place(chunk.text,item.text)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
+      val place=sought.iterator.flatMap(item => WordRule.place(chunk.text,item)).nextOption().fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
       ArchiveSourceMatch(view,place,ArchiveMatchKind.Literal,term.text,None)
     }
     val lexical=if(parsed.mode!=SearchMode.Lexical || positives.isEmpty) worded else {

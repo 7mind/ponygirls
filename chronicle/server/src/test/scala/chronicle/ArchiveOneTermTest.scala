@@ -403,6 +403,23 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     } finally recorded.db.close()
   }}
 
+  test("specified: which items the store drops is asked once a search, in one statement that reads no table, and only when the page has the word place of a term of several items") { database { s =>
+    (0 until 3).foreach(index => publish(s,"a",snapshot(s"stored $index",List("a zebra beside a quince")),_ => west))
+    val recorded=new Recorded(s)
+    try {
+      def asked(expression: String): List[String] = {
+        val parsed=ArchiveExpression.parse(expression)
+        recorded.sent(_.sourceSearch("a",query(expression,relevance=true,limit=10),parsed,vectors(parsed),ReadBudget.unrestricted)).map(_._1).filter(_.contains("numnode("))
+      }
+      val several=asked("a zebra and a quince")
+      // Three rows with a word place each, two distinct items with a word and a stop word typed twice: one statement.
+      assertEquals(several,List("SELECT numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0"))
+      assertEquals(asked("zebra quince OR quince zebra").size,1,"two terms of several items: still one statement")
+      assertEquals((asked("zebra"),asked("zebra AND quince"),asked(literal("zebra beside")),asked("mode:semantic a zebra and a quince"),asked("mode:lexical zebra quince")),(Nil,Nil,Nil,Nil,Nil),"no term of several items with a word place: nothing is asked")
+      assertEquals(asked("absentterm otherabsent"),Nil,"a term of several items without a word place on the page: nothing is asked")
+    } finally recorded.db.close()
+  }}
+
   test("specified: a sentence whose frequent words stand in nearly every passage reads the passages that hold all its items, and the search is answered within the default budgets") { database { s =>
     val sessions=40; val passagesEach=125
     val frequent=List("sessions","worked","code","quality","reviews","subagents")

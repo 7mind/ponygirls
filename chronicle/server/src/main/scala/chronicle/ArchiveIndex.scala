@@ -118,9 +118,11 @@ trait ArchiveIndex {
     *    occurrence in that message, [[TextFold.occurrence]], in UTF-8 bytes of the stored text. A head that holds an
     *    operand only in its metadata has no literal evidence.
     *  - ''Word'' evidence (`Hybrid` mode): for each term that is not negated, in their order, the piece of the
-    *    lowest ordinal that holds every item of it: the published view and the bytes where the first item, in typed
-    *    order, that stands in the piece's text stands ([[WordRule.place]]), else the piece's span; its kind is
-    *    `Literal`. One place a term.
+    *    lowest ordinal that holds every item of it: the published view and the bytes of the first item, in typed
+    *    order, that the word match asks for and that stands in the piece's text as typed ([[WordRule.place]]), else
+    *    the piece's span; its kind is `Literal`. One place a term. An item is asked for when the backend's language
+    *    of words leaves something of it to ask: not an item without a word, and not one all of whose words the
+    *    backend drops (a stop word, where the backend has such); which items those are is the backend's knowledge.
     *  - ''Semantic'' evidence (not in `Lexical` mode): of the session's pieces in the operands' candidate windows, the
     *    nearest to their operand's vector first (then by the operands' order, the piece's ordinal and its id): each is
     *    the published view, the piece's summary and its spans in their order. A piece is read through its view as the
@@ -240,6 +242,18 @@ private[chronicle] object OperandWords {
     case Nil => None
     case List(one) => Some(one)
     case several => Some(ArchiveSql(several.map(item => s"(${item.text})").mkString("&&"),several.flatMap(_.args)))
+  }
+  /** Of `items`, those the word match asks for: the items whose own query is not empty. An item without a word has no
+    * query. Whether the `english` configuration drops every word of an item is the store's knowledge, of which the
+    * service holds no copy: it is asked of PostgreSQL, as the guard of an item's parts is, by the number of the nodes
+    * of the item's query. One statement for all the items given, with one Boolean an item that has a query; none when
+    * no item has one. It reads no table. */
+  def asked(c: Connection,items: List[String]): Set[String] = {
+    val queried=items.distinct.flatMap(item => query(item).map(item -> _))
+    if(queried.isEmpty) Set.empty
+    else Sql.one(c,queried.map((_,asked) => s"numnode(${asked.text})>0").mkString("SELECT ",",",""),queried.flatMap((_,asked) => asked.args)*) { r =>
+      queried.zipWithIndex.collect { case ((item,_),index) if r.getBoolean(index+1) => item }.toSet
+    }.get
   }
 }
 object PostgresArchiveIndex {
@@ -538,8 +552,15 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     try IndexedRead.transaction(db) { c =>
       Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),ArchiveSearchPolicy.statementDeadlineMillis)
       val (page,selected)=execute(c,reader,query,parsed,vectors,Some(bounded))
+      // The items whose place is sought in a term's piece are those the word match asks for (OperandWords.asked). A
+      // term of one item that has a word place is asked for whole, and nothing is read for it. Of the terms of several
+      // items the store is asked once a search, in one statement, and only when a row of the page has the word place of
+      // such a term; what it answers is not charged: it is no row of a source.
+      val several=selected.flatMap(_.wordWitnesses.map(_.operand)).distinct.filter(index => parsed.terms(index).items.size>1)
+      val asked=if(several.isEmpty) Set.empty[String] else OperandWords.asked(c,several.flatMap(index => parsed.terms(index).items.map(_.text)))
+      def sought(term: Int): List[String] = { val items=parsed.terms(term).items.map(_.text); if(items.size==1) items else items.filter(asked) }
       val evidence=selected.map { value =>
-        ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.wordWitnesses,value.indexingAllowed,bounded))
+        ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.wordWitnesses.map(witness => ArchiveWordPlace(witness,sought(witness.operand))),value.indexingAllowed,bounded))
       }
       ArchiveSearchPolicy.result(ArchiveSearchResult(page,evidence))
     } catch {
