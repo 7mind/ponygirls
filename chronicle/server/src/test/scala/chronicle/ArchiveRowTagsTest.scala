@@ -24,7 +24,7 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   /** The tags of the eleven sessions with the most pieces of production. */
   private val productionTags=List(2761,1359,1066,901,822,801,765,755,726,709,563)
-  /** The tags a row carries. */
+  /** The tags a row carries ([[ArchiveRows.shownTags]], whose value ArchiveIndexContract holds). */
   private val carried=32
   private val word="quokka"
   private val east=List(1.0,0.0,0.0)

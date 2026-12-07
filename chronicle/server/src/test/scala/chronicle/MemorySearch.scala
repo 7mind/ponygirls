@@ -239,17 +239,19 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   }
 
   // The archive.
-  /** A head as a row of the archive, without the row's evidence (`matchedView`). */
+  /** A head as a row of the archive, without the row's evidence (`matchedView`) and with all of its session's tags: the
+    * row the port's rules of a field and of a key are applied to ([[ArchiveRows.holds]], [[ArchiveRows.key]]). */
   private def row(head: MemoryHead): ArchiveRow = {
     val request=head.request
     val session=SessionInfo(ContentView(head.revision,None),head.id,head.owner,head.revision,head.indexed.map(_.view.revision),request.metadata,request.source,request.completion,request.redacted)
     ArchiveRow(session,head.indexed.map(_.view),None,ArchiveProjection.latest(request.metadata,request.messages.iterator).map(_.toString),request.messages.size,
       ArchiveRows.tags(request.metadata.tags++head.indexed.toList.flatMap(_.tags)),head.job,head.indexed.map(_ => PassageFormat.ContextAwareProblems))
   }
-  /** A row as a page returns it: its publication must be in the current passage format (PostgresArchiveIndex.row). */
+  /** A row as a page returns it: its publication must be in the current passage format (PostgresArchiveIndex.row), and
+    * of its session's tags it carries the first [[ArchiveRows.shownTags]] ([[ArchiveRows.shown]]). */
   private def delivered(head: MemoryHead,value: ArchiveRow): ArchiveRow = {
     Check(head.indexed.forall(_.current),"projection","published generation is not in the current passage format")
-    value
+    value.copy(tags=ArchiveRows.shown(value.tags))
   }
   /** A page row with what its evidence is read from. `witnesses`: the row's pieces in the windows of the operands that
     * are not negated, the nearest first, at most ArchiveSearchPolicy.maximumMatches of them. `words`: for the operands

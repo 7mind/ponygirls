@@ -14,6 +14,10 @@ object ArchiveRows {
   /** The tags of a row: the tags of the head's metadata and, of its published generation, the generated ones, each
     * once as it is stored, ordered by their folds and then by themselves, both by code point (`Tag` before `tag`). */
   def tags(values: Iterable[String]): List[String] = values.toList.distinct.sortBy(tag => (TextFold.fold(tag),tag))(using byFoldThenText)
+  /** How many of its session's tags a row carries (owner decision Q111): one value for every backend. */
+  val shownTags=32
+  /** The tags a row carries of its session's, `all` in the order of [[tags]]: the first [[shownTags]] of them. */
+  def shown(all: List[String]): List[String] = all.take(shownTags)
 
   private def time(row: ArchiveRow): Option[Instant] = row.lastTimestamp.map(Instant.parse)
   /** Whether a row is one a field of an archive expression selects. A text value is compared under the fold

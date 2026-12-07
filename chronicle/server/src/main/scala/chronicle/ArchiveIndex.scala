@@ -229,11 +229,15 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   import ArchiveExpression.*
   val ranking: ArchiveRanking = PostgresArchiveIndex.ranking
   private val unicode = "COLLATE \"pg_unicode_fast\""
-  private val columns = "c.*"
-  /** The corpus's columns without the metadata lists, which only the word parts of a statement read: what a page row
-    * carries of the corpus in a statement whose corpus has the lists. */
-  private val columnsWithoutLists = List("id","owner","revision","published","metadata","source","completion","redacted","last_timestamp","last_timestamp_order","message_count","indexed_revision","generation","published_format","lineage","lineage_version","indexing_allowed",
-    "job_id","job_state","job_attempts","job_error","failure_stage","completed_windows","total_windows","tags").map(column => s"c.$column").mkString(",")
+  /** What a page row carries of the corpus, in every statement: its columns without the metadata lists, which only the
+    * word parts of a statement read, and without the session's tags, which the filter and the order read in the corpus
+    * (`predicate`, `sort`) and of which a row carries the first [[ArchiveRows.shownTags]], as `tag_values`
+    * ([[shownTags]]). */
+  private val pageColumns = List("id","owner","revision","published","metadata","source","completion","redacted","last_timestamp","last_timestamp_order","message_count","indexed_revision","generation","published_format","lineage","lineage_version","indexing_allowed",
+    "job_id","job_state","job_attempts","job_error","failure_stage","completed_windows","total_windows").map(column => s"c.$column").mkString(",")
+  /** The tags a row carries, as a JSON array: the first [[ArchiveRows.shownTags]] of the corpus row's, which are in the
+    * port's order. The only copy of a session's tags in a page, so the only one a search's page is charged for. */
+  private val shownTags = s"to_json(c.tags[1:${ArchiveRows.shownTags}]) AS tag_values"
   private val wordWitnesses = "word_witnesses"
   /** `literalPositions`: by text operand index, the first matching message positions of the head's epoch, for the operands
     * whose candidates name every match (none for a legacy head). */
@@ -445,7 +449,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val score=terms.result().mkString("+")
     val (columnKey,numeric)=sort(query)
     val sortKey=if(ranked) "c.last_timestamp_order" else columnKey
-    ctes+=s"matched AS MATERIALIZED(SELECT ${if(words.isEmpty) columns else columnsWithoutLists},to_json(c.tags) AS tag_values,$sortKey AS sort_key,($score) AS relevance,$matchedView FROM corpus c ${joins.result().mkString(" ")} WHERE (${compiled.text}))"
+    ctes+=s"matched AS MATERIALIZED(SELECT $pageColumns,$shownTags,$sortKey AS sort_key,($score) AS relevance,$matchedView FROM corpus c ${joins.result().mkString(" ")} WHERE (${compiled.text}))"
     args++=compiled.args
     val cursor=if(ranked) seekRelevance(position) else seek(position,numeric,query.direction)
     val direction=if(ranked || query.direction==SortDirection.Desc) "DESC" else "ASC"
