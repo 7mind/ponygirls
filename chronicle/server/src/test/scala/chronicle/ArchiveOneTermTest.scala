@@ -117,6 +117,9 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     assertEquals(relations(statement(s,sentence,true)),Map('q'->1,'w'->1,'v'->1,'a'->1,'r'->1),"hybrid, ordered by relevance")
     assertEquals(relations(statement(s,sentence,false)),Map('q'->1,'w'->1,'v'->1,'a'->1),"hybrid")
     assertEquals(relations(statement(s,"mode:semantic "+sentence,true)),Map('a'->1,'r'->1),"semantic")
+    // One vector leg: the statement counts one window's rows for SemanticLeg, in both modes.
+    def legs(expression: String): Int = "AS ann_rows_[0-9]+".r.findAllIn(statement(s,expression,true).text).size
+    assertEquals((legs(sentence),legs("mode:semantic "+sentence),legs("alpha beta"),legs("mode:semantic alpha beta"),legs("alpha AND beta"),legs("mode:lexical alpha beta")),(1,1,1,1,2,0))
     assertEquals(relations(statement(s,sentence+" AND NOT (code review)",true)),Map('q'->2,'w'->2,'v'->2,'a'->2,'r'->1),"a second term, negated: its relations and no rank")
     // The sentence's words that the store reads: one query, the && of each item's own; the vector twice (the window's distance and its order).
     val hybrid=statement(s,sentence,true)
