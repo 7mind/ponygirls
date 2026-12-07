@@ -3614,8 +3614,9 @@ run" or "a run" without one of the two names is of an earlier run.
     asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
     words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
     which ran the release before this one, a search by meaning with one tag as its filter was answered `unavailable`,
-    "operation failed", twice, the second time after about 45 s, and a word search with the same tag was answered at
-    once, with a total of 20: one deployment, one tag, one day, and no figure of the archive beyond that.
+    "operation failed", twice: the second call took 47.7 s between the caller's clocks before and after it, the
+    caller's own time included, and the first was not timed. A word search with the same tag was answered at once,
+    with a total of 20: one deployment, one tag, one day, and no figure of the archive beyond that.
   - *A text of very many pieces as the query.* With the sample's text of the most pieces as the query (3,137 pieces of
     987 sessions; 30 searches a form), each form answered every search from its first pass. The `text` space's pass
     gave out at most 83 entries of its index for its 1,000 pieces, where the `piece` space's gave out up to 1,884, and
