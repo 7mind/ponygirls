@@ -4,6 +4,8 @@
  * (`Indexer.run` with the extension's embedding) runs in this process on a private index that
  * `meaning-trial.mjs` left, with the step's time given, until it records that the embedding is complete or the
  * bound of this run has passed. It tells how many steps that took, how long, and what a processor paid.
+ * With --questions N it then asks N questions in each of the modes `hybrid` and `words`, under scope project and
+ * scope all, through the tool's own process, and tells how long they took: the queries are the names of sessions.
  * The index, given with --root, must lie under $XDG_RUNTIME_DIR and is removed when this process ends.
  * Read-only on the sessions, numbers only.
  *
@@ -16,13 +18,13 @@ import { dirname, join, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
-const USAGE = 'usage: node meaning-step-budget.mjs --extensions PI_EXTENSIONS_BUNDLE --root INDEX_ROOT --step-milliseconds N [--step-vectors 1024] [--bound-minutes 10] [--agent-directory DIR]';
+const USAGE = 'usage: node meaning-step-budget.mjs --extensions PI_EXTENSIONS_BUNDLE --root INDEX_ROOT --step-milliseconds N [--step-vectors 1024] [--bound-minutes 10] [--questions 0] [--agent-directory DIR]';
 const SETTING = 'conversation-only';
 const load = () => loadavg().map((value) => value.toFixed(1)).join(' ');
 
 function argumentsOf(argv) {
-  const options = { extensions: null, root: null, stepMilliseconds: null, stepVectors: 1_024, boundMinutes: 10, agentDirectory: join(homedir(), '.pi', 'agent') };
-  const numbers = { '--step-milliseconds': 'stepMilliseconds', '--step-vectors': 'stepVectors', '--bound-minutes': 'boundMinutes' };
+  const options = { extensions: null, root: null, stepMilliseconds: null, stepVectors: 1_024, boundMinutes: 10, questions: 0, agentDirectory: join(homedir(), '.pi', 'agent') };
+  const numbers = { '--step-milliseconds': 'stepMilliseconds', '--step-vectors': 'stepVectors', '--bound-minutes': 'boundMinutes', '--questions': 'questions' };
   for (let at = 0; at < argv.length; at++) {
     if (argv[at] === '--extensions') options.extensions = argv[++at];
     else if (argv[at] === '--root') options.root = argv[++at];
@@ -99,4 +101,34 @@ index.close();
 console.log(`${outcome}`);
 console.log(`${steps.embedded} steps in ${elapsed.toFixed(1)} s to that wait; the longest time from one step's end to the next step's end, waits apart, ${steps.longest.toFixed(0)} ms; processor ${((cpu.user + cpu.system) / 1e6).toFixed(1)} s of this process, the looks at the session files and the stop's save with it`);
 console.log(`after the stop: ${stateLine(await readMeaning({ root, agentDirectory: options.agentDirectory }))}; load ${load()}`);
+
+if (options.questions > 0) {
+  const { ask, QUESTION_THREAD, WALL_CLOCK } = await moduleOf('asking.ts');
+  const { QUESTION_BOUND_MILLISECONDS } = await moduleOf('question.ts');
+  const { readCatalogue } = await moduleOf('catalogue.ts');
+  const catalogue = readCatalogue(root);
+  const named = catalogue.files().filter((file) => file.name !== null && file.name.trim() !== '' && file.project !== null);
+  catalogue.close();
+  const median = (values) => [...values].sort((a, b) => a - b)[Math.floor((values.length - 1) / 2)];
+  const ALL = { project: null, session: null, after: null, before: null };
+  console.log(`\na question through the tool's own process (bound ${QUESTION_BOUND_MILLISECONDS} ms), no worker running: ${options.questions} questions a line, the names of ${named.length} sessions in turn, first page of 10; load ${load()}`);
+  for (const mode of ['hybrid', 'words']) {
+    for (const scope of ['project', 'all']) {
+      const times = [];
+      const outcomes = { answered: 0, refused: 0, 'timed-out': 0, failed: 0 };
+      for (let at = 0; at < options.questions; at++) {
+        const file = named[at % named.length];
+        const filter = scope === 'project' ? { ...ALL, project: file.project } : ALL;
+        const question = mode === 'hybrid'
+          ? { kind: 'rank', query: file.name, agentDirectory: options.agentDirectory, filter, limit: 10, offset: 0, view: null, setting: SETTING, ownFile: null }
+          : { kind: 'find', query: file.name, mode, filter, limit: 10, offset: 0, view: null, setting: SETTING, ownFile: null };
+        const from = performance.now();
+        const outcome = await ask({ root, question, projectOf: null, bound: QUESTION_BOUND_MILLISECONDS, thread: QUESTION_THREAD, signal: new AbortController().signal, clock: WALL_CLOCK });
+        times.push(performance.now() - from);
+        outcomes[outcome.kind === 'answered' && outcome.answer.kind === 'refused' ? 'refused' : outcome.kind] += 1;
+      }
+      console.log(`   ${mode}, scope ${scope}: ms median ${median(times).toFixed(0)}, longest ${Math.max(...times).toFixed(0)}; answered ${outcomes.answered}, refused ${outcomes.refused}, ended at the bound ${outcomes['timed-out']}, failed ${outcomes.failed}`);
+    }
+  }
+}
 process.exit(0);
