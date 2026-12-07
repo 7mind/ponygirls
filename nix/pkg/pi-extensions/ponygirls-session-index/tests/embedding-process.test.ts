@@ -44,8 +44,8 @@ test('a started worker reads the account\'s search settings, embeds the conversa
       const asked = service.asked.length;
       const read = await inProcess<MeaningAsked, MeaningState | null>({ root, agentDirectory: corpus.agentDirectory }, MEANING_THREAD, QUESTION_BOUND_MILLISECONDS, WALL_CLOCK, new AbortController().signal);
       assert.ok(read.kind === 'answered' && read.answer !== null && read.answer.graph !== null && read.answer.graph.saved !== null, JSON.stringify(read));
-      assert.deepEqual([read.answer.service, read.answer.model?.name, read.answer.chunks, read.answer.withVector, read.answer.graph.saved.vectors, read.answer.graph.newer, read.answer.recorded.complete, read.answer.recorded.unembedded, read.answer.recorded.failure],
-        [true, 'scripted/model', texts.length, texts.length, texts.length, 0, true, 0, null]);
+      assert.deepEqual([read.answer.service, read.answer.model?.name, read.answer.chunks, read.answer.graph.saved.vectors, read.answer.graph.newer, read.answer.recorded.complete, read.answer.recorded.unembedded, read.answer.recorded.failure],
+        [true, 'scripted/model', texts.length, texts.length, 0, true, 0, null]);
       assert.equal(service.asked.length, asked, 'the reading asked the service nothing');
       const none = await inProcess<MeaningAsked, MeaningState | null>({ root: join(scratch, 'no-index'), agentDirectory: corpus.agentDirectory }, MEANING_THREAD, QUESTION_BOUND_MILLISECONDS, WALL_CLOCK, new AbortController().signal);
       assert.deepEqual(none, { kind: 'answered', answer: null });

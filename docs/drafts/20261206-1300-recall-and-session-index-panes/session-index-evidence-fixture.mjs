@@ -2,7 +2,7 @@
 /**
  * Session files for the evidence of the panes of the session index: invented text, in the form Pi writes.
  *
- *   node session-index-evidence-fixture.mjs AGENT_DIRECTORY WORKING_DIRECTORY
+ *   node session-index-evidence-fixture.mjs AGENT_DIRECTORY WORKING_DIRECTORY [ROUNDS_OF_A_LONG_SESSION]
  *
  * Two long main sessions, which a worker reads first (they are the newest) and for some seconds each, six short
  * ones, and four sessions of subagents of the first. The same arguments give the same files.
@@ -10,11 +10,11 @@
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const [agentDirectory, cwd] = process.argv.slice(2);
+const [agentDirectory, cwd, rounds] = process.argv.slice(2);
 if (agentDirectory === undefined || cwd === undefined) throw new Error('usage: node session-index-evidence-fixture.mjs AGENT_DIRECTORY WORKING_DIRECTORY');
 const STARTED = Date.parse('2026-12-01T10:00:00.000Z');
 const WORDS = ['harbour', 'lantern', 'ledger', 'gantry', 'kestrel', 'mooring', 'signal', 'tide', 'winch', 'beacon', 'quay', 'ballast', 'derrick', 'fathom', 'gunwale', 'halyard'];
-const LONG_ROUNDS = 9_000, SHORT_ROUNDS = 40;
+const LONG_ROUNDS = rounds === undefined ? 9_000 : Number(rounds), SHORT_ROUNDS = 40;
 let seed = 20261206;
 const next = (bound) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed >>> 12) % bound; };
 const sentence = (words) => Array.from({ length: words }, () => WORDS[next(WORDS.length)]).join(' ');

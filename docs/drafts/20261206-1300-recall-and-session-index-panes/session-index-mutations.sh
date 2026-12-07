@@ -61,4 +61,26 @@ mutation 'the text outside the terminal leaves the reason of a faulty file out' 
   's.replace("    if (fault !== \x27\x27) lines.push(fault);\n", "")' tests/pane-settings.test.mjs
 mutation 'a session reads the setting also when its switch goes off' index.ts \
   's.replace("indexed = wanted ? indexedSetting(agentDirectory) : setting;", "indexed = indexedSetting(agentDirectory);")' tests/pane-session.test.mjs
+mutation 'the reading of the search by meaning counts through the engine again' src/meaning-state.ts \
+  's.replace("chunks: status.chunks, ...after(),", "chunks: status.chunks - reader.unembedded({ kind: \x27all\x27 }) + reader.unembedded({ kind: \x27all\x27 }), ...after(),")' tests/pane-meaning.test.mjs
+mutation "the reader's status is asked although no file of a graph is on disk" src/meaning-state.ts \
+  's.replace("return existsSync(directory) && readdirSync(directory).length > 0;", "return true;")' tests/pane-meaning.test.mjs
+mutation "the worker's record is read once, before the passages are counted" src/meaning-state.ts \
+  's.replace("const recorded = catalogue.embedding();\n        return {", "const recorded = before;\n        return {")' tests/pane-meaning.test.mjs
+mutation 'a record that says complete at the end of the reading is taken for complete throughout' src/meaning-state.ts \
+  's.replace("completeThroughout: before.complete && recorded.complete && before.changes === recorded.changes", "completeThroughout: recorded.complete")' tests/pane-meaning.test.mjs
+mutation 'the fact says embedded what the record does not: the passages now less the count of then' src/panes.ts \
+  's.replace("const counted = `${formatCount(recorded.unembedded)} ${complete ? \x27could not be\x27 : \x27not\x27} embedded", "const counted = `${formatCount(chunks - recorded.unembedded)} ${complete ? \x27could not be\x27 : \x27now\x27} embedded")' tests/pane-meaning.test.mjs
+mutation 'a positive count of a complete record is said without its age' src/panes.ts \
+  's.replace("embedded ${roughAgo(recorded.countedAt, at)}`;", "embedded${complete ? \x27\x27 : ` ${roughAgo(recorded.countedAt, at)}`}`;")' tests/pane-meaning.test.mjs
+mutation 'the settings pane asks for the search by meaning too' src/pane-command.ts \
+  's.replace("const first = await gather(ctx, mine.abort.signal, false);", "const first = await gather(ctx, mine.abort.signal, true);")' tests/pane-meaning.test.mjs
+mutation 'a reading reads the search by meaning whether it is asked or not' src/pane-reading.ts \
+  's.replace("if (!asked.meaning) return {", "if (false) return {")' tests/pane-meaning.test.mjs
+mutation 'an age of the fact keeps two units from an hour on' src/panes.ts \
+  's.replace("return elapsed >= HOUR_MILLISECONDS ? `${Math.floor(elapsed / HOUR_MILLISECONDS)}h ago` : ago(instant, now);", "return ago(instant, now);")' tests/pane-meaning.test.mjs
+mutation 'a reading of the search by meaning that throws is no fact' src/panes.ts \
+  's.replace("if (meaning.kind === \x27failed\x27) return {", "if (meaning.kind === \x27failed\x27) return null; if (false) return {")' tests/pane-meaning.test.mjs
+mutation 'a failure of embedding is no Error fact' src/panes.ts \
+  's.replace("if (index.kind === \x27read\x27 && embedding !== null) {", "if (false) {")' tests/pane-meaning.test.mjs
 [ "$survived" -eq 0 ] || { echo "$survived changes left every test passing" >&2; exit 1; }
