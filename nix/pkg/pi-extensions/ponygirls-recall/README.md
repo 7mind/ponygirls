@@ -116,7 +116,8 @@ Sources without hits:
   hold none (a canary: 2 of 4 runs with one source stopped). An answer in which no source failed or timed out has
   no such list.
 - **One group a source that answered**, in the order of the list of sources. Its heading has the source, how many
-  hits are shown of how many the source says match (`of an uncounted number` where the source counts nothing),
+  hits are shown of how many the source says match (`of an uncounted number` where the source counts nothing; where
+  the source says that its hits are the first of a ranking, what they are the first of, in its words, and no count),
   the mode with whether it was chosen, and what was searched. A second line follows where the source itself
   says that it did not search everything (archives not indexed for words yet, a ranking that is still partial).
 - **A hit in at most three lines**: what it is (at most 200 characters); the source's excerpt as one line of at
@@ -206,7 +207,7 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
 | Its tool is offered | while the session index is switched on for the session; switched off, the tool is registered hidden and the source is *unavailable* |
 | A hit | one a session: `session <id>`, then in brackets what marks it (`this session`, that it has no read line and why, a subagent's session and of which), the kind of the passage and whether it matched in the conversation or in the activity only, the start, and the name (or the beginning of the first prompt) and the project, the project first where every project was searched. The excerpt is the tool's |
 | A hit is read with | `read` with the session's id and the hit's `place`, which shows the passage in its place. A hit whose passage the tool can no longer read from the session file (it gives no excerpt) has no read line: a read at its place would show what stands there now, not what matched |
-| Counts | the sessions that match, where the tool says the count is exact; else none (`of an uncounted number`) |
+| Counts | by words and by exact text: the sessions that match, where the tool says the count is exact; else none (`of an uncounted number`). In `hybrid`: none, the heading names the ranking (below) |
 
 - **It reads the result's `details`**, in which the tool gives its answer as data, and never the text of an
   answer. Members it does not know are passed over; an answer of another form (another `kind`, a count that is no
@@ -229,24 +230,33 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
     15 passages, of at most 100; a ranking is no count of matches)`, the hits of this page first. Another question
     with the same figures is not "as many matches". The core carries this as a reading's `ranking`, a text of at
     most 160 characters (`RANKING_MAX_CHARS`) that stands where a count would; such a reading has no total.
-  - A hit is a hit of the other form, always of the conversation, with a read line of its `session` and `place`.
-    After the kind it says its share of the ranked passages: `its one ranked passage` or `the best of its 3
-    ranked passages`.
+  - A hit is a hit of the other form, always of the conversation, with a read line of its `session` and `place`
+    under the same bound of the id. Its line begins with its share of the ranked passages, `the one ranked passage
+    of session <id>…` or `the best of 3 ranked passages of session <id>…`: before every text of the session's file,
+    so that no id or mark of any length pushes it out of the line's 200 characters.
   - The heading's `searched` begins `the conversation, without tool calls and results, of`: what the mode by
     words finds in a tool call, this mode does not look at.
   - The note has, in this order and each only where it applies: that the index is not built; that it has not read
-    session files; that the conversation is not all embedded, with the worker's last count and its age (`the
-    conversation is not all embedded, so some passages rank by words alone: 40 had no vector 12 s ago`; the count
-    is the worker's last and may be 0 while new passages wait; before a first count, `they are not counted yet`);
-    how many embedded passages of the sessions asked about the ranking by meaning was made without, because the
-    saved graph does not hold them yet; that the index is removing what it holds of files; that this session is
-    one of the sessions of the ranking. The first three are whole within the note's 300 characters with every
-    figure at its longest.
+    session files; what the worker's record says of the embedding of the whole conversation, with its last count
+    and that count's age; how many embedded passages of the sessions asked about the ranking by meaning was made
+    without, because the saved graph does not hold them yet; that the index is removing what it holds of files;
+    that this session is one of the sessions of the ranking. The record of the embedding is one of two clauses.
+    Not complete, work that is still to do: `the conversation is not all embedded, so some passages rank by words
+    alone: 40 had no vector 12 s ago` (the count is the worker's last and may be 0 while new passages wait; before
+    a first count, `they are not counted yet`). Complete with passages that have no vector, which get none (their
+    text can no longer be read from the session file, or is more than the service takes): `1 passage cannot be
+    embedded and rank by words alone (counted 2 h ago)`. The first three clauses are whole within the note's 300
+    characters with every figure at its longest.
+  - Every member that the tool documents for this form is held to its type, those too that no line is made of
+    (the view, the model, a session's size and last entry, the bytes of the index's state): one of another type
+    makes the answer `unreadable`. A member that the tool does not document is passed over.
   - A ranking without a hit is the source's `empty`, with the same note.
   - Where the tool does not answer the mode, it gives an error with its reason, and the source is among those
     that could not be searched, with that reason as one bounded line: no embedding service in the account's
-    search settings, nothing to rank with yet, a query that could not be embedded (a failing or late service,
-    another model than the vectors are of), a page beyond the ranking. `recall` shows no hit then and asks in no
+    search settings; nothing to rank with yet (nothing embedded so far, or no graph of the vectors saved yet); a
+    query that could not be embedded (a failing service, another model than the vectors are of) or that the
+    service did not answer within the time of a question, which is a failure with that reason and not the
+    source's timeout; a page beyond the ranking. `recall` shows no hit then and asks in no
     other mode: `- Session index (sessions): failed; Not answered: mode "hybrid" is not available: no embedding
     service is configured in this account's search settings; modes "words" and "literal" need no embedding
     service.`
@@ -435,13 +445,24 @@ cases `tests/ranked-cases.mjs`). The account's search settings name the scripted
 index's own tests (`../ponygirls-session-index/tests/meaning-support.ts`), in which a few words mean the same; two
 more sessions say `golf` and `hotel`, and the question `the fairway of the lodging` shares no word with them. The
 script waits until the worker has embedded the conversation and saved its graph, records the cases with every
-hit's read call, and then: a page beyond the ranking; an answer while a session written just now is not embedded
-(the service is slowed); the query refused by a failing service and by a service of another model; a session
-whose account names no service; and a session whose service never answers for documents, so that there is nothing
-to rank with. One state it does not produce: passages that have a vector and are not in the saved graph
-(`notRanked` above 0) lasted for no question in three attempts with a slowed service. That member is tested on a
-recorded answer with it set, as the session index's own test of the tool's text has it. This fixture holds the
-tool's words of the mode and must be recorded again when they change.
+hit's read call, and then produces each state and each refusal in turn:
+
+- a page beyond the ranking;
+- an embedding that is not complete: the service holds its answers for documents back while a session of sixty
+  long messages is written;
+- a complete embedding with a passage that cannot be embedded: a line of that session which the worker has not
+  asked a vector for yet is changed in place, between the two ends of the file that the worker compares, and the
+  service answers again;
+- passages that have a vector and were not ranked (`notRanked` above 0): a session of 6,400 short messages. The
+  worker saves its graph a minute after the last save at the earliest, and a question ranks exactly only the
+  first 4,096 vectors that the saved graph does not hold;
+- the query refused by a failing service (status 503), by a service that does not answer a query (the tool gives
+  up after three of a question's four seconds), and by a service of another model;
+- a session whose account names no service; one whose service does not say which model it is, so that nothing is
+  embedded; and one whose service never answers for documents, so that no graph is saved.
+
+The check reads each of these as it was recorded, with no member changed. This fixture holds the tool's words of
+the mode and must be recorded again when they change.
 
 Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster included, and is removed when the
 run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
