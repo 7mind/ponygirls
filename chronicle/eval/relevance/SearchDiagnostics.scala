@@ -85,34 +85,36 @@ object SearchDiagnostics {
       r.getLong("n")
     }.get
     Check(count <= corpusBound && count <= remainingRows, "diagnostic-corpus", "corpus capture bound exceeded")
-    // The live projection that the service's statements read, against the oracle's corpus: a piece's identity and
-    // vector in its search row and, since migration 036, its words in its list (ch_search_words, one row a search
-    // row: the statements read `list.words`, and the oracle computes ch_passage_words of the chunk). That migration's
-    // trigger writes a list with every search row, an empty one for a piece whose text, summary and tags have no
-    // word: so a missing list is a difference exactly where the oracle's document is not empty.
-    val mismatches = Sql.one(c, oracle.sql + """ SELECT count(*) FROM corpus ch
-      LEFT JOIN ch_search_chunks live ON live.id=ch.id LEFT JOIN ch_search_words list ON list.id=ch.id
-      JOIN ch_generations g ON g.id=ch.generation
+    // What a search of this mode reads of each oracle chunk: its search row, and in Hybrid its word list, which must be
+    // the list the oracle computes (`corpus.document`). The Semantic statement reads no list, so a Semantic case asks
+    // for none. The old `document` column of a search row is read by no search and is not compared.
+    val (listJoin, listDiffers) = if(q.mode == SearchMode.Hybrid)
+      (" LEFT JOIN ch_search_words list ON list.id=ch.id", " OR list.id IS NULL OR list.words<>ch.document") else ("", "")
+    val mismatches = Sql.one(c, oracle.sql + s""" SELECT count(*) FROM corpus ch
+      LEFT JOIN ch_search_chunks live ON live.id=ch.id$listJoin JOIN ch_generations g ON g.id=ch.generation
       WHERE live.id IS NULL OR live.generation<>ch.generation OR live.session_id<>ch.session_id
-      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding
-      OR coalesce(list.words,''::tsvector)<>ch.document""", oracle.args*)(_.getLong(1)).get
+      OR live.revision<>ch.revision OR live.profile<>g.profile OR live.embedding<>ch.embedding$listDiffers""", oracle.args*)(_.getLong(1)).get
     Check(mismatches == 0, "diagnostic-corpus", "live search projection differs from oracle")
-    // Keep the legacy cosine oracle, but observe the current full-match lexical credit policy.
+    // Keep the legacy cosine oracle, but observe the current full-match lexical credit policy: against the text the
+    // product binds, the typed text rewritten term by term as the word lists are cut (WordRule.websearch).
+    // In Semantic mode the product's candidates have no word list and their `lex` is 0: the oracle observes the same.
+    val (credit, creditArgs) = if(q.mode == SearchMode.Hybrid)
+      ("CASE WHEN document @@ websearch_to_tsquery('english',?) THEN lex ELSE 0 END", List[Sql.Param](WordRule.websearch(q.query))) else ("0::real", Nil)
     val exhaustive = rows(c, oracle, s""",diagnostic_lexical AS(
-      SELECT *,CASE WHEN document @@ websearch_to_tsquery('english',?) THEN lex ELSE 0 END AS matched_lex FROM scored),
-      diagnostic_ranked AS(SELECT *,row_number() OVER(ORDER BY matched_lex DESC,id) AS matched_lr FROM diagnostic_lexical)
-      SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,
+      SELECT *,$credit AS matched_lex FROM scored),
+      diagnostic_ranked AS(SELECT *,row_number() OVER(ORDER BY matched_lex DESC,${SearchPolicy.tieBreakSql("")}) AS matched_lr FROM diagnostic_lexical)
+      SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,'ordinal',x.ordinal,
       'generation',x.generation,'revision',x.revision,'lex',x.matched_lex,'distance',x.distance,
       'halfDistance',l2_normalize(x.embedding)::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions),
       'lr',x.matched_lr,'vr',x.vr,'score',x.score,'scoreExact',x.score::text,'sessionWinner',winner.id=x.id,'sessionRank',winner.session_rank) AS value
       FROM diagnostic_ranked x JOIN (SELECT *,row_number() OVER(ORDER BY score DESC,session_id) AS session_rank FROM sessions) winner USING(session_id)
-      ORDER BY x.id""", List(q.query,vector))
+      ORDER BY x.id""", creditArgs ++ List[Sql.Param](vector))
     Check(exhaustive.size == count, "diagnostic-corpus", "oracle count mismatch")
     val plan = search.statement(request.principal, q, Some(request.vector), Some(StoredVector.Piece))
     val hasLexical = q.mode == SearchMode.Hybrid && q.query.nonEmpty
     val lexicalMembership = if(hasLexical) "EXISTS(SELECT 1 FROM lexical l WHERE l.id=x.id)" else "false"
     // All membership and score observations consume this one MATERIALIZED ann traversal.
-    val production = rows(c, plan, s""" SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,
+    val production = rows(c, plan, s""" SELECT jsonb_build_object('id',x.id,'sessionId',x.session_id,'ordinal',x.ordinal,
       'generation',x.generation,'revision',x.revision,'lex',x.lex,'distance',x.distance,
       'halfDistance',l2_normalize(x.embedding)::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions),
       'annMember',EXISTS(SELECT 1 FROM ann a WHERE a.id=x.id),'lexicalMember',$lexicalMembership,
@@ -204,7 +206,7 @@ object SearchDiagnostics {
           "candidateBudget" -> Json.fromInt(SearchPolicy.candidatesPerLeg), "rrfConstant" -> Json.fromInt(SearchPolicy.reciprocalRankConstant),
           "lexicalCreditPolicy" -> Json.fromString("full-websearch-match-before-lexical-rank-v1"),
           "annOrderObservation" -> Json.fromString("membership only; half-distance tie traversal order and ANN ordinal are not observed"),
-          "sessionTiePolicy" -> Json.fromString("winner: score DESC, chunk UUID ASC; session rank: score DESC, session UUID ASC"),
+          "sessionTiePolicy" -> Json.fromString(s"equal values in lr, vr and a session's winner: ${SearchPolicy.tieBreak.mkString(" ASC, ")} ASC, a row without ordinal after the ordered ones; session rank: score DESC, session UUID ASC"),
           "cases" -> Json.arr(cases*))
       }
       val bytes = (result.noSpaces + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)

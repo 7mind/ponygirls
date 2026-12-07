@@ -3,6 +3,7 @@ package chronicle
 import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import ponygirls.retrieval.{CandidatePolicy,CandidateSql}
 import scala.concurrent.duration.*
 import ProblemPassages.{Decision,Part,Point}
 import GenerationRows.Kind
@@ -384,13 +385,22 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
 
   /** Rows reader `a` must not find, each holding `hiddenWord` and a vector nearer `hiddenVector` than any visible row: of `s1` (a lineage at version 2) the superseded pieces of its root and version 1 (outside version 2's piece
     * segments) and a staged version 3's pieces; of `s2`, re-published as a new root, the replaced root's pieces, marked
-    * retired and not yet purged; every row of `private` (owner `c`, grown once), 400 more of its own pieces among them, more
-    * than a first index pass meets. `s2`'s published root holds 200 more pieces. `otherOrigin`: the index's rows of a
-    * generation other than their source's published one. */
+    * retired and not yet purged; every row of `private` (owner `c`, grown once), `pieces` more of its own pieces among
+    * them (400 unless a case gives another). `s2`'s published root holds 200 more pieces. `otherOrigin`: the index's
+    * rows of a generation other than their source's published one.
+    *
+    * Whether a first index pass meets a visible row depends on `pieces`. Whatever its scan budget, a pass through the
+    * vector index reads the index's first batch whole: `hnsw.ef_search` elements, 1,000 (`CandidatePolicy.efSearch`
+    * says how). With 400 extra pieces the fixture has 633 search rows, 419 of them hidden: that batch is the whole
+    * index, a first pass returns each of the 214 visible rows, and no second pass runs. A case that is to reach a
+    * second pass asks for twice the constant, so that its number follows the constant: 2,019 hidden rows of 2,233
+    * at 1,000.
+    *
+    * After the vector index is rebuilt the fixture asserts that a scan which tests no row returns every search row. */
   private final case class Hidden(s1: UUID,s2: UUID,secret: UUID,invisible: Set[UUID],otherOrigin: Long,visibleOwn: Long)
   private val hiddenWord="hiddenword"
   private val hiddenVector=List(0.0,0.0,1.0)
-  private def hidden(f: Fixture): Hidden = {
+  private def hidden(f: Fixture,pieces: Int=400): Hidden = {
     f.db.transaction(c => Sql.exec(c,"TRUNCATE ch_groups CASCADE"))
     val s1=root(f,"a")
     val s2=root(f,"a")
@@ -408,7 +418,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     val stored=f.stored.get
     f.db.transaction { c =>
       Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",replaced)
-      List((published(f,s2),200),(f.archive.session("c",secret).view.generationId.get,400)).foreach { (generation,count) =>
+      List((published(f,s2),200),(f.archive.session("c",secret).view.generationId.get,pieces)).foreach { (generation,count) =>
         stored match {
           case StoredVector.Piece =>
             Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id),model.document,model.embedding,1000+x.i
@@ -432,14 +442,19 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       // hidden row is hidden for one reason.
       val reasons=rows.flatMap(_._2).groupBy(identity).view.mapValues(_.size).toMap
       assertEquals(reasons-"private",Map("staged"->1,"retired"->6,"superseded"->3))
-      assert(reasons("private")>400 && rows.forall(_._2.size<=1),reasons.toString)
+      assert(reasons("private")>pieces && rows.forall(_._2.size<=1),reasons.toString)
       val invisible=rows.filter(_._2.nonEmpty).map(_._1).toSet
-      // Vectors on a cone around the query (hidden rows within 0.09 rad, visible ones at 0.3-0.52), the rows re-inserted
-      // hidden first and the vector index rebuilt in that order: an HNSW graph built over interleaved groups can leave one
-      // group unreachable from the other, which no visibility rule explains.
+      // Vectors on a cone around the query, every hidden row nearer than every visible one for any number of them: the
+      // visible ones at 0.3-0.52 rad; the hidden ones 0.0002 rad apart from 0.002 on while that keeps them within
+      // 0.252 rad (up to 1,250 rows: the default's 419 lie within 0.09 rad), and a larger number spread over that cap
+      // with an equal area a row. Not 2,019 rows on the line at a smaller step: the rows nearest the query then lie
+      // close together, and a scan of the rebuilt index that tests no row did not return two or three of them (the
+      // first, fifth and seventh of the heap, in 30 of 30 builds; with the equal areas every row, in 30 of 30). The
+      // rows are re-inserted hidden first and the vector index is rebuilt in that order: an HNSW graph built over
+      // interleaved groups can leave one group unreachable from the other, which no visibility rule explains.
       Sql.exec(c,s"""CREATE TEMP TABLE marked ON COMMIT DROP AS SELECT sc.id,sc.generation,sc.session_id,sc.revision,sc.profile,sc.ordinal,h.hidden,h.k,
         CASE WHEN h.hidden THEN sc.document||to_tsvector('english','$hiddenWord') ELSE sc.document END AS document,ARRAY[sin(h.theta)*cos(h.k*2.399),sin(h.theta)*sin(h.k*2.399),cos(h.theta)]::vector AS embedding
-        FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden THEN 0.002+0.0002*k ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k
+        FROM ch_search_chunks sc JOIN (SELECT id,hidden,k,CASE WHEN hidden AND 0.0002*n<=0.25 THEN 0.002+0.0002*k WHEN hidden THEN 0.002+0.25*sqrt(k::float8/n) ELSE 0.3+0.001*k END AS theta FROM (SELECT id,hidden,row_number() OVER(PARTITION BY hidden ORDER BY id) AS k,count(*) OVER(PARTITION BY hidden) AS n
         FROM (SELECT sc.id,(sc.generation=? OR sc.generation=? OR s.owner='c' OR $superseded) AS hidden FROM ch_search_chunks sc JOIN ch_sources s ON s.id=sc.session_id) x) y) h ON h.id=sc.id""",
         staged,replaced,s1,g2,staged,g2)
       // The search rows go with their lists, and the heap is left empty: no row of before lies among the rows below.
@@ -499,11 +514,43 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     }
     val vectorIndex=stored match { case StoredVector.Piece => StoredVector.Piece.index(f.config.embedding.dimensions); case text: StoredVector.Text => text.index }
     f.db.transaction { c => Sql.exec(c,s"REINDEX INDEX $vectorIndex"); Sql.exec(c,"ANALYZE") }
+    // The rebuilt index gives every search row to a scan that tests none, in the product's order and under a scan
+    // budget beyond the table. A search of a case that then lacks rows (it is refused as incomplete, or runs a second
+    // pass where one was to do) lacks them for its own tests of the rows, not for the index: without this, an index
+    // that keeps rows from every scan, as a graph built over another order of the heap did (above), reads as a
+    // fault of visibility.
+    //
+    // The check is a precondition of this spread of the vectors at these sizes, not a property of the index.
+    // Measured 2026-12-07 by rebuilding the index: the scan returned every row with 400 and with 2,000 extra pieces
+    // in every build (2,000: 30 builds in the unit and 72 in its review), at every size the review tried up to 3,000
+    // and with 4,000 in 30 builds of 30; with 6,000 it did not, in 2 builds of 2 (6,213 of 6,233 rows returned). A
+    // case that asks for more pieces, as the visibility case does when `CandidatePolicy.efSearch` is raised, may
+    // fail here for that reason, before any search of it runs.
+    f.db.transaction { c =>
+      val dimensions=SearchPolicy.dimensions(f.config)
+      val index=s"ch_search_hnsw_d$dimensions"
+      val scan=s"SELECT sc.id FROM ch_search_chunks sc WHERE vector_dims(sc.embedding)=$dimensions ORDER BY ${CandidateSql.annDistance(dimensions,"sc.embedding")} LIMIT 1000000"
+      val nearest=SearchPolicy.vector(hiddenVector,f.config)
+      SearchPolicy.configure(c)
+      List("enable_seqscan = off","hnsw.max_scan_tuples = 1000000","hnsw.scan_mem_multiplier = 64").foreach(setting => Sql.exec(c,s"SET LOCAL $setting"))
+      val plan=Sql.rows(c,s"EXPLAIN $scan",nearest)(_.getString(1)).mkString("\n")
+      assert(plan.contains(s"Index Scan using $index"),plan)
+      assertEquals(Sql.one(c,s"SELECT count(*) FROM ($scan) reached",nearest)(_.getLong(1)),Sql.one(c,"SELECT count(*) FROM ch_search_chunks")(_.getLong(1)),s"a scan of $index that tests no row, under a budget beyond the table, does not return every search row: what a search lacks on this index is no fault of a visibility rule")
+    }
     Hidden(s1,s2,secret,invisible,otherOrigin,visibleOwn)
   }
 
-  test("visibility: no search path finds a staged, retired, superseded or unreadable row, through the index, its wider second pass or the exact one; Archive search's semantic and literal matches neither") { database { f =>
-    val h=hidden(f)
+  /** `f`'s database on a second pool that keeps the text of every statement sent on it ([[RecordedStatements]]), with
+    * an archive of its own: for a case that proves which executions a search made. */
+  private def recording(f: Fixture)(run: (Fixture,RecordedStatements) => Unit): Unit = {
+    val statements=new RecordedStatements()
+    val db=Database.withFactory(f.config,IndexProfileCatalog.current(f.config),statements)
+    val archive=new PostgresArchive(db,f.config)
+    try run(Fixture(f.config,db,archive,new PostgresSearch(db,archive,f.config),new PostgresArchiveIndex(db,archive,f.config)),statements) finally db.close()
+  }
+
+  test("visibility: no search path finds a staged, retired, superseded or unreadable row, through the index, its wider second pass or the exact one; Archive search's semantic and literal matches neither") { database { f => recording(f) { (r,statements) =>
+    val h=hidden(f,2*CandidatePolicy.efSearch)
     def chunks(result: SearchResult): Set[UUID] = result.hits.flatMap(_.chunks.map(_.id)).toSet
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits,Nil)
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter.copy(tags=List("t-secret")),10,0),None).hits,Nil)
@@ -518,25 +565,102 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals((result.hits.map(_.session.id).toSet,result.total),(sessions,sessions.size),s"$reader $scope")
       if(reader=="a") assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$reader $scope")
     }
-    // A first pass of one tuple meets only the hidden rows nearest the query: the second pass is exact (visible set within
-    // the exact limit) or the wider index scan (exact limit 0).
+    // A first pass with a scan budget of one tuple does not end with its first row. Measured on this fixture
+    // (2026-12-07: the search's index pass, semantic and hybrid, over 12 rebuilt graphs, and every first and control
+    // execution of the case over 2 more in the unit's review): the index gave the pass 1,358 rows, the pass tested
+    // and rejected each, and it returned no visible row. That is what was measured, not a number the extension
+    // documents; it is more than the first batch of `hnsw.ef_search` elements (1,000, `CandidatePolicy.efSearch`),
+    // which the scan reads whole before the budget is asked. The fixture has twice the constant of hidden rows nearer
+    // the query than every visible one (2,019 at 1,000), and follows it: the margin is then about 660 hidden rows.
+    // The leg comes back short (the control below holds that), and the second pass is exact (visible set within
+    // the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first pass
+    // goes on to the visible rows and is whole.
     val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
+    // That each label's pass runs is proved twice. By a control: under a budget without an exact ranking and with a
+    // second scan no wider than the first, the search is refused as incomplete, so the first pass through the index
+    // is short on this fixture, and so is the control's second execution, the index pass again under that budget (a
+    // fault of the second index execution that does not depend on the budget's size shows there too). And by what
+    // each search sent (`r`'s pool keeps it): the executions of its page statement, each as the index pass or the
+    // exact one, and the scan budgets set before and between them.
+    val control=SemanticLegBudget(1,0,1,64,5000)
+    def scanBudget(tuples: Int): String = s"SET LOCAL hnsw.max_scan_tuples = $tuples"
+    /** What the search of a label sends under its budget: the policy's scan budget and the first pass's, the index
+      * pass, and then nothing more ("index"), the exact pass ("exact"), or the second pass's scan budget and the
+      * index pass again ("wider"). */
+    def executions(pass: String,budget: SemanticLegBudget): List[String] = List(scanBudget(CandidatePolicy.maxScanTuples),scanBudget(budget.firstScanTuples),"index pass")++
+      (pass match { case "index" => Nil; case "exact" => List("exact pass"); case "wider" => List(scanBudget(budget.secondScanTuples),"index pass") })
+    /** `read`'s answer, and of what it sent, in order, every scan budget and every page statement as `page` names
+      * it, each with its text. A refusal fails the case under `label`. */
+    def traced[A](label: String,page: String => Option[String])(read: => A): (A,List[(String,String)]) = {
+      statements.taken()
+      val answer=try read catch { case refused: DomainError => fail(s"$label: refused, ${refused.code}: ${refused.detail}",refused) }
+      (answer,statements.taken().flatMap(text => (if(text.startsWith("SET LOCAL hnsw.max_scan_tuples")) Some(text) else page(text)).map(_ -> text)))
+    }
+    /** The control: `read` is refused as incomplete. */
+    def incomplete(label: String)(read: => Any): Unit = {
+      val outcome=try { read; "answered" } catch { case refused: DomainError => s"${refused.code}: ${refused.detail}" }
+      assertEquals(outcome,s"unavailable: ${SemanticLeg.incompleteDetail}",s"$label: without an exact ranking and with a second scan no wider than the first, the search must be refused as incomplete. Where it answers, its first pass through the index was not short on this fixture, or its second execution (the index pass again, under a scan budget no larger) answered where it had to be short")
+    }
+    def query(mode: SearchMode): SearchQuery = SearchQuery(hiddenWord,mode,emptyFilter,10,0)
+    /** A search of `a` and its executions. The page statements are known by their texts, which do not hold a scope's
+      * sessions (they are bound): any scope gives the texts of a search under one. */
+    def searched(label: String,budget: SemanticLegBudget,mode: SearchMode,scope: SessionScope=SessionScope.none): (SearchResult,List[String]) = {
+      val search=new PostgresSearch(r.db,r.archive,r.config,budget)
+      val pages=List(LegPass.Index -> "index pass",LegPass.Exact -> "exact pass").map((pass,name) => search.pageStatement(search.statement("a",query(mode),Some(hiddenVector),pass,Option.when(!scope.isEmpty)("{}")),query(mode)).sql -> name).toMap
+      val (result,sent)=traced(label,text => Option.when(text.contains("result_sessions"))(pages.getOrElse(text,text)))(search.search("a",query(mode),scope,Some(hiddenVector),ReadBudget.unrestricted))
+      (result,sent.map(_._1))
+    }
+    for(mode <- List(SearchMode.Semantic,SearchMode.Hybrid)) incomplete(s"control $mode")(new PostgresSearch(r.db,r.archive,r.config,control).search("a",query(mode),Some(hiddenVector)))
     for((pass,budget) <- passes; mode <- List(SearchMode.Semantic,SearchMode.Hybrid)) {
-      val result=new PostgresSearch(f.db,f.archive,f.config,budget).search("a",SearchQuery(hiddenWord,mode,emptyFilter,10,0),Some(hiddenVector))
+      val (result,sent)=searched(s"$pass $mode",budget,mode)
+      assertEquals(sent,executions(pass,budget),s"$pass $mode")
       assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"$pass $mode")
       assertEquals(result.hits.map(_.session.id).toSet,Set(h.s1,h.s2),s"$pass $mode")
     }
-    for((pass,budget) <- passes; expression <- List("mode:semantic goal","goal",s"mode:lexical \"${texts.head}\"")) {
+    // Under a scope a leg takes no walk of the index: its one execution is the exact pass, whatever the budget. Here
+    // under the control's, with which the search without a scope is refused.
+    for(mode <- List(SearchMode.Semantic,SearchMode.Hybrid)) {
+      val (result,sent)=searched(s"scope $mode",control,mode,SessionScope(List(h.s1,h.s2,h.secret),Nil))
+      assertEquals(sent,List(scanBudget(CandidatePolicy.maxScanTuples),scanBudget(control.firstScanTuples),"exact pass"),s"scope $mode")
+      assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"scope $mode")
+      assertEquals(result.hits.map(_.session.id).toSet,Set(h.s1,h.s2),s"scope $mode")
+    }
+    def archiveSearch(budget: SemanticLegBudget,expression: String,reader: String): ArchiveSearchResult = {
       val parsed=ArchiveExpression.parse(expression)
       val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,hiddenVector))
-      def archive(reader: String) = new PostgresArchiveIndex(f.db,f.archive,f.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)
+      new PostgresArchiveIndex(r.db,r.archive,r.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)
+    }
+    /** The archive's page statement fills the page's table. Its text is not to be had for a pass
+      * ([[PostgresArchiveIndex.statement]] gives the index pass's, without the witnesses): a pass is known by how its
+      * leg reaches the search rows, the index pass by the test of each row the index returns
+      * (`PostgresArchiveIndex.indexPassTests`) and the exact pass from the corpus. */
+    def archivePage(text: String): Option[String] = Option.when(text.startsWith("CREATE TEMP TABLE ch_archive_search_page")) {
+      (text.contains("CASE WHEN ch.session_id IN"),text.contains("FROM corpus c JOIN ch_search_chunks ch")) match { case (true,false) => "index pass"; case (false,true) => "exact pass"; case _ => text }
+    }
+    val legged=List("mode:semantic goal","goal")
+    for(expression <- legged) incomplete(s"control $expression")(archiveSearch(control,expression,"a"))
+    for((pass,budget) <- passes; expression <- legged:+s"mode:lexical \"${texts.head}\"") {
+      def archive(reader: String) = archiveSearch(budget,expression,reader)
       // A semantic witness is read as a piece of the row's published generation: a hidden one fails the search.
-      val found=archive("a")
+      val (found,sent)=traced(s"$pass $expression",archivePage)(archive("a"))
+      if(legged.contains(expression)) {
+        assertEquals(sent.map(_._1),executions(pass,budget),s"$pass $expression")
+        // Both index passes of "wider" are one text: they differ in their settings alone.
+        assertEquals(sent.filter(_._1=="index pass").map(_._2).distinct.size,1,s"$pass $expression")
+      }
       assertEquals(found.page.rows.map(_.head.id).toSet,Set(h.s1,h.s2),s"$pass $expression")
       assert(found.evidence.flatMap(_.matches).nonEmpty,s"$pass $expression")
+      // What the reader is given as evidence. A match does not carry its piece's id; a semantic one carries the
+      // piece's summary, and of the fixture's pieces the hidden ones, and they alone, hold the word in theirs (the
+      // lists that hold it are those of `invisible`, asserted in `hidden`). No summary given holds the word; and
+      // under a leg each row is given a piece's summary (the matches of the lexical expression carry none): the
+      // comparison is of something.
+      val shown=found.evidence.map(evidence => evidence.sessionId -> evidence.matches.flatMap(_.summary))
+      assertEquals((shown.flatMap(_._2).filter(_.contains(hiddenWord)),shown.filter(_._2.nonEmpty).map(_._1).toSet),(List.empty[String],if(legged.contains(expression)) Set(h.s1,h.s2) else Set.empty[UUID]),
+        s"$pass $expression: the summaries of hidden pieces among the evidence given to the reader (none), and the rows given a piece's summary")
       assertEquals(archive("c").page.rows.map(_.head.id),List(h.secret),s"$pass $expression")
     }
-  }}
+  }}}
 
   test("specified: the statement for many matches returns what the statement of today returns over a lineage: held pieces of an earlier origin, superseded, staged and retired pieces, an unpublished head, another owner's pieces") { database { f =>
     val h=hidden(f)
