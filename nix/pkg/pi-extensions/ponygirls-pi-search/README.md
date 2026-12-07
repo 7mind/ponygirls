@@ -415,18 +415,20 @@ writers: the caller guarantees that an index has one at a time (below, Two write
 **The store and the file.** The directory is the caller's: it is created where there is none, mode 0700, and held
 to the privacy of an index's directory (it may be that directory). It is the directory of one index: a writer
 removes every file in it that has the name of a saved graph and that its own store does not name, so two indices
-never share one. A saved graph is one file of the addon,
-`graph-<generation>-<token>.usearch`, whose token no other save has. The store names it: the table `vector_graph`
+never share one. A saved graph is one file, `graph-<generation>-<token>.usearch`, whose token no other save has:
+the graph as the addon writes it, and after it the file's own name. The addon reads a graph from the start of a
+file and leaves what follows alone (2.26.5; every reader of the tests maps such a file), so a file says of itself
+which save wrote it. The store names it: the table `vector_graph`
 has one row a space (the space's row, which no second space gets) with the version of the saved form
 (`GRAPH_FILE_FORMAT`), the generation, the token, the last vector id the graph took in (`frontier`), the number of
 its keys and the size of the file. The table is made when the first writer is opened, and has the prefix of the
 vectors' tables: when the vectors are removed for other versions, it goes with them.
 
 **`save()`** does, in this order: counts the keys of vectors that are not live (below); writes the graph to a new
-file; waits until the file is on the disk (`fsync`), then until its name is; writes the row, in one transaction
-that first reads it; removes the files of the directory that have the name of a saved graph and that no row
-names. So the row is written last, and a file that a row names is never written again. It returns the saved
-graph, or null where it wrote nothing: the store holds no vector of the space, or the graph was discarded or is
+file, and the file's name after it; waits until the file is on the disk (`fsync`), then until its name is; writes the
+row, in one transaction that first reads it; removes the files of the directory that have the name of a saved graph
+and that no row names. So the row is written last, and a file that a row names is never written again. It returns the
+saved graph, or null where it wrote nothing: the store holds no vector of the space, or the graph was discarded or is
 behind (below). It is refused inside a transaction of the index. It blocks the process while it counts and writes.
 
 **Whatever the writer was doing when it died, a reader finds a whole generation**: the one before where the
@@ -448,11 +450,15 @@ file only if it is what the row says; `state().unmapped` says why it is not:
 - **`missing`**: there is no file of that generation and token, or no directory. Files of other generations in the
   directory are not looked at.
 - **`cut-short`**: the file is shorter than the row says.
-- **`another-graph`**: the file is longer than the row says, is no graph of the addon, or has other dimensions,
-  another connectivity or another number of keys than the row and the space say.
+- **`another-graph`**: the file is longer than the row says, does not end in the name that the row gives it, is
+  no graph of the addon, or has other dimensions, another connectivity or another number of keys than the row and
+  the space say.
 
-A file of the right size, dimensions and number of keys that holds other vectors is not found out: nothing in a
-file of the addon names its space, and only the token in its name binds it to its row.
+So a whole file that another save wrote, for another space or as another generation, is refused under the name
+that the row gives, also where it has the same size and as many keys: it ends in its own name. A writer resumes
+from a file under the same conditions. What is not found out: a file put together by hand from the graph of one
+save and the name of another, and bytes changed inside a file. No digest of a file is taken: it would read the
+whole file at every mapping (SHA-256 made 1.4 GB a second on this host: 0.4 s for 586 MB).
 
 **A mapped graph goes on answering.** A file that was mapped stays a whole graph of the space whatever the store
 names later, and every answer is checked against the table, so a reader answers from the graph it has mapped until
@@ -461,7 +467,8 @@ now cannot be mapped (`state()` then says both: `mapped`, and why the named one 
 generation at its first call after the store names it. Where the store names no graph, none is mapped. Inside a
 transaction of the caller's, a reader sees the row as the transaction does; a file that this state names may be
 removed already, so a caller that reads in a transaction calls `look()` before it begins, as the semantic reader
-does. Outside one, a reader that finds the named file gone reads the row again, up to three times (`MAP_ATTEMPTS`).
+does. Outside one, a reader that finds the named file gone, before the addon maps it or while it does, reads the
+row again, up to three times (`MAP_ATTEMPTS`): a writer that removed the file has named the next.
 
 **`nearest` of a reader** answers from three sources, each hit a chunk of the index now, in scope, with the score
 of its own stored vector, in the order of `exact`:
@@ -478,14 +485,26 @@ of its own stored vector, in the order of `exact`:
 one named is not mapped, how many live vectors of the space are `newer` than the mapped graph, and how many of
 those an answer under scope `all` is `lacking`.
 
-**Keys that are not live, and building again.** A writer's `advance` does not count them, as the `advance` of a
-graph in memory does at every call: the count reads every vector up to the last one taken in (0.7 s for 339,000).
-`save()` counts instead. Where more than a quarter of the keys are of vectors that are not live
-(`STALE_KEYS_SHARE`), it discards the graph and writes nothing; `advance` then builds it again from the first id.
-While a graph holds less than the saved one that its writer resumed from or saved (`state().behind`), `save()`
-writes nothing, so readers keep the whole graph, dead keys and all, until the new one holds as much. So removals
-alone change no file: a file keeps its dead keys until its writer saves again. What a reader pays for them
-meanwhile is asking the graph for more keys; it never answers a chunk that is not live.
+**Keys that are not live, and building again.** A writer's `advance` does not count them, as the `advance` of a graph
+in memory does at every call: the count reads every vector up to the last one taken in (0.7 s for 339,000). `save()`
+counts instead. Where more than a quarter of the keys are of vectors that are not live (`STALE_KEYS_SHARE`), it
+discards the graph and writes nothing; `advance` then builds it again from the first id. While the graph that is built
+again does not hold yet what the saved one holds (`state().behind`: it has neither taken in every live vector nor come
+to the last id of the saved one), `save()` writes nothing, so readers keep the whole graph, dead keys and all, until
+the new one holds as much. The graph built again may end below the saved one's last id, where the vectors of the
+highest ids are gone: it is saved when it lacks nothing. So removals alone change no file: a file keeps its dead keys
+until its writer saves again, and a writer saves by itself only after new vectors (Semantic and hybrid search, One
+writer and many readers). A writer that is ended while it builds again loses that work: the next one resumes from the
+saved file, and its next save counts and discards again, so the file loses its dead keys only when one writer lives
+through a whole building. What a reader pays for them meanwhile is asking the graph for more keys; it never answers a
+chunk that is not live. **A save that fails** after it began its file (a full disk, `another-writer` at the row)
+leaves that file in the directory, named by no row. The next save that succeeds and the next opening of a writer
+remove it; until then it takes the room that the next attempt needs.
+
+**`nearestWithNewer` of a writer** answers as `nearest` of a reader does, from the graph in memory in the place
+of the mapped one: the graph, and the first 4,096 live vectors in scope that it has not taken in, ranked exactly;
+`lacking` is the live vectors in scope beyond those. `nearest` and `nearestHeld` of a writer are those of every
+graph.
 
 **`state()` of a writer** says the saved graph that the store names as this writer saved it or found it
 (`saved`), why it did not resume from the one it found (`notResumed`: one of the reasons of the table but
@@ -500,12 +519,13 @@ two writers of which neither has saved yet both build; and a writer that is open
 has written and not named yet, after which the store names a file that is gone, readers say `missing` and rank
 the tail only, until the next save.
 
-**An index that the landed engine wrote** opens as before and is not changed by being opened, by a graph in
-memory or by a reader. The first opening of a writer adds the table `vector_graph` in one write transaction
-(it waits up to five seconds for another writer of the store) and changes nothing else. An engine that does not
-know the table works on such an index as before, beside this one or after it: it puts and removes documents and
-vectors, which readers then find newer than the file or not live; where it drops a space, the row of that space
-is left behind, names nothing that a reader looks at, and is removed, with its file, by the next save of a writer.
+**An index that the landed engine wrote** opens as before and is not changed by being opened, by a graph in memory or
+by a reader. The first opening of a writer adds the table `vector_graph` in one write transaction (it waits up to five
+seconds for another writer of the store) and changes nothing else. An engine that does not know the table works on
+such an index as before, beside this one or after it (tested with the package of `3ff457ff8`, the one the check
+builds; not with the package of this unit's base, whose vector tables are the same): it puts and removes documents and
+vectors, which readers then find newer than the file or not live; where it drops a space, the row of that space is
+left behind, names nothing that a reader looks at, and is removed, with its file, by the next save of a writer.
 
 **What a graph as a file costs.** Measured by `scripts/experiments/local-search/graph-file-trial.mjs` on 339,000
 synthetic vectors in 512 clusters, documents of one chunk in groups of 1,000, the index and the file in memory-backed
@@ -547,6 +567,8 @@ one run each; medians of 40 questions for 10 chunks unless said. Read them as or
 - **A scope that holds few of the vectors near the query is the dear case**, as for every graph here: 10 groups
   hold 3 % of the vectors, so 100 chunks of them are found only among the nearest 4,096 keys, each of which is
   looked up in the store (121 ms). A scope of at most 1,024 vectors is ranked exactly and does not pay this.
+- **These figures were measured before a file ended in its own name**: a file is some 50 bytes longer now, and a
+  mapping reads those bytes once.
 - **The save's count** is most of a save: 0.35 s was measured for a save of the 768-dimension graph before a save
   counted, and 0.7 s for the count alone (as the `advance` of a graph in memory makes it). A save writes the whole
   file, here into memory; on a disk it writes 586 MB and waits for them.
@@ -660,16 +682,17 @@ done
 The copy and its test may be deleted when an index written by that version can no longer be met: when no host
 keeps an index directory that an engine without groups wrote, and none runs such an engine.
 
-`tests/graph-file.test.ts` runs a writer and readers of a saved graph over two and more connections to one index
-in a directory. The writer's file system is passed to it, and the tests' one (`tests/graph-file-support.ts`) ends
-a save at the step a test names (before the file, with the file half written, written and not on the disk, on the
-disk and not named, named with the files before not removed) or lets another process act at that step; after each
-a new reader and a new writer are opened. The files that the store names are swapped, cut and emptied on the
-disk. `tests/semantic-file.test.ts` runs the semantic writer and readers with clocks that the tests move, and
-holds a reader's pages to the writer's. `tests/landed.test.ts` also runs the landed package on an index that holds
-a saved graph. The landed tests of the graph, of the semantic search and of the landed package are unchanged; in
-`tests/groups.test.ts` the two cases that held the refusal of a scope of groups by the vectors, the graph and the
-search by meaning are replaced by the cases of that scope.
+`tests/graph-file.test.ts` runs a writer and readers of a saved graph over two and more connections to one index in a
+directory. The writer's file system is passed to it, and the tests' one (`tests/graph-file-support.ts`) ends a save at
+the step a test names (before the file, with the file half written, written and not on the disk, on the disk and not
+named, named with the files before not removed) or lets another process act at that step; after each a new reader and
+a new writer are opened. The files that the store names are swapped, cut and emptied on the disk, and whole files of
+other saves put in their place. `tests/semantic-file.test.ts` runs the semantic writer and readers with clocks that
+the tests move, and holds a reader's pages to the writer's, also before the writer has taken a stored vector into its
+graph. `tests/landed.test.ts` also runs the landed package on an index that holds a saved graph. The landed tests of
+the graph, of the semantic search and of the landed package are unchanged; in `tests/groups.test.ts` the two cases
+that held the refusal of a scope of groups by the vectors, the graph and the search by meaning are replaced by the
+cases of that scope.
 
 ## The embedding client
 
@@ -1093,7 +1116,11 @@ const page = await reader.hybrid('how the server restarts', scope, { limit: 10, 
 far. Where an index is too large for every process to build its graph, one process opens `openSemanticWriter` and
 every other one `openSemanticReader`, over a graph as a file (above).
 
-- **The writer** is a `SemanticSearch` in everything said above: adoption, steps, searches, holds. Its graph is a
+- **The writer** is a `SemanticSearch` in what is said above of adoption, steps, holds and refusals. Its pages
+  differ in one thing: they rank as a reader's pages do (`VectorGraphWriter.nearestWithNewer`), the graph and the
+  stored vectors in scope that the graph has not taken in yet, up to the bound, so a writer and a reader of one
+  store rank the same vectors while neither is further behind than the bound. The second part of its `pending` is
+  the stored vectors in scope beyond that bound, not every vector that its graph does not hold. Its graph is a
   `VectorGraphWriter` in `graphDirectory`: resumed from the saved file when the manifest is adopted, so a writer
   that starts again embeds nothing anew and takes into the graph only the vectors newer than the file. **A step
   saves when it is due**: after its graph took in vectors, where the graph has taken in at least
@@ -1123,8 +1150,10 @@ every other one `openSemanticReader`, over a graph as a file (above).
   bound, a scope of few vectors exactly. **Its `pending` is `Nearest.lacking` alone**: the stored vectors in scope
   that the ranking was made without, which is 0 while the writer keeps up. The chunks in scope that have no
   vector are not counted for a page, because that count looks up every chunk of the scope. They are asked apart:
-  **`unembedded(scope)`**, which makes no request and is refused as a search is. `unembedded(scope)` added to a
-  page's `pending` is the `pending` of the writer's page for the same state.
+  **`unembedded(scope)`**, which makes no request and is refused as a search is. It is the first part of `pending`
+  as the other objects count it; the second part is each object's own, what its own ranking lacked. So where
+  neither a writer nor a reader lacks a stored vector, the writer's page is the reader's page with
+  `unembedded(scope)` as its `pending`.
 - **A reader's `status()`** makes no request and no such count: whether a service is configured, the adopted
   manifest it is bound to (null: none adopted, or `failure`), the chunks of the index, the graph's `state()`
   (what is mapped, why the named graph is not, `newer`, `lacking`), and the hold.
