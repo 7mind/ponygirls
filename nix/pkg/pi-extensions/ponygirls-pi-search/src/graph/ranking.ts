@@ -3,8 +3,9 @@
 import type { Scope } from '../search-index.ts';
 import type { ChunkRef, VectorHit, Vectors } from '../vectors/vectors.ts';
 import type { AddonIndex } from './addon.ts';
-import type { GraphCounts, ScopeNames } from './counts.ts';
-import { ASK_GROWTH, CHECK_BATCH_KEYS, GRAPH_THREADS, SCOPE_FIRST_ASK } from './settings.ts';
+import { scopeNames, type GraphCounts, type ScopeNames } from './counts.ts';
+import type { Nearest } from './graph.ts';
+import { ASK_GROWTH, CHECK_BATCH_KEYS, GRAPH_THREADS, SCOPE_FIRST_ASK, SMALL_SCOPE_VECTORS, TAIL_EXACT_VECTORS } from './settings.ts';
 
 const UTF8 = 'utf8';
 /** No key can hold it, so it separates the parts of a chunk's name. */
@@ -63,4 +64,29 @@ export function askedOfGraph(
     ask = Math.min(held, ask * ASK_GROWTH);
   }
   return { hits, notLive };
+}
+
+/** An answer from a graph and from the stored vectors that are newer than it, and the keys the graph returned
+ *  that are the id of no live vector. */
+export interface WithNewer { readonly nearest: Nearest; readonly notLive: readonly number[] }
+
+/** The `k` chunks in scope nearest to `query`, whose unit form is `direction`: from `graph`, which holds every
+ *  live vector up to the id `frontier` (null: there is no graph, and `frontier` is before every id), and from the
+ *  first `TAIL_EXACT_VECTORS` live vectors in scope after `frontier`, ranked exactly. `lacking` is the live
+ *  vectors in scope beyond those. A scope of few live vectors is ranked exactly as a whole. Its caller runs it in
+ *  one state of the store. */
+export function nearestWithNewer(
+  graph: AddonIndex | null, frontier: number, vectors: Vectors, counts: GraphCounts, query: Float32Array, direction: Float32Array, k: number, scope: Scope,
+): WithNewer {
+  const names = scopeNames(scope);
+  const space = counts.space();
+  if (names !== null && (space === null || counts.liveInScope(space, names, SMALL_SCOPE_VECTORS + 1) <= SMALL_SCOPE_VECTORS)) {
+    return { nearest: { hits: vectors.exact(query, k, scope), lacking: 0, method: 'exact' }, notLive: [] };
+  }
+  // An id is live once: every live vector that the graph does not hold has an id above its last one.
+  const tail = vectors.exactAfter(query, k, scope, frontier, TAIL_EXACT_VECTORS);
+  const lacking = space === null || tail.ranked < TAIL_EXACT_VECTORS ? 0 : counts.liveAbove(space, tail.lastId, names);
+  if (graph === null) return { nearest: { hits: tail.hits, lacking, method: 'graph' }, notLive: [] };
+  const asked = askedOfGraph(graph, vectors, counts, space, direction, k, scope, names);
+  return { nearest: { hits: [...asked.hits, ...tail.hits].sort(inOrder).slice(0, k), lacking, method: 'graph' }, notLive: asked.notLive };
 }
