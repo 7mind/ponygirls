@@ -3550,6 +3550,30 @@ run" or "a run" without one of the two names is of an earlier run.
     was answered `unavailable`, "operation failed", twice, the second time after about 45 s, and a word search with
     the same tag was answered at once, with a total of 20: one deployment, one tag, one day, and no figure of the
     archive beyond that.
+  - *A text of very many pieces as the query.* With the sample's text of the most pieces as the query (3,137 pieces of
+    987 sessions; 30 searches a form), each form answered every search from its first pass. The `text` space's pass
+    gave out at most 83 entries of its index for its 1,000 pieces, where the `piece` space's gave out up to 1,884, and
+    took 1.4 to 2.2 times the `piece` space's (five searches a figure, at a 1-minute load of 37 to 49). In the
+    rehearsal's first run, on another build of the `piece` space's index over the same sample, that space answered
+    none of its 30 searches and each was refused, where the `text` space answered all 30
+    (`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS.md`, section 5): whether a `piece`
+    space answers such a query is of the build of its index, and two builds do not say how often.
+  - *Writing a session* (measured on 2026-12-07 before the old search columns stopped being written; not measured
+    again). A session of 480 pieces of texts new to their owner took 0.79 to 0.97 of the time that it took in the
+    `piece` space, by the statements that write its vectors, references and search rows, and wrote 1.02 to 1.11 times
+    the write-ahead log; a session of texts that the owner had took a fifth of the time and wrote 1.00 to 1.11 times
+    the log (one to four sessions a figure; each group began after a checkpoint, so images of whole pages are most of
+    the bytes). In a `text` space more of the log is written with the batches and less at the publication: a session
+    of new texts wrote 37 to 58 MB in its batches and 19 to 22 MB at its publication, where the `piece` space wrote 7
+    MB in the transactions of its chunks and 46 to 67 MB at its publication.
+  - *What the rehearsal did not measure.* The hybrid and the lexical mode, and the archive search; more than one
+    owner; another number of dimensions; more than one search at a time; the whole archive; a database in use, with
+    rows being published, staged or dead while a search runs; an index that was built by insertion, as a deployment's
+    is; a quiet host; a model's time; what a deployment sets of the planner beside the role's `work_mem`; the release
+    before this one under the narrow filters; rows as this release writes them, with nothing in the old `document`
+    column; and a change of the model (a space left, a space begun, a write into an empty index). The 7.70 of ten
+    above is of one build of each index over this sample: no recall of a `text` space on a deployed database was
+    measured, and with every session or half of them visible there is no exact answer to hold an answer against.
 - **Not built.**
   - *An index for each owner.* All owners' vectors of a space are entries of the space's one index, as the owner
     decided. Its stated limits: a scan passes other owners' entries, which spend its budget, so its reach and its
