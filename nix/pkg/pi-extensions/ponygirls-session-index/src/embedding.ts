@@ -16,8 +16,9 @@ export const GRAPH_DIRECTORY = 'conversation-graph';
  *  step works. Between two steps the worker hears a stop and renews its lease, so a step is the longest it goes
  *  without either: the time is the lease's renewal interval, half of what a stop waits before it kills. It must
  *  be more than the engine takes to find the chunks without a vector, which reads the whole store when few are
- *  left (0.7 s at 345,000 chunks, more under load): a step whose time ends before that read does plans no chunk. */
-export const STEP_VECTORS = 1_024;
+ *  left (0.7 s at 345,000 chunks, more under load): a step whose time ends before that read does plans no chunk.
+ *  The vectors are what a graph that is being built again takes in a step, of which the worker makes one a look. */
+export const STEP_VECTORS = 4_096;
 export const STEP_MILLISECONDS = 5_000;
 export const STEP_BUDGET: WorkBudget = { vectors: STEP_VECTORS, milliseconds: STEP_MILLISECONDS };
 /** While there is more to embed, the chunks without a vector are counted when this long has passed since the

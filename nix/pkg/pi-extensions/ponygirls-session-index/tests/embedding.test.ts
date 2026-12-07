@@ -7,14 +7,15 @@ import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BACKOFF_FIRST_MILLISECONDS, SEARCH_SETTINGS_FILE, nodeGraphFiles, nodeSearchSettingsDependencies, readSearchSettings, type GraphFiles } from '@ponygirls/pi-search';
-import { COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY, STEP_BUDGET, STEP_MILLISECONDS, STEP_VECTORS } from '../src/embedding.ts';
-import { LEASE_EXPIRY_MILLISECONDS, PASS_INTERVAL_MILLISECONDS, TIMES, type Control, type Step } from '../src/indexer.ts';
+import { COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY, STEP_BUDGET, STEP_MILLISECONDS, STEP_VECTORS, type Embedding } from '../src/embedding.ts';
+import { Indexer, LEASE_EXPIRY_MILLISECONDS, LIMITS, PASS_INTERVAL_MILLISECONDS, TIMES, type Control, type Step } from '../src/indexer.ts';
 import { meaningState } from '../src/meaning-state.ts';
 import { ALL, againstOracle, ranked, withScene, type Scene } from './hybrid-support.ts';
 import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
 import { ACTIVITY_WORD } from './recall-support.ts';
 import { STOP_GRACE_MILLISECONDS } from '../src/worker-host.ts';
-import { ManualClock, NO_REDACTION, append, bench, user, write, type Bench } from './support.ts';
+import { openSessionIndex } from '../src/session-index.ts';
+import { ManualClock, NO_REDACTION, OWN_DIRECTORY, append, bench, user, write, type Bench } from './support.ts';
 
 const START = 2_000_000;
 const sorted = (texts: readonly string[]): string[] => [...texts].sort();
@@ -39,8 +40,8 @@ const sources = (scene: Scene) => ({ configured: () => Promise.resolve(scene.con
 const documentsOf = (scene: Scene, revision: string): string[] => scene.service.asked.flatMap((asked) => asked.kind === 'documents' && asked.revision === revision ? asked.texts : []);
 const graphFiles = (scene: Scene): string[] => { try { return readdirSync(join(scene.root, GRAPH_DIRECTORY)); } catch { return []; } };
 
-test('the constants of the embedding: a step of at most 1,024 vectors and 5 s, which is a renewal of the lease and half of a stop\'s grace; a count at the pace of the graph\'s saves; a graph of its own directory', () => {
-  assert.deepEqual([STEP_VECTORS, STEP_MILLISECONDS, STEP_BUDGET, COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY], [1_024, 5_000, { vectors: 1_024, milliseconds: 5_000 }, 60_000, 'conversation-graph']);
+test('the constants of the embedding: a step of at most 4,096 vectors and 5 s, which is a renewal of the lease and half of a stop\'s grace; a count at the pace of the graph\'s saves; a graph of its own directory', () => {
+  assert.deepEqual([STEP_VECTORS, STEP_MILLISECONDS, STEP_BUDGET, COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY], [4_096, 5_000, { vectors: 4_096, milliseconds: 5_000 }, 60_000, 'conversation-graph']);
   assert.ok(STEP_MILLISECONDS === TIMES.leaseRenewal && 2 * STEP_MILLISECONDS <= STOP_GRACE_MILLISECONDS);
 });
 
@@ -208,8 +209,9 @@ test('a worker that loses the lease makes no further step, and the one that took
         assert.equal(second.indexer.acquire(), true);
         taken = first.steps.length;
       };
-      // It is told to stop at its first wait, which comes when it has found the lease gone and cannot take it back.
-      await runOf(first, clock, () => true).run;
+      // It is told to stop at its first wait after that, which comes when it has found the lease gone and cannot
+      // take it back.
+      await runOf(first, clock, () => taken >= 0).run;
       assert.deepEqual(first.steps.slice(taken), ['embedded'], 'only the step whose request was out when the lease went');
       assert.equal(service.documents().length, 32);
       assert.deepEqual([first.indexer.holding, second.index.catalogue.lease()!.holder, graphFiles(scene).length], [false, 'second', 0], 'it keeps no lease and saved no graph');
@@ -242,7 +244,7 @@ test('another model at the service: everything is embedded again, by the next wo
         if (asked.kind !== 'documents' || said.length > 0) return;
         const answer = await ranked({ ...scene, meaning: { ...scene.meaning, now: () => clock.now() } }, 'alpha', ALL, { limit: 3, offset: 0, view: null });
         said.push(answer.kind === 'refused' ? answer.reason : 'ranked');
-        assert.deepEqual(next.index.catalogue.embedding(), { complete: false, unembedded: parts.length, countedAt: clock.now(), failure: null }, 'the worker said "not complete" before it adopted the model, and counted');
+        assert.deepEqual(next.index.catalogue.embedding(), { complete: false, unembedded: parts.length, countedAt: START, failure: null }, 'the worker said "not complete" before it adopted the model, and counted when it had');
       };
       await runOf(next, clock, () => next.index.catalogue.embedding().complete).run;
       assert.deepEqual(said, ['mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet; modes "words" and "literal" answer meanwhile']);
@@ -370,6 +372,52 @@ test('a service that fails is recorded and asked again only after the engine\'s 
       assert.deepEqual([state!.service, state!.model, state!.withVector, state!.chunks], [false, null, null, parts.length + 1]);
     } finally {
       worker.close();
+    }
+  });
+});
+
+test('steps that embed nothing and say that there is more cost a step a look: between two of them the worker waits, renews its lease and hears a stop', async () => {
+  await withScene(async (scene) => {
+    const { root, corpus } = scene;
+    scene.bench.indexer.release();
+    const clock = new ManualClock(START);
+    // An embedding whose steps never move, as the engine's did where the read of the chunks without a vector
+    // outlasted a step's time: nothing is embedded, nothing fails, and there is always more.
+    let steps = 0;
+    const stuck: Embedding = {
+      follow: () => Promise.resolve({ open: true, opened: false, failure: null }),
+      step: () => {
+        steps += 1;
+        if (steps > 100) throw new Error('the worker makes step after step without a wait');
+        return Promise.resolve({ kind: 'stepped', embedded: 0, more: true, failure: null, counted: null });
+      },
+      save: () => {}, close: () => {},
+    };
+    const index = openSessionIndex(root, NO_REDACTION);
+    try {
+      const made: Step[] = [];
+      const indexer = new Indexer({
+        catalogue: index.catalogue, conversation: index.conversation, activity: index.activity, redaction: NO_REDACTION, embedding: stuck, clock, resolveProject: OWN_DIRECTORY,
+        observe: (step) => made.push(step), breathe: () => Promise.resolve(),
+      }, { agentDirectory: corpus.agentDirectory, holder: 'stuck', pid: process.pid, times: TIMES, limits: LIMITS });
+      let stopped = false;
+      const sleeps: Array<{ steps: number; renewed: number }> = [];
+      await indexer.run({
+        setting: () => 'everything', stopped: () => stopped,
+        sleep: async (milliseconds) => {
+          sleeps.push({ steps, renewed: index.catalogue.lease()!.renewed });
+          if (sleeps.length === 20) stopped = true;
+          clock.advance(milliseconds);
+          await Promise.resolve();
+        },
+      });
+      assert.deepEqual(sleeps.map((sleep) => sleep.steps), Array.from({ length: 20 }, (_unused, at) => at + 1), 'one step, then a wait, at every look');
+      assert.equal(steps, 20, 'the stop that came in a wait was heard: no step followed it');
+      assert.ok(sleeps.every((sleep, at) => at === 0 || sleep.renewed - sleeps[at - 1]!.renewed === TIMES.passInterval), 'the lease was renewed at every look');
+      assert.equal(index.catalogue.lease(), null);
+      assert.equal(index.catalogue.embedding().complete, false, 'and the embedding is not said to be complete');
+    } finally {
+      index.close();
     }
   });
 });
