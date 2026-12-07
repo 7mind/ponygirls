@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync } from 'node:fs';
 import type { SearchIndex } from '@ponygirls/pi-search';
 import { LeaseLost, noText, type Catalogue, type SessionFile } from './catalogue.ts';
 import { sessionFiles, statusOf, type FileStatus, type FoundFile } from './discovery.ts';
+import type { Embedding } from './embedding.ts';
 import { asHolderOf, nameHolder, namesHolder, putPart, removeSomeOf } from './engine.ts';
 import { LINE_FEED, linesOf } from './lines.ts';
 import { bodyOf, readEntry, type Part, type PartKind } from './parts.ts';
@@ -40,13 +41,15 @@ export const SYSTEM_CLOCK: Clock = { now: () => Date.now() };
 
 /** What a worker did last; it is told after each, so that a test can end the worker between any two. */
 export type Step = 'state' | 'registered' | 'retired' | 'removed' | 'forgotten' | 'activity-claimed' | 'activity-released'
-  | 'conversation-put' | 'activity-put' | 'advanced' | 'settled';
+  | 'conversation-put' | 'activity-put' | 'advanced' | 'settled' | 'embedded';
 
 export interface IndexerPorts {
   readonly catalogue: Catalogue;
   readonly conversation: SearchIndex;
   readonly activity: SearchIndex;
   readonly redaction: Redaction;
+  /** The conversation's vectors: it embeds for the service that the account's search settings name, or nothing. */
+  readonly embedding: Embedding;
   readonly clock: Clock;
   /** `resolveProject` of the inbox. */
   readonly resolveProject: (directory: string) => string;
@@ -136,6 +139,10 @@ export class Indexer {
   #renewed = 0;
   #doing = 'starting';
   #projectsRetried = false;
+  /** What the catalogue says of the embedding, as far as this worker has read or written it since it took the
+   *  lease: what it failed at last, and whether it is complete. */
+  #embeddingFailure: string | null | undefined = undefined;
+  #embeddingComplete: boolean | undefined = undefined;
 
   constructor(ports: IndexerPorts, options: IndexerOptions) {
     this.#ports = ports;
@@ -152,6 +159,8 @@ export class Indexer {
     this.#holding = catalogue.acquireLease(this.#options.holder, this.#options.pid, now, this.#options.times.leaseExpiry, this.#doing);
     if (!this.#holding) return false;
     this.#renewed = now;
+    this.#embeddingFailure = undefined;
+    this.#embeddingComplete = undefined;
     // An index that was written and names no writer was emptied (the engine does so to an index of other
     // versions) or put anew: what the catalogue says was read is not in it, and every file is read again.
     if (catalogue.texts() !== null && ![conversation, activity].every(namesHolder)) this.#step('state', () => this.#asHolder(() => catalogue.retireAll()));
@@ -219,8 +228,14 @@ export class Indexer {
     try {
       while (!control.stopped()) {
         try {
-          if (!this.#holding && !this.acquire()) { await control.sleep(passInterval); continue; }
+          if (!this.#holding) {
+            // Vectors are embedded and a graph is kept only by the holder of the lease.
+            this.#ports.embedding.close();
+            if (!this.acquire()) { await control.sleep(passInterval); continue; }
+          }
           await this.pass(control.setting(), control);
+          // Until the next look the worker embeds, where there is something to embed, and waits otherwise.
+          if (await this.embed(control)) continue;
           for (let waited = 0; waited < passInterval && !control.stopped(); waited += leaseRenewal) {
             await control.sleep(Math.min(leaseRenewal, passInterval - waited));
             this.#beat('waiting');
@@ -238,8 +253,80 @@ export class Indexer {
         }
       }
     } finally {
-      this.release();
+      try {
+        // What was embedded since the last save is saved by a worker that is told to stop and still holds the lease.
+        if (this.#holding && control.stopped()) {
+          this.#asHolder(() => {});
+          this.#ports.embedding.save();
+        }
+      } catch (error) {
+        if (!(error instanceof LeaseLost)) throw error;
+      } finally {
+        this.#ports.embedding.close();
+        this.release();
+      }
     }
+  }
+
+  /** Embeds the conversation in steps for the time between two looks: before each step the lease is renewed
+   *  when that is due, and after each the worker hears a stop. What was appended to the session files is put by
+   *  the look before, and by the next one, before another step is spent on vectors. While the catalogue says
+   *  that the embedding is complete, no step is made. Whether the time between two looks was used up: false
+   *  where the steps ended because nothing was left to embed now. */
+  async embed(control: Pick<Control, 'stopped'>): Promise<boolean> {
+    const { embedding, clock } = this.#ports;
+    const began = clock.now();
+    const followed = await embedding.follow();
+    if (!followed.open) {
+      this.#embeddingFailed(followed.failure);
+      return false;
+    }
+    // A writer that was opened now may adopt another model than the one the vectors are of.
+    if (followed.opened) this.#conversationChanges();
+    if (this.#embeddingIsComplete()) return false;
+    while (!control.stopped()) {
+      if (clock.now() - began >= this.#options.times.passInterval) return true;
+      this.#beat('embedding');
+      const stepped = await embedding.step();
+      this.#ports.observe('embedded');
+      if (stepped.kind === 'cancelled') return false;
+      this.#embeddingFailed(stepped.failure);
+      if (stepped.failure !== null) return false;
+      if (stepped.counted !== null) {
+        const unembedded = stepped.counted.chunks - stepped.counted.withVector;
+        // Complete: a step found nothing left, and in one state of the index every chunk without a vector is
+        // one that cannot be embedded.
+        const complete = !stepped.more && unembedded === stepped.counted.unavailable;
+        this.#asHolder(() => this.#ports.catalogue.setEmbeddingCount(unembedded, clock.now(), complete, this.#options.holder));
+        this.#embeddingComplete = complete;
+      }
+      // Nothing left, or a step that saw nothing left while a chunk lacks a vector: the next look comes first.
+      if (!stepped.more) return false;
+      await this.#ports.breathe();
+    }
+    return false;
+  }
+
+  #embeddingIsComplete(): boolean {
+    if (this.#embeddingComplete === undefined) this.#embeddingComplete = this.#ports.catalogue.embedding().complete;
+    return this.#embeddingComplete;
+  }
+
+  /** Text of the conversation is about to be put or removed, or another model may be adopted: from before that,
+   *  the catalogue says that the embedding is not complete, until a step has found nothing left to embed. */
+  #conversationChanges(): void {
+    if (!this.#embeddingIsComplete()) return;
+    this.#asHolder(() => this.#ports.catalogue.setEmbeddingIncomplete());
+    this.#embeddingComplete = false;
+  }
+
+  /** Records what the embedding failed at, and that it no longer fails, where the catalogue says otherwise. */
+  #embeddingFailed(failure: string | null): void {
+    const { catalogue, clock } = this.#ports;
+    if (this.#embeddingFailure === undefined) this.#embeddingFailure = catalogue.embedding().failure?.text ?? null;
+    if (failure === this.#embeddingFailure) return;
+    this.#asHolder(() => catalogue.setEmbeddingFailure(failure === null ? null : { at: clock.now(), text: failure }));
+    this.#embeddingFailure = failure;
   }
 
   /** One look at the session files: what is new, gone or changed, then what was appended, newest files first. */
@@ -323,6 +410,7 @@ export class Indexer {
   async #removeRetired(control: Pick<Control, 'stopped'>): Promise<void> {
     const { catalogue, conversation, activity } = this.#ports;
     for (const id of catalogue.retired()) {
+      this.#conversationChanges();
       for (const index of [conversation, activity]) await this.#removeFrom(index, id, control);
       this.#step('forgotten', () => this.#asHolder(() => catalogue.forget(id)));
     }
@@ -454,6 +542,7 @@ export class Indexer {
       const done = batch;
       if (done.end === done.start) return;
       this.#beat('indexing');
+      if (what !== 'activity' && done.conversation.length > 0) this.#conversationChanges();
       if (what !== 'activity') put(conversation, done.conversation, 'conversation-put');
       if (what !== 'conversation') put(activity, done.activity, 'activity-put');
       this.#step('advanced', () => this.#asHolder(() => {

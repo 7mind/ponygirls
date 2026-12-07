@@ -37,7 +37,7 @@ export default function (pi: ExtensionAPI): void {
   /** What the last of them said, kept for the status pane after the warning was shown. */
   let lastEnd: string | null = null;
   let live = false;
-  const tool = recallTool({ root: () => on ? root : null, setting: () => setting, ask, thread: QUESTION_THREAD });
+  const tool = recallTool({ root: () => on ? root : null, agentDirectory, setting: () => setting, ask, thread: QUESTION_THREAD });
   // Hidden until a session has the switch on, as `historian_recall` is while a session has no journal to offer.
   pi.registerTool({ ...tool, exposure: 'hidden' });
   let offered = false;

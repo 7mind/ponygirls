@@ -17,6 +17,8 @@ import { repositoryRedaction } from '../src/redaction.ts';
 import { openSessionIndex } from '../src/session-index.ts';
 import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE, indexedSetting, sessionIndexSwitch } from '../src/settings.ts';
 import { DESCRIPTION, RECALL_TOOL } from '../src/tool.ts';
+import { GRAPH_DIRECTORY } from '../src/embedding.ts';
+import { scriptedService, writeSettings } from './meaning-support.ts';
 import { fixtures } from './recall-support.ts';
 import { Corpus, MARKER, toolResult, user, write } from './support.ts';
 
@@ -348,4 +350,62 @@ test('the switch\'s scopes: a session\'s entry before a trusted project\'s file 
   assert.throws(() => indexedSetting(f.agentDir), /session index setting/);
   // This session never had the switch on while a turn ended: it made nothing.
   await f.end();
+});
+
+/** Two sessions of the session's own project: one whose text means the question of the test without sharing a
+ *  word with it, and one that has nothing to do with it. */
+function meaningCorpus(agentDir, cwd, directory) {
+  const corpus = new Corpus(directory);
+  write(corpus.mainPath('--own--', 'meant'), [{ type: 'session', version: 3, id: 'meant', timestamp: '2026-12-01T10:00:00.000Z', cwd }, user(1, 'golf and hotel were the plan')]);
+  write(corpus.mainPath('--own--', 'other'), [{ type: 'session', version: 3, id: 'other', timestamp: '2026-12-02T10:00:00.000Z', cwd }, user(1, 'alpha bravo'), toolResult(2, 'fairway lodging in a tool result')]);
+  writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+  writeFileSync(join(agentDir, INDEXED_FILE), JSON.stringify({ version: 1, indexed: 'everything' }));
+}
+
+test('with an embedding service in the account\'s search settings: the worker embeds the conversation, the tool is offered with the mode hybrid, and a find in that mode ranks by meaning after one request', async t => {
+  const service = await scriptedService();
+  t.after(() => service.close());
+  const f = await realSession(t, (agentDir, cwd, directory) => { meaningCorpus(agentDir, cwd, directory); writeSettings(agentDir, service); });
+  const index = openSessionIndex(f.root, repositoryRedaction());
+  t.after(() => index.close());
+  await until('the worker to have embedded the conversation', () => index.catalogue.embedding().complete);
+  assert.deepEqual([...service.documents()].sort(), ['alpha bravo', 'golf and hotel were the plan'], 'the conversation, and no tool result');
+  const asked = service.asked.length;
+  const [answer, words] = await f.turn([{ action: 'find', query: 'the fairway of the lodging', mode: 'hybrid' }, { action: 'find', query: 'fairway lodging' }]);
+  const declared = f.declared.at(-1).find(tool => tool.name === RECALL_TOOL);
+  assert.equal(declared.description, DESCRIPTION);
+  assert.ok(declared.description.includes('Mode "hybrid"') && declared.parameters.properties.mode.description.includes('"hybrid"'));
+  assert.equal(answer.isError, false);
+  assert.equal(answer.details.kind, 'ranked');
+  assert.deepEqual(answer.details.hits.map(hit => [hit.session.session, hit.excerpt]), [['meant', 'golf and hotel were the plan'], ['other', 'alpha bravo']]);
+  assert.deepEqual(answer.content[0].text.split('\n').slice(0, 4), [RECALL_FIRST_LINE,
+    'Ranked by meaning and by words together (mode "hybrid"), in the conversation only: what the user and the assistant wrote and summaries of compactions.',
+    'A ranking, not a count of matches: the best 2 passages are of 2 sessions, each placed by its best passage; 2 of them on this page. At most 100 passages are ranked.',
+    `1. session meant beginning "golf and hotel were the plan"; started 2026-12-01T10:00:00.000Z; project ${f.cwd}`]);
+  assert.deepEqual(service.asked.slice(asked), [{ kind: 'query', texts: ['the fairway of the lodging'], revision: 'r1' }], 'the question asked the service once, for its query');
+  // By words the same words are found where they stand: in the activity, which the ranking does not hold.
+  assert.deepEqual(words.details.hits.map(hit => [hit.session.session, hit.body]), [['other', 'activity']]);
+  await f.end();
+  assert.equal(index.catalogue.lease(), null);
+  assert.equal(existsSync(join(f.root, GRAPH_DIRECTORY)), true);
+  assert.deepEqual(f.errors, []);
+});
+
+test('without an embedding service in the account\'s search settings: the same tool refuses the mode hybrid with its reason, answers by words, and the worker makes no graph and no request', async t => {
+  const service = await scriptedService();
+  t.after(() => service.close());
+  const f = await realSession(t, meaningCorpus);
+  const index = openSessionIndex(f.root, repositoryRedaction());
+  t.after(() => index.close());
+  await until('the worker to have indexed the fixture', () => index.built() && index.catalogue.files().length === 2 && index.catalogue.progress('everything').unread.files === 0 && index.catalogue.lease() !== null && index.catalogue.lease().doing === 'waiting');
+  const [refused, words] = await f.turn([{ action: 'find', query: 'the fairway of the lodging', mode: 'hybrid' }, { action: 'find', query: 'golf hotel' }]);
+  assert.ok(f.declared.at(-1).find(tool => tool.name === RECALL_TOOL).description.includes('Mode "hybrid"'), 'the declaration is the same with and without a service');
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0].text, `${RECALL_FIRST_LINE}\nNot answered: mode "hybrid" is not available: no embedding service is configured in this account's search settings; modes "words" and "literal" need no embedding service.`);
+  assert.deepEqual(words.details.hits.map(hit => hit.session.session), ['meant']);
+  await f.end();
+  assert.equal(existsSync(join(f.root, GRAPH_DIRECTORY)), false);
+  assert.deepEqual(index.catalogue.embedding(), { complete: false, unembedded: null, countedAt: null, failure: null });
+  assert.equal(service.asked.length, 0);
+  assert.deepEqual(f.errors, []);
 });
