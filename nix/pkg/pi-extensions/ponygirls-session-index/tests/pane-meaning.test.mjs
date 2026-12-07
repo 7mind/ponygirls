@@ -55,6 +55,14 @@ function savedAt(scene, time) {
 }
 /** The worker's record, without the count of how often it wrote `complete`. */
 const recordOf = (scene) => { const { changes: _changes, ...record } = scene.bench.index.catalogue.embedding(); return record; };
+/** The state of the confirmed mockup's third picture, as the function of the search by meaning would give it. */
+const MOCKUP = {
+  service: true, unavailable: null, chunks: 339_004,
+  model: { name: 'nomic-embed-text-v1.5', revision: 'r1', dimensions: 768, adoptedAt: WORKER_NOW },
+  graph: { saved: { generation: 7, vectors: 208_896, bytes: 641_728_512 }, savedAt: WORKER_NOW, unusable: null, newer: 2_504, lacking: 0 },
+  recorded: { complete: false, changes: 0, unembedded: 127_604, countedAt: WORKER_NOW, failure: null },
+};
+const HOUR = 3_600_000;
 const settingsOf = scene => writeSettings(scene.corpus.agentDirectory, scene.service);
 
 test('no embedding service: one short fact after Waiting, with the landed facts around it unchanged; settings that cannot be read are said in its place', async () => {
@@ -197,5 +205,72 @@ test('a failure of embedding that stands: an Error fact in the pane\'s form and 
     assert.equal(cleared.facts.Error, undefined);
     assert.equal(cleared.wide[0].endsWith(' on · global ──'), true);
     assert.equal(cleared.facts.Meaning, failing.facts.Meaning);
+  });
+});
+
+test('the mockup\'s figures at any age, and the words that the scene\'s worker does not come to: over a state that the test gives', async () => {
+  await withScene(async (scene) => {
+    let state = MOCKUP, now = WORKER_NOW + LATER_MILLISECONDS;
+    const cwd = join(scene.scratch, 'pane-project');
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(scene.corpus.agentDirectory, SWITCH_FILE), ON);
+    const h = harness({ agentDir: scene.corpus.agentDirectory, cwd, root: scene.root, clock: { now: () => now }, meaning: async () => { if (state instanceof Error) throw state; return state; } });
+    h.state.half = { offered: true, setting: 'everything', worker: process.pid, ended: null };
+    const model = 'model nomic-embed-text-v1.5, 768 wide';
+    // The mockup's third state: two lines at 100 columns, a segment a line at 60.
+    const mockup = await facts(h);
+    assert.deepEqual(rowsOf(mockup.wide), [`  Meaning  127,604 of 339,004 passages not embedded 40s ago · ${model}`, '           · graph of 208,896 vectors saved 40s ago · 2,504 not in it yet']);
+    assert.deepEqual(rowsOf(mockup.narrow), ['  Meaning  127,604 of 339,004 passages not embedded 40s ago', `           · ${model}`, '           · graph of 208,896 vectors saved 40s ago', '           · 2,504 not in it yet']);
+    // The same after 59 minutes, after 2 hours 13 minutes and after 3 days 5 hours: the same lines, an age in one unit.
+    for (const [later, age] of [[59 * 60_000 + 59_000, '59m ago'], [2 * HOUR + 13 * 60_000, '2h ago'], [77 * HOUR, '3d ago']]) {
+      now = WORKER_NOW + later;
+      const aged = await facts(h);
+      assert.deepEqual(rowsOf(aged.wide), [`  Meaning  127,604 of 339,004 passages not embedded ${age} · ${model}`, `           · graph of 208,896 vectors saved ${age} · 2,504 not in it yet`]);
+      assert.deepEqual(rowsOf(aged.narrow), [`  Meaning  127,604 of 339,004 passages not embedded ${age}`, `           · ${model}`, `           · graph of 208,896 vectors saved ${age}`, '           · 2,504 not in it yet']);
+    }
+    now = WORKER_NOW + LATER_MILLISECONDS;
+    // A model's name of more than 24 characters is cut.
+    state = { ...MOCKUP, model: { ...MOCKUP.model, name: 'organisation/a-very-long-embedding-model-name-v2' } };
+    assert.equal((await facts(h)).facts.Meaning, '127,604 of 339,004 passages not embedded 40s ago · model organisation/a-very-lon…, 768 wide · graph of 208,896 vectors saved 40s ago · 2,504 not in it yet');
+    // The file of the saved graph could not be told: no age.
+    state = { ...MOCKUP, graph: { ...MOCKUP.graph, savedAt: null } };
+    assert.equal((await facts(h)).facts.Meaning, `127,604 of 339,004 passages not embedded 40s ago · ${model} · graph of 208,896 vectors saved · 2,504 not in it yet`);
+    // A saved graph that cannot be used: nothing to rank with, and why.
+    state = { ...MOCKUP, graph: { saved: null, savedAt: null, unusable: 'another-graph', newer: 211_400, lacking: 207_304 } };
+    assert.equal((await facts(h)).facts.Meaning, `127,604 of 339,004 passages not embedded 40s ago · ${NOTHING} · ${model} · the saved graph cannot be used (another-graph)`);
+    // The service cannot be asked as the adopted model: the function's reason in the place of what stands in the way.
+    state = { ...MOCKUP, unavailable: 'the embedding service answers as another model than the index adopted', graph: null };
+    assert.equal((await facts(h)).facts.Meaning, `127,604 of 339,004 passages not embedded 40s ago · the embedding service answers as another model than the index adopted · ${model}`);
+    // The reading of the search by meaning throws: the other facts stand, and this one says so.
+    state = new Error('the conversation index is locked');
+    const failed = await facts(h);
+    assert.deepEqual(Object.keys(failed.facts), ['State', 'Indexes', 'Indexed', 'Waiting', 'Meaning', 'Worker', 'Index']);
+    assert.equal(failed.facts.Meaning, 'could not be read · the conversation index is locked');
+  });
+});
+
+test('the service serves another model than the index adopted: the worker\'s one failed request is an Error until it has adopted the model; then no words of their own, the fact reads as embedding under the adopted one', async () => {
+  await withScene(async (scene) => {
+    const h = panes(scene);
+    settingsOf(scene);
+    const count = conversationParts(scene.bench.index, scene.files, NO_REDACTION).length.toLocaleString('en-US');
+    await scene.bench.embedSteps(4);
+    scene.bench.embedding.save();
+    savedAt(scene, WORKER_NOW);
+    assert.equal((await facts(h)).facts.Meaning, `${count} of ${count} passages not embedded 40s ago · ${MODEL} · graph of 48 vectors saved 40s ago`);
+    scene.service.revision = 'r2';
+    // The worker's next request is answered as another model: that request fails, and the worker records it.
+    await scene.bench.embedSteps(1);
+    const noticed = await facts(h);
+    assert.equal(noticed.facts.Error, 'embedding failed 40s ago: the embedding service answers as another model than the one the index adopted');
+    assert.equal(noticed.facts.Meaning, `${count} of ${count} passages not embedded 40s ago · ${MODEL} · graph of 48 vectors saved 40s ago`);
+    // Its next step adopts the model that the service serves and counts: the saved graph is of the other model,
+    // and the fact reads as it does for any index that embeds under its adopted model with no graph saved yet.
+    await scene.bench.embedSteps(1);
+    assert.deepEqual(recordOf(scene), { complete: false, unembedded: Number(count), countedAt: WORKER_NOW, failure: null });
+    const again = await facts(h);
+    assert.equal(again.facts.Error, undefined);
+    assert.equal(again.facts.Meaning, `${count} of ${count} passages not embedded 40s ago · ${NOTHING} · ${MODEL}`);
+    assert.equal(again.wide[0].endsWith(' on · global ──'), true);
   });
 });

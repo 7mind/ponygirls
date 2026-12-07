@@ -112,17 +112,24 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
   - how far the embedding is, by the worker's own record and never by a count of the pane's: `339,004 passages
     embedded` where the record says complete; `127,604 of 339,004 passages not embedded 40s ago` where it does
     not (the first number is the worker's last count of the passages without a vector, of 40 s ago; the second
-    is the passages now; the worker counts when it adopts a model and when a look finds nothing more to embed,
-    not at every step, so while it embeds the count stays what it was; a count of 0 in a record that is not
-    complete means that text was put or removed, or another worker took the lease, after that count); `339,004 passages · how many have a vector is not counted yet` before the worker has
-    counted; `embedding complete · 12 of 339,004 passages cannot be embedded` where the record says complete
-    and holds a count;
+    is the passages now; while it embeds, the worker counts again at most once a minute, so the count is up
+    to a minute behind, and older where no worker embeds; a count of 0 in a record that is not complete means
+    that text was put or removed, or another worker took the lease, after that count);
+    `339,004 passages · how many have a vector is not counted yet` before the worker has counted;
+    `embedding complete · 12 of 339,004 passages cannot be embedded` where the record says complete and holds
+    a count;
   - `mode hybrid has nothing to rank with yet` while no model is adopted or no graph is saved; where the graph's
     addon cannot be loaded or the service cannot be asked as the adopted model, that reason instead;
   - `model <name>, <dimensions> wide`: the model the index adopted (a name over 24 characters is cut). Another
-    model than before has no words of its own: the fact reads as embedding under the adopted one;
+    model than before has no words of its own: the worker's one request that was answered as another model
+    is a failure it records (the `Error` below) until its next step has adopted that model, and from then the
+    fact reads as embedding under the adopted one, with nothing to rank with until a graph is saved under it;
   - `graph of N vectors saved 40s ago`, by the time of the saved graph's file, and `M not in it yet`: the
-    vectors newer than the saved graph, which a question ranks one by one.
+    vectors newer than the saved graph. A question ranks up to 4,096 of them one by one and is made without
+    the rest (above, the search by meaning); the fact does not say how many those are.
+  The two ages of this fact have one unit from an hour on (`2h ago`), which keeps the count to one line of 60
+  columns. With the mockup's figures the fact is two lines at 100 columns; a model's name of over 21
+  characters with a width of four digits, or counts of a million and more, make it three.
   A failure of embedding stands while the worker's record holds one (the worker clears it when a request
   succeeds): it is an `Error` fact, `embedding failed 2m ago: <what was recorded>`, and the title reads
   `attention`; `Meaning` reads as it otherwise does.
