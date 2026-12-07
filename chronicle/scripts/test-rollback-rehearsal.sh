@@ -605,7 +605,7 @@ def main():
 
         retargeted = {}
 
-        def retargetings():
+        def recorded_retargetings():
             """How many retargetings the database records: 0 where the table of migration 040 does not exist yet. A read
             that fails is a failure."""
             return int(sql(RETARGETINGS)[0]) if sql("SELECT to_regclass('public.ch_embedding_space_changes') IS NOT NULL") == ['t'] else 0
@@ -617,7 +617,7 @@ def main():
             model-change the owner's target is then the space of the server that started, in the form of that space's
             row: `text` for the changed space, which this release registers, and for the earlier one the form it was
             registered in."""
-            moves, before, counted = MODEL_CHANGE and who != retargeted['target'], retargeted['count'], retargetings()
+            moves, before, counted = MODEL_CHANGE and who != retargeted['target'], retargeted['count'], recorded_retargetings()
             if MODEL_CHANGE:
                 form = 'text' if who == 'this' or EARLIER_SPACE == 'as-registered' else 'piece'
                 check(f'step {step}: the owner\'s target is the {"changed" if who == "this" else "earlier"} embedding space, in the form {form}',
@@ -650,7 +650,7 @@ def main():
             if EARLIER_SPACE == 'piece':
                 check('step 1: the registry holds that one space, in the form piece', sql('SELECT id, vector_form FROM ch_embedding_spaces') == [f'{earlier}|piece'],
                       sql('SELECT id, vector_form FROM ch_embedding_spaces'))
-            retargeted.update(count=retargetings(), target='previous')
+            retargeted.update(count=recorded_retargetings(), target='previous')
             sign_in(1, 'previous')
             send(1, 'A', 'the previous server', ['first é question', 'second 🙂 answer'])
             reads(1, 'previous', 'A')
