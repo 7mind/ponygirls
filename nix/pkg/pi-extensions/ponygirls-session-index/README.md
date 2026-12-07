@@ -339,24 +339,26 @@ no graph was ever saved, so that a small index can be asked at once, and when it
 
 **The worker embeds while it holds the lease, between two looks.** A look indexes first (below, A pass): what
 was appended to the session files is put before a step is spent on vectors. Then, until the next look is due
-(5 s by the worker's clock), the worker makes steps of the engine's semantic writer: each is at most one
-request to the service (at most 16 passages), the storing of its vectors, and the graph's taking in of stored
-vectors within 1,024 vectors and 5 s of work (`STEP_VECTORS`, `STEP_MILLISECONDS`; a step with a request of
-16 passages takes about 0.15 s, and the 5 s are for a graph that is being built again and for the engine's read
-of the chunks without a vector, which must end within a step: below, What the search by meaning costs). Before each step it renews the
-lease when that is due, and the holder's word in the lease is `embedding`; after each it hears a stop. A stop
-also ends a request that is out, of which nothing is kept. A worker that finds the lease gone makes no further
-step and closes its writer without a save. A worker that waits for the lease has no writer open.
+(5 s by the worker's clock), the worker makes steps of the engine's semantic writer, for as long as each
+embeds something: a step is at most one request to the service (at most 16 passages, about 0.15 s), the storing
+of its vectors, and the graph's taking in of stored vectors, within 4,096 vectors and 5 s of work
+(`STEP_VECTORS`, `STEP_MILLISECONDS`). Before each step it renews the lease when that is due, and the holder's
+word in the lease is `embedding`; after each it hears a stop, so hearing one waits for one step at most. A stop
+also ends a request that is out, of which nothing is kept. A step that embedded nothing and says that there is
+more (it adopted a model, or the graph took in vectors, or it could not move) is followed by a wait until the
+next look. A worker that finds the lease gone makes no further step and closes its writer without a save. A
+worker that waits for the lease has no writer open.
 - **Complete, and the count.** The catalogue's table `embedding` holds what a question reads: `complete`, the
   worker's last count of the passages without a vector with its time, and the last failure. The worker writes
   `complete = false` under its lease, in a transaction of the catalogue that ends before the one of the index
   begins, before it puts or removes text of the conversation, and before the first step of a writer that it
-  opened (which may adopt another model). A worker that is ended between the two leaves "not complete" over an
-  index that lacks nothing, which the next worker's count corrects; never the reverse. It writes `complete = true` only when a step
-  found nothing left to embed and a count of the index, in one state of it, shows that every passage without a
-  vector is one that cannot be embedded. The count reads every vector, so it is made then, when a model is
-  adopted, and while there is more to embed at most once a minute (`COUNT_INTERVAL_MILLISECONDS`, the interval
-  of the engine's saves), not at every step. While the catalogue says complete, the worker makes no step at all.
+  opened (which may adopt another model). A worker that is ended between the two leaves "not complete" over
+  an index that lacks nothing, which the next worker's count corrects; never the reverse. It writes
+  `complete = true` only when a step found nothing left to embed and a count of the index, in one state of it,
+  shows that every passage without a vector is one that cannot be embedded. The count reads every vector, so
+  it is made then, when a model is adopted, and while there is more to embed at most once a minute
+  (`COUNT_INTERVAL_MILLISECONDS`, the interval of the engine's saves), not at every step. While the catalogue
+  says complete, the worker makes no step at all.
 - **The settings are read at every look**, by the worker itself: a service that appears is embedded for at the
   next look, a service that goes closes the writer, and another configuration opens another writer. Settings
   that cannot be read stop the embedding and are recorded as its failure; nothing is sent while they last.
@@ -402,6 +404,50 @@ of the conversation and how many have a vector (counted then: it reads every chu
 rank, and what the worker recorded (complete, its last count, its last failure). `readMeaning(asked)` is the
 same for a Node process, and `MEANING_THREAD` the module that `inProcess` runs it in, as a pane's reading of the
 index runs. No pane shows it yet.
+
+**What the search by meaning costs**, measured on this host's own sessions on 6 and 7 December 2026 (13,448
+session files, 345,000 chunks of conversation, a model of 768 dimensions served on the host, the worker at its
+lowest priority, load 40 to 60;
+`docs/drafts/20261206-1215-session-index-and-recall-proxy/session-index-meaning-trial-results.md`):
+
+| What | Measured |
+|---|---|
+| To embed the conversation once | 54 minutes after the first look's 16 (107 chunks a second) |
+| On disk | 730 MB of vectors in the conversation index, 626 MB of graph, beside 502 MB of index |
+| The worker's resident memory | 720 MB at the median while it embeds, 1,040 MB at the end and about 1,000 MB at rest |
+| A start on a saved graph | complete recorded after 12 s; 6 s of a processor |
+| A start that builds the graph again | 184,000 vectors in 545 s, a step a look |
+| At rest on a host whose sessions are written | 10 to 18 % of one processor |
+| A stop | under 4 s, the save in it |
+| A question in `hybrid`, of 50 | median 532 ms (project) and 621 ms (all), longest 1,811 ms |
+| A question in `words`, of 50 | median 321 ms (project) and 428 ms (all), longest 632 ms |
+
+- The memory is the graph's: a worker that embeds holds the whole graph while it holds the lease, at rest too.
+  A session that hosts the worker pays none of it in its own process, whose event loop was late by 1.1 ms at the
+  median and 1.2 ms at the 99th percentile while the worker embedded.
+- At rest the worker makes no step while the catalogue says complete. A look over the unchanged session files
+  costs about half a second of a processor every five seconds, as before this stage; each time text is put,
+  embedding it costs about 2.3 s more: a step, the engine's read of what lacks a vector, which reads the whole
+  store (0.7 s at this size), and the count that proves complete, which does so again.
+- **A step's time** (5 s) bounds the work of one step beside its request, and is the longest the worker goes
+  without hearing a stop or renewing its lease. The first trial ran with 250 ms and stalled at a whole
+  processor when few chunks were left: the engine's read of them outlasted a step, which then planned nothing
+  and said that there was more. The engine now moves on in every step (its unit E3, confirmed here at this size
+  with 250 ms: 4 steps and 10 s to complete), and the worker does not depend on that: a step that embeds
+  nothing and says that there is more is followed by a wait until the next look. Such steps are also what a
+  graph that is being built again takes, so that build goes a step of 4,096 vectors a look.
+
+**What it finds, as measured** on that index against `words`, with targets that need no reading of a session:
+- *Names* (the query is a session's name, which is not indexed; the host has 44 named sessions, 22 held out):
+  the session is among the first 10 for 81.8 % by `hybrid` and 59.1 % by `words` under scope all, a difference
+  of 22.7 points (5.2 to 40.2 at 95 %); under scope project 86.4 % and 59.1 %, 27.3 points (8.7 to 45.9).
+- *Quotes* (eight consecutive words of a conversation part, 200): among the first 10 for 96.5 % by `hybrid` and
+  97.0 % by `words` (all), 97.5 % by both (project); among the first 3 for 91.0 % against 96.0 % and 92.5 %
+  against 97.0 %, 5.0 and 4.5 points lower with intervals below zero.
+
+So `hybrid` finds sessions that `words` misses when the query is not the passage's words, and for words that
+are known to stand in a session `words` places it higher: the declaration says both and no more. The sample of
+names is small, and a question in a sentence was not measured here.
 
 ## The index
 
