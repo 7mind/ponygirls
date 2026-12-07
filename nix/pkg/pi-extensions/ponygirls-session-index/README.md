@@ -347,8 +347,10 @@ also ends a request that is out, of which nothing is kept. A worker that finds t
 step and closes its writer without a save. A worker that waits for the lease has no writer open.
 - **Complete, and the count.** The catalogue's table `embedding` holds what a question reads: `complete`, the
   worker's last count of the passages without a vector with its time, and the last failure. The worker writes
-  `complete = false` under its lease before it puts or removes text of the conversation, and before the first
-  step of a writer that it opened (which may adopt another model). It writes `complete = true` only when a step
+  `complete = false` under its lease, in a transaction of the catalogue that ends before the one of the index
+  begins, before it puts or removes text of the conversation, and before the first step of a writer that it
+  opened (which may adopt another model). A worker that is ended between the two leaves "not complete" over an
+  index that lacks nothing, which the next worker's count corrects; never the reverse. It writes `complete = true` only when a step
   found nothing left to embed and a count of the index, in one state of it, shows that every passage without a
   vector is one that cannot be embedded. The count reads every vector, so it is made then, when a model is
   adopted, and while there is more to embed at most once a minute (`COUNT_INTERVAL_MILLISECONDS`, the interval
@@ -369,15 +371,17 @@ step and closes its writer without a save. A worker that waits for the lease has
   stored is not embedded again, saved or not, because the vectors are in the store.
 - **Two versions.** A worker of a version that does not embed keeps the two indices as before while it holds
   the lease: what it puts has no vector, the documents it removes take their vectors with them (the vectors of
-  a document that is gone are not live to the engine), and it never writes `complete`, so the answers of a
-  newer version say "not complete" for text it put only once a newer worker has put or removed text itself or
-  opened a writer, which every newer worker does when it takes the lease. The table `embedding` is no part of
-  the catalogue's form: a worker that embeds adds it, and an older version does not look at it. Two workers of
-  this version are kept apart by the lease; the engine's writes of vectors are not inside the lease's
-  transaction, so a worker that stood still, lost the lease and wakes inside a step still stores the vectors of
-  that one request (at most 16 passages, each refused by the engine where its document changed meanwhile) and
-  stops at its next renewal. Its save of the graph is refused by the engine once the new holder has saved
-  (`another-writer`).
+  a document that is gone are not live to the engine), and it writes nothing about the embedding. So that an
+  answer does not go on saying "complete" over text that such a worker put, the catalogue itself ends it: a
+  trigger on the lease's table, which a worker that embeds makes with the table `embedding`, sets
+  `complete = false` whenever the lease is taken by another worker than the one that found the embedding
+  complete. Every version takes the lease by the same statement, so this holds for a worker that knows nothing
+  of it. The table and the trigger are no part of the catalogue's form (`CATALOGUE_FORMAT` is unchanged): an
+  older version reads and writes the tables it knows. Two workers of this version are kept apart by the lease;
+  the engine's writes of vectors are not inside the lease's transaction, so a worker that stood still, lost the
+  lease and wakes inside a step still stores the vectors of that one request (at most 16 passages, each refused
+  by the engine where its document changed meanwhile) and stops at its next renewal. Its save of the graph is
+  refused by the engine once the new holder has saved (`another-writer`).
 
 **The state, for a pane.** `meaningState(root, sources)` (`src/meaning-state.ts`) gives, without a request and
 without making anything: whether a service is configured, the model that the index adopted and when, the chunks
