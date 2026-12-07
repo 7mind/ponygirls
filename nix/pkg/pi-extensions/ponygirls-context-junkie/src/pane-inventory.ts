@@ -1,6 +1,5 @@
 import { homeRelative } from "@ponygirls/pi-ui";
-import type { InventoryRow } from "../../context-rules/bridge.ts";
-import type { PaneInventory } from "../view-contract.ts";
+import type { InventoryRow, PaneInventory } from "../view-contract.ts";
 
 export function displayText(text: string): string {
   const limit = 8192;

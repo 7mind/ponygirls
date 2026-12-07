@@ -59,7 +59,7 @@ for (const scenario of instructionScenarios) test(`Pi CLI AGENTS.md ${scenario.n
     : { version: 1, enabled: false });
   writeFileSync(join(agent, "AGENTS.md"), "SYNTHETIC_USER_RULE"); writeFileSync(join(cwd, "AGENTS.md"), "SYNTHETIC_CWD_RULE");
   write(join(agent, "models.json"), { providers: { fixture: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "local-fixture", api: "openai-completions", models: [{ id: "model", contextWindow: 8192, maxTokens: 128 }] } } });
-  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-context-junkie/index.ts", import.meta.url).pathname];
+  const extensions = [new URL("../../ponygirls-subagents/index.ts", import.meta.url).pathname, new URL("../index.ts", import.meta.url).pathname];
   if (scenario.name === "saved" || scenario.name === "tilde") extensions.reverse();
   const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions", "--no-context-files", ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/model", "-p", "Delegate once."], {
     cwd, timeout: 45_000, env: { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: scenario.name === "empty" ? "" : scenario.name === "tilde" ? "~/custom" : agent, PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0" },
@@ -134,7 +134,7 @@ test("normal root spawn explicitly selects a held main snapshot while discovery 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   write("models.json", { providers: { fixture: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "local-fixture", api: "openai-completions", models: [{ id: "model", contextWindow: 8192, maxTokens: 128 }] } } });
-  const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-context-junkie/index.ts", import.meta.url).pathname];
+  const extensions = [new URL("../../ponygirls-subagents/index.ts", import.meta.url).pathname, new URL("../index.ts", import.meta.url).pathname];
   const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions", ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/model", "-p", "Read A and B.", "/context-junkie off", "Delegate."], {
     cwd, timeout: 45_000, env: { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent, PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0" },
   });

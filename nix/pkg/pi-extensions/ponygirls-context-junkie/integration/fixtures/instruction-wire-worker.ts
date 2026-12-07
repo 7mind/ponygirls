@@ -113,7 +113,7 @@ async function runFixture(): Promise<void> {
     }
   }
   Object.defineProperty(globalThis, "WebSocket", { value: ScriptedSocket, configurable: true, writable: true });
-  await import("../../src/worker.ts");
+  await import("../../../ponygirls-subagents/src/worker.ts");
 }
 
 await runFixture();

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { CONFIG_DIR_NAME, ProjectTrustStore, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ScopedSettingsController, applyScopedSettingsChanges, readJsonPreferences, scopedBooleanField, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
-import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "../context-rules/rules.ts";
+import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "./rules.ts";
 
 const KEYS = ["enabled", "mainNested", ...DISCOVERY_KEYS] as const;
 type Preferences = Discovery & { enabled: boolean; mainNested: boolean };

@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 import { parseScopedToggleCommand, parseToggleCommand } from "@ponygirls/pi-settings";
 import { BORDER_ORDER, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, completeArgument, formatCount, providePonyEntry, type ArgumentChoice, type BorderBadge } from "@ponygirls/pi-ui";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { registerAdmissionProvider, requestInventory, type AdmissionProvider } from "../context-rules/bridge.ts";
-import { DISCOVERY_OFF, type ContextFile } from "../context-rules/rules.ts";
-import { hasNestedSnapshots, isNativePathAccess, isPathTool, MainTurn, nestedFiles, projectNested, SNAPSHOTS } from "./main.ts";
+import { registerChildContext, requestChildContextEvidence, type ChildContextContributor, type ContextFile } from "../child-context/contract.ts";
+import { createInstructionContributor, INSTRUCTION_CONTRIBUTOR_ID, instructionInventory } from "./child.ts";
+import { DISCOVERY_OFF, isPathTool } from "./rules.ts";
+import { hasNestedSnapshots, isNativePathAccess, MainTurn, nestedFiles, projectNested, SNAPSHOTS } from "./main.ts";
 import { InstructionPreferences } from "./preferences.ts";
 
 type Settings = ReturnType<InstructionPreferences["effective"]>;
@@ -33,7 +34,8 @@ function completeArguments(prefix: string) {
 }
 
 export default function contextJunkie(pi: ExtensionAPI): void {
-  const prefs = new InstructionPreferences(getAgentDir());
+  const agentDir = getAgentDir();
+  const prefs = new InstructionPreferences(agentDir);
   let current: ExtensionContext | undefined;
   let id: string | undefined;
   let base: ContextFile[] = [];
@@ -46,12 +48,12 @@ export default function contextJunkie(pi: ExtensionAPI): void {
   let retained = false;
   let settings: Settings | undefined;
   let diagnostic: string | undefined;
-  let provider: AdmissionProvider | undefined;
+  let contributor: ChildContextContributor | undefined;
   let unregister: (() => void) | undefined;
 
   function clearTurn() { turn?.cancelDiscovery(); turn = undefined; codemode = undefined; }
   function reset() { clearTurn(); pane?.abort(); pane = undefined; presented = []; }
-  function revokeAdmission() { provider = undefined; unregister?.(); unregister = undefined; }
+  function revokeContributor() { contributor = undefined; unregister?.(); unregister = undefined; }
   function matches(ctx: ExtensionContext) { return id === ctx.sessionManager.getSessionId() && current?.cwd === ctx.cwd; }
 
   function refreshBadge(ctx: ExtensionContext, settings: Settings | undefined) {
@@ -77,18 +79,19 @@ export default function contextJunkie(pi: ExtensionAPI): void {
     }), { placement: "borderBottomLeft", order: BORDER_ORDER.contextJunkie });
   }
 
-  function syncAdmission(ctx: ExtensionContext) {
-    if (!retained && !settings?.enabled) { revokeAdmission(); return; }
-    if (provider || id === undefined) return;
-    const provide: AdmissionProvider = () => {
-      if (provider !== provide || !current || !matches(current)) return;
+  function syncContributor(ctx: ExtensionContext) {
+    if (!retained && !settings?.enabled) { revokeContributor(); return; }
+    if (contributor || id === undefined) return;
+    const source = createInstructionContributor(() => {
+      if (contributor !== source || !current || !matches(current)) return;
       const active = settings?.enabled ? refresh(current) : settings;
       if (!active?.enabled && !retained) return;
-      const grants = active?.enabled ? { nested: active.nested, worktree: active.worktree, parent: active.parent, global: active.global } : { ...DISCOVERY_OFF };
-      return { grants, mainFiles: presented.map(f => ({ ...f })) };
-    };
-    provider = provide;
-    unregister = registerAdmissionProvider(pi.events, { rootSessionId: id, cwd: ctx.cwd }, provide);
+      const grants = active?.enabled ? { nested: active.nested, worktree: active.worktree, parent: active.parent, global: active.global } : DISCOVERY_OFF;
+      return { grants, mainFiles: presented };
+    }, agentDir);
+    contributor = source;
+    try { unregister = registerChildContext(pi.events, { rootSessionId: id, cwd: ctx.cwd }, source); }
+    catch (error) { revokeContributor(); throw error; }
   }
 
   function refresh(ctx: ExtensionContext, entries?: readonly SessionEntry[]) {
@@ -109,7 +112,7 @@ export default function contextJunkie(pi: ExtensionAPI): void {
     settings = next;
     if (!next?.mainNested) { turn?.cancelDiscovery(); turn = undefined; }
     if (!wasEnabled && next?.enabled && runFiles) base = runFiles.map(f => ({ ...f }));
-    syncAdmission(ctx);
+    syncContributor(ctx);
     if (wasEnabled && !next?.enabled) refreshBadge(ctx, next);
     return next;
   }
@@ -121,7 +124,7 @@ export default function contextJunkie(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", (_event, ctx) => {
-    reset(); revokeAdmission(); settings = undefined; diagnostic = undefined;
+    reset(); revokeContributor(); settings = undefined; diagnostic = undefined;
     current = ctx; id = ctx.sessionManager.getSessionId();
     const entries = ctx.sessionManager.getEntries();
     retained = hasNestedSnapshots(entries, id, ctx.cwd);
@@ -129,7 +132,7 @@ export default function contextJunkie(pi: ExtensionAPI): void {
     refreshBadge(ctx, refresh(ctx, entries));
   });
   pi.on("session_shutdown", (_event, ctx) => {
-    reset(); revokeAdmission(); current = undefined; id = undefined; base = []; runFiles = undefined;
+    reset(); revokeContributor(); current = undefined; id = undefined; base = []; runFiles = undefined;
     settings = undefined; diagnostic = undefined;
     if (badgeCount !== undefined) ctx.ui.setWidget(COMMAND, undefined);
     badgeCount = undefined;
@@ -149,7 +152,7 @@ export default function contextJunkie(pi: ExtensionAPI): void {
   pi.on("tool_execution_start", (event, ctx) => {
     if (!matches(ctx)) return;
     if (event.toolName === "codemode") { (codemode ??= new Set()).add(event.toolCallId); return; }
-    if (!settings?.mainNested || !isPathTool(event) || !isNativePathAccess(pi, event, codemode) || !refresh(ctx)?.mainNested) return;
+    if (!settings?.mainNested || !isPathTool(event.toolName) || !isNativePathAccess(pi, event, codemode) || !refresh(ctx)?.mainNested) return;
     (turn ??= new MainTurn()).start(event);
   });
   pi.on("tool_result", (event, ctx) => {
@@ -210,7 +213,10 @@ export default function contextJunkie(pi: ExtensionAPI): void {
         return;
       }
       if (pane) { pane.abort(); return; }
-      const rows = () => requestInventory(pi.events, { rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
+      const rows = () => {
+        const evidence = requestChildContextEvidence(pi.events, { rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }, INSTRUCTION_CONTRIBUTOR_ID);
+        return evidence && instructionInventory(evidence);
+      };
       let controller: ReturnType<InstructionPreferences["controller"]>;
       try {
         controller = prefs.controller(pi, ctx, () => rows() !== undefined, () => { settingsApplied(ctx); });

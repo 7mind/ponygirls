@@ -7,12 +7,12 @@ import {
   PROJECT_CONTEXT_FILE_NAMES, resolveReadPath, resolveToCwd,
   type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolExecutionEndEvent, type ToolExecutionStartEvent, type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
-import { directoryIdentity, renderProjectContextFile, type AccessDirectory, type ContextFile } from "../context-rules/rules.ts";
+import type { ContextFile } from "../child-context/contract.ts";
+import { directoryIdentity, type AccessDirectory, type WorkspaceReaderInput } from "../child-context/filesystem.ts";
+import { MAX_INSTRUCTION_BYTES, renderProjectContextFile } from "./rules.ts";
 
 export const SNAPSHOTS = "context-junkie.nested";
-const LIMIT = 128 * 1024;
-const READER = fileURLToPath(new URL("../context-rules/instruction-reader.cjs", import.meta.url));
-const PATH_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);
+const READER = fileURLToPath(new URL("../child-context/workspace-reader.cjs", import.meta.url));
 
 function snapshotData(entry: SessionEntry, sessionId: string, cwd: string) {
   if (entry.type !== "custom" || entry.customType !== SNAPSHOTS) return;
@@ -96,17 +96,13 @@ export function projectNested(ctx: ExtensionContext, base: readonly ContextFile[
 function readNested(cwd: string, access: AccessDirectory, known: Set<string>, signal: AbortSignal): Promise<ContextFile[]> {
   return new Promise((accept, reject) => {
     const workdir = realpathSync.native(cwd);
-    const child = execFile(process.execPath, [READER], { cwd: workdir, env: {}, timeout: 5000, signal, maxBuffer: 8 * LIMIT }, (error, stdout) => {
+    const child = execFile(process.execPath, [READER], { cwd: workdir, env: {}, timeout: 5000, signal, maxBuffer: 8 * MAX_INSTRUCTION_BYTES }, (error, stdout) => {
       if (error) { reject(error); return; }
       try { accept(JSON.parse(stdout)); } catch (cause) { reject(cause); }
     });
     child.stdin!.on("error", reject);
-    child.stdin!.end(JSON.stringify({ workdir, access, known: [...known], ruleNames: PROJECT_CONTEXT_FILE_NAMES, names: [], root: null, limit: LIMIT }));
+    child.stdin!.end(JSON.stringify({ workdir, corridor: { kind: "access", directory: access }, ancestorNames: PROJECT_CONTEXT_FILE_NAMES, relativeFiles: [], knownPaths: [...known], limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput));
   });
-}
-
-export function isPathTool(event: ToolExecutionStartEvent): boolean {
-  return PATH_TOOLS.has(event.toolName);
 }
 
 export function isNativePathAccess(pi: ExtensionAPI, event: ToolExecutionStartEvent, codemode: ReadonlySet<string> | undefined): boolean {

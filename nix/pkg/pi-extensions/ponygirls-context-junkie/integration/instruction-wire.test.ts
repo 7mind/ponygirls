@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { defaultSupervisorPolicy } from "../src/policy.ts";
-import { HostToolExecutor } from "../src/sandbox.ts";
-import { InMemoryRunStore } from "../src/store.ts";
-import { Supervisor } from "../src/supervisor.ts";
-import { newWorkerBinding, WorkerHandle } from "../src/worker-launch.ts";
+import { defaultSupervisorPolicy } from "../../ponygirls-subagents/src/policy.ts";
+import { HostToolExecutor } from "../../ponygirls-subagents/src/sandbox.ts";
+import { InMemoryRunStore } from "../../ponygirls-subagents/src/store.ts";
+import { Supervisor } from "../../ponygirls-subagents/src/supervisor.ts";
+import { newWorkerBinding, WorkerHandle } from "../../ponygirls-subagents/src/worker-launch.ts";
+import { contribution } from "./child-fixture.ts";
 import type { Reply, WireDeveloper, WireExchange, WireItem, WireResult } from "./fixtures/instruction-wire-worker.ts";
 
 const MODEL = { provider: "openai-codex", id: "gpt-6-luna", thinkingLevel: "off" };
@@ -111,10 +112,12 @@ function fixture(t: TestContext, options: FixtureOptions, plan: (rules: Rules) =
   const grants = { nested: true, global: inherited, parent: inherited, worktree: inherited };
   const policy = inherited ? { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } : defaultSupervisorPolicy();
   let parentId: string | undefined;
+  const childContext = contribution(() => ({ grants, mainFiles: inherited ? [rules.project] : [] }), instructionAgentDir);
+  const registration = { loaded: true };
   const sup = new Supervisor({
-    rootId, rootDir, policy, store, hostAgentDir, instructionAgentDir,
+    rootId, rootDir, policy, store, hostAgentDir,
     governor: () => ({ cwd, model: MODEL, instructions: { skills: [], contextFiles: startup } }),
-    discovery: () => ({ grants, mainFiles: inherited ? [rules.project] : [] }),
+    childContext: () => registration.loaded ? childContext() : undefined,
     executors: { host, sandbox: host },
     workerFactory: ({ agentId, rootEpoch }) => {
       parentId ??= agentId;
@@ -132,7 +135,7 @@ function fixture(t: TestContext, options: FixtureOptions, plan: (rules: Rules) =
   });
   supervisor = sup;
   return {
-    sup, rules, data, grants,
+    sup, rules, data, grants, registration,
     spawn: (contextFiles: string[]) => sup.spawn("governor", { taskName: "reader", message: "Initial task", profile: "reader", isolation: "none", contextFiles: contextFiles.length > 0 ? contextFiles : null }, "spawn"),
     async checkpoint(agentId: string, generation: number) {
       const state = await until(`agent generation ${generation} settlement`, () => {
@@ -223,6 +226,7 @@ test("nested discoveries stay in their first tool results across follow-up and w
   await task(f.sup, agentId, "User follow-up");
   const prior = await f.checkpoint(agentId, 2);
   await f.sup.evictWorker("governor", agentId);
+  f.registration.loaded = false;
   await task(f.sup, agentId, "Task after reload");
   const restored = await f.checkpoint(agentId, 3);
 

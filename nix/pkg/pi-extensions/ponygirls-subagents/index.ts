@@ -9,10 +9,10 @@
 
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defineTool, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { defineTool } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
 import { FileRunStore } from "./src/store.ts";
-import { ADMISSION_PROVIDER_CHANNEL, INVENTORY_CHANNEL, type AdmissionProvider, type AdmissionRegistration, type BridgeRequest, type InventoryRow, type RootBinding } from "../context-rules/bridge.ts";
+import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
 import { renderNotice, renderSpawnCall, renderSpawnResult } from "./src/render.ts";
@@ -121,7 +121,7 @@ interface SessionBinding {
   /** Binding active until session shutdown (revokes external dispatch). */
   governingActive: boolean;
   historyAbort: AbortController;
-  admission: AdmissionProvider;
+  childContext: () => ChildContextContributor | undefined;
   /** Parent-provider registry remains usable during a bounded reload handoff. */
   providerActive: boolean;
   model: ResolvedModel | null;
@@ -146,14 +146,6 @@ interface SessionBinding {
   finishHandoff: (() => void) | null;
   policyFingerprint: string;
   retiring: Promise<void> | null;
-}
-
-interface AdmissionSlot extends RootBinding {
-  provider?: { provide: AdmissionProvider };
-}
-
-function sameRoot(a: RootBinding, b: RootBinding): boolean {
-  return a.rootSessionId === b.rootSessionId && a.cwd === b.cwd;
 }
 
 interface ProcessRuntimeState {
@@ -211,27 +203,12 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
   let currentBinding: SessionBinding | null = null;
-  let attachment: AdmissionSlot | null = null;
   let closed = false;
-  const waitingSlots = new Set<AdmissionSlot>();
-  const stopAdmissionHost = pi.events.on(ADMISSION_PROVIDER_CHANNEL, value => {
-    const request = value as Partial<AdmissionRegistration> | null;
-    if (closed || !request || typeof request.rootSessionId !== "string" || !request.rootSessionId ||
-        typeof request.cwd !== "string" || !request.cwd || typeof request.provide !== "function" || typeof request.respond !== "function") return;
-    const scope: AdmissionSlot = { rootSessionId: request.rootSessionId, cwd: request.cwd };
-    if (attachment && !sameRoot(attachment, scope)) return;
-    const slot = attachment ?? [...waitingSlots].find(candidate => sameRoot(candidate, scope)) ?? scope;
-    if (!attachment) waitingSlots.add(slot);
-    const provider = { provide: request.provide };
-    slot.provider = provider;
-    request.respond(() => { if (slot.provider === provider) delete slot.provider; });
-  });
-  const stopInventory = pi.events.on(INVENTORY_CHANNEL, value => {
-    const request = value as Partial<BridgeRequest<InventoryRow[]>> | null;
+  const contextHost = hostChildContext(pi.events, id => {
     const binding = currentBinding;
-    if (!request || !binding?.governingActive || binding.currentCtx?.sessionManager.getSessionId() !== binding.sessionId ||
-        request.rootSessionId !== binding.sessionId || request.cwd !== binding.currentCtx.cwd || typeof request.respond !== "function") return;
-    if (typeof binding.supervisor.instructionInventory === "function") request.respond(binding.supervisor.instructionInventory());
+    if (!binding?.governingActive || binding.currentCtx?.sessionManager.getSessionId() !== binding.sessionId || binding.currentCtx.cwd !== binding.cwd ||
+        typeof binding.supervisor.childContextEvidence !== "function") return undefined;
+    return binding.supervisor.childContextEvidence(id);
   });
   pi.events.on(HISTORY_CHANNEL, (value) => {
     const request = value as Partial<HistoryRequest> | null;
@@ -286,17 +263,9 @@ export default function (pi: ExtensionAPI): void {
     currentBinding = binding;
     binding.governingActive = true;
     binding.providerActive = true;
-    const scope: AdmissionSlot = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
-    const slot = attachment && sameRoot(attachment, scope) ? attachment : [...waitingSlots].find(candidate => sameRoot(candidate, scope)) ?? scope;
-    attachment = slot;
-    waitingSlots.clear();
-    binding.admission = () => {
-      const provider = slot.provider;
-      if (!provider || attachment !== slot || binding !== currentBinding || !binding.governingActive ||
-          binding.currentCtx?.sessionManager.getSessionId() !== slot.rootSessionId || binding.currentCtx.cwd !== slot.cwd) return undefined;
-      const admission = provider.provide();
-      return attachment === slot && currentBinding === binding && slot.provider === provider ? admission : undefined;
-    };
+    const scope = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
+    binding.childContext = () => binding === currentBinding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === scope.rootSessionId && binding.currentCtx.cwd === scope.cwd ? contextHost.current() : undefined;
+    contextHost.attach(scope);
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);
     finishHandoff?.();
     binding.onSupervisorChange = () => {
@@ -340,7 +309,7 @@ export default function (pi: ExtensionAPI): void {
 
   function beginReloadHandoff(binding: SessionBinding): void {
     const ready = new Promise<void>((resolve) => { binding.finishHandoff = resolve; });
-    binding.admission = () => undefined;
+    binding.childContext = () => undefined;
     binding.prepareDelegatedCall = (call) => ready.then(async () => {
       const prepared = binding.prepareDelegatedCall(call);
       return prepared === null ? call.args : await prepared;
@@ -375,7 +344,7 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      admission: () => undefined, policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
+      childContext: () => undefined, policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
         { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
@@ -439,8 +408,7 @@ export default function (pi: ExtensionAPI): void {
       sdkRoot,
       deterministic: false,
       hostAgentDir: agentBaseDir(),
-      instructionAgentDir: getAgentDir(),
-      discovery: () => binding.admission(),
+      childContext: () => binding.childContext(),
       onChange: () => binding.onSupervisorChange(),
     });
     durableBindings.set(rootDir, binding);
@@ -476,25 +444,24 @@ export default function (pi: ExtensionAPI): void {
     return binding;
   }
 
-  function needsDiscoveryUpgrade(binding: SessionBinding, selection: ResourceSelection | null): boolean {
-    if (typeof binding.supervisor.instructionInventory === "function") return false;
-    const admission = binding.admission();
-    return admission !== undefined && (Object.values(admission.grants).some(Boolean) ||
-      admission.mainFiles.some(file => selection === "all" || selection?.includes(file.path)));
+  function needsContextUpgrade(binding: SessionBinding, selection: ResourceSelection | null): boolean {
+    if (typeof binding.supervisor.childContextEvidence === "function") return false;
+    const contributor = binding.childContext();
+    return contributor?.plan({ ownerId: null, ownerCwd: binding.cwd, ownerData: null, ownerFragments: [], availableFiles: structuredClone(binding.instructions?.contextFiles ?? null), selection }) !== undefined;
   }
 
-  async function upgradeForDiscovery(binding: SessionBinding, ctx: ExtensionContext, signal: AbortSignal | undefined): Promise<SessionBinding> {
+  async function upgradeForContext(binding: SessionBinding, ctx: ExtensionContext, signal: AbortSignal | undefined): Promise<SessionBinding> {
     const { created, reserved, resident, runnable, queued } = binding.supervisor.capacity();
     if (created !== 0 || reserved !== 0 || resident !== 0 || runnable !== 0 || queued !== 0 || binding.supervisor.needsRecovery) {
-      throw new Error("UPGRADE_RESTART_REQUIRED: this retained subagent runtime cannot admit Context junkie instructions; restart Pi to use discovery for new children");
+      throw new Error("UPGRADE_RESTART_REQUIRED: the retained subagent runtime has no child context hook; restart Pi to use it for new children");
     }
     signal?.throwIfAborted();
-    const slot = attachment;
+    const contributor = binding.childContext();
     const instructions = binding.instructions;
     detach(binding);
     await retireDetachedBinding(binding);
     signal?.throwIfAborted();
-    if (closed || slot !== attachment) throw new Error("STALE_GENERATION: subagent extension runtime changed during upgrade");
+    if (closed || contributor !== contextHost.current() || binding.sessionId !== ctx.sessionManager.getSessionId() || binding.cwd !== ctx.cwd) throw new Error("STALE_GENERATION: subagent extension runtime changed during upgrade");
     const replacement = governing(ctx);
     replacement.instructions = instructions;
     return replacement;
@@ -541,7 +508,7 @@ export default function (pi: ExtensionAPI): void {
           const binding = governing(ctx);
           const skills = parseSelection(params as Record<string, unknown>, "skills");
           const contextFiles = parseSelection(params as Record<string, unknown>, "context_files");
-          const target = needsDiscoveryUpgrade(binding, contextFiles) ? await upgradeForDiscovery(binding, ctx, _signal) : binding;
+          const target = needsContextUpgrade(binding, contextFiles) ? await upgradeForContext(binding, ctx, _signal) : binding;
           const spawned = await target.supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
@@ -951,7 +918,7 @@ export default function (pi: ExtensionAPI): void {
     binding.historyAbort.abort();
     if (currentBinding === binding) currentBinding = null;
     binding.governingActive = false;
-    binding.admission = () => undefined;
+    binding.childContext = () => undefined;
     binding.governingBaseCtx = null;
     binding.currentCtx = null;
     binding.onSupervisorChange = () => {};
@@ -964,12 +931,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async (event, ctx) => {
     closed = true;
-    stopAdmissionHost();
-    if (attachment) delete attachment.provider;
-    attachment = null;
-    for (const slot of waitingSlots) delete slot.provider;
-    waitingSlots.clear();
-    stopInventory();
+    contextHost.close();
     stopBackendHost();
     const sessionId = ctx.sessionManager.getSessionId();
     const binding = bindings.get(sessionId);

@@ -144,66 +144,43 @@ spawn_agent(task_name="review", profile="reader", message="...", all_skills=true
 
 `skills` lists owner-held skill names. `context_files` lists owner-held paths;
 `all_skills` and `all_context_files` pass everything the direct owner holds in
-that category. They never enumerate a child workspace. Explicit selections
-work even when all discovery is off.
+that category. By themselves these selectors never enumerate a child
+workspace; omitting a selector passes nothing from that category.
 
-With [Context junkie](../ponygirls-context-junkie) loaded, `/context-junkie` controls four independent AGENTS.md sources for **new**
-ordinary children. The master switch and all four sources are off by default. Enable the master switch and the sources you want:
+An optional extension in the governing session can contribute context to
+ordinary children. It can ask Subagents to read bounded files in the child's
+actual filesystem view or attach text after a successful native tool call.
+The contributor runs in the governing session, not in the worker.
+Previously delivered context survives a follow-up,
+reload or compaction without the contributing extension. Review bundles keep
+their separate, explicit context. For an example and its settings, see
+[Context junkie](../ponygirls-context-junkie/README.md#subagent-discovery).
 
-| Setting | What the child receives |
-| --- | --- |
-| Auto-discover nested | On a successful direct model call to `read`, `write`, `edit`, `grep`, `find` or `ls` with a path below its working directory, the child receives newly encountered rules along that path in its tool response. No recursive scan, shell parsing, inspection of an external tool’s internal reads or inference about paths mentioned in tool output. |
-| Child worktree AGENTS.md | Startup rules from the child's allocated checkout root through its working directory, least to most specific. Outside a checkout this uses the working directory only. `context_files` may then also name an existing rule inside that working directory, relative or absolute. No `..` components or links outside that directory. |
-| Parent project AGENTS.md | The direct parent's already-loaded project rules, not the conversation, agent-directory rules or a fresh read of the parent tree. |
-| Global user AGENTS.md | The user rule in Pi's agent directory. A grandchild can receive only the snapshot its direct parent holds. |
+The shared [child-context contract](../child-context/contract.ts) ships with
+both extensions even when only one is installed. Register a contributor with
+`registerChildContext(pi.events, { rootSessionId, cwd }, contributor)` in the
+governing session; call its returned function when leaving that scope. Either
+extension can load first. There is one contributor slot per bound host; a
+second owner is refused. `plan` can request a workspace read, `prepare` picks
+the startup files, and `validate` rechecks permission before publication.
+`observes` and `onAccess` can offer rendered text after native tool access.
+`requestChildContextEvidence` returns scoped evidence, not a confirmed file
+inventory: `startupPaths` describe the intended snapshot; matching worker
+installation hashes confirm it. Acknowledged fragment keys record later
+delivery. A pending offer is not an acknowledgment.
 
-Each directory contributes the first readable regular file in Pi's order:
-`AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`.
-An explicit name can select a non-winning file. Project reads use the child's
-actual filesystem view and cannot use links outside the permitted root. No
-additional skills, extensions or other project resources are discovered.
-Before asynchronous startup discovery, the supervisor journals its temporary
-directory and, for an extension-created writer worktree, its Git and directory
-identities. A discovery-staged writer checkout carries a Git worktree lock
-until its spawn is published or rolled back. While that claim is unresolved, another Pi session cannot reuse that checkout
-or its subdirectories as a working directory, prepared workspace, sandbox read root,
-or source for another writer worktree. Reopening the
-session after a crash releases only verified, unpublished allocations. A prepared checkout is never a cleanup target.
+Before asynchronous workspace preparation, Subagents journals the temporary
+directory and, for a writer checkout it created, the Git and directory
+identities. It locks that checkout until the spawn is published or rolled
+back. While the claim is unresolved, other sessions cannot reuse the checkout
+or its subdirectories as a working directory, prepared workspace, sandbox read
+root, or source for another writer checkout. After a crash, reopen the owning
+session to recover its unpublished allocations. A prepared checkout is never
+a cleanup target. Finish pending spawns and close the old owner before using
+a different Subagents version on the same workspace.
 
-**Upgrading with staged worktrees:** Before an updated Pi session reuses a
-workspace from another session, let any pending spawns in the old owner
-finish or roll back, then close that owner. If it crashed, reopen its own
-Subagents root to recover the pending allocations first. Same-root recovery
-still handles the older allocation and staging journal records. Updated
-sessions cannot rely on recognizing pending claims from older processes;
-same-process `/reload` support does not make overlapping versions safe.
-
-Startup ordering is global, inherited project, explicit owner selection, then
-child checkout and named child-local files. At the same path, explicit owner
-text wins over child-local text, and child-local text wins over automatic
-inherited text. The combined skills and rules have a 128 KiB serialized limit;
-an on-access addition must also fit half a 24,000-character tool result. A
-lookup or size failure after a successful tool does not undo the operation;
-the tool response reports the discovery error. Snapshots and discovery grants
-stay with the admitted child across follow-ups and reloads. Turning off nested
-discovery or the Context junkie master switch, or unloading Context junkie, pauses new on-access discovery for
-existing children without removing snapshots they already received. Turning it
-back on resumes discovery only for children admitted with nested discovery.
-A descendant's automatic discovery cannot exceed either the current settings
-or its direct parent's admitted switches. Gate and one-shot review bundles
-retain their separate, explicit review context and do not run discovery.
-
-The operator pane lists paths confirmed installed by ordinary workers,
-including explicit selections and closed agents when delivery was verified.
-Workers admitted with discovery record startup delivery evidence. Ordinary
-spawns without discovery do not add that record, so those rows may be
-incomplete even when an explicit selection was delivered. No path inventory
-is sent to model tools.
-Without Context junkie, new admissions remain explicit-only; switching it off
-does not revoke snapshots already admitted.
-
-A child therefore holds none of its owner's instructions: no instruction
-file (global, project or its worktree's), no appended system prompt, and
+Unless explicitly selected or contributed, a child receives no instruction
+files. It receives none of its owner's appended system prompt and
 nothing the user told the owner in the conversation. A `spawn_agent` prompt
 guideline (governing session and nesting children alike) says so and asks
 the delegating side to put the parts of its instructions that apply to the
@@ -331,8 +308,7 @@ worker credential source unambiguous. Subagents treats relative paths
 (including `~`) as literal, and an empty value uses the process working
 directory for policy and journals. An empty value gives workers no approved
 credential store; a literal `~` does not use Pi's resolved store and may leave
-worker models unavailable. Context junkie's global instruction lookup uses Pi's
-resolved agent directory instead.
+worker models unavailable.
 
 ```json
 {
@@ -532,10 +508,10 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
-Reloading from a runtime that predates Context junkie keeps ordinary Subagents
-operations available. A new spawn that needs discovery can replace an empty,
-idle legacy runtime; if the legacy runtime holds children or unsettled work,
-that spawn asks you to restart Pi instead. Reload does not stop those workers.
+After a reload, a new spawn that needs a context contributor cannot use an
+older runtime without that interface. If the retained runtime holds children
+or unsettled work, restart Pi to make such a spawn; ordinary operations
+remain available.
 Generation-scoped governing external tools reject calls made during the detach
 gap; native child tools and provider requests continue independently.
 

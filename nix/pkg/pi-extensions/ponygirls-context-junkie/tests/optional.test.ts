@@ -8,37 +8,10 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManag
 import { KeybindingsManager, TUI_KEYBINDINGS, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
-import { ADMISSION_PROVIDER_CHANNEL, requestInventory } from "../../context-rules/bridge.ts";
-import { observeAdmissions } from "./admission-fixture.ts";
+import { hostChildContext } from "../../child-context/contract.ts";
+import { readContribution } from "./contribution-fixture.ts";
 
 const main = fileURLToPath(new URL("..", import.meta.url));
-const sub = fileURLToPath(new URL("../../ponygirls-subagents", import.meta.url));
-
-test("reloading either optional extension revokes the previous session's command and bridge bindings", async t => {
-  const root = mkdtempSync(join(tmpdir(), "context-junkie-reload-")); t.after(() => rmSync(root, { recursive: true, force: true }));
-  const cwd = join(root, "cwd"), agentDir = join(root, "agent"); mkdirSync(cwd); mkdirSync(agentDir);
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  t.after(() => { if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; });
-  const eventBus = createEventBus();
-  let publications = 0;
-  eventBus.on(ADMISSION_PROVIDER_CHANNEL, () => { publications++; });
-  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus });
-  await resourceLoader.reload();
-  const sessionManager = SessionManager.inMemory(cwd);
-  const binding = { rootSessionId: sessionManager.getSessionId(), cwd };
-  const { session } = await createAgentSession({ cwd, agentDir, resourceLoader, sessionManager });
-  t.after(() => session.dispose()); await session.bindExtensions({});
-  for (const extensions of [[main], [sub], [main, sub], [sub, main], [sub], [main], []]) {
-    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions }));
-    await session.reload();
-    const commands = session.extensionRunner.getRegisteredCommands().map(c => c.name);
-    assert.deepEqual(commands.filter(name => name === "agents" || name === "context-junkie").sort(), extensions.map(p => p === main ? "context-junkie" : "agents").sort());
-    assert.equal(publications, 0);
-    assert.deepEqual(requestInventory(eventBus, binding), extensions.includes(sub) ? [] : undefined);
-    assert.equal(requestInventory(eventBus, { ...binding, cwd: root }), undefined);
-  }
-});
 
 test("Pi dispatches the branch badge to the existing pane without a model request", { timeout: 10000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "context-junkie-badge-"));
@@ -50,7 +23,7 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
     rmSync(root, { recursive: true, force: true });
   });
-  const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
+  const eventBus = createEventBus();
   const resourceLoader = new DefaultResourceLoader({
     cwd, agentDir, eventBus, additionalExtensionPaths: [main],
     agentsFilesOverride: ({ agentsFiles }) => ({ agentsFiles: agentsFiles.filter(file => file.path === native) }),
@@ -98,16 +71,20 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
     assert.deepEqual(entry.options, { placement: "borderBottomLeft", order: BORDER_ORDER.contextJunkie });
     return entry.factory(tui, theme);
   };
+  const inspectGrants = () => {
+    const host = hostChildContext(eventBus, () => undefined);
+    try { host.attach(binding); return readContribution(host.current(), cwd); }
+    finally { host.close(); }
+  };
   const assertDisabled = () => {
     assert.equal(widgets.has("context-junkie"), false);
-    assert.notEqual(bridge.read(binding)?.grants.nested, true);
-    assert.notEqual(bridge.read(binding)?.grants.worktree, true);
-    assert.notEqual(bridge.read(binding)?.grants.parent, true);
-    assert.notEqual(bridge.read(binding)?.grants.global, true);
+    const grants = inspectGrants()?.grants;
+    assert.ok(!grants || Object.values(grants).every(value => value === false));
   };
   assertDisabled();
   await session.prompt("/context-junkie");
   assert.match(views.at(-1)!, /Context junkie enabled\s+inherit\s+off · default/);
+  assert.match(views.at(-1)!, /Subagents: global AGENTS.md\s+—\s+ponygirls-subagents unavailable/);
   writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: false, nested: true, worktree: true, parent: true, global: true }));
   await session.reload();
   assertDisabled();
@@ -116,7 +93,7 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
   save = true;
   await session.prompt("/context-junkie");
   assert.equal(badge().render(80)[0].trim(), "🗑️");
-  assert.deepEqual(bridge.read(binding), { mainFiles: [], grants: { nested: true, worktree: true, parent: true, global: true } });
+  assert.deepEqual(inspectGrants(), { mainFiles: [], grants: { nested: true, worktree: true, parent: true, global: true } });
   await session.prompt("/context-junkie off");
   assertDisabled();
   const entries = [...sessionManager.getEntries()];

@@ -6,8 +6,7 @@ import { applyScopedSettingsChanges, ScopedSettingsController, type ScopedSettin
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
 import { discoveryFields } from "../preferences.ts";
 import { ContextJunkiePane } from "../src/pane.ts";
-import type { PaneInventory } from "../view-contract.ts";
-import type { InventoryRow } from "../../context-rules/bridge.ts";
+import type { InventoryRow, PaneInventory } from "../view-contract.ts";
 
 const explorer: InventoryRow = { agentId: "01234567-explorer", parentId: null, label: "explorer", state: "finished", paths: ["/shared", "/outer", "/shared"], complete: true };
 const docs: InventoryRow = { agentId: "01234567-docs", parentId: explorer.agentId, label: "docs", state: "closed", paths: ["/shared", "/nested", "/deeper"], complete: true };

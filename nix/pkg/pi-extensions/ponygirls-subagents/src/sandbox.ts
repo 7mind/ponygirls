@@ -21,7 +21,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { err } from "./errors.ts";
-import type { AccessDirectory } from "../../context-rules/rules.ts";
+import type { AccessDirectory } from "../../child-context/filesystem.ts";
 
 /** The restricted filesystem view of one sandboxed tool job. */
 export interface SandboxView {

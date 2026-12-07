@@ -17,7 +17,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
 import { parseInstructionSet } from "./instructions.ts";
 import { RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
-import { ISOLATION_LEVELS, PROTOCOL_VERSION, type ContextFile, type InstructionSet, type Isolation } from "./types.ts";
+import { ISOLATION_LEVELS, PROTOCOL_VERSION, type InstructionSet, type Isolation } from "./types.ts";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
 export const MAX_TEXT_BYTES = 64 * 1024;
@@ -234,7 +234,7 @@ export interface ProviderAdmissionPayload {
 export interface ProviderAdmissionResponse {
   ok: boolean;
   auth?: ProviderRequestAuth;
-  nestedFiles?: ContextFile[];
+  retainedFragments?: string[];
   /** Visible denial code on ok:false (hold/fence errors). */
   code?: string;
   /** Visible denial message on ok:false. */
@@ -289,6 +289,12 @@ export function parseWorkerCompaction(raw: unknown): WorkerCompaction {
 export function parseProjectTrusted(raw: unknown): boolean {
   if (typeof raw !== "boolean") throw err("INVALID", "initialize.projectTrusted must be a boolean");
   return raw;
+}
+
+export function parseRetainedFragments(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every(text => typeof text === "string" && text.length > 0) ||
+      utf8Length({ ok: true, retainedFragments: value }) > MAX_PAYLOAD_BYTES) throw err("INVALID", "Invalid retained context fragments");
+  return value;
 }
 
 /** Initialize payload (supervisor -> worker). */
@@ -465,7 +471,7 @@ export type WorkerEventKind =
   | "tool_end"
   | "preview"
   | "usage_late"
-  | "instructions_accepted";
+  | "context_accepted";
 
 export interface WorkerEvent {
   kind: WorkerEventKind;

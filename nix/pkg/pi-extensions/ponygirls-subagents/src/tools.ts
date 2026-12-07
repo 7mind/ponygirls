@@ -431,12 +431,14 @@ export function bashTimeoutMs(args: Record<string, unknown>): number {
  */
 const PRELUDE = `const fs=require('fs'),path=require('path');const a=JSON.parse(fs.readFileSync(0,'utf8'));
 const track=process.argv[1]==='track-access';
-const report=(p,st)=>{try{const real=fs.realpathSync.native(p),dir=st.isDirectory()?real:path.dirname(real);
+const observe=(p,st)=>{try{const real=fs.realpathSync.native(p),dir=st.isDirectory()?real:path.dirname(real);
 const parent=fs.statSync(dir,{bigint:true}),current=fs.statSync(real,{bigint:true});
-if(current.ino===st.ino&&current.dev===st.dev)fs.writeSync(3,JSON.stringify({path:dir,dev:String(parent.dev),ino:String(parent.ino),birth:String(parent.birthtimeNs)}))}catch{}};
-const useFile=(p,flag,fn)=>{if(!track)return fn(p);const fd=fs.openSync(p,flag);try{const st=fs.fstatSync(fd,{bigint:true});
-if(process.platform==='linux')report('/proc/self/fd/'+fd,st);else if(st.nlink===1n)report(p,st);return fn(fd)}finally{fs.closeSync(fd)}};
-const useDir=(p)=>{if(!track)return p;try{process.chdir(p)}catch{return p}report('.',fs.statSync('.',{bigint:true}));return '.'};
+if(current.ino===st.ino&&current.dev===st.dev&&current.birthtimeNs===st.birthtimeNs)return {real,receipt:JSON.stringify({path:dir,dev:String(parent.dev),ino:String(parent.ino),birth:String(parent.birthtimeNs)})}}catch{}};
+const report=(initial,p,st)=>{if(!initial)return;const final=observe(p,st);if(final&&initial.real===final.real&&initial.receipt===final.receipt)try{fs.writeSync(3,initial.receipt)}catch{}};
+const useFile=(p,flag,fn)=>{if(!track)return fn(p);const fd=fs.openSync(p,flag);try{const st=fs.fstatSync(fd,{bigint:true}),initial=observe(p,st),value=fn(fd);
+if(process.platform==='linux')report(initial,'/proc/self/fd/'+fd,st);else if(st.nlink===1n&&fs.fstatSync(fd,{bigint:true}).nlink===1n)report(initial,p,st);return value}finally{fs.closeSync(fd)}};
+let rootAccess;const useDir=(p)=>{if(!track)return p;try{const st=fs.statSync(p,{bigint:true}),initial=observe(p,st);process.chdir(p);rootAccess={initial,st};return '.'}catch{return p}};
+const entries=(d)=>{const es=fs.readdirSync(d,{withFileTypes:true});if(rootAccess&&d==='.'){report(rootAccess.initial,'.',rootAccess.st);rootAccess=undefined}return es};
 const fail=(m)=>{process.stderr.write(m+'\\n');process.exit(1)};
 const globSrc=(g)=>{let r='';for(let i=0;i<g.length;i++){const c=g[i];
 if(c==='*'){if(g[i+1]==='*'){i++;if(g[i+1]==='/'){i++;r+='(?:.*/)?'}else r+='.*'}else r+='[^/]*'}
@@ -447,7 +449,7 @@ const parts=[];let cur='',d=0;for(const ch of g.slice(i+1,j)){if(ch===','&&d===0
 else r+=c.replace(/[.+^\${}()|[\\]\\\\]/g,'\\\\$&')}return r};
 const globRe=(g)=>new RegExp('^'+globSrc(g)+'$');
 const matcher=(g)=>{const re=globRe(g);return g.includes('/')?(rel)=>re.test(rel):(rel)=>re.test(path.basename(rel))};
-const walk=function*(root){const st=[root];while(st.length){const d=st.pop();let es;try{es=fs.readdirSync(d,{withFileTypes:true})}catch{continue}es.sort((x,y)=>x.name<y.name?1:-1);for(const e of es){const p=path.join(d,e.name);if(e.isDirectory()){if(e.name==='.git'||e.name==='node_modules')continue;yield {p,dir:true};st.push(p)}else yield {p,dir:false}}}};
+const walk=function*(root){const st=[root];while(st.length){const d=st.pop();let es;try{es=entries(d)}catch{continue}es.sort((x,y)=>x.name<y.name?1:-1);for(const e of es){const p=path.join(d,e.name);if(e.isDirectory()){if(e.name==='.git'||e.name==='node_modules')continue;yield {p,dir:true};st.push(p)}else yield {p,dir:false}}}};
 `;
 
 export const TOOL_SCRIPTS: Record<string, string> = {
@@ -456,7 +458,7 @@ if(start>L.length&&L.length>0)fail('offset '+start+' is beyond the end of the fi
 const out=[];let bytes=0,i=start-1;for(;i<L.length&&out.length<limit;i++){const b=Buffer.byteLength(L[i])+1;if(bytes+b>${READ_MAX_BYTES}&&out.length>0)break;out.push(L[i]);bytes+=b}
 let text=out.join('\\n');if(i<L.length)text+='\\n\\n[Showing lines '+start+'-'+i+' of '+L.length+(bytes>=${READ_MAX_BYTES}?' (byte limit)':'')+'. Use offset='+(i+1)+' to continue.]';
 process.stdout.write(text);`,
-  ls: `${PRELUDE}const d=useDir(a.path||'.');const lim=a.limit||500;const es=fs.readdirSync(d,{withFileTypes:true}).map(e=>e.isDirectory()?e.name+'/':e.name).sort();
+  ls: `${PRELUDE}const d=useDir(a.path||'.');const lim=a.limit||500;const es=entries(d).map(e=>e.isDirectory()?e.name+'/':e.name).sort();
 process.stdout.write(es.slice(0,lim).join('\\n')+(es.length>lim?'\\n['+(es.length-lim)+' more entries]':''));`,
   find: `${PRELUDE}const shown=a.path||'.',root=useDir(shown);const lim=a.limit||1000;const m=matcher(a.pattern);const out=[];
 for(const e of walk(root)){const rel=path.relative(root,e.p);if(m(rel)){out.push(path.join(shown,rel)+(e.dir?'/':''));if(out.length>=lim)break}}

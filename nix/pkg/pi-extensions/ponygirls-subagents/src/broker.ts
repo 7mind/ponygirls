@@ -14,7 +14,7 @@
 
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { PROJECT_CONTEXT_FILE_NAMES } from "@earendil-works/pi-coding-agent";
+import type { WorkspaceRead } from "../../child-context/contract.ts";
 import { MAX_INSTRUCTION_BYTES, parseInstructionSet } from "./instructions.ts";
 import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
@@ -22,7 +22,7 @@ import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs } from "./tools.ts";
-import { directoryIdentity, type AccessDirectory } from "../../context-rules/rules.ts";
+import { directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentId, GrantSet, OperationId } from "./types.ts";
@@ -103,10 +103,10 @@ export class ToolBroker {
    * (manifest rewind on reopen). Entry paths fail closed via the store.
    */
   private disposed = false;
-  private readonly instructionJobs = new Map<string, { job: OwnedJob; cancel: () => Promise<void> }>();
+  private readonly workspaceReads = new Map<string, { job: OwnedJob; cancel: () => Promise<void> }>();
 
-  async cancelInstructionJobs(agentId?: AgentId): Promise<void> {
-    const jobs = [...this.instructionJobs.values()].filter(({ job }) => agentId === undefined || job.agentId === agentId);
+  async cancelWorkspaceReads(agentId?: AgentId): Promise<void> {
+    const jobs = [...this.workspaceReads.values()].filter(({ job }) => agentId === undefined || job.agentId === agentId);
     const outcomes = await Promise.allSettled(jobs.map(({ cancel }) => cancel()));
     for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
   }
@@ -149,7 +149,7 @@ export class ToolBroker {
 
   /** Active (unfinished) owned jobs for an agent. */
   activeJobs(agentId: AgentId): OwnedJob[] {
-    return [...this.jobs.values(), ...[...this.instructionJobs.values()].map(entry => entry.job)].filter(j => j.agentId === agentId && !j.done);
+    return [...this.jobs.values(), ...[...this.workspaceReads.values()].map(entry => entry.job)].filter(j => j.agentId === agentId && !j.done);
   }
 
   /**
@@ -191,7 +191,7 @@ export class ToolBroker {
     this.flushReceipts();
     const active = [...this.jobs.values()].filter(j => j.agentId === agentId && !j.done);
     const failures: unknown[] = [];
-    const lookups = this.cancelInstructionJobs(agentId).catch((error: unknown) => { failures.push(error); });
+    const lookups = this.cancelWorkspaceReads(agentId).catch((error: unknown) => { failures.push(error); });
     // Own the entire batch before awaiting: cancelling the first backend
     // can settle any of these jobs. None may publish ordinary success.
     for (const job of active) job.done = true;
@@ -415,14 +415,14 @@ export class ToolBroker {
     }
   }
 
-  async instructionFiles(caller: Pick<BrokerCaller, "agentId" | "sandbox" | "writableRoot" | "workdir">, root: string | null, names: string[], access: AccessDirectory | null, known: string[], signal?: AbortSignal): Promise<ContextFile[]> {
+  async readWorkspace(caller: Pick<BrokerCaller, "agentId" | "sandbox" | "writableRoot" | "workdir">, corridor: WorkspaceCorridor, request: WorkspaceRead, signal?: AbortSignal): Promise<ContextFile[]> {
     signal?.throwIfAborted();
-    if (this.disposed) throw err("NOT_RUNNING", "Instruction lookup cannot start after shutdown");
-    const script = readFileSync(new URL("../../context-rules/instruction-reader.cjs", import.meta.url), "utf8");
-    const checkoutAncestors = [];
-    if (root !== null && caller.sandbox) {
-      const top = realpathSync.native(root), cwd = realpathSync.native(caller.workdir);
-      if (!pathWithin(cwd, top)) throw err("WORKSPACE_UNAVAILABLE", "Instruction checkout does not contain the allocated cwd");
+    if (this.disposed) throw err("NOT_RUNNING", "Workspace resource lookup cannot start after shutdown");
+    const script = readFileSync(new URL("../../child-context/workspace-reader.cjs", import.meta.url), "utf8");
+    if (corridor.kind === "checkout" && caller.sandbox) {
+      const ancestors: WorkspaceAncestor[] = [];
+      const top = realpathSync.native(corridor.root), cwd = realpathSync.native(caller.workdir);
+      if (!pathWithin(cwd, top)) throw err("WORKSPACE_UNAVAILABLE", "Workspace resource checkout does not contain the allocated cwd");
       const roots = [...caller.sandbox.readRoots, ...(caller.sandbox.readOnlyRoots ?? []), caller.sandbox.tmpDir];
       if (caller.writableRoot) roots.push(caller.writableRoot);
       const mounts = [...new Set(roots)].flatMap(view => {
@@ -433,15 +433,17 @@ export class ToolBroker {
           path: join(m.view, relative(m.source, dir)),
           scope: pathWithin(top, m.source) ? join(m.view, relative(m.source, top)) : m.view,
         }));
-        checkoutAncestors.push({ identity: directoryIdentity(dir), paths });
+        ancestors.unshift({ identity: directoryIdentity(dir), paths });
         if (dir === top) break;
-        if (checkoutAncestors.length > 128) throw err("INVALID", "Instruction path too deep");
+        if (ancestors.length > 128) throw err("INVALID", "Workspace resource path too deep");
       }
+      corridor = { ...corridor, ancestors };
     }
-    const stdin = JSON.stringify({ workdir: caller.workdir, root, checkoutAncestors, names, access, known, limit: MAX_INSTRUCTION_BYTES, ruleNames: PROJECT_CONTEXT_FILE_NAMES });
+    const stdin = JSON.stringify({ ...request, workdir: caller.workdir, corridor, limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput);
+    if (Buffer.byteLength(stdin) > TOOL_MAX_OUTPUT) throw err("PAYLOAD_TOO_LARGE", "Workspace read request exceeds limit");
     const spec = this.jobSpec(caller.sandbox, caller.writableRoot, randomUUID(), [process.execPath, "--input-type=commonjs", "-e", script], caller.workdir, stdin, TOOL_TIMEOUT_MS);
     const executor = this.executorFor(spec);
-    if (!executor.cancel) throw err("INVALID", "Instruction lookup requires a cancellable executor");
+    if (!executor.cancel) throw err("INVALID", "Workspace read requires a cancellable executor");
     const running = executor.exec(spec);
     let cancelling: Promise<void> | null = null;
     const cancel = (): Promise<void> => cancelling ??= (async () => {
@@ -449,18 +451,18 @@ export class ToolBroker {
       await running.catch(() => {});
     })();
     const onAbort = () => { void cancel().catch(() => {}); };
-    const job: OwnedJob = { backend: spec.view === null ? "host" : "sandbox", operationId: spec.operationId, agentId: caller.agentId, tool: "AGENTS.md", done: false, startedAt: new Date().toISOString() };
-    this.instructionJobs.set(spec.operationId, { job, cancel });
+    const job: OwnedJob = { backend: spec.view === null ? "host" : "sandbox", operationId: spec.operationId, agentId: caller.agentId, tool: "workspace-read", done: false, startedAt: new Date().toISOString() };
+    this.workspaceReads.set(spec.operationId, { job, cancel });
     signal?.addEventListener("abort", onAbort, { once: true });
     let result: ToolJobResult;
     try {
       result = await running;
-      if (cancelling !== null) { await cancelling; throw err("NOT_RUNNING", "Instruction lookup cancelled"); }
+      if (cancelling !== null) { await cancelling; throw err("NOT_RUNNING", "Workspace read cancelled"); }
     } finally {
-      this.instructionJobs.delete(spec.operationId);
+      this.workspaceReads.delete(spec.operationId);
       signal?.removeEventListener("abort", onAbort);
     }
-    if (result.exitCode !== 0 || result.timedOut || result.truncated) throw err("INVALID", "Instruction lookup failed: files unavailable, changed or exceed limits");
+    if (result.exitCode !== 0 || result.timedOut || result.truncated) throw err("INVALID", "Workspace read failed: files unavailable, changed or exceed limits");
     return parseInstructionSet({ contextFiles: JSON.parse(result.stdout), skills: [] }).contextFiles;
   }
 

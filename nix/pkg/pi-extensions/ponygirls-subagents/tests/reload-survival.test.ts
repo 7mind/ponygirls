@@ -15,7 +15,7 @@ import {
   type AgentSession, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import subagents from "../index.ts";
-import { requestInventory } from "../../context-rules/bridge.ts";
+import { requestChildContextEvidence } from "../../child-context/contract.ts";
 import type { Supervisor } from "../src/supervisor.ts";
 
 const CHILD_PROVIDER = "reload-child";
@@ -194,7 +194,7 @@ test("a subagent session survives reload and continues with a rotated provider a
   assert.deepEqual(errors, []);
 });
 
-test("ordinary listing and history survive reload from a retained runtime without instruction inventory", async (t) => {
+test("ordinary listing and history survive reload from a retained runtime without child context evidence", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "sa-legacy-capability-"));
   const existing = process.env["PI_CODING_AGENT_DIR"];
   process.env["PI_CODING_AGENT_DIR"] = dir;
@@ -258,7 +258,7 @@ test("ordinary listing and history survive reload from a retained runtime withou
     pi.on("session_start", (event, ctx) => {
       if (event.reason !== "reload") return;
       const rootSessionId = ctx.sessionManager.getSessionId();
-      inspected.push(requestInventory(pi.events, { rootSessionId, cwd: ctx.cwd }));
+      inspected.push(requestChildContextEvidence(pi.events, { rootSessionId, cwd: ctx.cwd }, "build-label"));
       pi.events.emit("ponygirls-subagents:history-v1", { rootSessionId, respond: (feed: ReturnType<Supervisor["historyFeed"]>) => inspected.push(feed.sources()) });
     });
   };

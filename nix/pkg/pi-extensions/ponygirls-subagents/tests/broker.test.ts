@@ -143,6 +143,68 @@ test("[bwrap] brokered file tools follow pi's argument shapes inside the sandbox
   assert.equal(readFileSync(join(wt, "empty.txt"), "utf8"), "");
 });
 
+test("moving an opened file during read cannot report its destination as the accessed directory", async t => {
+  const { HostToolExecutor } = await import("../src/sandbox.ts");
+  const { directoryIdentity } = await import("../../child-context/filesystem.ts");
+  const { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "file-receipt-")), from = join(dir, "from"), to = join(dir, "to");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(from); mkdirSync(to);
+  const path = join(from, "file"), moved = join(to, "file"), hook = join(dir, "during-read.cjs");
+  writeFileSync(path, "original bytes");
+  writeFileSync(hook, `const fs = require("node:fs"), read = fs.readFileSync;
+    fs.readFileSync = function(file, ...args) {
+      const bytes = read.call(this, file, ...args);
+      if (file === ${JSON.stringify(path)} || (typeof file === "number" && file > 3)) fs.renameSync(${JSON.stringify(path)}, ${JSON.stringify(moved)});
+      return bytes;
+    };`);
+  const host = new HostToolExecutor(), broker = mkBroker(host);
+  const read = (tracked: boolean) => broker.execute(caller({ workdir: dir }), { tool: "read", args: { path } }, tracked);
+  const source = directoryIdentity(from), stable = await read(true);
+  assert.deepEqual(stable.accessDirectory, source);
+  assert.equal(stable.stdout, "original bytes");
+  const exec = host.exec.bind(host);
+  t.mock.method(host, "exec", (spec: Parameters<typeof exec>[0]) => exec({ ...spec, argv: [spec.argv[0], "--require", hook, ...spec.argv.slice(1)] }));
+  for (const tracked of [false, true]) {
+    const result = await read(tracked);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stdout, stable.stdout);
+    assert.ok(!existsSync(path) && existsSync(moved));
+    assert.equal(result.accessDirectory, undefined);
+    renameSync(moved, path);
+  }
+});
+
+test("find reports a directory receipt only when it enumerated the search root", async t => {
+  const { HostToolExecutor } = await import("../src/sandbox.ts");
+  const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "find-receipt-"));
+  t.after(() => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(join(dir, "marker"), "contents");
+  const host = new HostToolExecutor();
+  const exec = host.exec.bind(host);
+  if (process.getuid?.() === 0) t.mock.method(host, "exec", (spec: Parameters<typeof exec>[0]) => {
+    const [node, flag, script, ...args] = spec.argv;
+    return exec({ ...spec, argv: [node, flag, `process.setgroups([]);process.setgid(65534);process.setuid(65534);${script}`, ...args] });
+  });
+  const broker = mkBroker(host);
+  const find = () => broker.execute(caller({ workdir: dir }), { tool: "find", args: { pattern: "marker" } }, true);
+  chmodSync(dir, 0o555);
+  const read = await find();
+  assert.equal(read.exitCode, 0, read.stderr);
+  assert.match(read.stdout, /marker/);
+  assert.equal(read.accessDirectory?.path, dir);
+  chmodSync(dir, 0o111);
+  const denied = await find();
+  assert.equal(denied.exitCode, 0, denied.stderr);
+  assert.equal(denied.stdout.trim(), "No files found matching pattern");
+  assert.equal(denied.accessDirectory, undefined);
+});
+
 test("a cancelled job keeps its cancellation as the only recorded outcome", async () => {
   const store = new InMemoryRunStore("r");
   const exec = new DummyToolExecutor();

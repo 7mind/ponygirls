@@ -4,7 +4,7 @@ import { GitWorkspaceManager } from '../../src/workspace.ts';
 import { FileRunStore } from '../../src/store.ts';
 import { HostToolExecutor } from '../../src/sandbox.ts';
 import { defaultSupervisorPolicy } from '../../src/policy.ts';
-import { DISCOVERY_OFF } from '../../../context-rules/rules.ts';
+import { buildLabel } from './build-label.ts';
 import { CtlWorker } from '../ctl-worker.ts';
 import { testGovernor } from '../fake-worker.ts';
 const [root, mode] = process.argv.slice(2);
@@ -38,7 +38,7 @@ class Pause extends HostToolExecutor {
   }
 }
 const host = new Pause();
-const sup = new Supervisor({ rootId: 'state', rootDir: dir, workspace: new StopAfterAllocation(), store: new CrashStore(dir, 'state'), policy: { ...defaultSupervisorPolicy(), worktreeRoot: join(root, 'pool') }, governor: () => ({ ...testGovernor(), cwd: join(root, 'repo') }), discovery: () => ({ grants: { ...DISCOVERY_OFF, worktree: true }, mainFiles: [] }), executors: { host, sandbox: host }, workerFactory: o => new CtlWorker(o.agentId) });
+const sup = new Supervisor({ rootId: 'state', rootDir: dir, workspace: new StopAfterAllocation(), store: new CrashStore(dir, 'state'), policy: { ...defaultSupervisorPolicy(), worktreeRoot: join(root, 'pool') }, governor: () => ({ ...testGovernor(), cwd: join(root, 'repo') }), childContext: buildLabel(true, false), executors: { host, sandbox: host }, workerFactory: o => new CtlWorker(o.agentId) });
 await sup.spawn('governor', { profile: 'writer', taskName: 'published', message: 'Work.' }, 'published');
 blocked = true;
 process.on('message', () => {});

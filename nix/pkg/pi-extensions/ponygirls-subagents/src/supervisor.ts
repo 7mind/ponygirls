@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
 import { ToolBroker, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
@@ -25,10 +26,9 @@ import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
 import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
-import { PROJECT_CONTEXT_FILE_NAMES } from "@earendil-works/pi-coding-agent";
-import type { Admission, InventoryRow } from "../../context-rules/bridge.ts";
-import { DISCOVERY_OFF, DISCOVERY_KEYS, renderProjectContextFile } from "../../context-rules/rules.ts";
-import { EMPTY_INSTRUCTIONS, discoveryGrants, instructionHash, mergeInstructions, ownerSource, trustedInstruction, type DiscoveryState, type InstructionSource, parseSelection, selectInstructions } from "./instructions.ts";
+import type { ChildContextContributor, ChildContextEvidence, WorkspaceReadResult } from "../../child-context/contract.ts";
+import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
+import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
 import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
@@ -41,7 +41,6 @@ import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type
 import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
-  ContextFile,
   AgentRecord,
   GrantSet,
   InstructionSet,
@@ -69,7 +68,7 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
-import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
+import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs } from "./cache-window.ts";
 
@@ -294,7 +293,7 @@ interface ActiveRun {
 
 interface AgentRuntime {
   record: AgentRecord;
-  pendingInstructions: Map<number, { taskRunId: TaskRunId; generation?: number; files: ContextFile[] }>;
+  context: ChildContextReceipts;
   thinkingLevel: ObservedThinkingLevel;
   parentModel: Model<Api> | null;
   /** The parent's compaction settings resolved for this runtime's model at its latest launch; null: none given. */
@@ -410,8 +409,7 @@ export interface SupervisorOptions {
   deterministic?: boolean;
   /** Host agent dir whose credential store workers open live (no copies). */
   hostAgentDir?: string;
-  instructionAgentDir?: string;
-  discovery?: () => Admission | undefined;
+  childContext?: () => ChildContextContributor | undefined;
   /** Live governing-session tool registry (revoked on reload/replacement/disposal). */
   governingRegistry?: () => GoverningRegistry | null;
   /** Governing-session extension preparation of delegated calls (see delegated-call.ts). */
@@ -485,7 +483,7 @@ function modelView(rt: AgentRuntime): ModelView {
 function newRuntime(record: AgentRecord): AgentRuntime {
   return {
     record,
-    pendingInstructions: new Map(),
+    context: new ChildContextReceipts(record),
     thinkingLevel: "unresolved",
     parentModel: null,
     compaction: null,
@@ -741,34 +739,42 @@ export class Supervisor implements GateHost {
     for (const r of records) {
       const b = r.body as Record<string, unknown>;
       switch (r.kind) {
+        case "root.init":
+        case "recovery.event":
+          if (r.kind === "root.init" || b["phase"] === "started") for (const rt of this.agents.values()) rt.context.retire();
+          break;
         case "workspace.allocating":
-          allocating.set(b["agentId"] as AgentId, b["intent"] as AllocationIntent);
+          allocating.set(b["agentId"] as AgentId, parseAllocationIntent(b["intent"], b["agentId"] as AgentId));
           break;
-        case "workspace.staged":
-          allocating.delete(b["agentId"] as AgentId);
-          unpublished.set(b["agentId"] as AgentId, b["workspace"] as PendingWorkspace);
+        case "workspace.staged": {
+          const agentId = b["agentId"] as AgentId;
+          const workspace = parsePendingWorkspace(b["workspace"], agentId);
+          if (!isDeepStrictEqual(workspace.worktree?.intent, allocating.get(agentId))) throw err("RECOVERY_CORRUPT", "Staged workspace does not match the recorded allocation intent");
+          allocating.delete(agentId);
+          unpublished.set(agentId, workspace);
           break;
+        }
         case "workspace.released":
           allocating.delete(b["agentId"] as AgentId);
           publishedClaims.delete(b["agentId"] as AgentId);
           unpublished.delete(b["agentId"] as AgentId);
           break;
-        case "agent.instructions_added": {
+        case "agent.context_offered": {
           const rt = this.agents.get(b["agentId"] as string);
-          if (!rt?.record.discovery) throw err("RECOVERY_CORRUPT", "Nested instruction record lacks discovery state");
-          rt.pendingInstructions.set(r.seq, { taskRunId: b["taskRunId"] as TaskRunId, files: b["files"] as ContextFile[] });
+          if (!rt) throw err("RECOVERY_CORRUPT", "Child context offer has no recipient");
+          rt.context.restore(r.seq, b, TOOL_RESULT_MAX);
           break;
         }
-        case "agent.instructions_accepted": {
+        case "agent.context_accepted": {
           const rt = this.agents.get(b["agentId"] as string);
-          if (!rt || !this.acceptNested(rt, b["revision"], b["taskRunId"], false)) throw err("RECOVERY_CORRUPT", "Nested instruction acknowledgment has no matching offer");
+          if (!rt?.context.accept(b["revision"], b["taskRunId"], b["generation"], null)) throw err("RECOVERY_CORRUPT", "Child context receipt has no matching offer");
           break;
         }
         case "agent.spawned": {
           const agentId = b["agentId"] as string;
           const path = b["path"] as string;
           const claim = unpublished.get(agentId);
-          if (claim?.worktree?.allocation.stagingId === agentId) publishedClaims.set(agentId, claim);
+          if (claim?.worktree) publishedClaims.set(agentId, claim);
           unpublished.delete(agentId);
           if (!agentId || this.agents.has(agentId) || !path) break;
           this.paths.reserve(path);
@@ -776,6 +782,7 @@ export class Supervisor implements GateHost {
           if (replayGrants && !Array.isArray((replayGrants as GrantSet).externalTools)) {
             (replayGrants as GrantSet).externalTools = [];
           }
+          if (b["managedGate"] === true && b["childContext"] !== undefined) throw err("RECOVERY_CORRUPT", "Managed reviewer has child context startup data");
           const record: AgentRecord = {
             id: agentId,
             path,
@@ -788,7 +795,7 @@ export class Supervisor implements GateHost {
             grants: replayGrants,
             // Journals written before prepared workspaces carry no flag: extension-made.
             allocation: { ...(b["allocation"] as WorkspaceAllocation), external: (b["allocation"] as { external?: unknown } | undefined)?.external === true },
-            discovery: b["discovery"] as DiscoveryState | undefined,
+            ...(b["childContext"] === undefined ? {} : { childContext: parseContextStart(b["childContext"]) }),
             instructions: b["instructions"] as InstructionSet,
             instructionHash: instructionHash(b["instructions"] as InstructionSet),
             policyRevision: this.policy.revision,
@@ -856,6 +863,7 @@ export class Supervisor implements GateHost {
           rt.record.currentTaskRunId = taskRunId;
           rt.record.executionGeneration = (b["generation"] as number) ?? rt.record.executionGeneration;
           rt.record.observed = "running";
+          rt.context.start(taskRunId, rt.record.executionGeneration);
           rt.record.lastEventSeq = r.seq;
           if (b["repair"] !== true) {
             rt.record.taskPhase = "working";
@@ -878,6 +886,7 @@ export class Supervisor implements GateHost {
         case "generation.settled": {
           const rt = this.agents.get(b["agentId"] as string);
           if (rt) {
+            rt.context.retire();
             rt.record.observed = "settled";
             rt.record.outcome = (b["outcome"] as AgentRecord["outcome"]) ?? "failed";
             rt.record.lastEventSeq = r.seq;
@@ -896,6 +905,7 @@ export class Supervisor implements GateHost {
           if (rt && taskRunId) {
             rt.queue = rt.queue.filter((q) => q.id !== taskRunId);
             if (taskRunId === rt.record.currentTaskRunId) {
+              rt.context.retire();
               rt.record.taskPhase = "terminal";
               rt.record.taskOutcome = outcome;
               rt.record.observed = "settled";
@@ -1014,9 +1024,13 @@ export class Supervisor implements GateHost {
           if (rt && typeof b["reason"] === "string") rt.quarantined = b["reason"];
           break;
         }
+        case "agent.interrupted":
+          this.agents.get(b["agentId"] as string)?.context.interrupt(b["taskRunId"]);
+          break;
         case "agent.closed": {
           const rt = this.agents.get(b["agentId"] as string);
           if (rt) {
+            rt.context.retire();
             rt.record.desiredLifecycle = "closed";
             rt.record.observed = "settled";
             this.paths.retire(rt.record.path);
@@ -1283,6 +1297,7 @@ export class Supervisor implements GateHost {
     // after a failed late commit restores both the payloads and the debt
     // hold. Pure read plus memory fill; cannot fail past a readable journal.
     this.rebuildLateObligations(records);
+    for (const rt of this.agents.values()) rt.context.retire();
   }
 
   // -- lifecycle -----------------------------------------------------------
@@ -1307,7 +1322,7 @@ export class Supervisor implements GateHost {
     // behind whoever acquires the root next. cancelJobs records below are
     // unaffected (direct, pre-close appends).
     this.toolBroker.dispose();
-    const lookupFailures = this.toolBroker.cancelInstructionJobs().then((): unknown[] => [], (error: unknown) => [error]);
+    const lookupFailures = this.toolBroker.cancelWorkspaceReads().then((): unknown[] => [], (error: unknown) => [error]);
     return this.serialized(async () => {
       const failures = await lookupFailures;
       try { await this.cancelPendingSpawns(); } catch (e) { failures.push(e); }
@@ -1715,31 +1730,10 @@ export class Supervisor implements GateHost {
       if (this.paths.isTaken(path)) throw err("CONFLICT", `task path ${path} already used`);
       const reg = params.repoId ? this.policy.repos.find((r) => r.repoId === params.repoId) : undefined;
       if (params.repoId && !reg) throw err("POLICY_DENIED", `repository ${params.repoId} not registered`);
-      const admission = this.opts.discovery?.();
-      const mainFiles = parentRt ? [] : admission?.mainFiles ?? [];
-      const base = governor?.instructions;
-      const available = parentRt ? this.heldInstructions(parentRt.record) : base && mainFiles.length
-        ? { ...base, contextFiles: [...base.contextFiles, ...mainFiles.filter(f => !base.contextFiles.some(b => b.path === f.path))] } : base ?? null;
-      const discovery = discoveryGrants(admission?.grants ?? DISCOVERY_OFF, parentRt ? parentRt.record.discovery?.grants ?? DISCOVERY_OFF : null);
-      if (discovery.worktree && parentRt && (parentRt.activeRun !== ownerRun || ownerRun?.interruptRequested)) throw err("STALE_GENERATION", "spawn owner generation changed");
-      const selection = params.contextFiles ?? null;
-      const localNames = discovery.worktree && Array.isArray(selection) ? selection.filter(name => !available?.contextFiles.some(f => f.path === name)) : [];
-      const ownerNames = localNames.length && Array.isArray(selection) ? selection.filter(name => !localNames.includes(name)) : selection;
-      let instructions = selectInstructions(available, params.skills ?? null, localNames.length && !ownerNames?.length ? null : ownerNames);
-      const sources: Record<string, InstructionSource> = {};
-      const classify = (path: string) => parentRt ? parentRt.record.discovery?.sources[path] : mainFiles.some(f => f.path === path) ? "project" : ownerSource(path, governor!.cwd, this.opts.instructionAgentDir, PROJECT_CONTEXT_FILE_NAMES);
-      const automatic: ContextFile[] = [];
-      for (const source of ["global", "project"] as const) {
-        if (!discovery[source === "project" ? "parent" : source]) continue;
-        const files = !parentRt && source !== "project"
-          ? trustedInstruction(this.requireInstructionDirectory(), PROJECT_CONTEXT_FILE_NAMES)
-          : (available?.contextFiles ?? []).filter(f => classify(f.path) === source);
-        for (const file of files) { automatic.push(file); sources[file.path] = source; }
-      }
-      for (const file of instructions.contextFiles) { const source = classify(file.path); if (source) sources[file.path] = source; }
-      const selected = instructions;
-      const admitted = Object.values(discovery).some(Boolean) ? { grants: discovery, sources, nestedFiles: [] } : undefined;
       const ownerWorkdir = parentRt ? parentRt.record.allocation.workdir : governor!.cwd;
+      const available = parentRt ? parentRt.context.held() : governor!.instructions;
+      const preparation = planChildContext(this.opts.childContext, parentRt?.context ?? null, ownerWorkdir, available, params.skills ?? null, params.contextFiles ?? null);
+      if (preparation.workspace && parentRt && (parentRt.activeRun !== ownerRun || ownerRun?.interruptRequested)) throw err("STALE_GENERATION", "spawn owner generation changed");
       const prepared = workspacePath !== null ? this.prepareWorkspace(workspacePath, ownerWorkdir) : null;
       const selectedCheckout = repoPath !== null ? this.selectSourceRepository(repoPath, ownerWorkdir) : null;
       const sourceWorkdir = selectedCheckout !== null ? selectedCheckout.workTree : ownerWorkdir;
@@ -1785,7 +1779,7 @@ export class Supervisor implements GateHost {
       let publishing = false;
       const ownedWorktree = (allocation: WorkspaceAllocation): WorktreeAllocation | null => {
         const git = allocation.git;
-        return git && !allocation.external && isolation !== "none" ? { repoId: allocation.repoId ?? basename(git.workTree), checkoutPath: reg?.checkoutPath ?? checkout!.workTree, worktreePath: git.workTree, gitDir: git.gitDir, baseCommit: git.baseCommit, baseDirty: false, ...(discovery.worktree ? { stagingId: agentId } : {}) } : null;
+        return git && !allocation.external && isolation !== "none" ? { repoId: allocation.repoId ?? basename(git.workTree), checkoutPath: reg?.checkoutPath ?? checkout!.workTree, worktreePath: git.workTree, gitDir: git.gitDir, baseCommit: git.baseCommit, baseDirty: false, ...(allocation.stagingId ? { stagingId: allocation.stagingId } : {}) } : null;
       };
       let released = false;
       const release = () => {
@@ -1825,18 +1819,13 @@ export class Supervisor implements GateHost {
           mkdirSync(tmpDir);
         }
         ownsTmp = true;
-        const allocation = this.bindWorkspace(tmpDir, params.profile, isolation, { ownerWorkdir, sourceWorkdir, checkout, prepared, reg: reg ?? null, baseCommit: params.baseCommit ?? null, instructions, stagingId: discovery.worktree ? agentId : undefined, beforeAdd: discovery.worktree ? beforeAdd : undefined });
+        const allocation = this.bindWorkspace(tmpDir, params.profile, isolation, { ownerWorkdir, sourceWorkdir, checkout, prepared, reg: reg ?? null, baseCommit: params.baseCommit ?? null, instructions: preparation.selected, ...(preparation.workspace ? { stagingId: agentId, beforeAdd } : {}) });
         allocated = allocation;
         const reused = new Set(allocation.readRoots);
         if (!ownedWorktree(allocation) && allocation.workdir !== allocation.tmpDir) reused.add(allocation.workdir);
         this.assertReusableDirectories(reused);
-        const publishSpawn = async (local: ContextFile[]): Promise<SpawnResult> => {
-          if (admitted) {
-            for (const file of local) sources[file.path] = "project";
-            const selectedPaths = new Set(selected.contextFiles.map(f => f.path));
-            const localPaths = new Set(local.map(f => f.path));
-            instructions = mergeInstructions(selected.skills, [...automatic.filter(f => !localPaths.has(f.path) && !selectedPaths.has(f.path)), ...selected.contextFiles, ...local.filter(f => !selectedPaths.has(f.path))]);
-          }
+        const publishSpawn = async (read: WorkspaceReadResult): Promise<SpawnResult> => {
+          const { instructions, childContext } = preparation.prepare(read);
           const taskRunId = randomUUID();
           const record: AgentRecord = {
             id: agentId,
@@ -1849,7 +1838,7 @@ export class Supervisor implements GateHost {
             nativeSessionPath: null,
             grants: granted.grants,
             allocation,
-            ...(admitted ? { discovery: admitted } : {}),
+            ...(childContext ? { childContext } : {}),
             instructions,
             instructionHash: instructionHash(instructions),
             policyRevision: this.policy.revision,
@@ -1882,7 +1871,7 @@ export class Supervisor implements GateHost {
             digest,
             grants: granted.grants,
             allocation,
-            ...(admitted ? { discovery: admitted } : {}),
+            ...(childContext ? { childContext } : {}),
             instructions,
             model,
             resultLimit,
@@ -1914,10 +1903,11 @@ export class Supervisor implements GateHost {
           }
           return { agentId, path, taskRunId, generation: 1, profile: params.profile, isolation, workdir: allocation.workdir, status: record.observed, ...modelView(rt) };
         };
-        if (!discovery.worktree) {
-          try { return { result: await publishSpawn([]) }; } finally { release(); }
+        if (!preparation.workspace) {
+          try { return { result: await publishSpawn({ files: [] }) }; } finally { release(); }
         }
-        const root = allocation.git?.workTree ?? prepared?.path ?? checkout?.workTree ?? this.workspace.describeCheckout(allocation.workdir)?.workTree ?? allocation.workdir;
+        preparation.validate();
+        const root = preparation.workspace.ancestorNames.length ? allocation.git?.workTree ?? prepared?.path ?? checkout?.workTree ?? this.workspace.describeCheckout(allocation.workdir)?.workTree ?? allocation.workdir : allocation.workdir;
         const sandbox = this.sandboxOf({ grants: granted.grants, allocation }, allocation.readRoots);
         const controller = new AbortController();
         const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -1925,29 +1915,24 @@ export class Supervisor implements GateHost {
         this.store.append("workspace.staged", { agentId, workspace });
         staged = workspace;
         const checkWorkspace = publicationCheck(workspace, allocation.workdir, agentId);
-        const lookup = this.broker.instructionFiles({ ...allocation, agentId, sandbox }, root, localNames, null, [], lifetime);
+        const lookup = this.broker.readWorkspace({ ...allocation, agentId, sandbox }, { kind: "checkout", root }, preparation.workspace, lifetime);
         const pending = { caller, workspace, cancel: async () => { controller.abort(); await lookup.catch(() => {}); release(); } };
         const epoch = this.epoch, generation = parentRt?.record.executionGeneration, revision = this.policy.revision;
         this.pendingSpawns.add(pending);
-        const finish = (read: { files: ContextFile[] } | { error: unknown }) => this.serialized(async () => {
+        const finish = (read: WorkspaceReadResult) => this.serialized(async () => {
           try {
             lifetime.throwIfAborted();
-            if ("error" in read) throw read.error;
             const hold = this.admissionHoldError();
             if (hold) throw hold;
-            if (released || !this.pendingSpawns.has(pending) || epoch !== this.epoch || revision !== this.policy.revision || this.store.loadCommand(requestId)) throw err("CONFLICT", "spawn reservation superseded during discovery");
+            if (released || !this.pendingSpawns.has(pending) || epoch !== this.epoch || revision !== this.policy.revision || this.store.loadCommand(requestId)) throw err("CONFLICT", "spawn reservation superseded during workspace preparation");
             if (parentRt && (parentRt.record.executionGeneration !== generation || parentRt.activeRun !== ownerRun || ownerRun?.interruptRequested || parentRt.record.desiredLifecycle !== "open" || parentRt.record.grants !== ownerGrants)) throw err("STALE_GENERATION", "spawn owner no longer admitted");
             if (parentRt && this.isPhaseLocked(parentRt) && params.profile === "writer") throw err("CONFLICT", "owner workspace is locked for review");
-            const latest = this.opts.discovery?.();
-            const current = discoveryGrants(latest?.grants ?? DISCOVERY_OFF, parentRt ? parentRt.record.discovery?.grants ?? DISCOVERY_OFF : null);
-            if (DISCOVERY_KEYS.some(key => discovery[key] && !current[key])) throw err("POLICY_DENIED", "AGENTS.md discovery settings narrowed before spawn");
-            if (!parentRt && mainFiles.some(f => (selected.contextFiles.includes(f) || automatic.includes(f)) && !latest?.mainFiles.some(current => current.path === f.path && current.content === f.content))) throw err("POLICY_DENIED", "Parent context changed before spawn");
             const external = new Set(this.governingExternalConcrete());
             if (granted.grants.externalTools.some(name => !external.has(name))) throw err("POLICY_DENIED", "delegated tools changed before spawn");
             this.assertLatestModel(model);
             checkWorkspace();
             this.assertReusableDirectories(reused);
-            return await publishSpawn(read.files);
+            return await publishSpawn(read);
           } finally { this.pendingSpawns.delete(pending); release(); }
         });
         return { result: lookup.then(files => finish({ files }), error => finish({ error })) };
@@ -1981,72 +1966,53 @@ export class Supervisor implements GateHost {
     if (denial !== undefined) throw denial;
   }
 
-  private requireInstructionDirectory(): string {
-    if (!this.opts.instructionAgentDir) throw err("INVALID", "Agent directory unavailable for instruction discovery");
-    return this.opts.instructionAgentDir;
-  }
-
-  private heldInstructions(record: AgentRecord): InstructionSet {
-    return record.discovery?.nestedFiles.length
-      ? { skills: record.instructions.skills, contextFiles: [...record.instructions.contextFiles, ...record.discovery.nestedFiles] }
-      : record.instructions;
-  }
-
-  instructionInventory(): InventoryRow[] {
-    const rows: InventoryRow[] = [];
-    for (const rt of this.agents.values()) {
-      const record = rt.record;
+  childContextEvidence(contributorId: string): ChildContextEvidence[] {
+    const rows: ChildContextEvidence[] = [];
+    for (const { record, context } of this.agents.values()) {
       if (this.gate.isReviewer(record.id)) continue;
       const sources = [...this.historySources.values()].filter(s => s.agentId === record.id && s.kind === "agent");
-      const confirmed = sources.filter(s => s.installedInstructionHash === record.instructionHash);
-      const files = [...(confirmed.length ? record.instructions.contextFiles : []), ...(record.discovery?.nestedFiles ?? [])];
-      rows.push({ agentId: record.id, parentId: record.parentId, label: basename(record.path),
-        state: record.desiredLifecycle === "closed" ? "closed" : record.observed, paths: [...new Set(files.map(f => f.path))],
-        complete: confirmed.length > 0 && confirmed.length === sources.length && rt.pendingInstructions.size === 0 && !this.storageFailure });
+      const owned = record.childContext?.contributorId === contributorId;
+      rows.push({ agentId: record.id, parentId: record.parentId, label: basename(record.path), state: record.desiredLifecycle === "closed" ? "closed" : record.observed,
+        startupPaths: record.instructions.contextFiles.map(f => f.path), expectedHash: record.instructionHash, installedHashes: sources.map(s => s.installedInstructionHash ?? null),
+        acceptedKeys: owned ? context.accepted.map(f => f.key) : [], pendingOffers: owned ? context.pendingCount : 0, storageFailed: this.storageFailure !== null });
     }
     return rows;
   }
 
-  private acceptNested(rt: AgentRuntime, revision: unknown, taskRunId: unknown, persist: boolean): boolean {
-    const pending = typeof revision === "number" ? rt.pendingInstructions.get(revision) : undefined;
-    if (!pending || pending.taskRunId !== taskRunId || typeof revision !== "number" || (persist && pending.generation !== rt.activeRun?.generation)) return false;
-    const { record } = rt, files = pending.files;
-    if (persist) this.store.append("agent.instructions_accepted", { agentId: record.id, taskRunId, revision });
-    rt.pendingInstructions.delete(revision);
-    const state = record.discovery!;
-    record.discovery = { ...state, sources: { ...state.sources, ...Object.fromEntries(files.map(f => [f.path, "project" as const])) }, nestedFiles: [...state.nestedFiles, ...files] };
-    return true;
-  }
-
-  private async nativeTool(caller: BrokerCaller, request: Parameters<ToolBroker["execute"]>[1]): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { instructionRevision?: number }> {
-    const nestedAllowed = (record: AgentRecord | undefined) => record?.discovery?.grants.nested === true && this.opts.discovery?.()?.grants.nested === true;
-    const track = request.tool !== "bash" && nestedAllowed(this.agents.get(caller.agentId)?.record);
+  private async nativeTool(rt: AgentRuntime, caller: BrokerCaller, tool: string, args: Record<string, unknown>, authenticated: boolean): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { contextRevision?: number }> {
+    const request = { tool, args };
+    const source = this.opts.childContext;
+    const contributor = authenticated && tool !== SHELL_TOOL && rt.record.childContext ? source?.() : undefined;
+    const run = rt.activeRun, worker = rt.worker, revision = this.policy.revision;
+    if (!contributor?.onAccess || !run || !worker) return this.broker.execute(caller, request);
+    const current = () => source?.() === contributor && !this.disposed && !this.suspended && rt.activeRun === run && rt.worker === worker && !run.interruptRequested &&
+      rt.record.desiredLifecycle === "open" && revision === this.policy.revision && caller.grants === rt.record.grants;
+    const observed = () => {
+      if (!current()) return undefined;
+      const view = rt.context.access(contributor, tool, caller.workdir, run.taskRunId, run.generation);
+      return view && contributor.observes?.(view) === true && current() ? view : undefined;
+    };
+    const track = observed() !== undefined;
     const result = await this.broker.execute(caller, request, track);
-    const rt = this.agents.get(caller.agentId);
-    const access = result.accessDirectory;
-    if (!track || !rt || !caller.taskRunId || caller.generation === null || !access || result.exitCode !== 0 || result.timedOut) return result;
-    const { record } = rt;
-    const current = () => !this.disposed && !this.suspended && !request.signal?.aborted && rt.activeRun?.taskRunId === caller.taskRunId && rt.activeRun?.generation === caller.generation && !rt.activeRun?.interruptRequested && nestedAllowed(record);
-    if (!current()) return result;
+    if (!track || !result.accessDirectory || result.exitCode !== 0 || result.timedOut) return result;
+    const view = observed();
+    if (!view) return result;
+    const plan = contributor.onAccess(view, result.accessDirectory.path);
+    if (!plan || !observed()) return result;
     try {
-      const liveOffers = () => [...rt.pendingInstructions.values()].filter(p => p.generation === caller.generation && p.taskRunId === caller.taskRunId).flatMap(p => p.files);
-      const known = [...this.heldInstructions(record).contextFiles, ...liveOffers()].map(f => f.path);
-      const found = await this.broker.instructionFiles(caller, null, [], access, known);
-      if (!current()) return result;
-      const held = this.heldInstructions(record);
-      const outstanding = liveOffers();
-      const seen = new Set([...held.contextFiles, ...outstanding].map(f => f.path));
-      const files = found.filter(f => !seen.has(f.path));
-      if (files.length === 0) return result;
-      const prefix = files.map(renderProjectContextFile).join("\n\n");
-      if (prefix.length > TOOL_RESULT_MAX / 2) throw err("PAYLOAD_TOO_LARGE", "Nested instruction text exceeds the tool response limit");
-      mergeInstructions(held.skills, [...held.contextFiles, ...outstanding, ...files]);
-      const revision = this.store.append("agent.instructions_added", { agentId: caller.agentId, taskRunId: caller.taskRunId, files }).seq;
-      rt.pendingInstructions.set(revision, { taskRunId: caller.taskRunId, generation: caller.generation, files });
-      return { ...result, instructionRevision: revision, stdout: `${prefix}\n\n${result.stdout}` };
-    } catch {
-      if (!nestedAllowed(record)) return result;
-      return { ...result, stdout: `[Instruction discovery failed after ${request.tool} succeeded]\n${result.stdout}` };
+      const files = await this.broker.readWorkspace(caller, { kind: "access", directory: result.accessDirectory }, { ancestorNames: plan.ancestorNames, knownPaths: plan.knownPaths, relativeFiles: [] });
+      const latest = observed();
+      if (!latest) return result;
+      const offer = plan.finish(files, latest);
+      if (!offer || !observed()) return result;
+      const contextRevision = rt.context.offer(this.store, run.taskRunId, run.generation, offer.fragments, offer.prefix, TOOL_RESULT_MAX);
+      return { ...result, contextRevision, stdout: offer.prefix + result.stdout };
+    } catch (error) {
+      if (this.storageFailure) throw error;
+      if (!observed()) return result;
+      const prefix = plan.failure();
+      if (typeof prefix !== "string" || prefix.length > TOOL_RESULT_MAX) throw err("INVALID", "Child context diagnostic exceeds the tool reply limit");
+      return current() ? { ...result, stdout: prefix + result.stdout } : result;
     }
   }
 
@@ -2129,8 +2095,9 @@ export class Supervisor implements GateHost {
     // The pool namespace new worktree allocations land under, carried from
     // the allocator wrapper (present for pooled allocations only, keeping
     // default records byte-identical).
-    const birthPool = (wt: WorktreeAllocation): { poolRoot: string } | Record<string, never> =>
-      wt.poolRoot != null ? { poolRoot: wt.poolRoot } : {};
+    const birthPool = (wt: WorktreeAllocation): Pick<WorkspaceAllocation, "poolRoot" | "stagingId"> => ({
+      ...(wt.poolRoot != null ? { poolRoot: wt.poolRoot } : {}), ...(wt.stagingId ? { stagingId: wt.stagingId } : {}),
+    });
     if (from.prepared) {
       // The git dir and HEAD are recorded now, before the agent can touch the directory.
       const writer = profile === "writer";
@@ -2794,7 +2761,7 @@ export class Supervisor implements GateHost {
   private provenRetainedLeaf(record: AgentRecord, w: string, wtReal: string, fail: (why: string) => Error): string {
     const repoId = record.allocation.repoId, base = basename(wtReal);
     const staged = stagedWorktreeLeaf(base);
-    if (staged && record.discovery?.grants.worktree && staged.agentId === record.id && base === basename(w) &&
+    if (staged && record.allocation.stagingId === record.id && staged.agentId === record.id && base === basename(w) &&
         (!repoId || encodeWorktreeLeaf(repoId, staged.base, staged.agentId) === base)) return `${sep}${base}`;
     if (typeof repoId === "string" && repoId.length > 0) {
       // Historical and unpinned forms share the shape; only the commit
@@ -3030,7 +2997,7 @@ export class Supervisor implements GateHost {
       // What the broker decides host or sandboxed execution by (sandboxOf); the worker words its tools by it.
       isolation: rt.record.grants.isolation,
       instructionHash: rt.record.instructionHash,
-      ...(rt.record.discovery ? { verifyInstalledInstructions: true } : {}),
+      ...(rt.record.childContext?.verifyInstallation ? { verifyInstalledInstructions: true } : {}),
       instructions: rt.record.instructions,
       model: rt.record.model,
       ...(rt.parentModel !== null ? { providerModel: rt.parentModel } : {}),
@@ -3099,7 +3066,7 @@ export class Supervisor implements GateHost {
       const res = await this.initializeWorker(worker, init, { taskRunId: record.currentTaskRunId ?? undefined, generation: record.executionGeneration });
       if (!res || res.ok !== true) throw err("INVALID", `worker initialize rejected: ${res?.message ?? "unknown"}`);
       rt.thinkingLevel = observedThinkingLevel(res.thinkingLevel);
-      this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, undefined, record.discovery ? res.installedInstructionHash : undefined);
+      this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, undefined, record.childContext?.verifyInstallation ? res.installedInstructionHash : undefined);
       record.nativeSessionPath = typeof res.sessionFile === "string" ? res.sessionFile : record.nativeSessionPath;
     } catch (e) {
       rt.activeRun = null;
@@ -3144,8 +3111,8 @@ export class Supervisor implements GateHost {
       return;
     }
     switch (event.kind) {
-      case "instructions_accepted":
-        this.acceptNested(rt, event.detail["revision"], event.taskRunId, true);
+      case "context_accepted":
+        if (rt.activeRun && event.executionGeneration === rt.activeRun.generation && event.taskRunId === rt.activeRun.taskRunId) rt.context.accept(event.detail["revision"], event.taskRunId, event.executionGeneration, this.store);
         break;
       case "started":
         rt.streaming = null;
@@ -3401,7 +3368,7 @@ export class Supervisor implements GateHost {
     const admission = check();
     // Every admission but the authentication of a request already counted stands before a new request.
     if (admission.ok && payload.reason !== "auth") rt.providerRequestStartedAt = Date.now();
-    if (admission.ok && payload.reason === "stream" && rt.record.discovery?.nestedFiles.length) return { ...admission, nestedFiles: rt.record.discovery.nestedFiles };
+    if (admission.ok && payload.reason === "stream" && rt.context.accepted.length) return { ...admission, retainedFragments: rt.context.accepted.map(f => f.text) };
     if (!admission.ok || rt.parentModel === null || rt.backend !== null || payload.reason !== "auth") return admission;
     const source = this.opts.parentModels;
     if (source === undefined) return { ok: false, code: "MODEL_UNAVAILABLE", error: "parent model authentication source is unavailable" };
@@ -3526,12 +3493,12 @@ export class Supervisor implements GateHost {
       const billingHold = this.admissionHoldError();
       if (billingHold) return { content: `${billingHold.code}: ${billingHold.message}`, isError: true };
       if (([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL] as readonly string[]).includes(payload.tool)) {
-        const result = await this.nativeTool(caller, { tool: payload.tool, args: payload.args });
+        const result = await this.nativeTool(rt, caller, payload.tool, payload.args, envelope?.taskRunId === rt.activeRun.taskRunId && envelope?.executionGeneration === rt.activeRun.generation);
         const text = result.timedOut
           ? `tool timed out${result.stdout ? `\n${result.stdout.slice(0, 4000)}` : ""}`
           : `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr.slice(0, 2000)}` : ""}${result.truncated ? "\n[output truncated by the sandbox]" : ""}`;
         const exit = result.exitCode !== 0 ? `\n[exit ${result.exitCode ?? result.signal}]` : "";
-        return { ...(result.instructionRevision !== undefined ? { instructionRevision: result.instructionRevision } : {}), content: `${boundedText(text)}${exit}`, isError: result.exitCode !== 0 || result.timedOut };
+        return { ...(result.contextRevision !== undefined ? { contextRevision: result.contextRevision } : {}), content: `${boundedText(text)}${exit}`, isError: result.exitCode !== 0 || result.timedOut };
       }
       // Generic external route: fail closed without an authenticated
       // envelope, then live re-authorization (current binding/identity/
@@ -3761,6 +3728,7 @@ export class Supervisor implements GateHost {
       record.taskPhase = "candidate_recording";
     }
     rt.activeRun = null;
+    rt.context.retire();
     // Prepared tickets die with their generation: single-use tickets bound
     // to this taskRunId+generation can never be consumed afterwards, and a
     // worker that never learned an id (oversize/expired response) cannot
@@ -4058,7 +4026,9 @@ export class Supervisor implements GateHost {
 
   /** generation.started carries the worker ownership binding for recovery. */
   private publishGenerationStarted(rt: AgentRuntime, taskRunId: TaskRunId, generation: number, extra: Record<string, unknown>): JournalRecord {
-    return this.publish("generation.started", { agentId: rt.record.id, taskRunId, generation, workerPid: rt.workerPid, workerBoot: rt.workerBoot, ...extra });
+    const started = this.publish("generation.started", { agentId: rt.record.id, taskRunId, generation, workerPid: rt.workerPid, workerBoot: rt.workerBoot, ...extra });
+    rt.context.start(taskRunId, generation);
+    return started;
   }
 
   /** Publish each task run's terminal outcome exactly once and durably. */
@@ -4073,6 +4043,7 @@ export class Supervisor implements GateHost {
     this.terminalRuns.set(taskRunId, { agentId: rt.record.id, outcome });
     this.pendingSettle.delete(taskRunId);
     if (taskRunId === rt.record.currentTaskRunId) {
+      rt.context.retire();
       rt.record.taskPhase = "terminal";
       rt.record.taskOutcome = outcome;
       if (!rt.activeRun) rt.record.observed = "settled";
@@ -4950,6 +4921,7 @@ export class Supervisor implements GateHost {
     const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
     const taskRunId = rt.activeRun?.taskRunId ?? queuedGate?.id ?? record.currentTaskRunId;
     this.publish("agent.interrupted", { agentId: record.id, taskRunId });
+    rt.context.interrupt(taskRunId);
     this.cancelCallerWaits(record.id);
     rt.leaseWaitCancel?.();
     // An owner joining descendants settles (interrupted) once they stop.
@@ -5087,6 +5059,7 @@ export class Supervisor implements GateHost {
     // Sessions, results, and dirty worktrees are preserved; retained-file
     // cleanup is a separate explicit user action.
     this.publish("agent.closed", { agentId: rt.record.id, path: rt.record.path });
+    rt.context.retire();
     this.scheduler.releaseAgent(rt.record.id);
     const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
     if (parent) parent.record.activeDescendants = Math.max(0, parent.record.activeDescendants - 1);
@@ -5179,7 +5152,7 @@ export class Supervisor implements GateHost {
         // Exclude their final, verified prefix before dispatching new inference.
         const reconstructedPrefix = await reconstructedHistoryPrefix(this.rootDir, source);
         if (reconstructedPrefix < initializedPrefix) throw err("RECOVERY_CORRUPT", "restored history shrank during mailbox replay");
-        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, checkpoint.ref.historySourceId ?? null, reconstructedPrefix, rt.record.discovery ? res.installedInstructionHash : undefined);
+        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, checkpoint.ref.historySourceId ?? null, reconstructedPrefix, rt.record.childContext?.verifyInstallation ? res.installedInstructionHash : undefined);
       } else {
         const reconstructed = await this.reconcileMailbox(rt, worker);
         let prefix = 0;
@@ -5191,7 +5164,7 @@ export class Supervisor implements GateHost {
             throw err("RECOVERY_OWNER_UNCONFIRMED", `mailbox reconstruction has no verified materialized history boundary: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, prefix, rt.record.discovery ? res.installedInstructionHash : undefined);
+        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, prefix, rt.record.childContext?.verifyInstallation ? res.installedInstructionHash : undefined);
       }
       rt.record.nativeSessionPath = typeof res.sessionFile === "string" ? res.sessionFile : rt.record.nativeSessionPath;
     } catch (e) {
@@ -5384,6 +5357,7 @@ export class Supervisor implements GateHost {
       // entries committed by lives that ended without attach-rebuild
       // (or re-faulted since) must be retried by this recovery.
       this.rebuildLateObligations(records);
+      for (const rt of this.agents.values()) rt.context.retire();
       // External intents without outcomes (crash between effect and
       // confirmation, or abort-ignoring tools): fence as uncertain now.
       // Durable uncertainty (not a global quarantine): replacement work may

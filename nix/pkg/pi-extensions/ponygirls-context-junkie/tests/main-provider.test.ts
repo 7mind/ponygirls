@@ -11,9 +11,10 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, ProjectTrust
 import { closeOpenAICodexWebSocketSessions, stream as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
 import { createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { Admission } from "../../context-rules/bridge.ts";
-import { observeAdmissions } from "./admission-fixture.ts";
-import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
+import type { Admission } from "../child.ts";
+import { hostChildContext } from "../../child-context/contract.ts";
+import { readContribution, REGISTER, rootSelection } from "./contribution-fixture.ts";
+import { DISCOVERY_OFF } from "../rules.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override"] as const;
@@ -251,8 +252,10 @@ test("Codex continues with held instructions across off, compaction and re-enabl
     reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 512,
   };
   const sessionManager = SessionManager.inMemory(cwd), eventBus = createEventBus();
-  const bridge = observeAdmissions(eventBus);
   const sessionId = sessionManager.getSessionId();
+  const host = hostChildContext(eventBus, () => undefined);
+  host.attach({ rootSessionId: sessionId, cwd });
+  t.after(() => host.close());
   const apiKey = `fixture.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64")}.fixture`;
   writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: apiKey, refresh: "fixture", expires: Date.now() + 3600000 } }));
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus, additionalExtensionPaths: [extension] });
@@ -261,13 +264,12 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   const { session } = await createAgentSession({ cwd, agentDir, model, resourceLoader, sessionManager });
   const streamSessions = new Set([sessionId]);
   t.after(() => { session.dispose(); for (const id of streamSessions) closeOpenAICodexWebSocketSessions(id); });
-  const binding = { rootSessionId: sessionId, cwd };
   interface RequestContext { admission: Admission; transcript: string }
   const contexts: RequestContext[] = [];
   session.agent.streamFunction = (_model, context, options) => {
     summarizing = options?.cacheRetention === "none" && options.sessionId !== sessionId;
     const id = summarizing ? options?.sessionId : sessionId;
-    const admission = bridge.read(binding);
+    const admission = readContribution(host.current(), cwd);
     assert.ok(id && admission);
     streamSessions.add(id);
     contexts.push({ admission, transcript: JSON.stringify(context.messages) });
@@ -316,11 +318,12 @@ test("Codex continues with held instructions across off, compaction and re-enabl
 
   await session.prompt("/context-junkie off");
   assert.equal(requests.length, 7, "off is a command, not a model turn");
-  const oldProvider = bridge.registrations.at(-1)!;
+  const oldProvider = host.current(); assert.ok(oldProvider);
   writeFileSync(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: true, global: "unused while off" }));
   await session.reload();
-  assert.equal(oldProvider.provide(), undefined);
-  assert.deepEqual(bridge.read(binding), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
+  assert.notEqual(host.current(), oldProvider);
+  assert.equal(oldProvider.plan(rootSelection(cwd)), undefined);
+  assert.deepEqual(readContribution(host.current(), cwd), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
   readPath = "unvisited/probe";
   await session.prompt("Read C while off.");
   assert.equal(requests.length, 9);
@@ -410,7 +413,9 @@ for (const restriction of ["held lock", "read-only directory", "closed unsaved p
   for (const profile of ["unloaded", "built-in off", "managed off", "explicit off"] as const) {
     if (profile === "managed off" || profile === "explicit off") writeFileSync(join(agentDir, "context-junkie-defaults.json"), JSON.stringify({ version: 1, enabled: profile !== "managed off" }));
     if (profile === "explicit off") writeFileSync(preferences, JSON.stringify({ version: 1, enabled: false }));
-    const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
+    const eventBus = createEventBus();
+    let registrations = 0;
+    eventBus.on(REGISTER, () => { registrations++; });
     let projectTrusted: boolean | undefined;
     const resourceLoader = new DefaultResourceLoader({
       cwd, agentDir, eventBus, noExtensions: true, additionalExtensionPaths: profile === "unloaded" ? [] : [extension],
@@ -454,7 +459,7 @@ for (const restriction of ["held lock", "read-only directory", "closed unsaved p
         assert.match(notices[0], /^Context junkie discovery paused: Error: EACCES.*context-junkie\.json/);
       } else assert.deepEqual(notices, [], profile);
       assert.deepEqual(readdirSync(agentDir).sort(), filesBefore);
-      assert.deepEqual(bridge.registrations, []);
+      assert.equal(registrations, 0);
       assert.ok(sessionManager.getEntries().every(entry => entry.type !== "custom" || !entry.customType.startsWith("context-junkie.")));
     } finally {
       session.dispose();

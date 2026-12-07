@@ -34,7 +34,7 @@
         skills = pkgs.callPackage ./nix/pkg/llm-skills/default.nix { };
         contexts = pkgs.callPackage ./nix/pkg/llm-contexts/default.nix { };
         chronicleTools = pkgs.callPackage ./nix/pkg/chronicle/toolchain.nix { };
-        checkContextExtension = name: pkgs.runCommand "${name}-test" {
+        checkContextExtension = name: peer: pkgs.runCommand "${name}-test" {
           nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git pkgs.bubblewrap ];
           PI_SUBAGENTS_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
           PI_BIN = "${self.packages.${system}.pi-coding-agent}/bin/pi";
@@ -52,9 +52,15 @@
           for pkg in typebox @types; do
             ln -s "$PI_SUBAGENTS_SDK_ROOT/node_modules/$pkg" node_modules/$pkg
           done
+          rm -r ${peer}
           cd ${name}
           tsc -p tsconfig.json
           node --test tests/*.test.ts
+          ${pkgs.lib.optionalString (name == "ponygirls-context-junkie") ''
+            cp -r ${self.packages.${system}.ponygirls-pi-extensions}/${peer} ..
+            tsc -p integration/tsconfig.json
+            node --test integration/*.test.ts
+          ''}
           touch $out
         '';
       in
@@ -1105,8 +1111,8 @@
             touch "$out"
           '';
           # The full suite requires Linux /proc process identity and bubblewrap.
-          ponygirls-subagents = checkContextExtension "ponygirls-subagents";
-          ponygirls-context-junkie = checkContextExtension "ponygirls-context-junkie";
+          ponygirls-subagents = checkContextExtension "ponygirls-subagents" "ponygirls-context-junkie";
+          ponygirls-context-junkie = checkContextExtension "ponygirls-context-junkie" "ponygirls-subagents";
           podman-module = import ./nix/tests/podman-module.nix { inherit pkgs nixpkgs; podmanModule = self.nixosModules.podman; };
           crawl4ai-startup = import ./nix/tests/crawl4ai-startup.nix { inherit pkgs; package = self.packages.${system}.crawl4ai; };
           oci-images = import ./nix/tests/oci-images.nix { inherit pkgs; oci = self.lib.oci { inherit pkgs; }; };

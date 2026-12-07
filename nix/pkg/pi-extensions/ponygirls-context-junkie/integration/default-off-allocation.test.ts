@@ -4,12 +4,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
-import { defaultSupervisorPolicy } from "../src/policy.ts";
-import { Supervisor, type SupervisorOptions } from "../src/supervisor.ts";
-import { GitWorkspaceManager } from "../src/workspace.ts";
-import { CtlWorker } from "./ctl-worker.ts";
-import { testGovernor } from "./fake-worker.ts";
+import { contribution } from "./child-fixture.ts";
+import { DISCOVERY_OFF } from "../rules.ts";
+import { defaultSupervisorPolicy } from "../../ponygirls-subagents/src/policy.ts";
+import { Supervisor, type SupervisorOptions } from "../../ponygirls-subagents/src/supervisor.ts";
+import { GitWorkspaceManager } from "../../ponygirls-subagents/src/workspace.ts";
+import { CtlWorker } from "../../ponygirls-subagents/tests/ctl-worker.ts";
+import { testGovernor } from "../../ponygirls-subagents/tests/fake-worker.ts";
 
 function fixture(t: TestContext, loaded: boolean) {
   const root = mkdtempSync(join(tmpdir(), "off-alloc-")), repo = join(root, "repo"), state = join(root, "state");
@@ -20,7 +21,7 @@ function fixture(t: TestContext, loaded: boolean) {
   git("add", "."); git("commit", "-qm", "base");
   let sup: Supervisor | undefined;
   t.after(async () => { try { await sup?.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
-  const open = (cwd: string, opts: Partial<SupervisorOptions> = {}) => sup = new Supervisor({ rootId: "off", rootDir: state, policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd }), workerFactory: o => new CtlWorker(o.agentId), ...(loaded ? { discovery: () => ({ grants: DISCOVERY_OFF, mainFiles: [] }) } : {}), ...opts });
+  const open = (cwd: string, opts: Partial<SupervisorOptions> = {}) => sup = new Supervisor({ rootId: "off", rootDir: state, policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd }), workerFactory: o => new CtlWorker(o.agentId), ...(loaded ? { childContext: contribution(() => ({ grants: DISCOVERY_OFF, mainFiles: [] }), undefined) } : {}), ...opts });
   return { root, repo, state, git, open };
 }
 
