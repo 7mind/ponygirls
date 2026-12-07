@@ -40,6 +40,25 @@ test("replacement clients keep task identity, output, signals, and notice policy
   assert.equal((await backend.list(null, null, 50)).items.length, 0);
 });
 
+test("inherited pipes can only be reclaimed by the same session manager and sidecar", async (t) => {
+  const dir = tempDir(t, "bg-pipe-reload-");
+  const launch = launchConfig(dir);
+  const owner = { getSessionId: () => launch.sessionId };
+  const old = await SupervisorBackend.attachOrStart(launch, owner);
+  await old.detach();
+  await assert.rejects(SupervisorBackend.attachOrStart(launch, { ...owner, getSessionId: () => "other" }), /ACTIVATION_DISPOSED/);
+  await assert.rejects(SupervisorBackend.attachOrStart(launch, { ...owner }), /SESSION_BUSY/);
+  const replacement = await SupervisorBackend.attachOrStart(launch, owner);
+  defer(t, async () => { if (!replacement.isLost) await replacement.shutdown("quit"); });
+  assert.equal(replacement.activationId, old.activationId);
+  await assert.rejects(old.list(null, null, 1), /ACTIVATION_DISPOSED/);
+  await old.shutdown("quit");
+  await replacement.detach();
+  const other = await SupervisorBackend.attachOrStart({ ...launch, sidecar: join(dir, "other.bg-tasks") }, owner);
+  defer(t, () => other.shutdown("quit"));
+  assert.notEqual(other.activationId, old.activationId);
+});
+
 test("a disconnected supervisor keeps final output and pending notices", async (t) => {
   const dir = tempDir(t, "bg-reload-completion-");
   const launch = launchConfig(dir);

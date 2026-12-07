@@ -1309,13 +1309,13 @@ class Supervisor:
             args = msg.get("args")
             if not isinstance(args, dict):
                 raise DomainError("INVALID_REQUEST", "args must be an object")
-            if self.detach_authorized:
+            if self.detach_authorized and not (op == "reattach" and self.control_socket is None):
                 raise DomainError("SHUTTING_DOWN", "the owner must disconnect after detach")
             handler = {
                 "spawn": self._op_spawn, "list": self._op_list, "get": self._op_get, "read": self._op_read,
                 "signal": self._op_signal, "terminate": self._op_terminate, "notify": self._op_notify,
                 "clear": self._op_clear, "notices": self._op_notices, "receipts": self._op_receipts,
-                "shutdown": self._op_shutdown, "detach": self._op_detach,
+                "shutdown": self._op_shutdown, "detach": self._op_detach, "reattach": self._op_reattach,
             }.get(op)
             if handler is None:
                 raise DomainError("INVALID_REQUEST", f"unknown operation {op!r}")
@@ -1393,8 +1393,6 @@ class Supervisor:
 
     def _op_detach(self, req_id: int, args: dict) -> None:
         self._keys(args, ())
-        if self.control_socket is None:
-            raise DomainError("INVALID_REQUEST", "detach requires a control socket")
         if self.shutting_down is not None:
             raise DomainError("SHUTTING_DOWN", "the supervisor is shutting down")
         if self.deferred_spawns or any(rt.waiters or rt.launch_waiter is not None for rt in self.runtimes.values()):
@@ -1402,6 +1400,16 @@ class Supervisor:
         self._reply_ok(req_id, {})
         self.detach_authorized = True
         self.reconnect_deadline = self.clock.monotonic() + RECONNECT_WAIT_MS / 1000
+
+    def _op_reattach(self, req_id: int, args: dict) -> dict:
+        self._keys(args, ())
+        if self.control_socket is not None or not self.detach_authorized:
+            raise DomainError("INVALID_REQUEST", "reattach requires a detached pipe connection")
+        if self.shutting_down is not None or self.reconnect_deadline is None or self.clock.monotonic() >= self.reconnect_deadline:
+            raise DomainError("SHUTTING_DOWN", "the reload lease expired")
+        self.detach_authorized = False
+        self.reconnect_deadline = None
+        return {}
 
     def _op_spawn(self, req_id: int, args: dict) -> Optional[dict]:
         self._keys(args, ("label", "command", "cwd", "notify"))
