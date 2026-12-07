@@ -72,7 +72,7 @@ final class ArchiveOneTermTest extends munit.FunSuite {
   }
   private def statement(s: PostgresStore,expression: String,relevance: Boolean): ArchiveSql = {
     val parsed=ArchiveExpression.parse(expression)
-    s.archiveIndex.statement("a",query(expression,relevance),parsed,vectors(parsed),None)
+    s.archiveIndex.statement("a",query(expression,relevance),parsed,vectors(parsed),None,Some(PostgresAdapter.stored(s.db,s.config)))
   }
   /** The relations of a page statement that are a text operand's, by their letter: `q` the word query, `w` the pieces
     * whose word list matches it, `v` the heads with a metadata value that does, `a` the window, `r` the ranks in it,
@@ -441,7 +441,7 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words"),sessions*passagesEach)
     assertEquals(frequent.map(lists),List(5000,5000,4900,5000,5000,5000)); assertEquals(lists("lenses"),18)
     val parsed=ArchiveExpression.parse(sentence)
-    val page=s.archiveIndex.statement("a",query(sentence,relevance=true,limit=10),parsed,vectors(parsed),None)
+    val page=s.archiveIndex.statement("a",query(sentence,relevance=true,limit=10),parsed,vectors(parsed),None,Some(PostgresAdapter.stored(s.db,s.config)))
     // The plan as executed: what reads the word lists, and how many rows each such node returned.
     val plan=s.db.transaction { c =>
       Sql.exec(c,"ANALYZE ch_search_words"); Sql.exec(c,"ANALYZE ch_search_chunks"); Sql.exec(c,"ANALYZE ch_sources")
