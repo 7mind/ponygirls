@@ -16,7 +16,9 @@ import scala.concurrent.duration.*
   * The fixture is those eleven sessions for reader a, each published with a piece for every sixteen of its tags (what a
   * piece may carry, ProblemPassages.maximumTags), and for reader b the same eleven with pieces that carry no tag: a
   * row of b differs from the row of a in the tags alone, so what a page of a is charged for its rows' tags is what it
-  * is charged more than the page of b.
+  * is charged more than the page of b. The fixture's sizes are not production's: its tags are all 13 characters, so on
+  * the tree before the unit its rows were charged 20,850 to 95,584 bytes and 400,544 together (the reviewer's run of
+  * this fixture), against production's 20 to 86 KB and about 335 KB.
   *
   * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]). What a row
   * carries on both stores is ArchiveIndexContract's. */
@@ -69,6 +71,20 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
     val result=answered(s"the first page of $reader")(search(s,reader,None,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes })))
     (result,charges.result().headOption.getOrElse(fail("nothing was charged")))
   }
+  /** The columns of the page relation that a page is not charged for, in a hybrid search of one text operand: the
+    * owner's indexing choice and the row count of the operand's semantic leg. Named here, not taken from the store. */
+  private val uncharged=Set("indexing_allowed","ann_rows_0")
+  /** The page relation of the first page of the search for `reader`, each row as PostgreSQL's JSON of it, read in a
+    * transaction of the case's own in which the store built it ([[PostgresArchiveIndex.execute]]), and what the store
+    * charged while it built it. */
+  private def relation(s: PostgresStore,reader: String): (List[Json],List[Long]) = {
+    val charges=List.newBuilder[Long]
+    val rows=IndexedRead.transaction(s.db) { c =>
+      s.archiveIndex.execute(c,reader,query(None),parsed,parsed.textOperands.map(ArchiveVector(_,east)),Some(ReadMaterialization(ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }))))
+      Sql.rows(c,"SELECT to_jsonb(p)::text FROM ch_archive_search_page p")(r => Wire.parse(r.getString(1)))
+    }
+    (rows,charges.result())
+  }
   /** What a page is charged for the tags of its rows more than for rows without a tag: for each row the port's measure
     * ([[ReadBudget.bytes]]) of the list it carries, less that of the empty list. */
   private def tagBytes(rows: Iterable[List[String]]): Long = rows.map(tags => ReadBudget.bytes(Json.arr(tags.map(Json.fromString)*))-ReadBudget.bytes(Json.arr())).sum
@@ -94,6 +110,14 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
     // A list of 32 tags of 13 characters is 544 bytes as charged and the empty list 2: 542 a row, 5,962 for eleven.
     assertEquals(tagBytes(stored.values),5962L)
     assertEquals(bytes-rowsAlone,tagBytes(stored.values),s"the page is charged $bytes bytes, the page of the same sessions without tags $rowsAlone")
+    // The page's whole charge: the port's measure of every row of the page relation (the ten rows and the lookahead)
+    // without the columns that are not charged. The difference above cannot see an error both pages share.
+    val (rows,built)=relation(s,"a")
+    val members=rows.map(row => row.asObject.getOrElse(fail(s"a row of the page relation is no object: $row")).toList)
+    assertEquals(rows.size,productionTags.size,"the rows of the page relation")
+    assert(members.forall(row => uncharged.subsetOf(row.map(_._1).toSet)),s"every row has the columns that are not charged, $uncharged")
+    assertEquals(built,List(bytes),"building the page relation charges once, what the search charged first")
+    assertEquals(bytes,members.map(row => ReadBudget.bytes(Json.fromFields(row.filterNot((column,_) => uncharged(column))))).sum,s"the page's charge against the port's measure of the page relation's rows without $uncharged")
   }}
   test("regression: the list of the same eleven sessions shows 32 tags a row, and tag: of a session's last tag selects it") { database { s =>
     val stored=fixture(s,"a",productionTags,true)

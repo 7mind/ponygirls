@@ -477,7 +477,8 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
     // Forty tags: three of the metadata and thirty-seven generated ones, given to the pieces from the last to the first.
     // In the port's order: Kiwi-00, kiwi-00, kiwi-01 to kiwi-37, zulu. The row shows the first 32, up to kiwi-30.
-    val ownOfLong=List("zulu","kiwi-00","Kiwi-00"); val generatedOfLong=numbered("kiwi",1 to 37).reverse
+    // A fourth tag of the metadata, kiwi-05, is a generated one too: among the first 32, and in the list once.
+    val ownOfLong=List("zulu","kiwi-00","Kiwi-00","kiwi-05"); val generatedOfLong=numbered("kiwi",1 to 37).reverse
     val long=tagged(s,"long",ownOfLong,generatedOfLong)
     val shownOfLong=List("Kiwi-00","kiwi-00")++numbered("kiwi",1 to 30)
     val hiddenOfLong=numbered("kiwi",31 to 37):+"zulu"
@@ -492,10 +493,18 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     def list(expression: String,sort: ArchiveSort=ArchiveSort.Tags,direction: SortDirection=SortDirection.Asc): ArchiveResult = browse(s,"a",query(expression,sort,direction,None,100))
     // What a row carries, on a page of the list and on a page of a search.
     val listed=list("")
+    // Each tag once, also the one that the metadata and a piece both carry: the row is the first 32 of the session's
+    // list, not what is left of the first 32 stored values.
+    val tagsOfLong=listed.rows.find(_.head.id==long).map(_.tags).getOrElse(Nil)
+    assertEquals((tagsOfLong.size,tagsOfLong.distinct.size,tagsOfLong.count(_=="kiwi-05")),(32,32,1),s"the row of the session whose metadata and pieces both carry kiwi-05: $tagsOfLong")
     assertEquals(listed.rows.map(row => row.head.metadata.title -> row.tags),listed.rows.map(row => row.head.metadata.title -> shown(row.head.id)),"the list")
     assertEquals(listed.rows.size,shown.size)
     val searched=cards(s,"a",ArchiveQuery("",ArchiveSort.Tags,SortDirection.Asc,None,10,false))
     assertEquals(searched.page,listed,"a search's page is the list's")
+    // The head keeps its metadata's tags, all of them as they are stored, also the one the row does not show.
+    assert(ownOfLong.contains("zulu") && !tagsOfLong.contains("zulu"))
+    for((page,where) <- List(listed -> "the list",searched.page -> "a search"))
+      assertEquals(page.rows.find(_.head.id==long).map(_.head.metadata.tags),Some(ownOfLong),s"the head's metadata keeps its tags, $where")
     // With a text operand, in every mode: each statement of a store carries the same list.
     List("needle","mode:semantic needle","mode:lexical needle","needle AND tag:zulu").foreach { expression =>
       val rows=list(expression).rows
