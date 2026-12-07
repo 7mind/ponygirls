@@ -32,7 +32,9 @@
 #
 # REHEARSED_UPGRADE says which upgrade step 2 is. It has no default:
 #   same-model    this release keeps the embedding identity of the previous one. The way back is expected open, and the
-#                 run goes on to step 6;
+#                 run goes on to step 6. Where the two configurations declare different embedding identities the run
+#                 is refused before step 1 (exit 2): that is a change of the model. Asserted after every start from
+#                 step 2 on: the database records as many retargetings as before that start;
 #   model-change  this release's first start changes the embedding model. This server's configuration declares another
 #                 embedding identity than the previous server's at step 1: the script gives the `revision` of the
 #                 example's `embedding` block a suffix and changes nothing else. Of the seven values that an embedding
@@ -46,6 +48,11 @@
 #                 the previous server's first start under its own identity, at step 3, is a return to the earlier
 #                 model and retargets the owners back, its start at step 5 finds them there, the run goes on to step
 #                 6, where this release's start changes the model once more, and the expected end is `passed`.
+#                 Asserted after every start from step 2 on: the owner's target is the embedding space of the server
+#                 that started, in that space's stored form (`text` for the changed space; for the earlier one the
+#                 form it was registered in, which EARLIER_SPACE states), and the database records one retargeting
+#                 more than before the start where the owner's target was the other space, and as many where it was
+#                 this one.
 # The rehearsal of a rollout takes `same-model` for a release that keeps the model, and `model-change` for the release
 # whose first start changes it.
 #
@@ -148,6 +155,11 @@ GATE = ('chronicle failure stage=migrate code=migration-required error=DomainErr
 TEXT_SPACE = "SELECT id FROM ch_embedding_spaces WHERE vector_form='text'"
 SECOND_SPACE = "SELECT policy,descriptor,count(DISTINCT embedding_space) FROM ch_index_profiles GROUP BY 1,2 HAVING count(DISTINCT embedding_space)>1"
 RETARGETINGS = 'SELECT count(*) FROM ch_embedding_space_changes'
+# The owners' targets, each by the embedding space of its profile and that space's stored form. What a start does to
+# them is the texts': "Who is retargeted" and "A return to the earlier model" (migration 040), "Which form a space has"
+# and "A return, and a change into a `text` space" (migration 043).
+TARGETS = ('SELECT t.owner,p.embedding_space,e.vector_form FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile '
+           'JOIN ch_embedding_spaces e ON e.id=p.embedding_space ORDER BY 1')
 # What a start that "leaves nothing" leaves as it was, all of it of the schema public: the relations with their kinds;
 # the columns with their types and whether they are not null; the columns' defaults (pg_get_expr); the constraints
 # (pg_get_constraintdef); and the definitions of the views and materialized views (pg_get_viewdef), of the indexes
@@ -543,6 +555,35 @@ def main():
                                                      f'it is the mint\'s reply: {read == mint["reply"]}')
 
         previous_config, this_config = config('previous', previous_example, ''), config('this', this_example, CHANGED_REVISION if MODEL_CHANGE else '')
+        configurations = {'previous': previous_config, 'this': this_config}
+        declared = [json.loads(path.read_text())['embedding'] for path in (previous_config, this_config)]
+        differing = [key for key in DECLARED_IDENTITY if declared[0].get(key) != declared[1].get(key)]
+        if differing and not MODEL_CHANGE:
+            refused(f'REHEARSED_UPGRADE is same-model, and the two configurations declare different embedding identities (they differ in {", ".join(differing)}): '
+                    'this release\'s first start would change the embedding model; set REHEARSED_UPGRADE to model-change')
+
+        retargeted = {}
+
+        def retargetings():
+            """How many retargetings the database records: 0 where the table of migration 040 does not exist yet. A read
+            that fails is a failure."""
+            return int(sql(RETARGETINGS)[0]) if sql("SELECT to_regclass('public.ch_embedding_space_changes') IS NOT NULL") == ['t'] else 0
+
+        def model(step, who):
+            """After a start of `who`'s server, asserted from the texts. A start under another embedding space than the
+            owner's target retargets her to its own and records it, one row; a start under her target's space writes
+            nothing of a retargeting. Under same-model the two servers declare one space, so no start retargets. Under
+            model-change the owner's target is then the space of the server that started, in the form of that space's
+            row: `text` for the changed space, which this release registers, and for the earlier one the form it was
+            registered in."""
+            moves, before, counted = MODEL_CHANGE and who != retargeted['target'], retargeted['count'], retargetings()
+            if MODEL_CHANGE:
+                form = 'text' if who == 'this' or EARLIER_SPACE == 'as-registered' else 'piece'
+                check(f'step {step}: the owner\'s target is the {"changed" if who == "this" else "earlier"} embedding space, in the form {form}',
+                      sql(TARGETS) == [f'alice|{declared_space(configurations[who])[0]}|{form}'], sql(TARGETS))
+            check(f'step {step}: {"one retargeting more is" if moves else "as many retargetings are"} recorded {"than" if moves else "as"} before this start', counted == before + (1 if moves else 0),
+                  f'{before} before the start, {counted} after it')
+            retargeted.update(count=counted, target=who)
 
         def refusal(step, where, line):
             """The previous server, started where the texts say that it refuses: its process ends with a status that is
@@ -568,6 +609,7 @@ def main():
             if EARLIER_SPACE == 'piece':
                 check('step 1: the registry holds that one space, in the form piece', sql('SELECT id, vector_form FROM ch_embedding_spaces') == [f'{earlier}|piece'],
                       sql('SELECT id, vector_form FROM ch_embedding_spaces'))
+            retargeted.update(count=retargetings(), target='previous')
             sign_in(1, 'previous')
             send(1, 'A', 'the previous server', ['first é question', 'second 🙂 answer'])
             reads(1, 'previous', 'A')
@@ -582,6 +624,7 @@ def main():
 
             # 2. This server on the same database: the upgrade.
             start(2, 'this-1', THIS_SERVER, this_config, 'this server starts on the previous release\'s database')
+            model(2, 'this')
             carried(2, 'previous', sessions_move)
             reads(2, 'previous', 'A')
             sign_in(2, 'this')
@@ -606,9 +649,7 @@ def main():
             spaces(2)
             ledger('step 2: the ledger of migrations after this release\'s start')
             if MODEL_CHANGE:
-                declared = [json.loads(path.read_text())['embedding'] for path in (previous_config, this_config)]
-                record('step 2: the keys in which this server\'s declared embedding identity is another than the previous server\'s',
-                       [key for key in DECLARED_IDENTITY if declared[0].get(key) != declared[1].get(key)])
+                record('step 2: the keys in which this server\'s declared embedding identity is another than the previous server\'s', differing)
                 change_records(2)
             else:
                 # same-model: no start retargets. The check below reads the record only where 040 is of the difference.
@@ -643,6 +684,7 @@ def main():
             else:
                 before = recorded_shape()
                 start(3, 'previous-2', PREVIOUS_SERVER, previous_config, 'the previous server starts on the upgraded database, with no way back applied')
+                model(3, 'previous')
                 stop()
                 after = recorded_shape()
                 record('step 3: what the previous release\'s start changed of the schema public (relations, columns, defaults, constraints; the definitions of views, indexes, triggers '
@@ -661,6 +703,7 @@ def main():
 
             # 5. The previous server again.
             start(5, 'previous-3', PREVIOUS_SERVER, previous_config, 'the previous server starts' + (' after the ways back' if required else ' again'))
+            model(5, 'previous')
             if MODEL_CHANGE:
                 spaces(5)
                 change_records(5)
@@ -685,6 +728,7 @@ def main():
 
             # 6. This server again.
             start(6, 'this-2', THIS_SERVER, this_config, 'this server starts again')
+            model(6, 'this')
             if MODEL_CHANGE:
                 spaces(6)
                 change_records(6)
