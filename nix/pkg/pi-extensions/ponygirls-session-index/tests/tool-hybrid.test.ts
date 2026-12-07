@@ -30,7 +30,7 @@ test('mode hybrid is a question of its own kind, which carries the agent directo
 });
 
 test('the declaration names the mode in words that promise a ranking by meaning of the conversation and no more', () => {
-  for (const said of ['Mode "hybrid" ranks passages by meaning and by words together', 'It ranks only what the user and the assistant wrote and summaries', 'gives a ranking and no count', 'needs the account\'s embedding service: an answer says when it has none', 'These match words and exact text, not meaning']) assert.ok(DESCRIPTION.includes(said), said);
+  for (const said of ['Mode "hybrid" ranks passages by meaning and by words together: use it for a question or a description in a sentence', 'For words that are known to stand in a session, "words" places that session higher', 'It ranks only what the user and the assistant wrote and summaries', 'gives a ranking and no count', 'needs the account\'s embedding service: an answer says when it has none', 'These match words and exact text, not meaning']) assert.ok(DESCRIPTION.includes(said), said);
   const described = JSON.parse(JSON.stringify(parameters.properties)) as Record<string, { description: string }>;
   assert.equal(described.mode!.description, 'find: "words" (default), "literal" or "hybrid"');
   assert.ok(described.query!.description.endsWith('or with mode "hybrid" a question or a description in a sentence'));
