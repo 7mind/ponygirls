@@ -21,8 +21,11 @@
 #      head's indexing verdict, reads (pages, locate, context, Find, Archive search ≤ 1.0 s as the median of three CLI
 #      calls, GetRaw too-large), the raw
 #      downloads (a streaming cookie client, `chronicle raw --output FILE` and `--output -` with peak RSS ≤ 128 MB, the
-#      dashboard's link in Chromium with the page's JS heap ≤ 64 MB; each byte-exact); then the S2 -> S1 rollback
-#      (down-025-uploads.sql, the S1 server CHRONICLE_S1_SERVER with workers): the same verdicts. ≤ 4 h, ≤ 50 GB.
+#      dashboard's link in Chromium with the page's JS heap ≤ 64 MB; each byte-exact); then the scripts of the S2 -> S1
+#      way back of 2026-11 (down-025-uploads.sql; at stage l5 down-036, 031, 028, 027 and 026 before it) apply after
+#      the streamed publication, each leaving the published generation. The S1 server is no longer started (no release
+#      before migration 035 is one to go back to), and the scripts are no complete way back from this tree, which
+#      would begin with down-035 and down-034. ≤ 4 h, ≤ 50 GB.
 #   B  B′ 4,400,000,000 raw bytes with records of 9-20 MiB (large parts), appended to; raw_bytes > 2^32 exact; pages
 #      holding the large records through the CLI and the browser protocol; Archive search ≤ 1.0 s and within 0.2 s of an
 #      A run's (UPLOAD_BOUNDS_COMPARE_A=its output); the downloads as in A (≥ 4 GiB); the head's indexing verdict while
@@ -41,7 +44,7 @@
 #      its head; jobs and windows spent; stage l5 (D′): annotation calls at most the head's windows plus two per later
 #      complete job, the first publication a root and every later one incremental. ≤ 30 min.
 #   E  gate O (scripts/test-main-collector.sh) against this tree's server, heaps bounded and the server probed; then the raw
-#      read compatibility (scripts/test-raw-compat.sh: BASE_SERVER and BASE_CLI of 66fce48e) on the same database. ≤ 15 min.
+#      read compatibility (scripts/test-raw-compat.sh: BASE_CLI of 66fce48e) on the same database. ≤ 15 min.
 #   H  (stage l5) a 1 GiB session indexed as a root, then 10 appends of +0.5 % each published incrementally: per revision rows
 #      written, every generation-table write and model call bounded by the addition and the passage open at the cut, WAL,
 #      lag and writes not growing across the versions; then the head republished twice as a root (RetryJob,
@@ -56,25 +59,23 @@
 # --child-timeout-seconds=N (at most 86400); A and B need more. Large data (the cluster's data directory through the
 # wrapper's --data-root, the fixtures, collector state and downloads through UPLOAD_BOUNDS_DATA_ROOT; the harness checks
 # both are the same place) goes under the run's directory in the ingest-c scratch area; sockets stay in the short TMPDIR.
-# From the repository root (S1 tip 7bc75834 = agent/ingest-b-s1: the rollback binary of A):
+# From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/upload-bounds.XXXXXX)    # short: PostgreSQL and Chromium socket paths
 #     export UPLOAD_BOUNDS_DATA_ROOT=/mnt/dev-data/pavel-legacy-rehearsal/scratch-ingest-c/ACC.<run>    # mkdir -p first
 #     CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
-#     CHRONICLE_S1_SERVER="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=7bc75834ffc86edd2480372e4e693cafeb91fa41#chronicle.nativeArtifact")/libexec/chronicle-server" \
 #     CHRONICLE_COLLECTOR="$(nix build --no-link --print-out-paths .#chronicle-collector)" \
 #     CHRONICLE_CLI="$(nix build --no-link --print-out-paths .#chronicle-cli)/bin/chronicle" \
 #     CHRONICLE_WEB_ROOT="$(nix build --no-link --print-out-paths .#chronicle.web)/share/chronicle/web" \
 #     CHRONICLE_CHROMIUM="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#chromium)/bin/chromium" \
 #     MAIN_COLLECTOR="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=0aedcfa8bcdbfd93610ba63b3836384240538b83#chronicle-collector")/bin/chronicle-collector" \
-#     BASE_SERVER="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=66fce48e651758158e6df8bee4d6ed443160421c#chronicle.nativeArtifact")/libexec/chronicle-server" \
 #     BASE_CLI="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=66fce48e651758158e6df8bee4d6ed443160421c#chronicle-cli")/bin/chronicle" \
 #     "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" --child-timeout-seconds=21600 \
 #       --data-root="$UPLOAD_BOUNDS_DATA_ROOT" \
 #       nice -n 10 bash chronicle/scripts/test-upload-bounds.sh A|B|D|E|G|H'
 #
-# CHRONICLE_S1_SERVER is needed by A only, MAIN_COLLECTOR, BASE_SERVER and BASE_CLI by E only, CHRONICLE_COLLECTOR by A, B, D, G and H; without
+# MAIN_COLLECTOR and BASE_CLI are needed by E only, CHRONICLE_COLLECTOR by A, B, D, G and H; without
 # CHRONICLE_WEB_ROOT and CHRONICLE_CHROMIUM the dashboard download of A and B is `not run`. UPLOAD_BOUNDS_STAGE=prefix
 # (default; L4, L1, L3, L6, L2) or l5 (streamed indexing as well) selects the stage the run accepts: a run of stage l5
 # reports the L5 legs whose assertions are not written yet as `not run` (incomplete), a prefix run lists them as outside it.
@@ -89,9 +90,7 @@ usage='Usage: chronicle/scripts/test-upload-bounds.sh A|B|D|E|G|H'
 : "${CHRONICLE_CLI:?set CHRONICLE_CLI to the chronicle CLI built from this tree}"
 : "${PONYGIRLS_OWNED_FIXTURE_ROOT:?run via the owned with-service-postgres wrapper}"
 case $1 in
-  A) : "${CHRONICLE_S1_SERVER:?set CHRONICLE_S1_SERVER to the native server of the S1 tip 7bc75834 (the rollback binary)}" ;;
   E) : "${MAIN_COLLECTOR:?set MAIN_COLLECTOR to the chronicle-collector executable built from main 0aedcfa8}"
-     : "${BASE_SERVER:?set BASE_SERVER to the server executable built from 66fce48e (test-raw-compat.sh)}"
      : "${BASE_CLI:?set BASE_CLI to the chronicle CLI built from 66fce48e (test-raw-compat.sh)}" ;;
 esac
 [[ $1 == E ]] || : "${CHRONICLE_COLLECTOR:?set CHRONICLE_COLLECTOR to the chronicle-collector package built from this tree}"

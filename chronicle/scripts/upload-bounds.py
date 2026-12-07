@@ -1241,9 +1241,9 @@ class Harness:
         (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 043 gives the
         row the form `piece`: the form of every deployed archive until its first model change. Without the row a start
         registers the space in the form `text` (no vector in a row, no index over the search rows). For the legs whose
-        own SQL reads and counts the vectors of rows, B and H; and for the legs that start the server of a release
-        before the stored forms, A and E (plant_piece): no such release is started on a database on which a space of
-        the form `text` is registered (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R23)."""
+        own SQL reads and counts the vectors of rows, B and H; and for legs A and E (plant_piece), whose assertions were
+        validated in this form: they started the server of a release before the stored forms until those halves were
+        retired, start none now, and keep the form."""
         plant_piece(json.loads(self.config.read_text())['embedding'])
 
     def piece_registered(self, label):
@@ -1731,12 +1731,15 @@ def wal_per_raw_byte(phase_name, raw_bytes):
 def run_a(root):
     """A′ (1 GiB): replacement of 1,000,000,000 raw bytes, +5 % append (incremental with L2), the maxFileBytes boundary,
     a 16 MiB session that indexes, the head's indexing verdict, reads with the L3 search target, the L1 downloads; then the
-    S2 -> S1 rollback (down-025, the S1 binary with workers) and the same verdicts.
-    On an embedding space of the form `piece`, planted before the first start (Harness.piece): the S1 binary is a
-    release before the stored forms, which is started on no database with a space of the form `text`
-    (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R23), so the rollback that this leg makes is of a
-    database without one."""
-    s1 = Path(os.environ['CHRONICLE_S1_SERVER']).resolve(strict=True)
+    scripts of the S2 -> S1 way back of 2026-11 (down-025; at stage l5 the five before it), applied after the streamed
+    publication (A7).
+    The leg ended with the S1 binary on that database (A8). That is retired: the binary refuses the configuration that
+    this harness writes (annotation.requestPolicy is an object since 2a964acc7), and no release before migration 035 is
+    one to go back to. A7 stays for what it still shows: the scripts apply, in the order of docs/operations.md, after a
+    native server's streamed publication, each leaving the published generation. It starts no earlier release, and it
+    is no complete way back from this tree, which would begin with down-035 and down-034.
+    On an embedding space of the form `piece`, planted before the first start (Harness.piece): the form in which the
+    leg's assertions were validated."""
     h = Harness(root, 'A')
     big = Fixture(h.collector.sessions('--u8-a--') / 'big.jsonl', 'u8-a-big')
     small = Fixture(h.collector.sessions('--u8-a-small--') / 'small.jsonl', 'u8-a-small')
@@ -1801,14 +1804,15 @@ def run_a(root):
     published = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
     # Stage l5: down-036 (down-028 refuses while the word lists exist), down-031, down-028, down-027, down-026, then down-025, as
     # docs/operations.md orders them; 029's columns, which the earlier release ignores, stay (down-029 drops them, between
-    # down-031 and down-028).
+    # down-031 and down-028). No server is started after them (the docstring): the phase shows that the scripts apply
+    # in this order on the database of a streamed publication. The tokens' and the sessions' moves are not taken back.
     downs = [('036', 'chronicle/scripts/down-036-search-words.sql', "to_regclass('public.ch_search_words') IS NULL"),
              ('031', 'chronicle/scripts/down-031-annotation-partials.sql', "to_regclass('public.ch_annotation_partials') IS NULL"),
              ('028', 'chronicle/scripts/down-028-generation-lineage.sql', "to_regclass('public.ch_lineage_segments') IS NULL"),
              ('027', 'chronicle/scripts/down-027-window-reuse.sql', "to_regclass('public.ch_index_checkpoint_refs') IS NULL"),
              ('026', 'chronicle/scripts/down-026-staged-generations.sql', "to_regclass('public.ch_staged_generations') IS NULL"),
              ('025', 'chronicle/scripts/down-025-uploads.sql', "to_regclass('public.ch_uploads') IS NULL")][0 if STAGE == 'l5' else 5:]
-    with Phase(f'A7 down-{"/down-".join(n for n, _, _ in downs)} (S2 -> S1 rollback)'):
+    with Phase(f'A7 down-{"/down-".join(n for n, _, _ in downs)} (the scripts of the S2 -> S1 way back; no earlier release is started)'):
         env = dict(os.environ, PGPASSWORD=Path(DATABASE['passwordFile']).read_text().strip())
         for number, script, gone in downs:
             base = ['psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', LOCATION[1], '-U', DATABASE['user'], '-d', LOCATION[2], '-f', script]
@@ -1820,26 +1824,10 @@ def run_a(root):
             check(f'A7: down-{number} applies ({script.rsplit("/", 1)[1]}: its tables dropped, committed revisions and published generations kept)',
                   applied.strip().splitlines()[-1] == f'DOWN{number}.result|applied' and lines[f'DOWN{number}.result'] == 'preflight-complete'
                   and sql(f"SELECT {gone}") == [['t']] and one("SELECT published FROM ch_sources WHERE id=:'arg0'", session) == published, applied)
-    h.start('A-S1', s1)
-    with Phase('A8 S1 binary with workers: the same verdicts'):
-        check('A8: the S1 binary serves the same heads', h.head(session)['revision'] == 2 and h.source_revision(small_session) == 1 and h.published(small_session) == 1)
-        a8 = h.reads('A8', big, session, 2, targets=False)
-        if STAGE == 'prefix':
-            job_id, fence = one("SELECT id, fence FROM ch_jobs WHERE session_id=:'arg0' AND revision=2", session)
-            h.reader().call('jobs', 'retry', job_id, '--yes', '--auth', 'session')
-            h.wait('A8 retried job claimed', lambda: one("SELECT state='Failed' AND fence>:'arg1'::bigint FROM ch_jobs WHERE id=:'arg0'", job_id, fence) == 't')
-            h.budget_verdict('A8 (S1, retried)', session, 2)
-        else:
-            check('A8: the S1 binary keeps the streamed publication: the head job Complete, its generation published',
-                  h.jobs(session)[-1]['state'] == 'Complete' and one("SELECT published FROM ch_sources WHERE id=:'arg0'", session) == published)
-            a8_search = h.search_outcome('semantic', ANN_PROBE_QUERY)
-            check(f'A8: the S1 binary answers a semantic search with the session ({a8_search["seconds"]} s)',
-                  a8_search['outcome'] == 'ok' and session in json.dumps(a8_search.get('result')), a8_search.get('error'))
-    s1_summary = h.stop()
     h.stub.stop()
     return dict(fixture=big.summary(), small=small.summary(), heads=dict(first=first, appended=head, small=small_head), smallJob=small_job, indexing=a5,
-                jobs=h.jobs(session), budget=h.budget, walPerRawByte=wal, reads=dict(S2=a6, S1=a8), downloads=a6_downloads,
-                servers=[x for x in (uploads, s2, s1_summary) if x])
+                jobs=h.jobs(session), budget=h.budget, walPerRawByte=wal, reads=dict(S2=a6), downloads=a6_downloads,
+                servers=[x for x in (uploads, s2) if x])
 
 
 def run_b(root):
@@ -2262,9 +2250,9 @@ def run_e(root):
     """Gate O (test-main-collector.sh, unchanged) against this tree's server: the server at the default heap, -XX:+PrintGC and
     probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc.
     On an embedding space of the form `piece`, planted before gate O's start of the server, the leg's first
-    (plant_piece): test-raw-compat.sh then starts the base server, a release before the stored forms, which is started
-    on no database with a space of the form `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md,
-    SV.R23), so the way back that it makes is of a database without one."""
+    (plant_piece): the form in which the leg's assertions were validated. test-raw-compat.sh, which follows, starts
+    this tree's server alone since its half with the base server was retired: the leg starts no server of another
+    release."""
     node, entry = packaged(os.environ['MAIN_COLLECTOR'])
     assert shutil.which('git') is not None, 'git on PATH (the collector reads repositories)'
     server_log, probe, probe_stop, collector_log = root / 'server-E.log', root / 'probe-E.txt', root / 'probe-E.stop', root / 'collector-E.log'
@@ -2339,8 +2327,8 @@ exit "${{PIPESTATUS[0]}}"
           f'{probe_summary.get("maxMs")} ms), none was missing for more than {probe_summary["allowedGapMs"]} ms (longest {probe_summary["maxGapMs"]} ms), '
           f'and the probe outlived the server', probe_summary['maxGapMs'] is not None and probe_ok(probe_summary), probe_summary)
     check('E: no out-of-memory on either side', server['outOfMemory'] == 0 and not collector['outOfMemory'], (server, collector))
-    # R2's raw read compatibility on the same owned database after gate O: tree server × base CLI, base server × tree
-    # CLI, tree × tree byte-exact (its own servers, serve-standby, one after the other).
+    # R2's raw read compatibility on the same owned database after gate O: tree server × base CLI, and tree × tree
+    # byte-exact (its own server, serve-standby).
     compat_started = time.monotonic()
     compat = subprocess.run(['bash', 'chronicle/scripts/test-raw-compat.sh'], env=dict(os.environ, CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=1800)
