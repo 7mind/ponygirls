@@ -3,11 +3,13 @@
 // spec §8 items 1–5, 7 and 9. Every scene pauses the page clock before loading: debounce, polling, hint and reconnect timers
 // fire only when a case advances the clock, so "nothing was sent" is asserted after advancing it (reliability report §7).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { Goal50Fixture, api } from './goal50-fixture.mjs';
 import { advanceClock, advanceClockUntil, connectionConfig, pauseClock, retryBudgetMillis } from './fixture.mjs';
+import { SYNTAX_HELP, helpParagraphs } from './search-syntax-text.mjs';
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH; tests never download browsers.');
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0, watch: null }, logLevel: 'error' });
 await server.listen();
@@ -371,6 +373,23 @@ try {
     await context.close();
   });
 
+  await run('the Search syntax help reads as the owner confirmed it; the note of a bounded result follows it and says "per distinct term"', async () => {
+    const { context, page, fixture } = await scene(undefined);
+    await button(page, 'Search syntax').click();
+    assert.deepEqual(await helpParagraphs(page), SYNTAX_HELP, 'a list without a bounded result shows the paragraphs of the help alone');
+    await page.keyboard.press('Escape');
+    await archiveRead(page, fixture, () => submit(page, '(original source) mode:hybrid'));
+    await counter(page).filter({ hasText: /^1 conversation · all loaded$/ }).waitFor();
+    await button(page, 'Search syntax').click();
+    const bounded = 'This result uses up to 1000 authorized published chunks per distinct term before session deduplication, not a row limit. Its total is exact under those bounded candidate sets. Text also matches whole words in published passages and metadata.';
+    assert.deepEqual(await helpParagraphs(page), [...SYNTAX_HELP, { text: bounded, code: [] }], 'the note is the last paragraph');
+    await context.close();
+  });
+  await run('a row of the list is rendered as it was before the texts of terms: its markup, byte for byte', async () => {
+    const { context, page } = await scene(undefined);
+    assert.equal(`${await rows(page).first().evaluate(element => element.outerHTML)}\n`, readFileSync(new URL('./golden/archive-row.html', import.meta.url), 'utf8'));
+    await context.close();
+  });
   await run('the table options menu is keyboard operable, closes on Escape or focus elsewhere and reads nothing', async () => {
     const { context, page, fixture } = await scene(fixture => { fixture.archiveRowCount = 3; });
     const trigger = button(page, 'Conversations table options'), menu = page.getByRole('menu', { name: 'Conversations table options', exact: true }), before = fixture.calls.length;
