@@ -39,8 +39,13 @@
 #                 space is (the model, its revision, the dimensions, whether they are sent, the two prefixes, the
 #                 normalization: ponygirls.retrieval.EmbeddingSpace) the revision is the one that names other vectors
 #                 of the same shape, so the two servers differ in no width, no index of other dimensions and no request.
-#                 Such a start registers the new space in the form `text` and retargets the owners. The texts then close
-#                 the way back, and the expected end is `closed`, exit 3: the texts' answer, and no failure.
+#                 Such a start registers the new space in the form `text` and retargets the owners. What the texts say
+#                 of the way back then depends on the previous release. Where it is a release before migration 043
+#                 (or, for the retargeting, before 040) they close the way back, and the expected end is `closed`,
+#                 exit 3: the texts' answer, and no failure. Where it has those migrations too they close nothing:
+#                 the previous server's first start under its own identity, at step 3, is a return to the earlier
+#                 model and retargets the owners back, its start at step 5 finds them there, the run goes on to step
+#                 6, where this release's start changes the model once more, and the expected end is `passed`.
 # The rehearsal of a rollout takes `same-model` for a release that keeps the model, and `model-change` for the release
 # whose first start changes it.
 #
@@ -447,6 +452,25 @@ def main():
 
         mint = {}
 
+        def spaces(step):
+            read = psql('-At', '-F', '|', '-c', 'SELECT id, vector_form FROM ch_embedding_spaces ORDER BY 1')
+            record(f'step {step}: the registered embedding spaces (id|form)', read.stdout.split() if read.returncode == 0 else read.stderr.strip()[:300])
+
+        def change_records(step):
+            """Under model-change, after a start: what the database holds of the stored forms' relations, of retargetings,
+            of the owners' targets and of the jobs."""
+            for label, statement in (
+                    ('the tables of `text` spaces and the vector indexes over the search rows',
+                     "SELECT relname FROM pg_class WHERE relnamespace='public'::regnamespace AND (relname ~ '^ch_text_(vectors|pieces)_[0-9a-f]+$' OR relname ~ '^ch_search_hnsw_d[0-9]+$') ORDER BY 1"),
+                    ('the retargetings that the database records (earlier profiles|owners|jobs ended|jobs queued|failures carried|runs continued|chains dropped)',
+                     'SELECT earlier_profiles,owners,jobs_ended,jobs_queued,failures_carried,runs_continued,chains_dropped FROM ch_embedding_space_changes ORDER BY id'),
+                    ('the owners\' targets (owner|the embedding space of the target profile|its form|the target\'s epoch)',
+                     'SELECT t.owner,p.embedding_space,e.vector_form,t.epoch FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile '
+                     'JOIN ch_embedding_spaces e ON e.id=p.embedding_space ORDER BY 1'),
+                    ('the jobs (state|error|how many)', "SELECT state,coalesce(error,''),count(*) FROM ch_jobs GROUP BY 1,2 ORDER BY 1,2")):
+                read = psql('-At', '-F', '|', '-c', statement)
+                record(f'step {step}: {label}', read.stdout.split('\n')[:-1] if read.returncode == 0 else read.stderr.strip()[:300])
+
         def receipt(step, who):
             """The receipt of token 2's mint as a CLI reads it: recorded at every step. The texts' sentence on receipts
             across the tokens' move ("a receipt keeps naming the token that executed it") is of a mutation that a token
@@ -510,22 +534,13 @@ def main():
             told(tokens_move, 'step 2: token 1 and the configured token are listed with their creation times of step 1, kept to the microsecond',
                  all(at_2[identifier]['createdAt'] == to_microsecond(at_1[identifier]['createdAt']) for identifier in (first, ingest_id)), times(at_2, (first, ingest_id)))
             receipt(2, 'this')
-            spaces = psql('-At', '-F', '|', '-c', 'SELECT id, vector_form FROM ch_embedding_spaces ORDER BY 1')
-            record('step 2: the registered embedding spaces (id|form)', spaces.stdout.split() if spaces.returncode == 0 else spaces.stderr.strip()[:300])
+            spaces(2)
             ledger('step 2: the ledger of migrations after this release\'s start')
             if MODEL_CHANGE:
                 declared = [json.loads(path.read_text())['embedding'] for path in (previous_config, this_config)]
                 record('step 2: the keys in which this server\'s declared embedding identity is another than the previous server\'s',
                        [key for key in DECLARED_IDENTITY if declared[0].get(key) != declared[1].get(key)])
-                for label, statement in (
-                        ('the retargetings that the database records (earlier profiles|owners|jobs ended|jobs queued|failures carried|runs continued|chains dropped)',
-                         'SELECT earlier_profiles,owners,jobs_ended,jobs_queued,failures_carried,runs_continued,chains_dropped FROM ch_embedding_space_changes ORDER BY id'),
-                        ('the owners\' targets (owner|the embedding space of the target profile|its form|the target\'s epoch)',
-                         'SELECT t.owner,p.embedding_space,e.vector_form,t.epoch FROM ch_owner_targets t JOIN ch_index_profiles p ON p.profile=t.profile '
-                         'JOIN ch_embedding_spaces e ON e.id=p.embedding_space ORDER BY 1'),
-                        ('the jobs (state|error|how many)', "SELECT state,coalesce(error,''),count(*) FROM ch_jobs GROUP BY 1,2 ORDER BY 1,2")):
-                    read = psql('-At', '-F', '|', '-c', statement)
-                    record(f'step 2: {label}', read.stdout.split('\n')[:-1] if read.returncode == 0 else read.stderr.strip()[:300])
+                change_records(2)
             text_spaces = sql(TEXT_SPACE) if 43 in difference else []
             closed = [f'an embedding space of the form text is registered: {row}' for row in text_spaces]
             if 40 in difference:
@@ -559,6 +574,9 @@ def main():
                 record('step 3: what the previous release\'s start changed of the schema public and of the tables\' row counts',
                        changed(before, after) if isinstance(before, list) and isinstance(after, list) else f'not read: {before if isinstance(before, str) else after}')
                 ledger('step 3: the ledger of migrations after the previous release\'s start')
+                if MODEL_CHANGE:
+                    spaces(3)
+                    change_records(3)
 
             # 4. The ways back that the difference requires, the newest first.
             for number in required:
@@ -568,6 +586,9 @@ def main():
 
             # 5. The previous server again.
             start(5, 'previous-3', PREVIOUS_SERVER, previous_config, 'the previous server starts' + (' after the ways back' if required else ' again'))
+            if MODEL_CHANGE:
+                spaces(5)
+                change_records(5)
             carried(5, 'previous', sessions_move)
             for name in ('A', 'B'):
                 reads(5, 'previous', name)
@@ -589,6 +610,9 @@ def main():
 
             # 6. This server again.
             start(6, 'this-2', THIS_SERVER, this_config, 'this server starts again')
+            if MODEL_CHANGE:
+                spaces(6)
+                change_records(6)
             for who in ('this', 'previous'):
                 carried(6, who, sessions_move)
             for who in ('this', 'previous'):
