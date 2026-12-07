@@ -19,7 +19,8 @@ with a status for every source that gave none.
 These are the first two units of the tool (`docs/drafts/20261206-1215-session-index-and-recall-proxy.md`,
 section 5): the core with the two local sources, and three remote ones. Its pane `/recall` is a third unit
 ([below](#the-pane-recall)), Blabber as a source a fourth, and the local index of Pi sessions as a source a fifth
-([below](#the-session-index)), and reading a hit through `recall` itself a sixth ([below](#reading-a-hit)).
+([below](#the-session-index)), reading a hit through `recall` itself a sixth ([below](#reading-a-hit)), and that
+index's ranking by meaning and words, as the source's mode `hybrid`, a seventh.
 
 ## The tool
 
@@ -180,6 +181,12 @@ Each adapter reads the text of its tool's answer and checks its form, down to wh
 an offset below 0, a revision below 1 or a digest that is not 64 lowercase hexadecimal digits is no coordinate
 that the tool's `read` takes. An answer in another form, or in another mode than the one asked, is `unreadable`.
 
+The Historian's `hybrid` through `recall` is tested with the real tool and the scripted embedding service of the
+Historian's own tests (`tests/ranked.test.mjs`): the ranking it gives while its leg by meaning is not whole comes
+with the tool's note, the whole one without, and every hit's read line is read by the tool. `semantic` is not
+asked of the Historian: it ranks by words and meaning together and has no ranking by meaning alone, so that mode
+is not applicable, and `hybrid` is not put in its place.
+
 ### The session index
 
 The third local source: the index of this host's Pi session files, through the tool `session_recall` of
@@ -190,7 +197,8 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
 |---|---|
 | Without a mode, `lexical` | the tool's `words`: every word of the query within one passage. It has no operators: a quote and a minus are no words, and a word after a minus must be there like any other |
 | `literal` | the tool's `literal`: the exact text, case-sensitive |
-| `semantic`, `hybrid` | not offered: it matches words and exact text, not meaning. The source is not applicable, and no other mode is put in the place of the chosen one |
+| `hybrid` | the tool's `hybrid`: a ranking of the conversation, without tool calls and results, by meaning and by words together. Its answer is another form, read as below. Where the tool does not answer the mode, that is the source's failure |
+| `semantic` | not offered: the tool has no ranking by meaning alone. The source is not applicable, no call is made, and no other mode, `hybrid` neither, is put in the place of the chosen one |
 | `scope` | passed as it is: `project` is the project of the session's working directory as the tool itself tells it (it asks Git), subagents' sessions included; `all` every project of the host |
 | `after`, `before` | passed as they were written: the tool reads the forms that `recall` takes, on a session's start, `after` with its instant and `before` without. The heading says what the tool was asked for |
 | `limit` | passed; the first page only, without a view |
@@ -214,6 +222,34 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
   the count that is not exact with its candidates; then how far the index is; last that this session is counted.
   The hits of such an answer are shown: the tool gives them as hits. With no hit the source is `empty` with the
   same note, so "empty" beside "the index has not read 31 session files yet" is not "nothing found".
+- **The answer of mode `hybrid` is a ranking, and no count of matches** (`details.kind` `ranked`). It is read as
+  strictly as the other form, and only where `hybrid` was asked: a ranking under another mode, or a count of
+  matches under `hybrid`, is `unreadable`.
+  - The heading has no count of hits. It says what the tool says: `2 of 9 sessions of a ranking (those of its best
+    15 passages, of at most 100; a ranking is no count of matches)`, the hits of this page first. Another question
+    with the same figures is not "as many matches". The core carries this as a reading's `ranking`, a text of at
+    most 160 characters (`RANKING_MAX_CHARS`) that stands where a count would; such a reading has no total.
+  - A hit is a hit of the other form, always of the conversation, with a read line of its `session` and `place`.
+    After the kind it says its share of the ranked passages: `its one ranked passage` or `the best of its 3
+    ranked passages`.
+  - The heading's `searched` begins `the conversation, without tool calls and results, of`: what the mode by
+    words finds in a tool call, this mode does not look at.
+  - The note has, in this order and each only where it applies: that the index is not built; that it has not read
+    session files; that the conversation is not all embedded, with the worker's last count and its age (`the
+    conversation is not all embedded, so some passages rank by words alone: 40 had no vector 12 s ago`; the count
+    is the worker's last and may be 0 while new passages wait; before a first count, `they are not counted yet`);
+    how many embedded passages of the sessions asked about the ranking by meaning was made without, because the
+    saved graph does not hold them yet; that the index is removing what it holds of files; that this session is
+    one of the sessions of the ranking. The first three are whole within the note's 300 characters with every
+    figure at its longest.
+  - A ranking without a hit is the source's `empty`, with the same note.
+  - Where the tool does not answer the mode, it gives an error with its reason, and the source is among those
+    that could not be searched, with that reason as one bounded line: no embedding service in the account's
+    search settings, nothing to rank with yet, a query that could not be embedded (a failing or late service,
+    another model than the vectors are of), a page beyond the ranking. `recall` shows no hit then and asks in no
+    other mode: `- Session index (sessions): failed; Not answered: mode "hybrid" is not available: no embedding
+    service is configured in this account's search settings; modes "words" and "literal" need no embedding
+    service.`
 - **A question that the tool ended at its own bound is the source's `timed out`**; a refusal and any other error
   are its failure, with the tool's reason. Neither has hits. An answer whose search the tool ended before it gave
   a single hit of the page is `timed out` as well. Its reason is made of the same clauses as a note, in the same
@@ -353,7 +389,7 @@ services' own documents and were not recorded.
 are made by the on-demand leg:
 
 ```bash
-nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber] [sessions]
+nix/pkg/pi-extensions/ponygirls-recall/tests/real/record.sh [haystack] [chronicle] [manure] [blabber] [sessions] [sessions-ranked]
 ```
 
 For each service it builds that service's server from this repository (`.#<service>.nativeArtifact`), starts it on
@@ -393,6 +429,19 @@ registered there, and the answer of `recall`). The cases are `tests/sessions-cas
 need the tool's clock to end a comparison or a ranking part of the way, which a session cannot arrange: candidates
 not compared beside an exact count, and a search ended before its first hit. They are tested on a recorded answer
 with those members set, as the session index's own tests produce them (`exactness.test.ts`, `find.test.ts`).
+
+`sessions-ranked` records the tool's mode `hybrid` into a fixture of its own (`tests/real/sessions-ranked.mjs`,
+cases `tests/ranked-cases.mjs`). The account's search settings name the scripted embedding service of the session
+index's own tests (`../ponygirls-session-index/tests/meaning-support.ts`), in which a few words mean the same; two
+more sessions say `golf` and `hotel`, and the question `the fairway of the lodging` shares no word with them. The
+script waits until the worker has embedded the conversation and saved its graph, records the cases with every
+hit's read call, and then: a page beyond the ranking; an answer while a session written just now is not embedded
+(the service is slowed); the query refused by a failing service and by a service of another model; a session
+whose account names no service; and a session whose service never answers for documents, so that there is nothing
+to rank with. One state it does not produce: passages that have a vector and are not in the saved graph
+(`notRanked` above 0) lasted for no question in three attempts with a slowed service. That member is tested on a
+recorded answer with it set, as the session index's own test of the tool's text has it. This fixture holds the
+tool's words of the mode and must be recorded again when they change.
 
 Everything a run makes is under one directory of `$XDG_RUNTIME_DIR`, the cluster included, and is removed when the
 run ends; the links to the packages that the extensions resolve are in `nix/pkg/pi-extensions/node_modules`
@@ -531,4 +580,12 @@ program.
   session texts of any length and shape; availability; the constants of the two bounds and the recorded
   durations; and real Pi with the session index and `recall`, switched on (the worker indexes the fixture, one
   `recall` has the group, each read line is called against the real tool, the pane has its row) and switched off.
+- `ranked.test.mjs`: the modes by meaning. The real `historian_recall` with the scripted embedding service of
+  the Historian's own tests: `hybrid` through `recall` (a partial ranking with its note, then the whole one, each
+  read line read by the tool), `semantic` not asked of it, and its refusal without a service. The session index's
+  ranking: the recorded answers and refusals of the real tool in mode `hybrid` and their read calls; the mapping;
+  the heading without a count and the note in each state, in its order and within its cut; each member of a wrong
+  form; the refusals as failures without a hit; the layout against session texts; the core's bound of a
+  ranking's text; and the one difference in what a model reads of `recall`. (The refusal without an embedding
+  service through real Pi is in `sessions.test.mjs`.)
 - `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.
