@@ -136,7 +136,7 @@ def cluster():
     if FORM == 'piece':
         # Before the server's first start, the space's row as the release before the forms registered a space: in that
         # release's registry (migration 007's table, which has no column of forms), by its statement, which names no
-        # form (IndexProfiles.register at 1936d9ca7). The start finds the space registered, migration 042 gives the
+        # form (IndexProfiles.register at 1936d9ca7). The start finds the space registered, migration 043 gives the
         # row the form piece, and the start builds the index over the search rows. Without the row a start registers
         # the space in the form text.
         psql("CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);"

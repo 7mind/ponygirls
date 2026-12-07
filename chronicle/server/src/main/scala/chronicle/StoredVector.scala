@@ -8,7 +8,7 @@ import java.util.UUID
 /** The stored form of an embedding space's vectors, decided in this one place
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R25, which takes the place of U7.R29 of
   * docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md). A space has one form, recorded with its row
-  * for good (`ch_embedding_spaces.vector_form`, migration 042, SV.R1): [[StoredVector.Piece]] for every space that
+  * for good (`ch_embedding_spaces.vector_form`, migration 043, SV.R1): [[StoredVector.Piece]] for every space that
   * was registered without a form, [[StoredVector.Text]] for a space whose row says `text`. A value of this type
   * answers, for one space, what the start and the statements that write, copy, read, test, rank, clear and erase its
   * vectors take from the form.
@@ -21,7 +21,7 @@ import java.util.UUID
   * Where in its transaction (the same section, A10). A start of another process locks tables exclusively at every
   * start, in one transaction and in the order of its migrations, and keeps each to that transaction's end:
   * ch_chunks first (migration 001), ch_generations (008) and the registry's ch_index_profiles (011) among those
-  * after it; the registry's ch_embedding_spaces at the first application of migration 042 alone. A transaction
+  * after it; the registry's ch_embedding_spaces at the first application of migration 043 alone. A transaction
   * that holds one of them and then asks for one that the start locked earlier waits for the start while the start
   * waits for it, and PostgreSQL ends one of the two. So a transaction that the release before the forms had asks
   * for those tables in the order in which it asked for them in that release, on a space of either form. A read of
@@ -36,7 +36,7 @@ sealed trait StoredVector {
 }
 object StoredVector {
   /** The names of the stored forms that this release serves, as the row of an embedding space names the form of the
-    * space's vectors in `ch_embedding_spaces.vector_form` (migration 042): those of [[Piece]] and of [[Text]]. A
+    * space's vectors in `ch_embedding_spaces.vector_form` (migration 043): those of [[Piece]] and of [[Text]]. A
     * start refuses a database in which a space of a form that is not listed here, or of no recorded form, is
     * registered ([[PostgresLifecycle]]; the specification's section 17, A6); a release that serves a further form
     * lists its name here. */
@@ -90,7 +90,7 @@ object StoredVector {
     val pieces = s"ch_text_pieces_$suffix"
     /** The index of the references by the owner and the key. */
     val piecesIndex = s"${pieces}_text"
-    /** The row trigger of the reference table that queues the key of each reference that goes (migration 042's
+    /** The row trigger of the reference table that queues the key of each reference that goes (migration 043's
       * `ch_queue_text_erasure`, SV.R18). */
     val trigger = s"${pieces}_removed"
     /** The type to which a statement casts a vector that it is given as a parameter. */

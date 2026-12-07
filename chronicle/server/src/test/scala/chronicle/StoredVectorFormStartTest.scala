@@ -2,7 +2,7 @@ package chronicle
 
 /** A start on PostgreSQL refuses a database in which an embedding space is registered whose vectors are stored in a
   * form that the release does not know ([[PostgresLifecycle]], the gate of the stored forms). The form of a space is
-  * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 042 makes
+  * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 043 makes
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R23). This release knows the forms `piece`
   * and `text`, and the gate stays for a form of a later release (that specification's section 17, A6): the cases have
   * `later` and `still-later` for forms that no release knows. The fixture's start leaves the column as the migration
@@ -14,7 +14,7 @@ final class StoredVectorFormStartTest extends munit.FunSuite {
   import IdentityCases.{command,declared,json,scenario,written}
   override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.DurationInt(5).minutes
   /** The migration that makes the column: its text, as a start applies it. */
-  private val migration: String = scala.util.Using.resource(getClass.getResourceAsStream("/042_text_vectors.sql"))(stream => scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  private val migration: String = scala.util.Using.resource(getClass.getResourceAsStream("/043_text_vectors.sql"))(stream => scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
   /** The column of a release later than this one, which knows a third form: without the check of the two. */
   private val unchecked="ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece'"
   /** The column of a release that this one knows nothing of: a row need name no form. */

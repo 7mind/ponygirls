@@ -1236,7 +1236,7 @@ class Harness:
         each search row, the vector index over the search rows), planted before the run's first start on its new
         database. The space's row is written as the release before the stored forms registered a space: into that
         release's registry (migration 007's table, which has no column of forms), by its statement, which names no form
-        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 042 gives the
+        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 043 gives the
         row the form `piece`: the form of every deployed archive until its first model change. Without the row a start
         registers the space in the form `text` (no vector in a row, no index over the search rows). For the legs whose
         own SQL reads and counts the vectors of rows, B and H; and for the legs that start the server of a release

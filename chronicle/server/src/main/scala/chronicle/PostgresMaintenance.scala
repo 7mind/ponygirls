@@ -49,7 +49,7 @@ import scala.concurrent.duration.FiniteDuration
   * and the pass goes on: so it waits for that owner's publication batches in flight, and they for nothing of it.
   * Granted the lock, it reads the space's row and then, in one statement, the queue's rows of its owner, the space's
   * reference table and the owner's vector rows, which only that owner's batches lock, and those wait behind it. A
-  * start locks none of those tables exclusively but in the transaction that creates them (migration 042 the queue
+  * start locks none of those tables exclusively but in the transaction that creates them (migration 043 the queue
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
 final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) extends StorageMaintenance {

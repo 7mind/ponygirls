@@ -50,7 +50,7 @@ final class RetryFailedJobsTest extends munit.FunSuite {
           val sql=Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)
           Using.resource(c.createStatement())(_.execute(sql))
         }
-        // The registry as migration 042 leaves it: with the form of a space.
+        // The registry as migration 043 leaves it: with the form of a space.
         Sql.exec(c,"ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece' CHECK(vector_form IN('piece','text'))")
         IndexingPreferenceSql.initialize(c)
         db.profiles.register(c); nextCatalog.register(c)
