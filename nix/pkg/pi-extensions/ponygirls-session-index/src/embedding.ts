@@ -3,7 +3,6 @@ import {
   type EmbeddingConfiguration, type EmbeddingFailure, type EmbeddingService, type GraphFiles, type GraphSavePolicy, type HoldReason, type SearchIndex, type SemanticWriter,
   type TextSource, type WorkBudget,
 } from '@ponygirls/pi-search';
-import { digestOf } from './parts.ts';
 import type { PartRead } from './session-index.ts';
 
 // The conversation's vectors, as the worker keeps them: the engine's semantic writer over the conversation index,
@@ -82,13 +81,14 @@ export interface EmbeddingPorts {
   readonly halted: AbortSignal;
 }
 
-/** A chunk's document is embedded as the text that reads back under its key, redacted as it was indexed. A part
- *  that can no longer be read back, or reads back as another text, is not embedded. */
+/** A chunk's document is embedded as the text that reads back under its key, redacted as it was indexed: `read`
+ *  gives a text only where it is the one that the index holds a digest of. A part that can no longer be read
+ *  back is not embedded. */
 export function textsOf(read: (key: string) => PartRead | null): TextSource {
   return {
-    text(key, digest) {
+    text(key) {
       const part = read(key);
-      return part !== null && digestOf(part.text) === digest ? part.text : null;
+      return part === null ? null : part.text;
     },
   };
 }
