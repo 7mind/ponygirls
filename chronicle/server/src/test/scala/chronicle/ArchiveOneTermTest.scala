@@ -17,8 +17,13 @@ import scala.concurrent.duration.*
   *
   * A case that asserts membership by words arranges, as ArchiveWordSearchTest does, that no window selects a session
   * under test: one session of the reader ([[filler]]) holds more pieces than a window, each nearer to every term's
-  * vector than any piece under test. */
-final class ArchiveOneTermTest extends munit.FunSuite {
+  * vector than any piece under test.
+  *
+  * The cases run once for each stored form of the configured embedding space
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26 as its section 17 amends it, A21): the form
+  * `text`, in which a start of this tree registers a space, and the form `piece`, on which the unit of these cases
+  * was built and is deployed. */
+abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** The vector of every term. */
   private val west=List(-1.0,0.0,0.0)
@@ -28,7 +33,7 @@ final class ArchiveOneTermTest extends munit.FunSuite {
   private val absent="absentterm"
   /** The owner's search of 2026-12-07. */
   private val sentence="which sessions worked on code quality reviews through lenses and subagents"
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
   private def snapshot(title: String,texts: List[String]): IngestRequest = {
     val base=Fixtures.snapshot()
     val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
@@ -64,7 +69,7 @@ final class ArchiveOneTermTest extends munit.FunSuite {
   private def rows(s: PostgresStore,expression: String): List[ArchiveRow] = browse(s,query(expression)).rows
   /** The corpus of a membership case: the filler, which the window of every term selects and nothing else. */
   private final class Corpus(val s: PostgresStore) {
-    val filler: UUID = ArchiveOneTermTest.this.filler(s)
+    val filler: UUID = ArchiveOneTermCases.this.filler(s)
     def windowAlone(): Unit = assertEquals(rows(s,absent).map(_.head.id),List(filler),"the window of a term selects the filler alone")
     /** The sessions an expression selects beside the filler. */
     def found(expression: String): Set[UUID] = rows(s,expression).map(_.head.id).toSet-filler
@@ -380,9 +385,9 @@ final class ArchiveOneTermTest extends munit.FunSuite {
   }
   /** Expressions whose every term has one item, with the digest of what the tree before terms (aff4db316) sent for each
     * over this case's corpus. A digest that differs is printed with its expression. That tree's statements are of
-    * vectors stored with each piece, so the case's store states the stored form `piece`: in a space of the form
-    * `text`, as a new database's is on this tree, the window of a term is another statement
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
+    * vectors stored with each piece, so the case's store states the stored form `piece`, in the class of either
+    * form: in a space of the form `text`, as a new database's is on this tree, the window of a term is another
+    * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
   private val oneItemTerms=List(
     "needle" -> "7c67f0bde08a144278374eeffd9062845e14634d1f0e1e6af275f0df2fd1da87",
     "\"copper bridge\"" -> "f1c543e5c4abe877e661a693eb423882782b60def3c89c31497f60d60b71f6a3",
@@ -480,3 +485,5 @@ final class ArchiveOneTermTest extends munit.FunSuite {
     }
   }}
 }
+class ArchiveOneTermTest extends ArchiveOneTermCases(SpaceForm.Text)
+class ArchiveOneTermPieceTest extends ArchiveOneTermCases(SpaceForm.Piece)
