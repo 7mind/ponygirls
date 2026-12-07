@@ -17,6 +17,8 @@ const ACTIVITY_FACT: Readonly<Record<Setting, string>> = {
 const ORIGINS: readonly Origin[] = ['main', 'subagent'];
 const SECOND_MILLISECONDS = 1_000;
 const MINUTE_MILLISECONDS = 60 * SECOND_MILLISECONDS;
+const HOUR_MILLISECONDS = 60 * MINUTE_MILLISECONDS;
+const DAY_MILLISECONDS = 24 * HOUR_MILLISECONDS;
 /** How much of a text that a worker wrote (a failure, what it was doing) a fact shows. */
 const WORKER_TEXT_CHARACTERS = 300;
 /** The worker's `doing` while it waits for its next look, and while it reads session files into the index. */
@@ -203,8 +205,15 @@ function errors(state: PaneState): Fact[] {
 
 // --------------------------------------------------------------------------------------- the search by meaning
 
-/** A model's name is cut at this many characters, so that the fact keeps to two lines at 100 columns. */
+/** A model's name is cut at this many characters, as the confirmed mockup has it. */
 const MODEL_NAME_CHARACTERS = 24;
+/** An age of this fact in its largest unit alone from an hour on (`2h ago`, not `2h 13m ago`): the count with
+ *  its age then stays one line of 60 columns, and the fact two lines of 100, at any age. */
+function roughAgo(instant: number, now: number): string {
+  const elapsed = Math.max(0, now - instant);
+  if (elapsed >= DAY_MILLISECONDS) return `${Math.floor(elapsed / DAY_MILLISECONDS)}d ago`;
+  return elapsed >= HOUR_MILLISECONDS ? `${Math.floor(elapsed / HOUR_MILLISECONDS)}h ago` : ago(instant, now);
+}
 const NOTHING_TO_RANK = 'mode hybrid has nothing to rank with yet';
 const passages = (count: number): string => `${formatCount(count)} ${count === 1 ? 'passage' : 'passages'}`;
 
@@ -222,7 +231,7 @@ function embeddedSoFar(state: MeaningState, at: number): FactSegment[] {
   }
   // A count of none in a record that is not complete: text was put or removed, or another worker took the
   // lease, after that count. The words are the same: the count is of then.
-  return [{ text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${ago(recorded.countedAt, at)}`, state: failing ? 'attention' : 'running' }];
+  return [{ text: `${formatCount(recorded.unembedded)} of ${passages(chunks)} not embedded ${roughAgo(recorded.countedAt, at)}`, state: failing ? 'attention' : 'running' }];
 }
 
 /** The fact `Meaning`: off where no embedding service is configured; otherwise how far the embedding is, what
@@ -241,7 +250,7 @@ function meaningFact(reading: IndexReading): Fact | null {
   else if (model === null || graph === null || graph.saved === null) value.push({ text: NOTHING_TO_RANK });
   if (model !== null) value.push({ text: `model ${cutText(shown(model.name), MODEL_NAME_CHARACTERS)}, ${formatCount(model.dimensions)} wide` });
   if (graph !== null && graph.saved !== null) {
-    value.push({ text: `graph of ${formatCount(graph.saved.vectors)} vectors${graph.savedAt === null ? ' saved' : ` saved ${ago(graph.savedAt, reading.at)}`}` });
+    value.push({ text: `graph of ${formatCount(graph.saved.vectors)} vectors${graph.savedAt === null ? ' saved' : ` saved ${roughAgo(graph.savedAt, reading.at)}`}` });
     if (graph.newer > 0) value.push({ text: `${formatCount(graph.newer)} not in it yet` });
   } else if (graph !== null && graph.unusable !== null && graph.unusable !== 'not-saved') value.push({ text: `the saved graph cannot be used (${graph.unusable})`, state: 'attention' });
   return { label: 'Meaning', value };
