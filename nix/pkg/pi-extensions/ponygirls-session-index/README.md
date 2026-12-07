@@ -308,7 +308,7 @@ ranks in the groups of those files and in no other.
   conversation only: a text that stands in thinking, a tool call or a tool result is not found by this mode.
 - **Pages** are of the sessions of the ranking, asked with `offset` and `view` as the other modes' are. A page
   at or beyond the last session of the ranking is refused with that reason: the engine ranks 100 passages and
-  no more.
+  no more. An offset of 100 or more is beyond every ranking, and is refused so before the query is sent.
 - **What the ranking was made without** is said in two parts. *The graph's*: where passages of the sessions
   asked about have a vector that the saved graph does not hold and the question did not rank one by one, the
   answer says how many; that count is exact for the question (the page's `pending`). *The embedding's*: the
@@ -443,13 +443,22 @@ lowest priority, load 40 to 60;
 | A question in `hybrid`, of 50 | median 532 ms (project) and 621 ms (all), longest 1,811 ms |
 | A question in `words`, of 50 | median 321 ms (project) and 428 ms (all), longest 632 ms |
 
-- The memory is the graph's: a worker that embeds holds the whole graph while it holds the lease, at rest too.
-  A session that hosts the worker pays none of it in its own process, whose event loop was late by 1.1 ms at the
-  median and 1.2 ms at the 99th percentile while the worker embedded.
-- At rest the worker makes no step while the catalogue says complete. A look over the unchanged session files
-  costs about half a second of a processor every five seconds, as before this stage; each time text is put,
-  embedding it costs about 2.3 s more: a step, the engine's read of what lacks a vector, which reads the whole
-  store (0.7 s at this size), and the count that proves complete, which does so again.
+- **The memory at rest, about 1,000 MB, is made of two things.** About 600 MB is the graph, which a worker that
+  embeds holds whole while it holds the lease, at rest too: every vector as 2-byte floats and its links, as in
+  the file of 626 MB. The rest is the worker as it was before this stage: its resident memory was 394 to
+  429 MB in this run when the first look was over and nothing was embedded yet. A host without an embedding
+  service pays none of the graph: its worker opens no writer and loads no graph. A session that hosts the
+  worker pays none of either in its own process, whose event loop was late by 1.1 ms at the median and 1.2 ms
+  at the 99th percentile while the worker embedded.
+- **The processor at rest on a live host, 10 to 18 % of one, is made of two things.** The look over the session
+  files every pass: about half a second of a processor every five seconds at 13,448 files, some 9 to 10 % of
+  one, which every host with the switch on pays, with or without an embedding service, as before this stage.
+  And the steps for what sessions append: while the catalogue says complete the worker makes no step at all,
+  and each time text is put, embedding it costs about 2.3 s (a step, the engine's read of what lacks a vector,
+  which reads the whole store, 0.7 s at this size, and the count that proves complete, which does so again).
+  Text was put once in the 181 s of the one rest (10.5 %) and seven times in the other (18.1 %). A host without
+  an embedding service does not pay this second part. Both shares are reckoned from those two rests, not
+  measured apart.
 - **A step's time** (5 s) bounds what the graph takes in in one step, and with it how long a step lasts beside
   its request, the engine's read of a page, the count and a save. The first trial ran with 250 ms and stalled at a whole
   processor when few chunks were left: the engine's read of them outlasted a step, which then planned nothing
@@ -703,7 +712,7 @@ The worker needs `git` on its `PATH`, for the project of a working directory.
 - The settings' files (`src/settings.ts`): `indexedSetting`, `savedIndexedSetting`, `indexedPlace`,
   `writeIndexedSetting`; `registerSessionIndexPanes(pi, parts)` (`src/pane-command.ts`) registers the command
   and the overview's entry over a session's half.
-- The search by meaning: `rank(asking, question, meaning)` and `nodeMeaning(agentDirectory, root, expired)`
+- The search by meaning: `rank(asking, question, meaning)` and `nodeMeaning(agentDirectory, root, expired, now)`
   (`src/ranked.ts`); `meaningState`, `readMeaning`, `MEANING_THREAD` (`src/meaning-state.ts`);
   `conversationEmbedding(ports)` and `GRAPH_DIRECTORY` (`src/embedding.ts`); `Catalogue.embedding()`. A call's
   `details` in the mode `hybrid` is a `Ranked` (`src/question.ts`): `hits` with `passages`, `sessions`,

@@ -135,6 +135,9 @@ export async function rank(asking: Asking, question: Extract<Question, { kind: '
     if (status.graph === null || status.graph.mapped === null) {
       return notYet(status.graph === null || status.graph.unmapped === null || status.graph.unmapped === 'not-saved' ? 'no graph of the vectors is saved yet' : `the saved graph of the vectors cannot be used (${status.graph.unmapped})`);
     }
+    // A ranking holds no more sessions than passages: a page at or beyond the window is none of any ranking, and
+    // is refused before anything is asked of the service.
+    if (question.offset >= LEG_WINDOW) return { kind: 'refused', reason: `a ranking holds ${LEG_WINDOW} passages at most, and no more sessions than passages: there is no page at offset ${question.offset}` };
     const model = status.adopted.manifest.space.model;
     const files = new Map(eligible.map((file) => [groupOf(file.id), file]));
     // What the worker recorded of the embedding, read before the index is ranked and again after it: no question
