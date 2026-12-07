@@ -8,12 +8,15 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import {
   LEG_WINDOW, RECIPROCAL_RANK_CONSTANT, SEARCH_SETTINGS_FILE, SPACE_HEADER, embeddingService, manifestDocument, manifestId, nodeEmbeddingDependencies,
+  openSearchIndex, openSemanticReader,
   type EmbeddingConfiguration, type EmbeddingManifest, type EmbeddingService,
 } from '@ponygirls/pi-search';
 import { compareInstants } from '../src/dates.ts';
+import { GRAPH_DIRECTORY } from '../src/embedding.ts';
 import type { Filter } from '../src/question.ts';
+import type { Meaning } from '../src/ranked.ts';
 import type { Redaction } from '../src/redaction.ts';
-import type { SessionIndex } from '../src/session-index.ts';
+import { INDEX_DIRECTORIES, type SessionIndex } from '../src/session-index.ts';
 import { at, type Fixture } from './recall-support.ts';
 import { WHOLE_FILE, countedParts, isConversation } from './support.ts';
 
@@ -163,6 +166,21 @@ export function writeSettings(agentDirectory: string, service: ScriptedService):
   const configuration = configurationOf(service, agentDirectory);
   writeFileSync(join(agentDirectory, SEARCH_SETTINGS_FILE), JSON.stringify({ version: 1, embedding: configuration }));
   return configuration;
+}
+
+/** How many passages of the conversation index under `root` have a vector of the adopted model, counted now by
+ *  the engine (a join over every vector, which no reading of a pane pays): null where no model is adopted. */
+export async function vectorsNow(root: string, sources: Pick<Meaning, 'configured' | 'service' | 'files'>): Promise<number | null> {
+  const configuration = await sources.configured();
+  if (configuration === null) return null;
+  const conversation = openSearchIndex({ directory: join(root, INDEX_DIRECTORIES.conversation) });
+  try {
+    const reader = openSemanticReader({ index: conversation, service: sources.service(configuration), graphDirectory: join(root, GRAPH_DIRECTORY), dependencies: { files: sources.files } });
+    try {
+      const status = reader.status();
+      return status.adopted === null ? null : status.chunks - reader.unembedded({ kind: 'all' });
+    } finally { reader.close(); }
+  } finally { conversation.close(); }
 }
 
 /** The engine's own client. */
