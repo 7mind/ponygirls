@@ -995,23 +995,24 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   statement took 1,662 ms (a word in 3,010 passages under 1,000 sessions; the copy's times). The corrected statement has
   not been measured on production.
 - **A page of the search view refused by its byte budget.** One page of an archive search reads at most 256 KiB of
-  stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored
-  passage. On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word
-  search of the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages,
-  with `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows
-  such a request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission
-  is64KiB". Until the release that bounds a row's tags (unit U11 of the word-search specification) the bound also
-  refused a page of very large rows, whatever was asked. A row carried all of its conversation's tags, twice, and was
-  large by them: one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359, and three or
-  four of these on one page were refused. On 2026-12-07 a sentence typed into the search view was refused in those
-  words: the record shows `ArchiveSearch` with `read-budget` after 20.1, 21.7 and 21.0 s, and once after 1.8 s. That its
-  page held such conversations is inferred from the sizes of their rows; the page was not observed. From that release on
-  a row carries the first 32 of its conversation's tags, once, and `tag:` still finds a conversation by any of its tags.
-  In that release's test, whose eleven conversations have the tag counts of production's eleven with the most passages,
-  the page's rows are charged 24,666 bytes (the test's figure, not production's) and the search is answered; the release
-  has not run on production. A page is still refused when its rows and the passages it shows read more than the bound,
-  or when its result is over 128 KiB ("archive search result byte budget exceeded"). The bound is a constant of the
-  release, not configuration.
+  stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored passage.
+  On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word search of
+  the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages, with
+  `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows such a
+  request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission is64KiB".
+  Until the release that bounds a row's tags (unit U11 of the word-search specification) the bound also refused a page
+  of very large rows, whatever was asked. A row carried all of its conversation's tags, twice, and was large by them:
+  one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359, and by their sizes three or
+  four of these on one page exceed the bound (this text said so from 2026-12-05; such a page was not observed then). On
+  2026-12-07 a sentence typed into the search view was refused in those words: the record shows `ArchiveSearch` with
+  `read-budget` after 20.1, 21.7 and 21.0 s, and once after 1.8 s. That its page held such conversations is inferred
+  from the sizes of their rows; the page was not observed. From that release on a row carries the first 32 of its
+  conversation's tags, once, and `tag:` still finds a conversation by any of its tags. In that release's test, whose
+  eleven conversations have the tag counts of production's eleven largest rows (about 386 KB together there), the page's
+  rows are charged about 25 KB (a test's figure, not production's) and the search is answered; the release has not run
+  on production. A page is still refused when its rows and the passages it shows read more than the bound, or when its
+  result is over 128 KiB ("archive search result byte budget exceeded"). The bound is a constant of the release, not
+  configuration.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
@@ -1219,7 +1220,8 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
     ch_search_chunks USING gin(document)`. On a database without a relation of that name its start builds the index:
     inside the start's first transaction, not concurrently, with no bound of size, under the start's statement timeout
     (`databaseLimits.statementTimeoutMs`: 30 s in `chronicle/config.example.json` and in the reviewer's runs;
-    production's value was not read). Measured: on a small database that start took 394 ms and the index was there
+    production's configured value was not read, and the service's role there had `statement_timeout` 30 s when its
+    settings were read on 2026-12-06). Measured: on a small database that start took 394 ms and the index was there
     again. On a database whose index would be 277 MB (20,000 synthetic documents of 2,000 lexemes each) the start failed
     after 30.3 s, and after 3.3 s under a timeout of 3 s, twice: at each of three attempts, and each left nothing
     behind. The build alone, timed outside a start with PostgreSQL's default settings on the loaded host: 48 s for an
@@ -1228,8 +1230,11 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
     specification's O6 and the coordinator's brief for this text; a reading of another campaign, committed on
     2026-12-05, has 3,297,665,024 bytes
     (`docs/drafts/20261205-0030-embedding-models/production-readings/out/03-index-sizes.tsv`), by arithmetic 3,145 MB as
-    PostgreSQL prints sizes. No build of it was timed. So expect that the release before does not start on production
-    while no index of that name exists.
+    PostgreSQL prints sizes. No build of it was timed. The nearest figure from production is another index's: the GIN
+    index of the word lists (`ch_search_words_fts`: 6.08 million lists then, one for each search row) took about 7
+    minutes there on 2026-12-05, built by its script beside the serving release ([Word
+    lists](#word-lists-migration-036), "How long"). So expect that the release before does not start on production while
+    no index of that name exists.
   - *What the operator sees without the step.* A database that is "unavailable". The start fails, in the reviewer's test
     process as `chronicle.StorageFailure: database-unavailable` with SQLSTATE 57014, and nothing in the failure names
     the index. Only PostgreSQL's log has the cause: `canceling statement due to statement timeout`, with the statement
@@ -1249,7 +1254,10 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
 
     Measured: 2 min 54 s for the index of 277 MB, valid at its end, with no other session writing; a second build of the
     same index, beside which a start was tried, took 2 min 58 s. Not measured: the build at production's size, on
-    production's disks, and beside the service's writes.
+    production's disks, and beside the service's writes. As for the place index's build ([The place index of the word
+    lists](#the-place-index-of-the-word-lists-migration-042)): run no `ANALYZE` of the table by hand while the build
+    runs; there a manual `ANALYZE` ended a concurrent build with a deadlock error and left the index invalid (reproduced
+    for that index, on a small local table).
   - *While the build runs, start nothing.* Measured once: a start of this release, begun about 30 s into the build,
     waited at `002.sql`'s `CREATE INDEX IF NOT EXISTS ch_search_session` for the table's `SHARE` lock and failed after
     30.3 s with the same `database-unavailable` and SQLSTATE 57014; the build went on and ended valid. That a start
