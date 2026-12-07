@@ -13,7 +13,7 @@
 #
 # Every line `ok - ...` is an observation that is what this tree's document says; `DIFFERS - ...` is one that is not,
 # and the script then exits 1 after its last step. `by hand:` lines are the same comparison made by SQL or on the
-# capture, since the tool names a refusal by its code alone. About 4 minutes on a compiled tree (2026-12).
+# capture, since the tool names a refusal by its code alone. About a minute once the tree is compiled (2026-12).
 # From the repository root:
 #
 #   nix develop .#chronicle --command bash chronicle/eval/relevance/diagnostics-demo.sh [NEW_OUTPUT_DIRECTORY]

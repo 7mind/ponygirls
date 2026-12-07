@@ -124,6 +124,7 @@ On demand, not part of full verification; run them when you change what they gua
   [`scripts/compare-embedding-runtimes.py`](scripts/compare-embedding-runtimes.py), whose header has the
   invocation; run it on a GPU when the pin of the embedding runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
   `embedding-wheels.json`) changes;
+- the retrieval diagnostics' two steps end to end on an owned database, with what their checks refuse: [`eval/relevance/diagnostics-demo.sh`](eval/relevance/diagnostics-demo.sh), whose header has the invocation; run it when the tool, its report step, their document's block or the search statements they read change;
 - the relevance workflow's controlled real-server and live-provider legs: [`eval/relevance/README.md`](eval/relevance/README.md).
 
 ### Controlled search relevance experiments
