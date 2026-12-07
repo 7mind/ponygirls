@@ -1,0 +1,38 @@
+Two later runs on the private index that the trial of the search by meaning left, 7 December 2026, with the
+extension at commit 0abe95eb3 of unit X5 and the engine with its repair E3 (594f2147d). Numbers only.
+Before the first, the table `embedding` of that index's catalogue, which an earlier form of this unit's work had
+made without its column `holder` and which no version outside this unit ever wrote, was dropped by hand.
+
+A. scripts/experiments/session-index/meaning-rest.mjs --rest-seconds 180
+   The saved graph was the one a worker of this version had half built again (the trial's own graph file was of
+   the engine before its final form, and the final engine refuses such a file as "another-graph").
+
+1. a worker of this version on the index that the trial left: before the start, 345299 of 345842 chunks have a vector; saved graph generation 98, 161127 vectors, 184172 newer than it; recorded complete false; load 59.2 47.7 46.3
+   the worker recorded "complete" 544.5 s after its start (1.0 s to the lease); processor 428.4 s; resident 1007.2 MB
+   then 345947 of 345947 chunks have a vector; saved graph generation 107, 345947 vectors, 0 newer than it; 0 chunks without a vector at its count, which cannot be embedded; the graph's directory 627.0 MB
+   181 s while the host's sessions were written: the worker's processor 18.1 % of one; resident 1010.7 MB at most; load 15.8 29.5 38.0
+   the embedding went from complete to not complete 7 times (text was put or removed) and was not complete at 19 of 180 looks of this script; the worker's word in the lease: listing 3, waiting 177
+   told to stop: ended after 3.3 s with code 0; then 345989 of 345989 chunks have a vector; saved graph generation 108, 345989 vectors, 0 newer than it
+
+2. a second worker, on the graph that the first saved: before the start, 345989 of 345989 chunks have a vector; saved graph generation 108, 345989 vectors, 0 newer than it; recorded complete true; load 24.8 31.2 38.5
+   the worker recorded "complete" 11.8 s after its start (1.0 s to the lease); processor 6.2 s; resident 961.4 MB
+   then 345990 of 345990 chunks have a vector; saved graph generation 108, 345989 vectors, 1 newer than it; 0 chunks without a vector at its count, which cannot be embedded; the graph's directory 627.1 MB
+   181 s while the host's sessions were written: the worker's processor 10.5 % of one; resident 980.2 MB at most; load 21.6 26.7 35.4
+   the embedding went from complete to not complete 1 times (text was put or removed) and was not complete at 7 of 180 looks of this script; the worker's word in the lease: waiting 173, embedding 7
+   told to stop: ended after 3.8 s with code 0; then 346046 of 346046 chunks have a vector; saved graph generation 109, 346046 vectors, 0 newer than it
+
+B. scripts/experiments/session-index/meaning-step-budget.mjs --step-milliseconds 250 --step-vectors 1024
+   --bound-minutes 8 --questions 50
+   The step's time of the trial's stall, on the engine with its repair.
+
+a step of 250 ms and 1024 vectors; bound 8 min; load 26.3 27.4 35.3
+before: 346046 of 346046 chunks have a vector; saved graph generation 109, 346046 vectors, 0 newer than it; recorded complete true, 0 without a vector at the last count
+the worker recorded "complete": a step found nothing left, and the count agreed
+4 steps in 10.4 s to that wait; the longest time from one step's end to the next step's end, waits apart, 1585 ms; processor 7.5 s of this process, the looks at the session files and the stop's save with it
+after the stop: 346048 of 346048 chunks have a vector; saved graph generation 110, 346048 vectors, 0 newer than it; recorded complete true, 0 without a vector at the last count; load 26.6 27.4 35.1
+
+a question through the tool's own process (bound 4000 ms), no worker running: 50 questions a line, the names of 44 sessions in turn, first page of 10; load 26.6 27.4 35.1
+   hybrid, scope project: ms median 532, longest 1811; answered 50, refused 0, ended at the bound 0, failed 0
+   hybrid, scope all: ms median 621, longest 852; answered 50, refused 0, ended at the bound 0, failed 0
+   words, scope project: ms median 321, longest 557; answered 50, refused 0, ended at the bound 0, failed 0
+   words, scope all: ms median 428, longest 632; answered 50, refused 0, ended at the bound 0, failed 0
