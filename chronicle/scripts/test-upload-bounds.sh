@@ -6,7 +6,8 @@
 # 256 MiB, maxRawReadBytes default), -XX:+PrintGC, GET /api/versions probed every 100 ms from before the start to the stop
 # (asserted: every answer 200 within 1 s of monotonic time, never more than 200 ms without a probe, the probe alive at the
 # stop); PostgreSQL with production's current settings applied and checked (service role: statement_timeout 30 s,
-# lock_timeout 35 s, idle_in_transaction_session_timeout 60 s, work_mem 4 MB; max_wal_size 1 GB); the collector built from
+# lock_timeout 35 s, idle_in_transaction_session_timeout 60 s, work_mem 64 MB, the team deployment's by its chart and the
+# operations text, where the repository's PostgreSQL module defaults to 4 MB; max_wal_size 1 GB); the collector built from
 # this tree with --max-old-space-size=256 and --trace-gc straight to the server (asserted: --once exits 0 and leaves no
 # report-failed diagnostic); the CLI built from this tree, every call's peak RSS recorded; a loopback stub model server
 # (768 dimensions); synthetic Pi sessions generated in a private temporary directory; the owned database only. Every
