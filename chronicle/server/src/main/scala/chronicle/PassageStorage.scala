@@ -28,7 +28,8 @@ object PassageStorage {
     * that an explicit rebuild retired, tag rows). */
   val rowsPerStatement = 10000
   /** The bound of a unit of a retirement of search rows, in which each chunk loses its search row and, in the same
-    * statement, its vector (`unserve`). A generation's unit (`retireStep` without payload) takes at most this many
+    * statement, its vector or, in a space of the form `text`, its reference (`unserve`). A generation's unit
+    * (`retireStep` without payload) takes at most this many
     * chunks. A range's unit (`retireRangeStep`) takes at most this many consecutive ordinals of its origin, which is as
     * many chunks while the origin's ordinals are unique. The writer keeps them so: a piece's ordinal is a counter that
     * goes up by one a piece, its chunk's id is the name-based UUID of its run and that ordinal (ProblemPassages.applied),
@@ -75,7 +76,13 @@ object PassageStorage {
     * holds its retirement's row by then, is in no cycle of row locks: not with a purge, not with the operator's script
     * chronicle/scripts/clear-unserved-vectors.sql, not with another unit. The chunks passed over are those of `todo`
     * that are not in `free`, the kept ones among them: they keep their search rows and their vectors. A chunk that has
-    * neither is not in `todo`, and is neither locked nor written. */
+    * neither is not in `todo`, and is neither locked nor written.
+    *
+    * All of this is said of a space of the form `piece`. Where it says a chunk's vector, a space of the form `text`
+    * has the chunk's reference to its owner's vector of its text: `todo` selects by it ([[holds]]), and the last
+    * clause deletes it, which leaves its key in the queue of the vectors to erase (`unserve(stored)` below;
+    * docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16, SV.R18). The rule, the locks and what
+    * is passed over are the same in both forms. */
   private val unserve = """holding AS MATERIALIZED(SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
         JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
       WHERE m.origin=?),
@@ -590,7 +597,8 @@ object PassageStorage {
   }
   /** One unit of a superseded range's retirement: the origin's pieces [lo, lo+vectorRowsPerStatement) inside the pending
     * range starting at `lo` (found through ch_chunks (generation, ordinal)) lose their search rows and their vectors
-    * (`unserve`); the range shrinks, or goes once empty. The unit is bounded by that interval of ordinals, not by a
+    * (`unserve`; in a space of the form `text`, their references); the range shrinks, or goes once empty. The unit is
+    * bounded by that interval of ordinals, not by a
     * number of rows: `vectorRowsPerStatement` says when the two are the same and what happens when they are not.
     * Returns where the call continues; None when the range is done (its row deleted), and when the unit passed a chunk
     * over: the range's row then stays as it was, neither shrunk nor deleted, for the next call. A range has no guard of
@@ -614,8 +622,9 @@ object PassageStorage {
     case None => Sql.rows(c,"SELECT generation FROM ch_generation_retirements ORDER BY generation")(_.getObject(1,classOf[UUID]))
   }
   /** One unit of a retirement. Of a search-row retirement: the next `vectorRowsPerStatement` chunks of the generation
-    * after the cursor lose their search rows and their vectors (`unserve`); a chunk whose search row an earlier release's
-    * unit deleted loses its vector too. Of an explicit rebuild's retirement (`payload`): the next `rowsPerStatement` chunks
+    * after the cursor lose their search rows and their vectors (`unserve`; in a space of the form `text`, their
+    * references); a chunk whose search row an earlier release's unit deleted loses its vector too. Of an explicit
+    * rebuild's retirement (`payload`): the next `rowsPerStatement` chunks
     * are deleted themselves (their search rows and pieces with them); once no chunk is left, the passages' spans, the
     * passages, Context spans and tags, `rowsPerStatement` at a time. A cursor taken in a search-row retirement that a
     * rebuild has since made a payload retirement starts again from the first chunk (the chunks behind it still exist).

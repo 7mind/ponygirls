@@ -83,7 +83,14 @@ trait SearchIndex {
     *  - '''Semantic''' and '''Hybrid''' need `vector`, the query's embedding in the configured space (`unavailable`
     *    without one, `invalid` for one of another dimension, not finite or all zero). The ''candidate window'' is at most
     *    [[SearchPolicy.candidatesPerLeg]] pieces of the corpus nearest to the vector; Hybrid with a non-empty text adds at
-    *    most as many pieces that match the text best. `total` is the count of distinct sessions in the window, not of
+    *    most as many pieces that match the text best. On a store that keeps an embedding space's vectors in the form
+    *    `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9, SV.R15), the pieces of one text
+    *    of one owner have one stored vector there, the first that the store kept for that owner's text: one distance
+    *    to any query and one score in a semantic leg, among which the order of exact ties decides
+    *    ([[SearchPolicy.tieBreak]]); pieces of one text of two owners have each owner's own vector. ''Nearest'' is
+    *    then by the cosine distance between that stored vector, of 2-byte floats, and the query's vector as the store
+    *    converts it once: scaled to unit length and rounded to the stored type. `total` is the count of distinct
+    *    sessions in the window, not of
     *    the corpus (`CandidateWindow`, `rankingLimit` the window's bound in pieces, [[SearchPolicy.rankingLimit]]); an
     *    `offset` at or above that bound is `invalid`. A semantic leg is complete or the read fails: when the corpus
     *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus

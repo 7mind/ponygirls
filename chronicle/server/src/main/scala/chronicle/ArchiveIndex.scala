@@ -66,7 +66,11 @@ object ArchiveRanking {
   *    is the backend's, owner decisions Q254 and Q70; the cut `WordRule` is there for every backend), among the
   *    universe's sessions whose owner's indexing is on. This part has no window: it is complete. A window is complete
   *    or the read fails: when no more pieces than its bound qualify, all of them are in it; a backend that cannot give
-  *    an operand its nearest pieces fails `unavailable` and returns no partial page. `NOT` excludes what an operand
+  *    an operand its nearest pieces fails `unavailable` and returns no partial page. On a store that keeps an
+  *    embedding space's vectors in the form `text`, ''nearest'' is as [[SearchIndex.search]] says it: an owner's
+  *    pieces of one text have one stored vector and one distance, and a distance is between that stored vector, of
+  *    2-byte floats, and the operand's vector as the store converts it
+  *    (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9, SV.R15). `NOT` excludes what an operand
   *    retrieved. An expression with a
   *    text operand in a semantic mode needs each operand's vector (`unavailable` without one) and fails as
   *    `SearchIndex.search` does for a reader that is no enabled user, while a session of the reader is pending after
