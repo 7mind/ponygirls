@@ -134,12 +134,16 @@ object PostgresAdapter extends StoreAdapter {
   private def registry(c: java.sql.Connection,config: Config): Unit = {
     val configured=EmbeddingSpaceDescriptor.from(config.embedding).id
     // The tables of a space of the form `text` exist for as long as its row does: they go with the spaces that go.
-    // What a case left of the configured space's two tables after it took one away goes too: the start that follows
-    // then finds none of the space's five objects and makes them, where it would refuse a part of them (SV.R21).
+    // What a case left of the configured space's two tables after it took one away goes too, and then the space's
+    // profile and its row: the start that follows registers the space and makes its five objects, where it would
+    // refuse a space that had its row and not all of them, or none (SV.R21 as the specification's amendment A15 has
+    // it). Until that start the case's targets and generations name an unregistered profile, as those of every
+    // other profile that goes here do.
     TextVectorInvariant.registered(c).filter(text => text.space!=configured || !TextVectorInvariant.established(c,text)).foreach(dropped(c,_))
     Sql.exec(c,"DELETE FROM ch_embedding_space_changes")
     Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
-    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",configured); ()
+    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",configured)
+    TextVectorInvariant.registered(c).filterNot(TextVectorInvariant.established(c,_)).foreach { lost => Sql.exec(c,"DELETE FROM ch_index_profiles WHERE embedding_space=?",lost.space); Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id=?",lost.space) }
   }
   /** The two tables of a space of the form `text`, dropped where they are, with their indexes and the trigger. */
   private def dropped(c: java.sql.Connection,text: StoredVector.Text): Unit = { Sql.exec(c,s"DROP TABLE IF EXISTS ${text.pieces}"); Sql.exec(c,s"DROP TABLE IF EXISTS ${text.vectors}"); () }
@@ -177,17 +181,19 @@ object PostgresAdapter extends StoreAdapter {
   /** The row of the embedding space of `declared` in `form`, where the space has no row: a process that a case starts
     * beside its store, or a registration that it makes there (PostgresStore.under, register), then finds the space
     * registered in `form`, as the case's own store finds its configured one ([[planted]]). A space that has a row
-    * keeps it: a form is of a space for good. Refused on a connection of a database that the runner's marker does
-    * not name, as [[unregistered]] is. */
+    * keeps it: a form is of a space for good. Nothing is planted in the form in which a start registers a space:
+    * that start, or that registration, registers the space so itself, with its tables, and a start refuses a space
+    * of the form `text` that had its row before it and has none of them (the specification's amendment A15).
+    * Refused on a connection of a database that the runner's marker does not name, as [[unregistered]] is. */
   private[chronicle] def planting(c: java.sql.Connection,declared: Config,form: SpaceForm): Unit = {
     admit(own,c.getMetaData.getURL)
     val space=EmbeddingSpaceDescriptor.from(declared.embedding)
-    if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form)
+    if(form!=SpaceForm.registered(declared) && StoredVector.of(c,space.id).isEmpty) inserted(c,space,form)
   }
   /** A registration as a start makes one, for a case that registers a catalog by itself beside its store
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21): the registry's rows
     * (IndexProfileCatalog.register) and, of each of its spaces that is of the form `text`, the space's two tables
-    * with their indexes and its trigger, by the start's own function (StoredVector.Text.establish). The tables of a
+    * with their indexes and its trigger, by the start's own function for a space that it registers. The tables of a
     * registered space of the form `text` exist for as long as its row does, and the fixture's oracle of I1T names a
     * space that is without them. A space of `catalog` that has no row is registered in `form`, as [[planting]]
     * registers one: of the form `piece` by the statement of the release before the unit. In the caller's
@@ -196,7 +202,7 @@ object PostgresAdapter extends StoreAdapter {
     admit(own,c.getMetaData.getURL)
     catalog.profiles.map(_.embedding).distinct.foreach(space => if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form))
     catalog.register(c)
-    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c) })
+    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,true) })
   }
   /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
     * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more
@@ -413,13 +419,13 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     db.transaction(TextVectorInvariant.watch)
     process
   }
-  /** ContractStore.register. As a start, it makes the tables of a registered space that is of the form `text`
-    * (StoredVector.Text.establish, the start's own function). */
+  /** ContractStore.register. As a start that registers the space, it makes the tables of a registered space that is
+    * of the form `text` (StoredVector.Text.establish, the start's own function). */
   def register(declared: Config): Unit = db.transaction { c =>
     val declaring=IndexProfileCatalog.current(declared)
     shared.stated.foreach(PostgresAdapter.planting(c,declared,_))
     declaring.register(c)
-    declaring.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c) })
+    declaring.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,true) })
     TextVectorInvariant.watch(c)
   }
   def run(job: UUID): UUID = db.transaction(c => Sql.one(c,"SELECT run_id FROM ch_jobs WHERE id=?",job)(_.getObject(1,classOf[UUID])).get)

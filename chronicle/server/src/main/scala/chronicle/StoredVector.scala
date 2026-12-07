@@ -175,11 +175,13 @@ object StoredVector {
         (r.getBoolean(1),r.getString(2),r.getBoolean(3),r.getString(4),r.getBoolean(5))).get
     }
     /** The space's five objects for a start that has registered the space, in the start's transaction (SV.R21 as
-      * the specification's section 17 amends it, A2). Where the catalog has none of them, they are made: the tables
+      * the specification's section 17 amends it, A2, and the amendment A15). Where the catalog has none of them and
+      * the space had no row before this start, which registered it (`registers`), they are made: the tables
       * are empty, so nothing is scanned or built over rows. Where it has all five and both indexes are valid,
       * nothing is executed and no lock of them is asked for. Any other state is refused and nothing is made, since
-      * the five are made in one transaction and a state with some of them is a hand's work or a concurrent build
-      * that failed. An index that is missing or invalid while both tables and the trigger are there:
+      * the five are made in one transaction, with the space's row: a state with some of them is a hand's work or a
+      * concurrent build that failed, and a space that had its row before the start and has none of them has lost
+      * them. An index that is missing or invalid while both tables and the trigger are there:
       * `migration-required`, with the operator's concurrent build, as a start refuses for the index of a `piece`
       * space; a start that built it would do so over a filled table under its own statement timeout. An index of
       * the name on another relation is not the space's, whose own is then missing: refused alike, with the
@@ -187,11 +189,15 @@ object StoredVector {
       * the catalog has none of the five, with the renaming alone, since the start's own statement would find the
       * name taken and the start after it makes the index with its table. The other relation's index is renamed and
       * not dropped: it is that relation's, and where it is a constraint's PostgreSQL does not drop it without the
-      * constraint. A table or the trigger missing while another of the five is there: `internal`; a reference
-      * table given back empty would leave every vector of the space without a reference, and a missing trigger the
-      * erasure's queue without its rows. Before that: a second space of the form `text` whose id begins with the
-      * same digits would be named as this one is, and is refused, `internal`. */
-    def establish(c: Connection): Unit = {
+      * constraint. A table or the trigger missing while another of the five is there, and none of the five for a
+      * space that had its row before this start: `migration-required`, the code whose detail a refused start
+      * prints (Main), with which of the two tables and the trigger the catalog has and the remedy, the database
+      * restored from a backup that has them. A reference table given back empty would leave every vector of the
+      * space without a reference, a missing trigger the erasure's queue without its rows, and both tables given
+      * back empty every published piece of the space without its vector: each silently. Before that: a second
+      * space of the form `text` whose id begins with the same digits would be named as this one is, and is
+      * refused, `internal`. */
+    def establish(c: Connection,registers: Boolean): Unit = {
       Sql.one(c,"SELECT id FROM ch_embedding_spaces WHERE vector_form=? AND id<>? AND left(id,?)=? ORDER BY id LIMIT 1",Text.form,space,Text.suffixDigits,suffix)(_.getString(1)).foreach { other =>
         throw DomainError("internal",s"two embedding spaces of the form text whose ids begin with the same ${Text.suffixDigits} digits: $space and $other")
       }
@@ -201,14 +207,15 @@ object StoredVector {
       // What frees a name that an index of another relation has: the new name is the operator's to choose.
       def rename(name: String): String = s"free the name by renaming that index to a new name of the operator's choice, in psql as that relation's owner: ALTER INDEX $name RENAME TO <new name>;"
       // Without its table an index of the space's own is not there: its state is `missing`, or `elsewhere`.
-      if(!vectorTable && !referenceTable && !queueing) {
+      if(registers && !vectorTable && !referenceTable && !queueing) {
         indexes.foreach { (name,_,state,_) =>
           Check(state!="elsewhere","migration-required",s"the name $name of an index of the embedding space $space, which has no table yet, is taken by an index of another relation; before starting this release, ${rename(name)}")
         }
         definitions.foreach(Sql.exec(c,_))
       }
       else {
-        Check(vectorTable && referenceTable && queueing,"internal",s"the embedding space $space of the form text has not all of its two tables and its trigger: a start makes them together, with their indexes, and gives none of them back")
+        def has(there: Boolean): String = if(there) "exists" else "is missing"
+        Check(vectorTable && referenceTable && queueing,"migration-required",s"the embedding space $space of the form text has not all of its two tables and its trigger: the vector table $vectors ${has(vectorTable)}, the reference table $pieces ${has(referenceTable)}, its trigger $trigger ${has(queueing)}; a start makes them together, with their indexes, when it registers a space, and gives none of them back; before starting this release, restore the database from a backup that has them")
         indexes.foreach { (name,table,state,definition) =>
           val build=s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $name $definition"
           Check(state!="elsewhere","migration-required",s"the name $name of an index of $table, the table of the embedding space $space, is taken by an index of another relation; before starting this release, ${rename(name)} then $psql $build;")
