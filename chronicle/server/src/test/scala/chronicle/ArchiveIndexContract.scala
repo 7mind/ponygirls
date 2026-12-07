@@ -457,6 +457,72 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     s.purge(everything.head.head.id)
     assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.map(_.head.id),everything.drop(1).map(_.head.id))
   }}
+  /** A session of reader a with the tags `own` in its metadata, published with one piece a message: the pieces carry
+    * `generated` between them, in the order given, each at most as many as a piece may (ProblemPassages.maximumTags). */
+  private def tagged(s: ContractStore,title: String,own: List[String],generated: List[String]): UUID = {
+    val groups=generated.grouped(ProblemPassages.maximumTags).toList
+    val base=source(List.tabulate(groups.size.max(1))(piece => s"needle $title piece $piece"))
+    val request=base.copy(metadata=base.metadata.copy(title=title,tags=own))
+    val out=s.archive.ingest("a",request); val taken=claim(s,"a")
+    assertEquals(taken.sessionId,out.sessionId)
+    val pieces=Fragments.split(request.messages)
+    assertEquals(pieces.size,groups.size.max(1),"one piece a message")
+    assert(s.archive.publish(taken,pieces.zipWithIndex.map((chunk,piece) => IndexedChunk(chunk.copy(sessionId=out.sessionId,tags=groups.lift(piece).getOrElse(Nil)),east))))
+    out.sessionId
+  }
+  test("a row carries the first 32 of its session's tags in the port's order, on a page of the list and of a search; tag: selects a session by any of its tags, also one its row does not show, and the order by Tags is by the session's first tag") { withStore { s =>
+    def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
+    // Forty tags: three of the metadata and thirty-seven generated ones, given to the pieces from the last to the first.
+    // In the port's order: Kiwi-00, kiwi-00, kiwi-01 to kiwi-37, zulu. The row shows the first 32, up to kiwi-30.
+    val ownOfLong=List("zulu","kiwi-00","Kiwi-00"); val generatedOfLong=numbered("kiwi",1 to 37).reverse
+    val long=tagged(s,"long",ownOfLong,generatedOfLong)
+    val shownOfLong=List("Kiwi-00","kiwi-00")++numbered("kiwi",1 to 30)
+    val hiddenOfLong=numbered("kiwi",31 to 37):+"zulu"
+    assertEquals(ArchiveRows.tags(ownOfLong++generatedOfLong),shownOfLong++hiddenOfLong,"the case's own values, in the port's order")
+    val apple=tagged(s,"apple",List("apple"),Nil)
+    val between=tagged(s,"between",Nil,List("kiwi-15"))
+    val exact=tagged(s,"exact",Nil,numbered("melon",0 to 31).reverse)
+    val over=tagged(s,"over",List("nectar-32"),numbered("nectar",0 to 31))
+    val untagged=tagged(s,"untagged",Nil,Nil)
+    val shown=Map(long -> shownOfLong,apple -> List("apple"),between -> List("kiwi-15"),exact -> numbered("melon",0 to 31),over -> numbered("nectar",0 to 31),untagged -> Nil)
+    assertEquals(shown.values.map(_.size).max,32)
+    def list(expression: String,sort: ArchiveSort=ArchiveSort.Tags,direction: SortDirection=SortDirection.Asc): ArchiveResult = browse(s,"a",query(expression,sort,direction,None,100))
+    // What a row carries, on a page of the list and on a page of a search.
+    val listed=list("")
+    assertEquals(listed.rows.map(row => row.head.metadata.title -> row.tags),listed.rows.map(row => row.head.metadata.title -> shown(row.head.id)),"the list")
+    assertEquals(listed.rows.size,shown.size)
+    val searched=cards(s,"a",ArchiveQuery("",ArchiveSort.Tags,SortDirection.Asc,None,10,false))
+    assertEquals(searched.page,listed,"a search's page is the list's")
+    // With a text operand, in every mode: each statement of a store carries the same list.
+    List("needle","mode:semantic needle","mode:lexical needle","needle AND tag:zulu").foreach { expression =>
+      val rows=list(expression).rows
+      assertEquals(rows.find(_.head.id==long).map(_.tags),Some(shownOfLong),expression)
+      assertEquals(cards(s,"a",card(expression)).page.rows.find(_.head.id==long).map(_.tags),Some(shownOfLong),s"$expression, searched")
+    }
+    // tag: reads all of a session's tags: a tag beyond the 32nd selects the session, whose row does not show it.
+    (hiddenOfLong.map(_ -> long)++List("KIWI-37" -> long,"Zulu" -> long,"nectar-32" -> over)).foreach { (tag,session) =>
+      val found=list(s"tag:$tag")
+      assertEquals((found.rows.map(_.head.id),found.total),(List(session),1L),tag)
+      assert(!found.rows.head.tags.exists(TextFold.same(_,tag)),s"the row shows $tag")
+      assertEquals(cards(s,"a",card(s"tag:$tag")).page.rows.map(_.head.id),List(session),s"$tag, searched")
+      assertEquals(list(s"NOT tag:$tag").rows.map(_.head.id).toSet,shown.keySet-session,s"NOT $tag")
+    }
+    assertEquals(list("tag:kiwi-15").rows.map(_.head.id),List(long,between),"a tag that one row shows and that is another's only one")
+    // The port's rule of the field is of the session's whole list, of which the row is the start.
+    val rowOfLong=listed.rows.find(_.head.id==long).get
+    assert(!ArchiveRows.holds(ArchivePredicate.Tag("zulu"),rowOfLong) && ArchiveRows.holds(ArchivePredicate.Tag("zulu"),rowOfLong.copy(tags=shownOfLong++hiddenOfLong)))
+    // The order by Tags is by the session's first tag, which its row shows: a session with more tags than a row
+    // carries stands where its first tag does, and one without a tag last in both directions.
+    val ascending=List(apple,long,between,exact,over,untagged)
+    assertEquals(listed.rows.map(_.head.id),ascending,"ascending")
+    assertEquals(list("",ArchiveSort.Tags,SortDirection.Desc).rows.map(_.head.id),ascending.init.reverse:+untagged,"descending")
+    for(direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val page=list("",ArchiveSort.Tags,direction).rows
+      assertEquals(page.map(_.head.id),page.sorted(using ArchiveRows.ordering(ArchiveSort.Tags,direction)).map(_.head.id),s"$direction, by the port's ordering of the rows returned")
+      assertEquals(all(s,"",ArchiveSort.Tags,direction,1).map(row => row.head.id -> row.tags),page.map(row => row.head.id -> row.tags),s"$direction, a row a page")
+    }
+    assertEquals(ArchiveRows.key(ArchiveSort.Tags,rowOfLong),Some(ArchiveRows.Key.Text("kiwi-00")))
+  }}
   test("a stored start that the time rule of search does not place is to the archive the instant the JVM reads of it: a head whose last timestamp it is is listed, ordered and bounded by that instant, for its owner, for a reader it is shared with and beside a reader of another corpus, and no page fails") { withStore { s =>
     // The year 0000 and a year with a sign, an offset of 16 hours or more, a second 60 with a fraction, the last instant of
     // the JVM: starts that a release before the start's domain stored (ContractStore.ingestLegacy).
