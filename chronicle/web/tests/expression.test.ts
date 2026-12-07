@@ -71,3 +71,26 @@ test('BA: invalid structural syntax cannot be repaired by directive extraction',
     assert.throws(() => addExpressionFilter(expression, 'tag', 'review'), Error, expression);
   }
 });
+
+test('specified: and, or and not in small letters are words of a conversation expression; AND, OR and NOT are its operators', () => {
+  assert.equal(addExpressionFilter('cats and', 'tag', 'review'), '(cats and) AND tag:"review"');
+  assert.equal(addExpressionFilter('not', 'tag', 'review'), '(not) AND tag:"review"');
+  assert.equal(addExpressionFilter('which sessions worked on lenses and subagents', 'tag', 'review'), '(which sessions worked on lenses and subagents) AND tag:"review"');
+  assert.equal(addExpressionFilter('a or b mode:lexical', 'tag', 'review'), 'mode:lexical (a or b) AND tag:"review"');
+  assert.equal(addExpressionFilter('not mode:semantic', 'tag', 'review'), 'mode:semantic (not) AND tag:"review"');
+  // Taking the mode out leaves a word in small letters where it stands: it is no operator that joined the directive.
+  assert.equal(addExpressionFilter('a and mode:hybrid b', 'tag', 'review'), 'mode:hybrid (a and b) AND tag:"review"');
+  // A written AND beside the directive stays between what it joined: without it the two sides would be one term.
+  assert.equal(addExpressionFilter('a AND mode:hybrid b', 'tag', 'review'), 'mode:hybrid (a AND b) AND tag:"review"');
+  assert.equal(addExpressionFilter('a mode:hybrid AND b', 'tag', 'review'), 'mode:hybrid (a AND b) AND tag:"review"');
+  assert.equal(addExpressionFilter('a AND mode:hybrid AND b', 'tag', 'review'), 'mode:hybrid (a AND b) AND tag:"review"');
+  assert.equal(addExpressionFilter('a AND mode:hybrid NOT b', 'tag', 'review'), 'mode:hybrid (a AND NOT b) AND tag:"review"');
+  assert.equal(addExpressionFilter('a mode:hybrid b', 'tag', 'review'), 'mode:hybrid (a b) AND tag:"review"');
+  assert.equal(addExpressionFilter('mode:hybrid AND b', 'tag', 'review'), 'mode:hybrid (b) AND tag:"review"');
+  assert.equal(addExpressionFilter('a AND mode:hybrid', 'tag', 'review'), 'mode:hybrid (a) AND tag:"review"');
+  assert.equal(addExpressionField('cats or', 'project'), '(cats or) AND project:');
+  for (const expression of ['cats and', 'x or', 'not', 'a and not', 'x Or', 'x aND']) assert.equal(incompleteExpression(expression), false, expression);
+  for (const expression of ['cats AND', 'x OR', 'NOT', 'a AND NOT']) assert.equal(incompleteExpression(expression), true, expression);
+  for (const expression of ['cats AND', 'OR x', 'a AND OR b', 'NOT']) assert.throws(() => addExpressionFilter(expression, 'tag', 'review'), /Complete Boolean operands/, expression);
+  for (const expression of ['A OR B mode:lexical', 'NOT mode:lexical']) assert.throws(() => addExpressionFilter(expression, 'tag', 'review'), /outer AND directive/, expression);
+});

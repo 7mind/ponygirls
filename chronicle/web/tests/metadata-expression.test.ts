@@ -15,3 +15,8 @@ test('BA: metadata composition never silently repairs malformed syntax or claims
   for (const expression of ['NOT AND collector:a', 'collector:a AND AND status:failed', 'tag:mode:lexical', '(collector:a}']) assert.throws(() => addMetadataFilter(expression, 'status', 'failed'));
   assert.equal(addMetadataFilter('unknown:value', 'collector', 'a'), '(unknown:value) AND collector:"a"', 'field applicability remains server-authoritative');
 });
+test('specified: an Activity expression keeps its operators in any letter case', () => {
+  for (const expression of ['collector:a and', 'collector:a or', 'not', 'collector:a AND', 'collector:a Or', 'and collector:a']) assert.throws(() => validateMetadataExpression(expression), /Complete Boolean operands/, expression);
+  for (const expression of ['collector:a and status:failed', 'collector:a or not status:failed', 'collector:a AND status:failed']) assert.doesNotThrow(() => validateMetadataExpression(expression), expression);
+  assert.throws(() => addMetadataFilter('collector:a or', 'status', 'failed'), /Complete Boolean operands/);
+});

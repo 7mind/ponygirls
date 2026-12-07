@@ -783,6 +783,60 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(byTitle.evidence.find(_.sessionId==titled).map(_.matches),Some(Nil))
   }}
 
+  // The two cases below hold what every store keeps of a term (owner decisions Q111 and Q112): the items that are typed
+  // together without a written operator are one text operand, whose words select a session only where one piece or one
+  // metadata value holds every item. Their words are in small letters, no stemmer changes them and no stop list holds
+  // them. What a quoted item asks beyond its words (a phrase) is a backend's.
+  test("specified: the words of a term select a session that holds every item in one piece or one metadata value, and a written AND asks for each word by itself") { withStore { s =>
+    val window=filler(s)
+    val together=publish(s,"a",source(List("the zinc stands before the copper")),_ => far)
+    val apart=publish(s,"a",source(List("copper in one piece","zinc in another")),_ => far)
+    val phrase=publish(s,"a",source(List("a copper zinc alloy")),_ => far)
+    val titled=publish(s,"a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="zinc beside copper")),_ => far)
+    val one=publish(s,"a",source(List("copper alone")),_ => far)
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    def view(id: UUID): Option[ContentView] = Option(s.archive.session("a",id).view)
+    assertEquals(selected(s,window,"copper zinc"),Map(together -> view(together),phrase -> view(phrase),titled -> Option(ContentView(1,None))),"every item in one piece, or in one metadata value: not the session that holds them in two pieces")
+    assertEquals(selected(s,window,"zinc copper").keySet,Set(together,phrase,titled),"in any order")
+    assertEquals(selected(s,window,"copper AND zinc").keySet,Set(together,apart,phrase,titled),"each word by itself")
+    assertEquals(selected(s,window,"copper zinc OR copper").keySet,Set(together,apart,phrase,titled,one))
+    assertEquals(selected(s,window,"copper AND NOT (copper zinc)").keySet,Set(apart,one))
+    val quoted=selected(s,window,"\"copper zinc\"").keySet
+    assert(quoted(phrase) && !quoted(apart) && !quoted(one),quoted.toString)
+    assertEquals(selected(s,window,"mode:lexical copper zinc").keySet,Set(together,apart,phrase,titled),"mode:lexical: every item an operand, as before")
+    val page=browse(s,"a",card("copper zinc"))
+    assertEquals((page.total,page.textScope,page.annChunkLimitPerOperand,page.relevanceOrdered),(4L,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true))
+    // A session whose words stand in two pieces is selected when a piece of it lies in the term's window.
+    val near=publish(s,"a",source(List("copper in one piece","zinc in another")))
+    assertEquals(selected(s,window,"absent").keySet,Set(near),"the window alone selects it")
+    assertEquals(selected(s,window,"copper zinc").keySet,Set(together,phrase,titled,near))
+    // One vector a term, found by the term's text: the read fails without it, and needs no vector of an item.
+    val q=card("copper zinc"); val parsed=ArchiveExpression.parse(q.expression)
+    assertEquals(parsed.textOperands,List("copper zinc"))
+    assertEquals(intercept[DomainError](s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper",east),ArchiveVector("zinc",east)))).code,"unavailable")
+    assertEquals(s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper zinc",east))).total,5L)
+  }}
+  test("specified: a term has one place of evidence, in the piece of the lowest ordinal that holds all its items: the first item, in typed order, that stands there; the operand shown is the term's text") { withStore { s =>
+    val request=source(List("copper only","zinc then copper","copper zinc"))
+    val id=publish(s,"a",request)
+    val published=s.archive.session("a",id).view
+    def matches(expression: String): List[ArchiveSourceMatch] = cards(s,"a",card(expression)).evidence.find(_.sessionId==id).get.matches
+    def place(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(published,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
+    val term=matches("copper zinc")
+    assertEquals(term.head,place("copper zinc",1,10,16),"the first piece that holds both words, and the first item's place in it")
+    assertEquals(term.size,ArchiveSearchPolicy.maximumMatches)
+    assert(term.tail.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc" && found.view==published && found.span.messageId!="m1"),term.toString)
+    assertEquals(matches("zinc copper").head,place("zinc copper",1,0,4),"the first item in typed order")
+    assertEquals(matches("copper AND zinc"),List(place("copper",0,0,6),place("zinc",1,0,4)),"written operators keep making terms of their own, a place each")
+    assertEquals(matches("copper zinc OR only"),List(place("copper zinc",1,10,16),place("only",0,7,11)),"one place a term, in the terms' order")
+    val semantic=matches("mode:semantic copper zinc")
+    assert(semantic.nonEmpty && semantic.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc"),semantic.toString)
+    // Two terms of one text and other items are told apart: each has its place, under the text they share.
+    val twice=matches("(copper zinc) OR \"copper zinc\"")
+    assertEquals(twice.map(found => (found.kind,found.operand)),List.fill(2)((ArchiveMatchKind.Literal,"copper zinc")))
+    assertEquals(twice.head,place("copper zinc",1,10,16))
+  }}
+
   test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>
     def head(owner: String,producer: String,subagent: Option[String]): UUID = { val base=snapshot(List("needle")); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer,subagentId=subagent))).sessionId }
     def named(reader: String,producer: String): List[ProducerSession] = s.archiveIndex.producerSessions(reader,producer,ReadBudget.unrestricted)
