@@ -168,3 +168,35 @@ test('the turn of the graph in a step whose budget was spent before it is bounde
   assert.ok(taken.length > 1 && taken.every((vectors) => vectors >= 1 && vectors < short.milliseconds), `the steps took in ${taken.join(' ')} vectors`);
   search.close();
 }));
+
+test('a slow step, then a fast one whose request holds only a part of its chunks: every chunk is embedded, and no document is asked for more than twice', async () => withMemoryIndex(async (index) => {
+  const service = new ScriptedService(FIRST_MANIFEST);
+  service.perRequest = CHUNKS_PER_REQUEST - 2;
+  const texts = new Texts();
+  const clock = new ManualClock(0);
+  // The first reading of a page takes the whole time of its step; no later one takes any.
+  let slow = true;
+  watchingReads(index, MISSING_CHUNKS_STATEMENT, () => {
+    if (slow) clock.advance(BUDGET.milliseconds);
+    slow = false;
+  });
+  // As many documents of one chunk as a request holds, one of two chunks, and one more of one chunk.
+  const single = putNumbered(index, texts, 'a', service.perRequest);
+  const several = 2;
+  texts.put(index, 'b-several', textOfChunks(several, 'word'));
+  const last = putNumbered(index, texts, 'c', 1);
+  const chunks = single.length + several + last.length;
+  const search = searching(index, service, texts, clock);
+  // The manifest; the first chunk alone; a request of a part; the rest; and a step that finds none left.
+  const expected = [[0, true], [1, true], [service.perRequest, true], [several, true], [0, false]];
+  const reports = await stepsWithin(search, expected.length);
+  assert.deepEqual(reports.map((report) => [report.embedded, report.more]), expected);
+  const status = search.status();
+  assert.deepEqual([status.chunks, status.withVector, status.inGraph, status.unavailable], [chunks, chunks, chunks, 0]);
+  // The part that was sent ended inside the document of two chunks, and the text at hand was the last one's:
+  // both are asked for again by the step after it.
+  const asked = new Map<string, number>();
+  for (const key of texts.asked) asked.set(key, (asked.get(key) ?? 0) + 1);
+  assert.deepEqual([...asked].filter(([_key, times]) => times !== 1), [['b-several', 2], [last[0], 2]]);
+  search.close();
+}));
