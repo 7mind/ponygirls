@@ -43,8 +43,10 @@
 #     CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #       bash chronicle/scripts/test-ann-budget.sh'
 #
-# ANN_INVISIBLE_ROWS (default 220000) sets N. Each cluster and server is stopped at the end of its run; ANN_DATA_DIR,
-# with a directory for each run (`<form>-<memory>`), is left for the caller to remove.
+# ANN_INVISIBLE_ROWS (default 220000) sets N. ANN_WORK_MEMS (default "64MB 4MB") names the regimes to run, in that
+# order: one of them alone where the four runs do not fit one sitting, both forms under it. Each cluster and server is
+# stopped at the end of its run; ANN_DATA_DIR, with a directory for each run (`<form>-<memory>`), is left for the
+# caller to remove.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the native server executable built from this tree}"
 : "${POSTGRES_HOME:?run inside nix develop .#chronicle (PostgreSQL 18 with pgvector)}"
@@ -53,7 +55,7 @@ cd "$(dirname "$0")/../.."
 # The four runs, the deployment's regime first, each to its end: a run that fails does not keep the others from
 # running, and fails the script.
 status=0
-for memory in 64MB 4MB; do
+for memory in ${ANN_WORK_MEMS:-64MB 4MB}; do
   for form in piece text; do
     python3 chronicle/scripts/ann-budget.py "$form" "$memory" || status=1
   done
