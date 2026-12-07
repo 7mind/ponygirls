@@ -35,19 +35,21 @@
 # nothing. A step that does not go as the texts say is a failure to be read: no line is changed to fit it.
 # Exit status: 0, the way back was open and every step went as the texts say; 3, `closed`: the texts close the way back,
 # and the previous release's refusal, where they give one, was as they say; anything else is a failure.
-#   2  the script itself refuses the run or does not cover it, and says so in one line before any server is started:
-#      `refused - …` or `not covered - …` from the program (a fixture that is not the wrapper's; a PREVIOUS_REV that
-#      is no full id of a commit of this repository, or that has a migration which this tree lacks; a migration of
-#      the difference that has a down- script and no line in the table below; model-change where this tree's example
-#      declares no `embedding.revision`; EARLIER_SPACE against the rule below; same-model with two declared
-#      identities), or the shell's line for a value of REHEARSED_UPGRADE that is neither of the two, and for no psql
-#      or no git;
+#   2  the script itself refuses the run or does not cover it, and says so in one line before any server is started.
+#      From the program, `refused - …` or `not covered - …`: PONYGIRLS_OWNED_FIXTURE_ROOT is no directory or has not
+#      the wrapper's marker; the database's password file is not there or is not under that root; the database's URL
+#      is no loopback one; PREVIOUS_REV is no full id of a commit of this repository, git cannot read its migrations,
+#      its example or its source, or it has a migration which this tree lacks; a migration of the difference has a
+#      down- script and no line in the table below; model-change where this tree's example declares no
+#      `embedding.revision`; EARLIER_SPACE against the rule below; same-model with two declared identities. From the
+#      shell, its line for a value of REHEARSED_UPGRADE that is neither of the two, and for no psql or no git;
 #   1  an assertion failed (the line that it would have printed, as an AssertionError), or the program ended in an
 #      error of its own.
-# Two wrong inputs do not end with 2. A required variable that is not set ends the shell before the program, with the
-# variable's line and the shell's own status (1 from the bash that this was run with). An executable's path that does
-# not exist ends the program with Python's error, status 1. A signal (TERM, HUP, INT) ends the run with 128 plus its
-# number.
+# Three wrong inputs do not end with 2. A required variable that is not set, or is empty, ends the shell before the
+# program, with the variable's line and the shell's own status (1 from the bash that this was run with). An
+# executable's path that does not exist ends the program with Python's error, status 1. So does the wrapper's
+# PONYGIRLS_TEST_DATABASE_CHRONICLE where it is not set or is not the wrapper's JSON. A signal (TERM, HUP, INT) ends
+# the run with 128 plus its number.
 #
 # REHEARSED_UPGRADE says which upgrade step 2 is. It has no default:
 #   same-model    this release keeps the embedding identity of the previous one. The way back is expected open, and the
@@ -150,10 +152,12 @@ def owned_only(holds, what):
         raise SystemExit(EXIT_NOT_COVERED)
 
 
+owned_only(Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).is_dir(), 'PONYGIRLS_OWNED_FIXTURE_ROOT is no directory')
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 owned_only((OWNED / '.owned-test-only').is_file() and (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n',
            'PONYGIRLS_OWNED_FIXTURE_ROOT has no marker .owned-test-only of the wrapper')
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
+owned_only(Path(DATABASE['passwordFile']).is_file(), 'the database\'s password file is not there')
 owned_only(Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OWNED), 'the database\'s password file is not under PONYGIRLS_OWNED_FIXTURE_ROOT')
 JDBC = re.fullmatch(r'jdbc:postgresql://(127\.0\.0\.1):(\d+)/([A-Za-z0-9_]+)', DATABASE['jdbcUrl'])
 owned_only(JDBC is not None, 'the database\'s URL is not jdbc:postgresql://127.0.0.1:<port>/<name>, a loopback one')
