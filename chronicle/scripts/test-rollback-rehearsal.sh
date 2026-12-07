@@ -468,7 +468,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='chronicle-rollback-rehearsal-') as temporary:
         root = Path(temporary)
-        env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH', 'NODE_V8_COVERAGE')}
         env.update(HOME=str(root / 'home'))
         (root / 'home').mkdir()
         password = 'synthetic-rollback-rehearsal'
