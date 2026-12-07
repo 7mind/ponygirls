@@ -280,7 +280,16 @@ the tool's bound of 100,000 chunks a case, both statements rank the same pieces
 not send. Following the choice needs the server's private decision, a product
 change that was not made. Second, the product repeats a semantic leg that came
 back short, exactly or under a larger budget; the tool captures the first pass
-only, so `production` can hold fewer ANN members than the product ranked.
+only, so `production` can hold fewer ANN members than the product ranked. A
+reader recognises such a case in the report by the product's own condition for
+the repetition: the case's `annChunks` is below the smaller of the capture's
+`candidateBudget` (1,000) and the case's `corpusChunks`. The case's layer
+`productionActualUnionFormula`, and every other layer made from `production`,
+is then the first pass ranked and not the product's answer, while
+`formulaVerified` is still true. The unit's independent review reached this
+with 3,000 chunks of 7 distinct vectors: 412 to 429 index members were
+captured, and that layer differed from what the product answered in 4 of 5
+cases (the review's run, 2026-12-07; not repeated here).
 
 A corpus the projection check refuses although the product serves it: the
 oracle gives every chunk the published generation and its revision, while a
