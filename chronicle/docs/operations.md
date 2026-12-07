@@ -2946,15 +2946,15 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
 - **The tables are not dropped by hand.** Nothing of the service drops a table or an index of a `text` space, and
   nothing of this release gives a dropped table back: the next start under that space is refused (the table above),
   `migrate` and `serve` alike, and the remedy that its line names is the only one. A start under another space is no
-  test of it. Of the registry a start reads the forms alone, and it looks for the objects of its configuration's space
-  and of no other: it is not refused for the damaged space, which stays registered and damaged, and it repairs
-  nothing. A queued key of that space still fails the erasure, and a queued retirement of search rows of one of its
-  generations still fails, as below. (In a run a start under another embedding identity ended with status 0 and
-  registered its own space. The session that was left was then embedded again and found by meaning; the worker that
-  replaced its generation logged `retirement left to maintenance` with the SQLSTATE `42P01`, and each pass failed with
-  the line below.) What runs on scratch databases showed after a hand's `DROP TABLE` beside a serving process, before
-  any start was made (the vector table cannot go alone: PostgreSQL refuses the statement while the reference table's
-  foreign key names it):
+  test of it. The gate's check, which is of every registered space ("The gate of the stored form" above), is of the
+  form alone, and a start looks for the objects of its configuration's space and of no other: it is not refused for
+  the damaged space, which stays registered and damaged, and it repairs nothing. A queued key of that space still
+  fails the erasure, and a queued retirement of search rows of one of its generations still fails, as below. (In a run
+  a start under another embedding identity ended with status 0 and registered its own space. The session that was left
+  was then embedded again and found by meaning; the worker that replaced its generation logged `retirement left to
+  maintenance` with the SQLSTATE `42P01`, and each pass failed with the line below.) What runs on scratch databases
+  showed after a hand's `DROP TABLE` beside a serving process, before any start was made (the vector table cannot go
+  alone: PostgreSQL refuses the statement while the reference table's foreign key names it):
   - Every statement that names a dropped table fails. A reader's search by meaning (the MCP tool `search_sessions`
     in the semantic and the hybrid mode) was answered `unavailable`, "operation failed"; word search answered. A
     text operand of the archive search in the Semantic and the Hybrid mode sends a statement of the same tables
@@ -2966,13 +2966,15 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
     after it, pass after pass, for as long as that lasts. With a key of the space queued, the first erasing unit names
     the vector table, in `deletePurged`, the pass's second step: each pass that the run waited for failed and logged
     `epoch maintenance pass failed, next pass in interval=60 seconds: error=ponygirls.runtime.JdbcFailure:
-    database-unavailable`, and no line of the erasure. The stored content of purged sessions is deleted all the same:
-    the step deletes it whether or not its erasure failed, and fails after that with the erasure's failure. In the run
-    the purged session's epoch and its rows of messages, raw bytes, records and fragments were gone after the first
-    failed pass, and its three keys stayed queued. The steps after `deletePurged` are not run: no upload is swept, the
-    pending list of the fragments' index is not merged, no staged generation is removed (the run's one stayed through
-    both failed passes) and nothing is retired. A queued retirement of search rows of a generation of the space names
-    the reference table in `retire`, the pass's last step (read in the code, not run). A pass that reached no such
+    database-unavailable`, and no line of the erasure. After the failed erasure the step still makes its deletion of
+    the purged sessions' stored content, as it makes it after an erasure that succeeded, and then fails with the
+    erasure's failure. Where that deletion fails itself, the step fails with the deletion's failure instead: the
+    pass's line is then of the deletion, and purged content can remain for a later pass. In the run the purged
+    session's epoch and its rows of messages, raw bytes, records and fragments were gone after the first failed pass,
+    and its three keys stayed queued. The steps after `deletePurged` are not run: no upload is swept, the pending list
+    of the fragments' index is not merged, no staged generation is removed (the run's one stayed through both failed
+    passes) and nothing is retired. A queued retirement of search rows of a generation of the space names the
+    reference table in `retire`, the pass's last step (read in the code, not run). A pass that reached no such
     statement did not fail.
   - With the reference table alone gone, nothing queues a key while the process serves: a purge deleted a
     session's pieces and queued nothing, so the vectors of its texts stay.
@@ -3002,8 +3004,8 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   This refusal is named from the code, and the suite's case holds it; no run showed it. The service's embedding client
   refuses an answer with such a vector first, by the same two conditions: in a run a job one of whose texts was
   answered with a component of 1e39, and a job one of whose texts was answered 1e-46 in every component, were `Failed`
-  with the error `model-output` at the failure stage `Embedding`, their five attempts spent, and nothing of them was
-  stored.
+  with the error `model-output` at the failure stage `Embedding`, their five attempts spent, and no chunk, search row,
+  reference or vector of them was stored.
 - **The erasure.** A vector belongs to an owner's text and to no piece, so it does not go with a piece. Every
   deletion of a reference, by whatever statement (a retirement's unit, a purge's cascade, the removal of a staged
   generation, a row deleted by hand), leaves the reference's space, owner and key in the queue `ch_text_erasures`,
@@ -3054,10 +3056,12 @@ hexadecimal digits of a space's id and `<s>` for the first 32 of them.
   - *A pass on a database whose spaces are all `piece`* reads the queue twice, one statement in a transaction of
     its own at each of the two places, finds it empty and runs no erasing unit: nothing but a reference table's
     trigger writes the queue. That is all that this release adds to a pass there.
-  - *A unit that fails* fails its step, and a pass ends at its first step that fails. In `deletePurged` the purged
-    sessions' stored content is deleted all the same before the step fails with the unit's failure, and the steps
-    after it are not run in that pass. A queued key of a space that is not registered as `text` is such a failure,
-    `internal`, at every pass.
+  - *A unit that fails* fails its step, and a pass ends at its first step that fails. In `deletePurged` the step still
+    makes its deletion of the purged sessions' stored content after such a failure, as after an erasure that
+    succeeded, and then fails with the unit's failure; where the deletion fails itself, the step fails with the
+    deletion's failure instead, the pass's line is of the deletion, and purged content can remain for a later pass.
+    The steps after `deletePurged` are not run in that pass. A queued key of a space that is not registered as `text`
+    is such a failure, `internal`, at every pass.
 - **The owner's lock.** For a space and an owner, a publication's batch and an erasing unit exclude each other by one
   advisory lock of a transaction, on `hashtextextended('text-vectors:<id>:<owner>', 0)`. A batch that writes pieces of
   a `text` space takes it shared before it reads or writes a vector or a reference and holds it to the end of its
