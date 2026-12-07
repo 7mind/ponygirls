@@ -579,6 +579,14 @@ final class GenerationLineageTest extends munit.FunSuite {
       }
       assertEquals(found.page.rows.map(_.head.id).toSet,Set(h.s1,h.s2),s"$pass $expression")
       assert(found.evidence.flatMap(_.matches).nonEmpty,s"$pass $expression")
+      // What the reader is given as evidence. A match does not carry its piece's id; a semantic one carries the
+      // piece's summary, and of the fixture's pieces the hidden ones, and they alone, hold the word in theirs (the
+      // lists that hold it are those of `invisible`, asserted in `hidden`). No summary given holds the word; and
+      // under a leg each row is given a piece's summary (the matches of the lexical expression carry none): the
+      // comparison is of something.
+      val shown=found.evidence.map(evidence => evidence.sessionId -> evidence.matches.flatMap(_.summary))
+      assertEquals((shown.flatMap(_._2).filter(_.contains(hiddenWord)),shown.filter(_._2.nonEmpty).map(_._1).toSet),(List.empty[String],if(legged.contains(expression)) Set(h.s1,h.s2) else Set.empty[UUID]),
+        s"$pass $expression: the summaries of hidden pieces among the evidence given to the reader (none), and the rows given a piece's summary")
       assertEquals(archive("c").page.rows.map(_.head.id),List(h.secret),s"$pass $expression")
     }
   }}}
