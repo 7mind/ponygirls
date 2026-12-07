@@ -1,13 +1,15 @@
 // What an answer of the mode `hybrid` claims in each state of the service, the vectors and the graph: it is a
 // ranking with what it was made without, or a refusal that says why, and never an answer in another mode.
 import assert from 'node:assert/strict';
-import { closeSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { SEARCH_SETTINGS_FILE, nodeGraphFiles } from '@ponygirls/pi-search';
 import { answerText } from '../src/answer-text.ts';
 import { ask, QUESTION_THREAD, WALL_CLOCK } from '../src/asking.ts';
 import { QUESTION_BOUND_MILLISECONDS, type Filter, type Ranked, type Refused } from '../src/question.ts';
+import { answerAskedBy, WALL, type AnsweringClock } from '../src/answering.ts';
+import { meaningState } from '../src/meaning-state.ts';
 import { nodeMeaning } from '../src/ranked.ts';
 import { againstOracle, ranked, withScene } from './hybrid-support.ts';
 import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
@@ -30,7 +32,7 @@ test('without a service, with settings that cannot be read, with nothing embedde
     assert.equal(reasonOf(await ranked(none, 'alpha', ALL, FIRST)), `mode "hybrid" is not available: no embedding service is configured in this account's search settings${NOT_AVAILABLE}`);
     // The settings as a Node process reads them: a file that is no JSON names no service that could be asked.
     writeFileSync(join(corpus.agentDirectory, SEARCH_SETTINGS_FILE), '{');
-    assert.equal(reasonOf(await ranked({ ...scene, meaning: nodeMeaning(corpus.agentDirectory, root, NEVER) }, 'alpha', ALL, FIRST)), `mode "hybrid" is not available: the account's search settings cannot be read (not-json)${NOT_AVAILABLE}`);
+    assert.equal(reasonOf(await ranked({ ...scene, meaning: nodeMeaning(corpus.agentDirectory, root, NEVER, () => 0) }, 'alpha', ALL, FIRST)), `mode "hybrid" is not available: the account's search settings cannot be read (not-json)${NOT_AVAILABLE}`);
     assert.equal(reasonOf(await ranked(scene, 'alpha', ALL, FIRST)), `mode "hybrid" has nothing to rank with yet: nothing of the conversation is embedded so far${NOT_YET}`);
 
     // Three steps: the model is adopted and two requests of passages are stored. No graph is saved yet.
@@ -51,7 +53,7 @@ test('while passages have no vector, hybrid ranks those that have one by meaning
     // The engine embeds in the order of the keys.
     const embedded = new Set(parts.slice(0, service.documents().length).map((part) => part.key));
     assert.equal(embedded.size, 48);
-    assert.deepEqual(bench.index.catalogue.embedding(), { complete: false, unembedded: parts.length, countedAt: 1_000_000, failure: null }, 'the worker counted when it adopted the model, and not at every step');
+    assert.deepEqual({ ...bench.index.catalogue.embedding(), changes: 0 }, { changes: 0, complete: false, unembedded: parts.length, countedAt: 1_000_000, failure: null }, 'the worker counted when it adopted the model, and not at every step');
     const late = { ...scene, meaning: { ...scene.meaning, now: () => 1_000_000 + 95_000 } };
     let withWordsOnly = 0;
     for (const query of ['alpha bravo', 'the apex of applause', 'golf']) {
@@ -144,6 +146,124 @@ test('a service that fails, one that does not answer in time and one that answer
   });
 });
 
+test('text that is put while the query is with the service: the answer, which ranks the index as it is then, says that the embedding is not complete', async () => {
+  await withScene(async (scene) => {
+    const { service, bench, files } = scene;
+    await bench.embed();
+    assert.equal((await ranked(scene, 'fairway', ALL, FIRST) as Ranked).embedding.complete, true);
+    // The service holds its reply while a session is written and the worker's look puts the new text. No step
+    // follows: the passage has no vector when the reply comes and the index is ranked.
+    let put = false;
+    service.coming = async (asked) => {
+      if (asked.kind !== 'query' || put) return;
+      put = true;
+      append(files[0]!.path, [user(900, 'golf was the plan')]);
+      await bench.pass('everything');
+    };
+    const answer = await ranked(scene, 'fairway', ALL, FIRST);
+    assert.ok(put && answer.kind === 'ranked');
+    assert.equal(answer.embedding.complete, false, 'the catalogue said "complete" when the question began');
+    assert.ok(linesOf(answer).some((line) => line.startsWith('The embedding of the conversation is not complete')));
+    // The same holds where the worker has embedded the text and found the embedding complete again before the
+    // question reads the catalogue a second time: the index that was ranked may have been the one between.
+    let embedded = false;
+    service.coming = async (asked) => {
+      if (asked.kind !== 'query' || embedded) return;
+      embedded = true;
+      append(files[0]!.path, [user(901, 'hotel was the plan')]);
+      await bench.pass('everything');
+      await bench.embed();
+      assert.equal(bench.index.catalogue.embedding().complete, true);
+    };
+    const between = await ranked(scene, 'lodging', ALL, FIRST);
+    assert.ok(embedded && between.kind === 'ranked' && between.embedding.complete === false);
+    service.coming = () => {};
+    assert.equal((await ranked(scene, 'lodging', ALL, FIRST) as Ranked).embedding.complete, true, 'and a question that nothing is put under says nothing of it');
+  });
+});
+
+test('the time that a question gives the service comes from the clock that the answering is given: when it fires while the request is out, the request is ended and the mode refused', async () => {
+  await withScene(async (scene) => {
+    const { service, bench, corpus, root } = scene;
+    await bench.embed();
+    writeSettings(corpus.agentDirectory, service);
+    const CHECK_UNTIL = 9_000_000;
+    const asked = { root, projectOf: null, checkUntil: CHECK_UNTIL, question: { kind: 'rank', query: 'alpha', agentDirectory: corpus.agentDirectory, filter: ALL, limit: 5, offset: 0, view: null, setting: 'everything', ownFile: null } } as const;
+    const waits: number[] = [];
+    let fire = (): void => {};
+    let takenBack = 0;
+    const clock: AnsweringClock = { now: () => CHECK_UNTIL - 3_000, after: (milliseconds, come) => { waits.push(milliseconds); fire = come; return () => { takenBack += 1; }; } };
+    // The service has the query and does not answer; the clock then brings the end of the question's time for it.
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    service.coming = (made) => { if (made.kind !== 'query') return; fire(); return held; };
+    const queries = service.queries().length;
+    const answer = await answerAskedBy(asked, clock);
+    assert.deepEqual(answer, { kind: 'refused', reason: `the embedding service did not answer the query within the time a question has for it${NOT_RANKED}` });
+    assert.deepEqual([waits, takenBack, service.queries().length - queries], [[3_000], 1, 1], 'the wait is what is left until the question stops what it can leave; one request was made');
+    release();
+    // Where the clock does not fire, the same question is answered.
+    service.coming = () => {};
+    const answered = await answerAskedBy(asked, clock);
+    assert.ok(answered.kind === 'ranked' && answered.hits.length > 0);
+    assert.deepEqual([waits, takenBack], [[3_000, 3_000], 2]);
+    assert.deepEqual([WALL.now() > 1_700_000_000_000, typeof WALL.after(1, () => {})], [true, 'function'], 'the question\'s process brings the host\'s clock');
+  });
+});
+
+test('vectors that the saved graph does not hold: a question ranks the first 4,096 of its own sessions one by one and says how many of its own it left out, whatever other sessions have', async () => {
+  await withScratch(async (scratch) => {
+    const { scriptedService, configurationOf } = await import('./meaning-support.ts');
+    const service = await scriptedService();
+    try {
+      const corpus = new Corpus(scratch);
+      const [here, elsewhere] = [join(scratch, 'here'), join(scratch, 'elsewhere')];
+      for (const project of [here, elsewhere]) mkdirSync(project);
+      const sessionOf = (directory: string, id: string, cwd: string, texts: readonly string[]): string => {
+        const path = corpus.mainPath(directory, id);
+        write(path, [{ type: 'session', version: 3, id, timestamp: '2026-11-01T08:00:00.000Z', cwd }, ...texts.map((text, at) => user(at + 1, text))]);
+        return path;
+      };
+      const numbered = (word: string, count: number, from: number): string[] => Array.from({ length: count }, (_unused, at) => `${word} number ${from + at}`);
+      sessionOf('--here--', 'first', here, numbered('alpha', 30, 0));
+      const growing = sessionOf('--here--', 'growing', here, ['bravo to begin with']);
+      const other = sessionOf('--elsewhere--', 'other', elsewhere, numbered('charlie', 10, 0));
+      const configuration = configurationOf(service, scratch);
+      const root = join(scratch, 'index');
+      const sources = { configured: () => Promise.resolve(configuration), service: clientOf };
+      // The engine's own policy never saves here: the graph is saved once, when everything was embedded first.
+      const bench = holdingBench({ root, agentDirectory: corpus.agentDirectory, embedding: { ...sources, save: { afterVectors: Number.MAX_SAFE_INTEGER, intervalMilliseconds: 0 } } });
+      try {
+        await bench.pass('everything');
+        await bench.embed();
+        const TAIL = 4_096;
+        append(growing, numbered('golf', TAIL + 4, 0).map((text, at) => user(100 + at, text)));
+        append(other, numbered('hotel', 50, 0).map((text, at) => user(100 + at, text)));
+        await bench.pass('everything');
+        await bench.embed();
+        const scene = { bench, corpus, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 0 } };
+        const state = await meaningState(root, scene.meaning);
+        assert.deepEqual([state!.graph!.saved!.vectors, state!.graph!.newer, state!.withVector, state!.recorded.complete], [41, TAIL + 54, 41 + TAIL + 54, true], 'every passage has a vector, and the saved graph holds the first 41');
+        const inScope = await ranked(scene, 'the fairway', { ...ALL, project: here }, FIRST);
+        assert.ok(inScope.kind === 'ranked');
+        assert.deepEqual([inScope.notRanked, inScope.embedding.complete], [4, true], 'four passages of this project stand beyond what a question ranks one by one; the 50 of the other project are none of its own');
+        assert.ok(linesOf(inScope).includes('4 passages of the sessions asked about have a vector that the saved graph does not hold yet: the ranking by meaning was made without them.'));
+        assert.ok(inScope.hits[0]!.session.session === 'growing' && inScope.hits[0]!.excerpt!.startsWith('golf number'), 'and what it ranked one by one is found by its meaning');
+        // A scope of few vectors is ranked whole, and lacks nothing.
+        const few = await ranked(scene, 'the lodging', { ...ALL, project: elsewhere }, FIRST);
+        assert.ok(few.kind === 'ranked' && few.notRanked === 0 && few.hits[0]!.excerpt!.startsWith('hotel number'));
+        assert.ok(!linesOf(few).some((line) => line.includes('does not hold yet')));
+        const everywhere = await ranked(scene, 'the fairway', ALL, FIRST);
+        assert.ok(everywhere.kind === 'ranked' && everywhere.notRanked === 54);
+      } finally {
+        bench.close();
+      }
+    } finally {
+      await service.close();
+    }
+  });
+});
+
 test('a part whose text can no longer be read back is not embedded, and an answer says so once everything else is', async () => {
   await withScratch(async (scratch) => {
     const { scriptedService, configurationOf } = await import('./meaning-support.ts');
@@ -167,7 +287,7 @@ test('a part whose text can no longer be read back is not embedded, and an answe
         try { writeSync(descriptor, 'CHANGE', at); } finally { closeSync(descriptor); }
         await bench.embed();
         assert.ok(!service.documents().some((text) => /MARKED|CHANGE/.test(text)), 'neither the text that was indexed nor the one that is there now was sent');
-        assert.deepEqual(bench.index.catalogue.embedding(), { complete: true, unembedded: 1, countedAt: 1_000_000, failure: null });
+        assert.deepEqual({ ...bench.index.catalogue.embedding(), changes: 0 }, { changes: 0, complete: true, unembedded: 1, countedAt: 1_000_000, failure: null });
         const answer = await ranked({ bench, corpus, meaning: { ...sources, root, files: nodeGraphFiles(), expired: NEVER, now: () => 1_000_000 + 7_200_000 } }, 'golf hotel marked delta', ALL, FIRST);
         assert.ok(answer.kind === 'ranked');
         assert.ok(linesOf(answer).includes('1 passage of the whole conversation, of every session and not only of those asked about, had no vector 2 h ago, and cannot be embedded: their text can no longer be read from the session files, or is more than the embedding service takes. They are ranked by their words only.'));
