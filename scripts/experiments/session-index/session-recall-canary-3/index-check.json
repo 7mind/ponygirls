@@ -1,0 +1,164 @@
+{
+ "questions": [
+  {
+   "id": "p-1",
+   "class": "P",
+   "queries": 8,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "p-2",
+   "class": "P",
+   "queries": 8,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "p-3",
+   "class": "P",
+   "queries": 7,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "p-4",
+   "class": "P",
+   "queries": 7,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "p-5",
+   "class": "P",
+   "queries": 10,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "p-6",
+   "class": "P",
+   "queries": 9,
+   "findingItsSession": [],
+   "passes": true
+  },
+  {
+   "id": "q-1",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "rollout 4",
+    "timed 3",
+    "staging 8",
+    "because 11",
+    "migrate 4",
+    "still 9",
+    "results 7",
+    "table 9"
+   ],
+   "passes": true
+  },
+  {
+   "id": "q-2",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "stale 3",
+    "stayed 12",
+    "standings 8",
+    "namespace 3",
+    "minutes 3",
+    "after 13",
+    "update 5",
+    "because 11",
+    "cache 6",
+    "entries 3"
+   ],
+   "passes": true
+  },
+  {
+   "id": "q-3",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "statement 4",
+    "migration 5",
+    "staging 8",
+    "index 5",
+    "venues 3",
+    "table 9",
+    "without 3",
+    "concurrent 3",
+    "option 3"
+   ],
+   "passes": true
+  },
+  {
+   "id": "q-4",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "files 4",
+    "because 11",
+    "ingest 4",
+    "worker 3",
+    "retry 3",
+    "after 13",
+    "failure 6",
+    "never 4"
+   ],
+   "passes": true
+  },
+  {
+   "id": "q-5",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "nightly 3",
+    "export 4",
+    "wrote 4",
+    "because 11",
+    "filter 3",
+    "changed 5",
+    "since 6",
+    "yesterday 15",
+    "local 3"
+   ],
+   "passes": true
+  },
+  {
+   "id": "q-6",
+   "class": "Q",
+   "byTheQuote": {
+    "sessions": 1,
+    "itsSessionAt": 1
+   },
+   "wordsOfThreeSessionsOrMore": [
+    "suite 6",
+    "failed 7",
+    "about 11",
+    "because 11",
+    "tests 3",
+    "database 6",
+    "order 4"
+   ],
+   "passes": true
+  }
+ ],
+ "passes": true
+}
