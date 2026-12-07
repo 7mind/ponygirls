@@ -9,11 +9,15 @@ import scala.util.Using
 /** The statements that this build sends for a space of the form `piece`, as the last build before the unit of the
   * stored vectors sends them (`1936d9ca7`; docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R22, the
   * negative case N7): written out here from that build's sources, each before this build's statement of it was made
-  * to depend on a space's form. A statement is compared as its text with every run of white space as one space. */
+  * to depend on a space's form. A statement is compared as its text with every run of white space as one space.
+  * Two are not that build's but main's, which changed them after that build and before the unit landed: [[chunks]]
+  * and [[searchRows]] no longer name the old `document` column (the word search's unit of the old search columns,
+  * `4a9af245d`, migration 043); taken again at the unit's third merge with main, from `PassageStorage.scala` at
+  * `8477286fa`. */
 private[chronicle] object PieceStatements {
   def text(statement: String): String = statement.replaceAll("\\s+"," ").trim
   /** P2: a batch's chunks with their vectors, and its pieces (PassageStorage.writePieces). */
-  val chunks = "INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),?::vector,?) ON CONFLICT DO NOTHING"
+  val chunks = "INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,?::vector,?) ON CONFLICT DO NOTHING"
   val pieces = "INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) VALUES(?,?,?,?) ON CONFLICT DO NOTHING"
   /** P2 of an append: the parent's pieces that it writes again, read with their vectors (PassageStorage.members). */
   val members = "WITH m AS MATERIALIZED (SELECT origin,lo,hi FROM ch_lineage_segments WHERE lineage=? AND kind=? AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,?) AND (hi_major,hi)<=(0,?) UNION ALL (SELECT origin,lo,hi FROM ch_lineage_segments WHERE lineage=? AND kind=? AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,?) ORDER BY hi_major,hi LIMIT 1)) SELECT ch.ordinal,ch.value,ch.embedding::text,pc.passage_ordinal,em.position FROM m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=greatest(m.lo,?) AND ch.ordinal<least(m.hi,?) JOIN ch_problem_pieces pc ON pc.generation=ch.generation AND pc.chunk_id=ch.id JOIN ch_revisions r ON r.session_id=? AND r.revision=? JOIN ch_epoch_messages em ON em.epoch=r.epoch AND em.message_id=ch.value->'spans'->0->>'messageId' WHERE m.lo<? ORDER BY ch.ordinal"
@@ -23,7 +27,7 @@ private[chronicle] object PieceStatements {
   val retireRange = s"WITH todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<? AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))), $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)"
   val retireGeneration = s"WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT 1250), todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)), $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)"
   /** P3: the search rows of the staged chunks (PassageStorage.writeSearchRows). */
-  val searchRows = "INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING"
+  val searchRows = "INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING"
 }
 
 /** The write path of a space of the form `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R4
