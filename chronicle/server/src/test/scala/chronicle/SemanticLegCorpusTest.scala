@@ -84,14 +84,18 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
   private final case class LegRow(operand: Int,id: UUID,session: UUID,generation: UUID,distance: Double)
   private val page=" SELECT counted.total,page.*,"
   /** The rows of the statement's legs `a0` … : the statement's CTEs, read by a select of the legs in the place of the
-    * page's select, with the arguments of the CTEs. */
+    * page's select, with the arguments of the CTEs; sorted here, by the operand, the distance and the id, to compare
+    * two readings. Which rows a leg keeps, and at which distances, is what the cases compare, not their order: the
+    * select asks for none. PostgreSQL's answer to an `ORDER BY operand,distance,id` of one leg of the form `text` is
+    * not sorted: it takes the leg's rows for ordered by `distance` already, as the index returned them, and sorts
+    * batch by batch, while entries that are equal for the index come from it in an order that it does not define. */
   private def legRows(c: Connection,sql: ArchiveSql,legs: Int): List[LegRow] = {
     val at=sql.text.indexOf(page)
     assert(at>0 && sql.text.indexOf(page,at+1)<0,s"one select of the page:\n${sql.text}")
     val ctes=sql.text.substring(0,at)
     val read=(0 until legs).map(index => s"SELECT $index AS operand,id,session_id,generation,distance FROM a$index").mkString(" UNION ALL ")
-    Sql.rows(c,s"$ctes $read ORDER BY operand,distance,id",sql.args.take(ctes.count(_=='?'))*)(r =>
-      LegRow(r.getInt(1),r.getObject(2,classOf[UUID]),r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]),r.getDouble(5)))
+    Sql.rows(c,s"$ctes $read",sql.args.take(ctes.count(_=='?'))*)(r =>
+      LegRow(r.getInt(1),r.getObject(2,classOf[UUID]),r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]),r.getDouble(5))).sortBy(row => (row.operand,row.distance,row.id.toString))
   }
   /** The relation whose vector index a leg of the store's space scans, and that index
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9): of the form `piece` the search rows and

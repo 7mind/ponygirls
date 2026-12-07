@@ -20,7 +20,9 @@ final class TextVectorTablesTest extends munit.FunSuite {
   }
   private def execute(c: Connection,sql: String): Unit = scala.util.Using.resource(c.createStatement())(statement => { statement.execute(sql); () })
   private def state(body: => Any): String = intercept[SQLException](body).getSQLState
-  /** A unit vector of the fixtures' dimensions, as a statement is given one. */
+  /** A unit vector of the fixtures' dimensions along one axis, as a statement is given one: the store's conversion
+    * leaves it as it is (the specification's section 17, A14), so that the statements of the cases, which cast it
+    * alone, plant what the store would. */
   private def unit(dimensions: Int,at: Int): String = (0 until dimensions).map(i => if(i==at) "1" else "0").mkString("[",",","]")
   /** Chunks of no generation, planted with `texts`: what a reference needs of a chunk is its row. */
   private def chunks(c: Connection,texts: List[String]): List[java.util.UUID] = texts.map { text =>
@@ -263,6 +265,22 @@ final class TextVectorTablesTest extends munit.FunSuite {
       assertEquals((error.code,error.detail),("invalid","invalid search vector dimension/value"),refused.toString)
     }
   }}
+
+  test("SV.R4 as amended (A14), SV.R15: one function converts a stored vector and a query's: of a vector that has a direction the store's conversion gives what the query's gives; one that has none, or is of other dimensions, is no vector of the conversion, internal, where the check of a query's vector refuses it, invalid, and the check of a batch says that it is not stored") {
+    val four=StoredVector.Text("ab"*32,4)
+    val random=new scala.util.Random(20261207L)
+    val vectors=Vector.fill(200)(List.fill(4)(random.nextGaussian()*math.pow(10,random.between(-30,30).toDouble)))++Vector(List(100000.0,0.0,0.0,0.0),List.fill(4)(1e-30),List(0.0,java.lang.Float.MIN_VALUE.toDouble,0.0,0.0))
+    vectors.foreach { vector =>
+      assert(four.storable(vector),vector.toString)
+      assertEquals(bits(four.unit(vector)),bits(four.query(vector)),vector.toString)
+    }
+    val directionless=List(List(Double.NaN,0.0,0.0,0.0),List(1e39,0.0,0.0,0.0),List(Double.NegativeInfinity,0.0,0.0,0.0),List(1e-50,0.0,0.0,0.0),List.fill(4)(0.0))
+    assertEquals(directionless.map(four.storable),directionless.map(_ => false))
+    (directionless++List(List(1.0,0.0,0.0),List(1.0,0.0,0.0,0.0,0.0))).foreach { refused =>
+      assertEquals(intercept[DomainError](four.unit(refused)).code,"internal",refused.toString)
+      assertEquals(intercept[DomainError](four.query(refused)).code,"invalid",refused.toString)
+    }
+  }
 
   test("SV.R25: the relations of a text space are named by the first 32 hexadecimal digits of its id, within the 63 bytes of an identifier; a value of the form is made of the id and the dimensions of a registered space alone") {
     val id="0123456789abcdef"*4; val space=StoredVector.Text(id,768)

@@ -72,7 +72,8 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * or the one in which this start will register a space that has none. For a space of the form `piece` everything is
   * as before: the gate of the vector index over the search rows and that index. For one of the form `text` the start
   * asks for no index over the search rows and builds none; once the space is registered it makes the space's own two
-  * tables with their indexes and the trigger where the catalog has none of them, finds them where it has all, and is
+  * tables with their indexes and the trigger where the catalog has none of them and the space had no row
+  * before this start (the specification's amendment A15), finds them where it has all, and is
   * refused in any other state ([[StoredVector.Text.establish]]). The space's row is read again after the
   * registration: a start that finds another form there than it decided on fails, `internal`, and leaves nothing.
   * Migration 042 makes what a space of either form needs of the schema; a database on which no space is of the form
@@ -249,12 +250,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * registry yet, the form in which this start registers it ([[IndexProfiles.registers]]). The registry and its
     * column are looked for in the schema where the start makes its relations, as [[indexAndSize]] looks. Read under
     * the start lock, which every writer of the registry's forms holds: a start reads the row again once it has
-    * registered the space, and fails, `internal`, where the two differ. */
-  private def configuredForm(c: Connection,space: EmbeddingSpaceDescriptor): StoredVector = {
+    * registered the space, and fails, `internal`, where the two differ. With the form: whether the space has no row
+    * there, so that this start registers it (amendment A15: [[StoredVector.Text.establish]]). */
+  private def configuredForm(c: Connection,space: EmbeddingSpaceDescriptor): (StoredVector,Boolean) = {
     val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='ch_embedding_spaces' AND n.nspname=current_schema()"
     val (registry,forms)=Sql.one(c,s"SELECT EXISTS(SELECT 1 $own),EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=(SELECT r.oid $own) AND a.attname='vector_form' AND NOT a.attisdropped)")(r => (r.getBoolean(1),r.getBoolean(2))).get
     val recorded=if(forms) StoredVector.of(c,space.id) else if(registry) Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=?",space.id)(_ => StoredVector.Piece) else None
-    recorded.getOrElse(IndexProfiles.registers(space))
+    (recorded.getOrElse(IndexProfiles.registers(space)),recorded.isEmpty)
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -336,7 +338,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val dimensions=SearchPolicy.dimensions(config)
     // The vector index over the search rows, with its gate, is of a configured space of the form `piece` alone.
     val space=EmbeddingSpaceDescriptor.from(config.embedding)
-    val form=configuredForm(c,space)
+    val (form,registers)=configuredForm(c,space)
     if(form==StoredVector.Piece) requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
@@ -380,9 +382,9 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // The configured space has a row now: in the form that the gate above was decided on.
     Check(StoredVector.of(c,space.id).contains(form),"internal","the configured embedding space is not registered in the form that the start read before its migrations")
     // Of the form `text`: the space's two tables, their indexes and its trigger, made where the catalog has none of
-    // them and found where it has all; any other state refuses the start.
+    // them and this start registered the space, and found where it has all; any other state refuses the start.
     form match {
-      case text: StoredVector.Text => text.establish(c)
+      case text: StoredVector.Text => text.establish(c,registers)
       case StoredVector.Piece => ()
     }
     val configured=declaration.users

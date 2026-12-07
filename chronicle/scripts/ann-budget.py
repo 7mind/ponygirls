@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Semantic legs crowded by invisible index entries at production scale: see chronicle/scripts/test-ann-budget.sh."""
+"""Semantic legs crowded by invisible index entries at production scale, on an embedding space of one stored form of
+vectors, the script's argument: see chronicle/scripts/test-ann-budget.sh, which runs it for each form."""
 import base64, hashlib, json, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# The stored form of the vectors of the server's embedding space (StoredVector.scala; ch_embedding_spaces.vector_form).
+# `piece`: a vector in each piece's rows, the index over the search rows; the form of a space that a release before the
+# forms registered, which every deployed archive has until its first model change. `text`: one vector for each
+# distinct text of an owner in a table of the space's own, which that space's index is over, and a reference for each
+# piece; the form of every space that a start registers.
+FORMS = ('piece', 'text')
+assert len(sys.argv) == 2 and sys.argv[1] in FORMS, f'usage: ann-budget.py {"|".join(FORMS)}'
+FORM = sys.argv[1]
 SERVER = Path(os.environ['CHRONICLE_SERVER'])
 PG = Path(os.environ['POSTGRES_HOME']) / 'bin'
-DATA = Path(os.environ['ANN_DATA_DIR'])
+DATA = Path(os.environ['ANN_DATA_DIR']) / FORM
 SOCKETS = Path(os.environ.get('TMPDIR', '/tmp'))
 INVISIBLE = int(os.environ.get('ANN_INVISIBLE_ROWS', '220000'))
 HOLDERS = 8                  # open transactions holding the invisible rows (concurrent HNSW insertion)
@@ -17,12 +26,27 @@ TOPICS = 400
 LEG = 1000                   # SearchPolicy.candidatesPerLeg
 PRODUCTION_FIRST_PASS = "SET LOCAL hnsw.iterative_scan=strict_order; SET LOCAL hnsw.ef_search=1000; SET LOCAL hnsw.max_scan_tuples=200000; SET LOCAL hnsw.scan_mem_multiplier=4;"
 QUERY = 'topicalpha'
-checks, summary = [], {'invisibleRows': INVISIBLE, 'phases': {}}
+# The server's `embedding` block as far as it decides the embedding space, and that space as the server derives it
+# (ponygirls.retrieval.EmbeddingSpace): its descriptor, and its id, the SHA-256 of the descriptor.
+EMBEDDING = dict(model='stub-embedding', revision='ann-budget', dimensions=DIMENSIONS, sendDimensions=False, queryPrefix='query: ', documentPrefix='passage: ')
+SPACE_DESCRIPTOR = json.dumps(['embedding-space-v2', EMBEDDING['model'], EMBEDDING['revision'], EMBEDDING['dimensions'], EMBEDDING['sendDimensions'],
+                               EMBEDDING['queryPrefix'], EMBEDDING['documentPrefix'], 'cosine'], separators=(',', ':'))
+SPACE = hashlib.sha256(SPACE_DESCRIPTOR.encode()).hexdigest()
+# Of a space of the form text (StoredVector.Text): its vector table and its reference table, named by the first 32
+# digits of its id, and the key of the text of the chunk `ch` (StoredVector.key).
+VECTORS, REFERENCES = f'ch_text_vectors_{SPACE[:32]}', f'ch_text_pieces_{SPACE[:32]}'
+TEXT_KEY = "sha256(convert_to(ch.value->>'text','UTF8'))"
+# The vector index that a leg of the form scans, and what it is built on and of (StoredVector.Piece.index and
+# indexDefinition; StoredVector.Text.index and its definition).
+INDEX, INDEX_DEFINITION = {
+    'piece': (f'ch_search_hnsw_d{DIMENSIONS}', f'ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec({DIMENSIONS})) halfvec_cosine_ops) WHERE vector_dims(embedding)={DIMENSIONS}'),
+    'text': (f'{VECTORS}_hnsw', f'ON {VECTORS} USING hnsw (embedding halfvec_cosine_ops)')}[FORM]
+checks, summary = [], {'form': FORM, 'invisibleRows': INVISIBLE, 'phases': {}}
 
 
 def check(label, ok, detail=''):
     checks.append((label, ok))
-    print(('ok - ' if ok else 'not ok - ') + label + (f' ({detail})' if detail else ''), flush=True)
+    print(('ok - ' if ok else 'not ok - ') + f'{FORM}, ' + label + (f' ({detail})' if detail else ''), flush=True)
 
 
 # ---------------------------------------------------------------- synthetic embeddings (loopback stub model)
@@ -50,6 +74,12 @@ def embed(text):
 
 def literal(values):
     return '[' + ','.join(f'{v:.7g}' for v in values) + ']'
+
+
+def unit(q):
+    """The SQL of the query's vector `q` scaled to unit length, in 2-byte floats: what the vector index of either form
+    is searched by (CandidateSql.annDistance; StoredVector.Text.query), and every distance of the form text."""
+    return f"l2_normalize('{q}'::vector)::halfvec({DIMENSIONS})"
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -103,6 +133,23 @@ def cluster():
     psql("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;"
          "ALTER ROLE chronicle IN DATABASE chronicle SET statement_timeout='30s'; ALTER ROLE chronicle IN DATABASE chronicle SET lock_timeout='35s';"
          "ALTER ROLE chronicle IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE chronicle IN DATABASE chronicle SET work_mem='4MB';")
+    if FORM == 'piece':
+        # Before the server's first start, the space's row as the release before the forms registered a space: in that
+        # release's registry (migration 007's table, which has no column of forms), by its statement, which names no
+        # form (IndexProfiles.register at 1936d9ca7). The start finds the space registered, migration 042 gives the
+        # row the form piece, and the start builds the index over the search rows. Without the row a start registers
+        # the space in the form text.
+        psql("CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);"
+             f"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES('{SPACE}','{SPACE_DESCRIPTOR}'::jsonb) ON CONFLICT DO NOTHING;", user='chronicle')
+
+
+def registered():
+    """After the server's first start: the registry holds the one embedding space of the configuration, in the form of
+    this run, and the database has the vector index of that form and not the other's."""
+    rows = psql(f"SELECT id,vector_form,to_regclass('ch_search_hnsw_d{DIMENSIONS}') IS NOT NULL,to_regclass('{VECTORS}_hnsw') IS NOT NULL,"
+                f"to_regclass('{REFERENCES}') IS NOT NULL FROM ch_embedding_spaces")
+    check(f'the configuration\'s embedding space is the one registered, of the form {FORM}, with the vector index of that form alone',
+          rows == [[SPACE, FORM] + {'piece': ['t', 'f', 'f'], 'text': ['f', 't', 't']}[FORM]], rows)
 
 
 def stop_cluster():
@@ -133,7 +180,7 @@ class Server:
         for kind, path in (('annotation', '/v1/chat/completions'), ('embedding', '/v1/embeddings')):
             config[kind].update(endpoint=stub_origin + path, credentialFile=str(root / 'empty'), model=f'stub-{kind}', revision='ann-budget', timeoutSeconds=60)
         config['annotation'].update(maxResponseBytes=1048576)
-        config['embedding'].update(dimensions=DIMENSIONS, sendDimensions=False, maxResponseBytes=16 * 1024 * 1024, queryPrefix='query: ', documentPrefix='passage: ')
+        config['embedding'].update(EMBEDDING, maxResponseBytes=16 * 1024 * 1024)
         (root / f'{label}.json').write_text(json.dumps(config))
         log = (root / f'{label}.log').open('w')
         self.process = subprocess.Popen([str(SERVER), '-XX:MaxHeapSize=2g', 'serve', str(root / f'{label}.json')], stdout=log, stderr=subprocess.STDOUT,
@@ -238,9 +285,41 @@ def ingest_template(server):
 def background(template):
     """BACKGROUND copies of the template (own source, revision, generation, passage, pieces, spans, chunks, search
     rows), vectors synthetic: topic centroid + 0.03 U[-1,1] (TOPIC_SESSIONS on the query's topic, 20 % topic-less);
-    project 'rare' = 10 sessions on other topics. Then the HNSW index is built once."""
+    project 'rare' = 10 sessions on other topics. Then the HNSW index is built once.
+    Of the form piece a copy's vector is in its chunk and in its search row. Of the form text neither row holds one
+    (SV.R5): the vector is in the space's vector table under the owner of the copy's session and the key of its text,
+    and the chunk has its reference. An entry of that form's index is an owner's text, so each copy's text ends with
+    its own chunk's id: the archive has an index entry for each piece in both forms. The vector is stored as the
+    store writes one (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A14: scaled to unit
+    length, then rounded to 2-byte floats), here by PostgreSQL's arithmetic of the server's conversion and not by the
+    server: l2_normalize of the planted 4-byte value, then the cast. That is bit for bit the value that the index
+    over the search rows is given of it in the form piece (l2_normalize(embedding)::halfvec), so both forms' indexes
+    are of the same values; and it is the server's own value of the same 4-byte numbers (measured 2026-12-07: of
+    768,000 components of 1,000 such vectors none differs).
+    The stub's vectors are not of unit length, and A14 came of this check: cast as they are, which is how a space of
+    the form text stored a vector before it, the index scales their 2-byte values itself, and the graph of the
+    invisible rows' cluster (hold_invisible) is then one that a scan leaves early: of its 220,000 dead entries an
+    ordered scan reached 94,000 and went on to visible ones, so that the first pass alone was not short; scaled
+    first it reaches 209,000 or more, as in the form piece (measured 2026-12-06)."""
     with (DATA / 'centroids.tsv').open('w') as f:
         for name in ['alpha'] + [f'x{i}' for i in range(TOPICS)]: f.write(f'{name}\t{literal(centroid(name))}\n')
+    chunks = {'piece': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+      '{{text}}',to_jsonb((c.value->>'text')||' '||coalesce('topic'||m.topic,'notopic'))),
+    c.document||to_tsvector('english',coalesce('topic'||m.topic,'notopic')),
+    CASE WHEN m.topic IS NULL THEN v.r ELSE t.c + v.r*array_fill(0.03::real,ARRAY[{DIMENSIONS}])::vector END,c.ordinal
+  FROM ann_map m CROSS JOIN ch_chunks c LEFT JOIN ann_topics t ON t.name=m.topic
+  CROSS JOIN LATERAL (SELECT array_agg(random()*2-1)::vector AS r FROM generate_series(1,{DIMENSIONS}) WHERE c.ordinal>=0 AND m.n>0) v WHERE c.generation=:'tgen';""",
+              'text': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
+      '{{text}}',to_jsonb((c.value->>'text')||' '||coalesce('topic'||m.topic,'notopic')||' '||md5(m.n||':'||c.id)::uuid)),
+    c.document||to_tsvector('english',coalesce('topic'||m.topic,'notopic')),NULL,c.ordinal
+  FROM ann_map m CROSS JOIN ch_chunks c WHERE c.generation=:'tgen';
+INSERT INTO {VECTORS}(owner,text_key,embedding)
+  SELECT s.owner,{TEXT_KEY},l2_normalize(CASE WHEN m.topic IS NULL THEN v.r ELSE t.c + v.r*array_fill(0.03::real,ARRAY[{DIMENSIONS}])::vector END)::halfvec({DIMENSIONS})
+  FROM ann_map m JOIN ch_sources s ON s.id=m.session JOIN ch_chunks ch ON ch.generation=m.generation LEFT JOIN ann_topics t ON t.name=m.topic
+  CROSS JOIN LATERAL (SELECT array_agg(random()*2-1)::vector AS r FROM generate_series(1,{DIMENSIONS}) WHERE ch.ordinal>=0 AND m.n>0) v;
+INSERT INTO {REFERENCES}(chunk,owner,text_key) SELECT ch.id,s.owner,{TEXT_KEY} FROM ann_map m JOIN ch_sources s ON s.id=m.session JOIN ch_chunks ch ON ch.generation=m.generation;"""}[FORM]
     psql(f"""SET statement_timeout=0;
 CREATE TABLE ann_topics(name text PRIMARY KEY, c vector);
 \\copy ann_topics FROM '{DATA / 'centroids.tsv'}'
@@ -248,7 +327,7 @@ SELECT s.published AS tgen, s.source_key AS tkey FROM ch_sources s WHERE s.id='{
 CREATE TABLE ann_map AS SELECT n, md5('s'||n)::uuid AS session, md5('g'||n)::uuid AS generation, md5('j'||n)::uuid AS job,
   CASE WHEN n<={TOPIC_SESSIONS} THEN 'alpha' WHEN n%5=0 THEN NULL ELSE 'x'||(n%{TOPICS}) END AS topic,
   CASE WHEN n%300=137 THEN 'rare' ELSE 'main' END AS project FROM generate_series(1,{BACKGROUND}) n;
-DROP INDEX ch_search_hnsw_d{DIMENSIONS};
+DROP INDEX {INDEX};
 BEGIN;
 INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT m.session,'alice',:'tkey'||':'||m.n,1,m.generation,false FROM ann_map m;
 INSERT INTO ch_revisions(session_id,revision,snapshot,binding_id,epoch,envelope,message_count,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time)
@@ -266,13 +345,7 @@ INSERT INTO ch_problem_passages(generation,id,ordinal,initial_summary,value,span
   SELECT m.generation,md5(m.n||':'||p.id)::uuid,p.ordinal,p.initial_summary,replace(replace(p.value::text,p.id::text,md5(m.n||':'||p.id)::uuid::text),'{template}',m.session::text)::jsonb,p.span_count
   FROM ann_map m, ch_problem_passages p WHERE p.generation=:'tgen';
 INSERT INTO ch_generation_tags(generation,tag) SELECT m.generation,t.tag FROM ann_map m, ch_generation_tags t WHERE t.generation=:'tgen';
-INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-  SELECT md5(m.n||':'||c.id)::uuid,m.generation,jsonb_set(jsonb_set(jsonb_set(c.value,'{{id}}',to_jsonb(md5(m.n||':'||c.id)::uuid::text)),'{{sessionId}}',to_jsonb(m.session::text)),
-      '{{text}}',to_jsonb((c.value->>'text')||' '||coalesce('topic'||m.topic,'notopic'))),
-    c.document||to_tsvector('english',coalesce('topic'||m.topic,'notopic')),
-    CASE WHEN m.topic IS NULL THEN v.r ELSE t.c + v.r*array_fill(0.03::real,ARRAY[{DIMENSIONS}])::vector END,c.ordinal
-  FROM ann_map m CROSS JOIN ch_chunks c LEFT JOIN ann_topics t ON t.name=m.topic
-  CROSS JOIN LATERAL (SELECT array_agg(random()*2-1)::vector AS r FROM generate_series(1,{DIMENSIONS}) WHERE c.ordinal>=0 AND m.n>0) v WHERE c.generation=:'tgen';
+{chunks}
 INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal)
   SELECT m.generation,md5(m.n||':'||p.chunk_id)::uuid,p.passage_ordinal,p.piece_ordinal FROM ann_map m, ch_problem_pieces p WHERE p.generation=:'tgen';
 INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte)
@@ -280,7 +353,7 @@ INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_po
 INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding)
   SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding FROM ann_map m JOIN ch_generations g ON g.id=m.generation JOIN ch_chunks ch ON ch.generation=g.id;
 COMMIT;
-CREATE INDEX ch_search_hnsw_d{DIMENSIONS} ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec({DIMENSIONS})) halfvec_cosine_ops) WHERE vector_dims(embedding)={DIMENSIONS};
+CREATE INDEX {INDEX} {INDEX_DEFINITION};
 VACUUM ANALYZE;
 INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) VALUES(md5('invisible')::uuid,'alice','ann-budget-invisible',0,NULL,false);
 """)
@@ -288,17 +361,29 @@ INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) VALUES(
 
 def hold_invisible():
     """HOLDERS open transactions inserting INVISIBLE search rows (generations of a source without a publication), all
-    nearer the query than every visible row; each then waits. Returns the psql processes once every row is in."""
+    nearer the query than every visible row; each then waits. Returns the psql processes once every row is in.
+    Of the form text each row is a piece with a text of its own, whose vector the transaction inserts into the space's
+    vector table, with the piece's reference, as a publication in flight does: INVISIBLE entries of the space's index.
+    The vectors are stored as background's are: as the store writes one (A14)."""
     per = INVISIBLE // HOLDERS; holders = []
     for k in range(HOLDERS):
+        chunks = {'piece': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,
+    jsonb_build_object('id',md5('invisible-{k}-'||i)::uuid,'sessionId',md5('invisible')::uuid,'text','topicalpha','summary','','tags','[]'::jsonb,'spans','[]'::jsonb,'score',0),to_tsvector('english','topicalpha'),
+  t.c + (SELECT array_agg(random()*2-1)::vector FROM generate_series(1,{DIMENSIONS}) WHERE i>0)*array_fill(0.003::real,ARRAY[{DIMENSIONS}])::vector,i
+  FROM generate_series(1,{per}) i, ann_topics t WHERE t.name='alpha';""",
+                  'text': f"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,
+    jsonb_build_object('id',md5('invisible-{k}-'||i)::uuid,'sessionId',md5('invisible')::uuid,'text','topicalpha '||md5('invisible-{k}-'||i)::uuid,'summary','','tags','[]'::jsonb,'spans','[]'::jsonb,'score',0),to_tsvector('english','topicalpha'),
+  NULL,i FROM generate_series(1,{per}) i;
+INSERT INTO {VECTORS}(owner,text_key,embedding) SELECT s.owner,{TEXT_KEY},
+  l2_normalize(t.c + (SELECT array_agg(random()*2-1)::vector FROM generate_series(1,{DIMENSIONS}) WHERE ch.ordinal>0)*array_fill(0.003::real,ARRAY[{DIMENSIONS}])::vector)::halfvec({DIMENSIONS})
+  FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation JOIN ch_sources s ON s.id=g.session_id, ann_topics t WHERE g.id=md5('invisible-{k}')::uuid AND t.name='alpha';
+INSERT INTO {REFERENCES}(chunk,owner,text_key) SELECT ch.id,s.owner,{TEXT_KEY}
+  FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation JOIN ch_sources s ON s.id=g.session_id WHERE g.id=md5('invisible-{k}')::uuid;"""}[FORM]
         script = f"""SET statement_timeout=0;
 BEGIN;
 INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id)
   SELECT md5('invisible-{k}')::uuid,md5('invisible')::uuid,1,profile,'ContextAwareProblems',0,gen_random_uuid() FROM ch_index_profiles LIMIT 1;
-INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,
-    jsonb_build_object('id',md5('invisible-{k}-'||i)::uuid,'sessionId',md5('invisible')::uuid,'text','topicalpha','summary','','tags','[]'::jsonb,'spans','[]'::jsonb,'score',0),to_tsvector('english','topicalpha'),
-  t.c + (SELECT array_agg(random()*2-1)::vector FROM generate_series(1,{DIMENSIONS}) WHERE i>0)*array_fill(0.003::real,ARRAY[{DIMENSIONS}])::vector,i
-  FROM generate_series(1,{per}) i, ann_topics t WHERE t.name='alpha';
+{chunks}
 INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding)
   SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=md5('invisible-{k}')::uuid;
 SELECT 'inserted';
@@ -322,22 +407,36 @@ def release(holders):
 
 
 def exact(project=None):
-    """The exact nearest LEG visible chunks' sessions by their best distance (original vectors, no index)."""
+    """The exact nearest LEG visible chunks' sessions by their best distance (original vectors, no index). Of the form
+    text the stored vector is the one a piece's reference names, 2-byte floats, and the distance is to the query's
+    vector in that type at unit length (SV.R15); it is computed for every visible piece behind OFFSET 0 and sorted
+    outside, so that the space's index, which is of that type, gives no order."""
     q = literal(embed('query: ' + QUERY)); fs = f" AND r.metadata->>'project'='{project}'" if project else ''
+    nearest = {'piece': f"SELECT ch.session_id,ch.embedding <=> '{q}'::vector AS d FROM v JOIN ch_search_chunks ch ON ch.session_id=v.id AND ch.generation=v.published ORDER BY d LIMIT {LEG}",
+               'text': f"SELECT e.session_id,e.d FROM (SELECT ch.session_id,x.embedding <=> {unit(q)} AS d FROM v JOIN ch_search_chunks ch ON ch.session_id=v.id AND ch.generation=v.published"
+                       f" JOIN {REFERENCES} p ON p.chunk=ch.id JOIN {VECTORS} x ON x.owner=p.owner AND x.text_key=p.text_key OFFSET 0) e ORDER BY e.d LIMIT {LEG}"}[FORM]
     return [row[0] for row in psql(f"""SET statement_timeout=0; WITH v AS (SELECT s.id,s.published FROM ch_sources s JOIN ch_generations g ON g.id=s.published
       JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE s.owner='alice' AND NOT s.tombstone{fs}),
-      c AS (SELECT ch.session_id,ch.embedding <=> '{q}'::vector AS d FROM v JOIN ch_search_chunks ch ON ch.session_id=v.id AND ch.generation=v.published ORDER BY d LIMIT {LEG})
+      c AS ({nearest})
       SELECT session_id FROM c GROUP BY session_id ORDER BY min(d),session_id;""")]
 
 
 def first_pass_rows():
-    """The leg's first pass alone (production budget), as role chronicle: rows of {LEG} and milliseconds."""
+    """The leg's first pass alone (production budget), as role chronicle: rows of {LEG} and milliseconds. The leg of
+    the form: of piece the search rows through the index over them (Search.scala, LegPass.Index); of text the entries
+    of the space's vector table through its index, each giving the search rows of the pieces that refer to it and pass
+    the leg's filter, the limit counting pieces (StoredVector.Text.nearest)."""
     q = literal(embed('query: ' + QUERY))
+    visible = """(SELECT true FROM ch_sources s JOIN ch_revision_info r
+  ON r.session_id=s.id AND r.revision=ch.revision WHERE s.id=ch.session_id AND s.published=ch.generation AND s.owner='alice' AND NOT s.tombstone OFFSET 0)"""
+    leg = {'piece': f"""ch_search_chunks ch WHERE vector_dims(ch.embedding)={DIMENSIONS} AND {visible}
+  ORDER BY l2_normalize(ch.embedding)::halfvec({DIMENSIONS}) <=> {unit(q)}""",
+           'text': f"""{VECTORS} v CROSS JOIN LATERAL(SELECT ch.* FROM {REFERENCES} p JOIN ch_search_chunks ch ON ch.id=p.chunk WHERE p.owner=v.owner AND p.text_key=v.text_key AND {visible}
+  ORDER BY ch.session_id,ch.ordinal,ch.id OFFSET 0) ch
+  ORDER BY v.embedding <=> {unit(q)}"""}[FORM]
     rows = psql(f"""BEGIN ISOLATION LEVEL REPEATABLE READ; {PRODUCTION_FIRST_PASS}
 \\timing on
-SELECT count(*) FROM (SELECT ch.id FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)={DIMENSIONS} AND (SELECT true FROM ch_sources s JOIN ch_revision_info r
-  ON r.session_id=s.id AND r.revision=ch.revision WHERE s.id=ch.session_id AND s.published=ch.generation AND s.owner='alice' AND NOT s.tombstone OFFSET 0)
-  ORDER BY l2_normalize(ch.embedding)::halfvec({DIMENSIONS}) <=> l2_normalize('{q}'::vector)::halfvec({DIMENSIONS}) LIMIT {LEG}) leg;
+SELECT count(*) FROM (SELECT ch.id FROM {leg} LIMIT {LEG}) leg;
 COMMIT;""", user='chronicle')
     values = [r[0] for r in rows]
     count = next(v for v in values if not v.startswith('Time:'))
@@ -360,7 +459,7 @@ def measure(label, server):
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
     record['archive'] = dict(seconds=seconds, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
     summary['phases'][label] = record
-    print(json.dumps({label: record}), flush=True)
+    print(json.dumps({'form': FORM, label: record}), flush=True)
 
     def answered(value, complete):
         return 'failure' in value and value['failure'].get('code') == 'unavailable' or 'failure' not in value and complete(value)
@@ -372,14 +471,14 @@ def measure(label, server):
 
 
 def main():
-    assert not DATA.exists() or not any(DATA.iterdir()), 'ANN_DATA_DIR must be new or empty'
+    assert not DATA.exists() or not any(DATA.iterdir()), f'{DATA} must be new or empty'
     DATA.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     stub = ThreadingHTTPServer(('127.0.0.1', 0), Stub); threading.Thread(target=stub.serve_forever, daemon=True).start()
     stub_origin = f'http://127.0.0.1:{stub.server_address[1]}'
     cluster(); server = None; holders = []
     try:
-        server = Server(stub_origin, 'template'); template = ingest_template(server); server.stop()
+        server = Server(stub_origin, 'template'); registered(); template = ingest_template(server); server.stop()
         t0 = time.monotonic(); background(template); summary['backgroundSeconds'] = round(time.monotonic() - t0, 1)
         summary['searchRows'] = int(psql('SELECT count(*) FROM ch_search_chunks')[0][0])
         server = Server(stub_origin, 'search')

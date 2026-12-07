@@ -34,10 +34,10 @@ private[chronicle] object PublicationRules {
   /** The measure of a part of pieces: of a piece's vector where it carries one. */
   def pieceBytes(piece: ProblemRows.Piece): Long = 256+6L*piece.chunk.text.length+4L*(piece.chunk.summary.length+piece.chunk.tags.map(_.length).sum)+24L*piece.vector.fold(0)(_.size)
   /** The check of a batch's piece before it is written to a space whose vectors are stored as `stored` says
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R4): the vector that it carries has
-    * `dimensions` components; and a newly accepted vector of a space of the form `text` is one that the stored type
-    * takes and the space's index holds ([[StoredVector.Text.storable]]). A piece written again carries a vector
-    * exactly where the form stores one in a chunk's row. */
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R4 as its section 17 amends it, A14): the
+    * vector that it carries has `dimensions` components; and a newly accepted vector of a space of the form `text`
+    * is one that has a direction, which is what the space stores ([[StoredVector.Text.storable]]). A piece written
+    * again carries a vector exactly where the form stores one in a chunk's row. */
   def embedded(piece: ProblemRows.Piece,dimensions: Int,stored: StoredVector): Boolean = (piece.embedded,stored) match {
     case (ProblemRows.Embedded.Accepted(vector),StoredVector.Piece) => vector.size==dimensions
     case (ProblemRows.Embedded.Accepted(vector),text: StoredVector.Text) => vector.size==dimensions && text.storable(vector)

@@ -290,9 +290,13 @@ abstract class StagedGenerationCases(form: SpaceForm) extends munit.FunSuite {
           // stored it (its first vector of the ring), and the vectors accepted again under the new grouping are stored
           // nowhere: the first insertion of a key keeps its vector. No row of a chunk or of a search row holds one.
           assertEquals((stored("ch_chunks").distinct,stored("ch_search_chunks").distinct),(List(null),List(null)),"no row holds a vector")
-          val first=Sql.one(c,"SELECT ?::halfvec(3)::text",List(1.0,0.3*math.sin(0.37+1),0.3*math.sin(0.37+2)).mkString("[",",","]"))(_.getString(1))
+          // A stored vector is its unit vector, by the store's conversion (the specification's section 17, A14); the
+          // text of one is as the stored type prints it.
+          val space=StoredVector.Text(EmbeddingSpaceDescriptor.from(config.embedding).id,config.embedding.dimensions)
+          def kept(vector: List[Double]): Option[String] = Sql.one(c,s"SELECT ?::${space.parameter}::text",space.unit(vector).mkString("[",",","]"))(_.getString(1))
+          val first=kept(List(1.0,0.3*math.sin(0.37+1),0.3*math.sin(0.37+2)))
           assertEquals(PostgresAdapter.vectors(c,config,generation),List.fill(pieces)(first),"every piece's reference names the first vector of the owner's text")
-          assert(!accepted.map(v => Sql.one(c,"SELECT ?::halfvec(3)::text",v)(_.getString(1))).contains(first),"none of the vectors accepted again is that vector")
+          assert(!returned.toList.flatten.map(kept).contains(first),"none of the vectors accepted again is that vector")
       }
     }
   }}

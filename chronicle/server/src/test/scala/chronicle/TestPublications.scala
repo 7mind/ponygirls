@@ -12,7 +12,8 @@ object TestPublications {
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R5, SV.R6, SV.R26). Of the form `piece`: into
     * the rows of the chunk and of its search row. Of the form `text`: under the lock of the claim's owner, as a
     * publication's batch holds it, the vector of the first chunk of each text that the owner has no vector for is
-    * stored, each chunk has a reference to its owner's vector of its text, and no row of a chunk holds a vector.
+    * stored as the store converts one (StoredVector.Text.unit; the specification's section 17, A14), each chunk
+    * has a reference to its owner's vector of its text, and no row of a chunk holds a vector.
     */
   def stored(db: Database,claim: Claim,chunks: List[IndexedChunk]): Unit = db.transaction { c =>
     val generation=UUID.randomUUID()
@@ -28,7 +29,7 @@ object TestPublications {
         case text: StoredVector.Text =>
           val key=StoredVector.key(chunk.text)
           Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),NULL,?)",chunk.id,generation,value,document,ordinal)
-          Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES(?,decode(?,'hex'),?::${text.parameter}) ON CONFLICT(owner,text_key) DO NOTHING",claim.owner,key,vector)
+          Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES(?,decode(?,'hex'),?::${text.parameter}) ON CONFLICT(owner,text_key) DO NOTHING",claim.owner,key,text.unit(indexed.vector).mkString("[",",","]"))
           Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",chunk.id,claim.owner,key)
       }
     }
