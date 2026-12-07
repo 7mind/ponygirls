@@ -3581,10 +3581,13 @@ run" or "a run" without one of the two names is of an earlier run.
     entry of equal or nearly equal value for each of them, which can bring back for a search near that text the
     short window that the form removes for one owner's repeated text. One index for each owner is on record as a
     later unit, built only if a deployment with many owners needs it; it would convert no stored vector.
-  - *A remedy for the cost of a search under a narrow filter.* A leg of a `text` space reads an entry's
-    references and their search rows before the reader's predicate rejects a piece, so a search whose filter
-    rejects most pieces near its query does that work for each of them. What it costs is measured by the unit's
-    rehearsal, and a remedy is decided after it; none is built.
+  - *A remedy for the cost of a search by meaning under a narrow filter.* A leg of a `text` space reads an entry's
+    references and their search rows before the reader's predicate rejects a piece, so a search whose filter rejects
+    most pieces near its query does that work for each of them: with a fiftieth of the sessions visible the timed
+    rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. Under a filter that leaves too few
+    pieces for a first pass to fill its window, a search of either form waits for a count and an exact pass that read
+    every search row of the sessions that the reader may see ("What the timed rehearsal measured" above). No remedy
+    for either is built.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
