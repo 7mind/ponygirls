@@ -157,9 +157,12 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     units(statementsPerPass,0,0)
   }
 
+  /** The erasure, then the purged sources' epochs. The epochs are deleted whether or not the erasure failed, and the
+    * step then fails with the erasure's failure, or with the deletion's own where that failed
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A18). */
   def deletePurged: IO[Unit] =
-    eraseVectors *> transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_(deleteEpoch))
+    eraseVectors.attempt.flatMap(erased => transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
+      .flatMap(_.traverse_(deleteEpoch)) *> IO.fromEither(erased))
   /** Purge deleted the source's revisions, so the delete guard allows every row. Each statement runs under the source's
     * ingest lock, and the epoch is skipped for this pass while an ingest holds it (one that started before the purge and
     * still writes into the epoch fails at its switch). */

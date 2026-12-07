@@ -91,6 +91,15 @@ final class TextVectorErasureTest extends munit.FunSuite {
   private def published(f: Archive,owner: String,ordinals: Range): UUID = { val session=f.first(owner,findingsOf(ordinals)); drain(f.worker); f.published(owner,session); session }
   /** One message a finding: each one piece, of the text `finding number <ordinal>`, of the one passage alpha. */
   private def findingsOf(ordinals: Range): List[Message] = ordinals.toList.zipWithIndex.map((ordinal,position) => message(if(position==0) "n0-alpha" else s"k$position-alpha",position,s"finding number $ordinal"))
+  /** While `body` runs, a unit that takes the queue's row of `owner` and `key` fails at its end: a deferred trigger
+    * of the fixture on the queue's deleted rows, which raises for that row alone. */
+  private def failingAt(f: Archive,owner: String,key: String)(body: => Unit): Unit = {
+    f.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION text_vector_test_refuse_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.owner=TG_ARGV[0] AND encode(OLD.text_key,'hex')=TG_ARGV[1] THEN RAISE EXCEPTION 'the fixture refuses the unit that takes this row'; END IF; RETURN NULL; END $$")
+      Sql.exec(c,s"CREATE CONSTRAINT TRIGGER text_vector_test_refuse_row AFTER DELETE ON ch_text_erasures DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_vector_test_refuse_row('$owner','$key')"); ()
+    }
+    try body finally f.db.transaction { c => Sql.exec(c,"DROP TRIGGER text_vector_test_refuse_row ON ch_text_erasures"); Sql.exec(c,"DROP FUNCTION text_vector_test_refuse_row()"); () }
+  }
 
   test("SV.R19, SV.R29: the production bounds of the erasure: a unit takes 1,000 queue rows and waits 5 seconds for its owner's lock, and never more than a quarter of its session's lock timeout") {
     assertEquals((TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait),(1000,5.seconds))
@@ -352,7 +361,8 @@ final class TextVectorErasureTest extends munit.FunSuite {
     try {
       intercept[StorageFailure](unit(f.db,space,"a",1000,5.seconds))
       assertEquals((vectors(f,space),queue(f)),(stored,queued))
-      // The pass's step fails with its unit, and no later work of the step ran.
+      // The pass's step fails with its unit, and nothing of the erasure's has changed (what the step does all the
+      // same is the case of A18, below).
       intercept[StorageFailure](pass.deletePurged.unsafeRunSync())
       assertEquals((vectors(f,space),queue(f),erasures(f)),(stored,queued,Nil))
     } finally f.db.transaction { c => Sql.exec(c,"DROP TRIGGER text_vector_test_refuse ON ch_text_erasures"); Sql.exec(c,"DROP FUNCTION text_vector_test_refuse()"); () }
@@ -531,29 +541,20 @@ final class TextVectorErasureTest extends munit.FunSuite {
     val (mine,theirs)=(rows.filter(_._2=="a").map(_._3),rows.filter(_._2=="b").map(_._3))
     assertEquals((mine.toSet,mine.size,theirs.toSet,rows.map(_._2).distinct),(findings(0 until 5),5,findings(0 until 3),List("a","b")))
     val kept=findings(0 until 2)
-    /** While `body` runs, a unit that takes the queue's row of `owner` and `key` fails at its end: a deferred trigger
-      * of the fixture on the queue's deleted rows, which raises for that row alone. */
-    def failingAt(owner: String,key: String)(body: => Unit): Unit = {
-      f.db.transaction { c =>
-        Sql.exec(c,"CREATE FUNCTION text_vector_test_refuse_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.owner=TG_ARGV[0] AND encode(OLD.text_key,'hex')=TG_ARGV[1] THEN RAISE EXCEPTION 'the fixture refuses the unit that takes this row'; END IF; RETURN NULL; END $$")
-        Sql.exec(c,s"CREATE CONSTRAINT TRIGGER text_vector_test_refuse_row AFTER DELETE ON ch_text_erasures DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION text_vector_test_refuse_row('$owner','$key')"); ()
-      }
-      try body finally f.db.transaction { c => Sql.exec(c,"DROP TRIGGER text_vector_test_refuse_row ON ch_text_erasures"); Sql.exec(c,"DROP FUNCTION text_vector_test_refuse_row()"); () }
-    }
     // A pass whose units take three queue rows: a small bound through the constructor.
     val bound=3
     val pass=new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,bound,TextVectorErasure.vectorLockWait)
     /** The line of a call in which `owners` owners' committed units took the queue rows of the keys `taken`. */
     def line(owners: Int,taken: List[String]): String = s"text vectors erased space=${space.space} owners=$owners erased=${taken.count(key => !kept(key))} referred=${taken.count(kept)} passedOver=0"
     // Owner a's first unit takes its first three rows and commits; its second, which takes the fourth, fails.
-    failingAt("a",mine(bound)) {
+    failingAt(f,"a",mine(bound)) {
       intercept[StorageFailure](pass.deletePurged.unsafeRunSync())
       assertEquals(erasures(f),List(line(1,mine.take(bound))),"the line of the call that failed has what the owner's committed unit did")
       assertEquals((keys(f,space,"a"),queue(f)),(findings(0 until 5)--mine.take(bound).filterNot(kept),rows.filterNot(row => row._2=="a" && mine.take(bound).contains(row._3))),"the first unit's work stays, and nothing else changed")
     }
     // The next call: owner a's unit takes its last two rows and commits; owner b's first unit fails, and b is not
     // among the line's owners.
-    failingAt("b",theirs.head) {
+    failingAt(f,"b",theirs.head) {
       intercept[StorageFailure](pass.deletePurged.unsafeRunSync())
       assertEquals(erasures(f).drop(1),List(line(1,mine.drop(bound))))
       assertEquals((keys(f,space,"a"),keys(f,space,"b"),queue(f).map(_._2).distinct),(kept,findings(0 until 3),List("b")))
@@ -562,6 +563,36 @@ final class TextVectorErasureTest extends munit.FunSuite {
     pass.deletePurged.unsafeRunSync()
     assertEquals(erasures(f).drop(2),List(s"text vectors erased space=${space.space} owners=1 erased=3 referred=0 passedOver=0"))
     assertEquals((keys(f,space,"a"),keys(f,space,"b"),queue(f),f.db.transaction(TextVectorInvariant.broken)),(kept,Set.empty[String],Nil,Nil))
+  }}
+
+  test("SV.R19, A18: a pass whose erasure fails has deleted the rows of a purged session's epoch all the same, and its step fails with the erasure's failure") { text { (f,space) =>
+    // A purged session of owner a. The keys of its references are queued for the erasure, and its source's epoch
+    // with that epoch's rows is what the step deletes after the erasure.
+    val session=published(f,"a",0 until 3)
+    f.store.purge(session)
+    val (stored,queued)=(vectors(f,space),queue(f))
+    val epochs=f.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_epochs WHERE session_id=? ORDER BY id",session)(r => r.getObject(1,classOf[UUID])))
+    /** What is left of the purged session's stored content: its epochs, and their rows in the four tables of an epoch's rows. */
+    def left: (Int,Int) = f.db.transaction { c =>
+      val rows=for(epoch <- epochs; table <- List("ch_epoch_fragments","ch_epoch_records","ch_epoch_raw","ch_epoch_messages")) yield Sql.one(c,s"SELECT count(*) FROM $table WHERE epoch=?",epoch)(_.getInt(1)).get
+      (Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",session)(_.getInt(1)).get,rows.sum)
+    }
+    val before=left
+    assert(queued.map(_._2).distinct==List("a") && before._1>0 && before._2>0,s"the purge left queued keys of its owner ($queued) and an epoch with rows ($before)")
+    // The erasure's first unit, which takes the queue's first row, is made to fail.
+    failingAt(f,"a",queued.head._3) {
+      // The unit alone, with the pass's bounds: its failure, by which the step's is known (a failure of the store
+      // has a class and the backend's code, and none of the backend's text). It changes nothing.
+      val refused=intercept[StorageFailure](unit(f.db,space,"a",TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait))
+      assertEquals((refused.failureClass,refused.state),(StorageFailureClass.Fault,Some("P0001")),"the fixture's refusal: an exception that its trigger raises")
+      val failure=intercept[StorageFailure](maintenance(f).deletePurged.unsafeRunSync())
+      assertEquals(failure,refused,"the step fails with the unit's failure")
+      assertEquals((vectors(f,space),queue(f),erasures(f)),(stored,queued,Nil),"the unit that failed changed nothing")
+      assertEquals(left,(0,0),"the purged session's epoch and its rows are gone")
+    }
+    // Without the fault, the next call erases the vectors that the purge left without a reference.
+    maintenance(f).deletePurged.unsafeRunSync()
+    assertEquals((keys(f,space,"a"),queue(f),f.db.transaction(TextVectorInvariant.broken)),(Set.empty[String],Nil,Nil))
   }}
 }
 object TextVectorErasureTest {
