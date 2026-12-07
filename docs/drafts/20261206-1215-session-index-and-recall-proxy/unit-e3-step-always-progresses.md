@@ -36,6 +36,36 @@ there is more, for ever. The same code serves `openSemanticSearch` (the Historia
    to the end of the store where few are missing (the measured figure of the report above: more than 250 ms
    at 345,000 chunks on a loaded host).
 
+## Amendment of 7 December 2026, 01:16 UTC: the coordinator's rulings on the scope
+
+The unit's agent found, before any review, that the repair of `planned` alone moves the stall one stage on
+(once no chunk is missing, the page read spends the budget in every step and the graph never has its turn),
+and the first review round asked for the scope to be stated. These rulings are requirements of the unit and
+replace points 2 and 3 where they differ.
+
+1. **The rule, as it now reads**: a step that has read a page deals with at least one chunk of it, and the
+   graph has its turn in every step that reaches it, with the step's time anew where the step's time is
+   spent (`left > 0 ? left : budget.milliseconds`). A step can therefore take its page read, one document,
+   and its budget once more for the graph; the budget bounds each part and not their sum. This also holds
+   for a step whose page read fitted and whose text source then spent the rest: such a step takes into the
+   graph what the base's left for the next step, and may report `more: false` a step earlier than the base.
+   Point 3 is to be read with that exception; nothing else of a step's outcome changes.
+2. **A budget that is spent before the step's first reading** (a budget of no time at all, as the landed
+   test of a spent step has it) reads no page, moves nothing and reports `more: true`, as on the base. That
+   is the caller's budget of nothing, not the defect: the landed test stands unchanged, and the README says
+   it. With a real clock it needs a budget shorter than the reading of one row.
+3. **The graph in memory of `openSemanticSearch`** counts its live keys inside its own turn; where that
+   count outlasts the budget it takes nothing in. No change of code in this unit: `src/graph/graph.ts` is
+   outside it, and an index of that size uses the file writer, which does not count there. The README's
+   limits say it, marked as read from the code and not measured.
+4. **The vectors of other spaces** are removed only by a step whose budget outlasts the page read and the
+   proof before the removal; such a step reports `more: false`, so nothing spins. No change of code; the
+   README's limits say it.
+5. **A request that held only a prefix of the planned chunks** makes the next step ask the source again for
+   the documents of the unsent chunks. That is the base's behaviour, by where the prefix ends. No change of
+   code; one sentence in the README's limits, and a test that the sequence of a slow step, then a fast one,
+   with such a prefix ends with every chunk embedded and no document asked for more than twice.
+
 ## Tests
 
 - The reproduction of 1, which passes after the change: with the budget spent inside every page read, a
