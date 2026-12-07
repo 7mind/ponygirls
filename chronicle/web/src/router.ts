@@ -2,10 +2,13 @@ import { createContext, useCallback, useContext, useEffect, useSyncExternalStore
 import type { Dispatch, SetStateAction } from 'react';
 
 // Fragment routes of the dashboard (redesign spec §5): `#/<view>[/<segment>][?<query>]`.
-// Fragments starting with `#account` belong to the shared account module and are never routed here.
+// Fragments starting with `#account` belong to the shared account module and are never routed here. The shared Models
+// view owns none in this dashboard: it stands in the section Models of Activity (its embedded outlet), at that section's address.
 export const VIEWS = ['archive', 'search', 'activity', 'access', 'mcp', 'session'] as const;
 export type View = (typeof VIEWS)[number];
-export const ACTIVITY_SECTIONS = ['overview', 'collectors', 'jobs', 'usage', 'maintenance'] as const;
+export const ACTIVITY_SECTIONS = ['overview', 'collectors', 'jobs', 'models', 'maintenance'] as const;
+// The section Models had the address `#/activity/usage` while it was "Model usage": that address is read as moved.
+const MOVED_ACTIVITY_SECTIONS: ReadonlyMap<string, (typeof ACTIVITY_SECTIONS)[number]> = new Map([['usage', 'models']]);
 const ROUTE_PREFIX = '#/';
 const ACCOUNT_PREFIX = '#account';
 const QUERY_SEPARATOR = '?';
@@ -96,7 +99,8 @@ export function sessionPlaceOf(route: Route): SessionPlace {
 }
 export const DEFAULT_ROUTE = viewRoute('search');
 
-export type Fragment = { readonly kind: 'route'; readonly route: Route } | { readonly kind: 'account' } | { readonly kind: 'empty' } | { readonly kind: 'invalid' };
+/** What a fragment names. `moved`: an earlier address of a view, with the route that the view has now. */
+export type Fragment = { readonly kind: 'route'; readonly route: Route } | { readonly kind: 'moved'; readonly route: Route } | { readonly kind: 'account' } | { readonly kind: 'empty' } | { readonly kind: 'invalid' };
 
 function validSegments(view: View, segments: readonly string[]): boolean {
   const [first] = segments;
@@ -114,9 +118,11 @@ export function parseFragment(hash: string): Fragment {
   const path = separator < 0 ? body : body.slice(0, separator), query = separator < 0 ? '' : body.slice(separator + 1);
   let parts: string[];
   try { parts = path.split('/').map(part => decodeURIComponent(part)); } catch { return { kind: 'invalid' }; }
-  const [view, ...segments] = parts;
+  const [view, ...segments] = parts, params = new RouteParams([...new URLSearchParams(query).entries()]);
+  const [section] = segments, moved = view === 'activity' && segments.length === 1 && section !== undefined ? MOVED_ACTIVITY_SECTIONS.get(section) : undefined;
+  if (moved !== undefined) return { kind: 'moved', route: { view: 'activity', segments: [moved], params } };
   if (view === undefined || !(VIEWS as readonly string[]).includes(view) || !validSegments(view as View, segments)) return { kind: 'invalid' };
-  return { kind: 'route', route: { view: view as View, segments, params: new RouteParams([...new URLSearchParams(query).entries()]) } };
+  return { kind: 'route', route: { view: view as View, segments, params } };
 }
 export function formatRoute(route: Route): string {
   if (!validSegments(route.view, route.segments)) throw new Error(`Invalid route segments for ${route.view}`);
@@ -217,11 +223,15 @@ export class HashRouter {
   navigate(route: Route, mode: NavigationMode): void {
     const target = formatRoute(route);
     if (mode === 'push') { if (this.window.location.hash !== target) this.window.location.hash = target; return; }
+    this.rewrite(target);
+    this.apply('replace');
+  }
+  /** Rewrites the address of the current entry and announces it (see `navigate`); the entry is not read again here. */
+  private rewrite(target: string): void {
     const previous = this.window.location.href;
     this.window.history.replaceState({ [HISTORY_INDEX_KEY]: this.index }, '', target);
     this.replacing = true;
     try { this.window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL: previous, newURL: this.window.location.href })); } finally { this.replacing = false; }
-    this.apply('replace');
   }
   /** Route positions belong to the mounted views of one owner; App forgets them when it drops those views. */
   forgetRoutePositions(): void { this.routePositions.clear(); }
@@ -233,7 +243,9 @@ export class HashRouter {
   private apply(arrival: Arrival): void {
     const fragment = parseFragment(this.window.location.hash);
     if (fragment.kind === 'account') { this.pendingScroll = null; void this.publish({ route: this.snapshot.route, account: true }); return; }
-    if (fragment.kind !== 'route') { this.navigate(DEFAULT_ROUTE, 'replace'); return; }
+    // An earlier address of a view is rewritten where it stands to the view's address, and the entry arrives as it came.
+    if (fragment.kind === 'moved') this.rewrite(formatRoute(fragment.route));
+    else if (fragment.kind !== 'route') { this.navigate(DEFAULT_ROUTE, 'replace'); return; }
     const key = scrollKey(fragment.route);
     if (arrival !== 'replace' && key !== null) {
       const target = arrival === 'traversal' ? this.positions.get(this.index) ?? this.routePositions.get(key) ?? 0 : this.routePositions.get(key) ?? 0;

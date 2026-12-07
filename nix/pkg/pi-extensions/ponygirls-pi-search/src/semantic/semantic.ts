@@ -588,10 +588,12 @@ class IndexSemanticSearch implements SemanticSearch {
     return this.#store.reading(() => {
       // A step may have held this object while the query was out, and another object may have adopted.
       this.refuseHeld(bound);
-      // Only vectors that the graph holds are ranked, also in a scope of few keys: the rest is counted.
+      // A graph of this object's own ranks only the vectors it holds, also in a scope of few keys: the rest is
+      // counted. A writer ranks as the readers of its graph do: the graph, and what is newer than it up to a bound.
+      const writer = bound.writer;
       const sources: PageSources = {
         index: this.#index, vectors: bound.vectors,
-        nearest: (vector, k, within) => bound.graph.nearestHeld(vector, k, within),
+        nearest: (vector, k, within) => (writer === null ? bound.graph.nearestHeld(vector, k, within) : writer.nearestWithNewer(vector, k, within)),
         unembedded: (within) => unembeddedChunks(bound.vectors, within),
       };
       return rankedPage(mode, sources, query, direction, scope, page);

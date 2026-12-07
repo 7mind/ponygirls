@@ -971,6 +971,10 @@
             chroniclePackage = self.packages.${system}.chronicle;
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
+          chronicle-models-e2e = pkgs.callPackage ./nix/tests/chronicle-models-e2e.nix {
+            chroniclePackage = self.packages.${system}.chronicle;
+            fixtureTools = self.packages.${system}.service-test-fixture-tools;
+          };
           chronicle-eval = pkgs.callPackage ./nix/tests/chronicle-eval.nix { };
           account-web-browser = pkgs.callPackage ./nix/tests/account-web-browser.nix { };
           models-web-browser = pkgs.callPackage ./nix/tests/models-web-browser.nix { };
@@ -1115,7 +1119,7 @@
             checks = self.checks.${system};
             packages = self.packages.${system};
             chronicle = {
-              inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-web chronicle-collector chronicle-protocol
+              inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-models-e2e chronicle-web chronicle-collector chronicle-protocol
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser

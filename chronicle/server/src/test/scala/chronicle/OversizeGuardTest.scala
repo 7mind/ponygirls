@@ -195,7 +195,7 @@ final class OversizeGuardTest extends munit.FunSuite {
       def plan(c: java.sql.Connection,query: ReadSources.Query): String = Sql.rows(c,"EXPLAIN (ANALYZE,BUFFERS) "+query.sql,query.args*)(_.getString(1)).mkString("\n")
       val page=db.transaction { c => val stored=RevisionContent.resolve(c,large,1).get; plan(c,archive.messagePage(c,stored,0,100)) }
       val (sizes,values)=db.transaction { c =>
-        val stored=new StoredMessages(db,RevisionContent.resolve(c,large,1).get,2000)
+        val stored=new StoredMessages(StoredMessages.transactions(db),RevisionContent.resolve(c,large,1).get,2000)
         stored.keyed(c)
         (plan(c,stored.sizesQuery(0,StoredMessages.sizeBatch)),plan(c,stored.valuesQuery(0,StoredMessages.sizeBatch)))
       }

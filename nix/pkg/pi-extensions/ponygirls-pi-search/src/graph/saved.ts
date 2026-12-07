@@ -1,6 +1,7 @@
 // The record of the saved graphs of an index: one row a space, which names the file that readers map and a writer
 // resumes from. The table has the prefix of the vectors' tables, so it goes when the vectors do. A file is what
-// the row says or it is not used: the row is written after the file is whole and on the disk.
+// the row says or it is not used: the row is written after the file is whole and on the disk, and the file's last
+// bytes are its own name, which no other save has.
 import type { StatementSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { integer, text, type Row, type Store } from '../search-index.ts';
@@ -15,8 +16,8 @@ export interface SavedGraph { readonly generation: number; readonly frontier: nu
 export interface NamedGraph { readonly format: number; readonly token: string; readonly saved: SavedGraph }
 
 /** Why the file that the store names is not used: the row is of another version of a saved graph; there is no
- *  such file; the file is shorter than the row says; or it is not the graph the row says (another size, not a
- *  graph of the addon, other dimensions, another number of keys). */
+ *  such file; the file is shorter than the row says; or it is not the graph the row says (longer, not ending in
+ *  its own name, not a graph of the addon, of other dimensions or another number of keys). */
 export type UnusableGraphFile = 'another-format' | 'missing' | 'cut-short' | 'another-graph';
 
 const TABLE = 'vector_graph';
@@ -29,11 +30,19 @@ const COLUMNS = 'format, generation, token, frontier, keys, bytes';
 const FILE_PREFIX = 'graph-';
 const FILE_SUFFIX = '.usearch';
 const FILE_NAME = /^graph-[0-9]+-[0-9a-f-]{1,64}\.usearch$/u;
+const UTF8 = 'utf8';
 
 /** The name of the file of a saved graph in its directory. */
 export function fileNameOf(generation: number, token: string): string {
   if (!TOKEN_FORM.test(token)) throw new Error('the token of a saved graph is not of the form of a token');
   return `${FILE_PREFIX}${generation}-${token}${FILE_SUFFIX}`;
+}
+
+/** What a saved graph's file ends with, after the graph as the addon writes it: its own name. The addon reads a
+ *  graph from the start of a file and leaves what follows alone, so the file says of itself which save wrote it:
+ *  a whole file of another space or another generation under this name does not end so. */
+export function trailerOf(generation: number, token: string): Uint8Array {
+  return Buffer.from(fileNameOf(generation, token), UTF8);
 }
 
 /** Whether a name in a directory is of the form of a saved graph's file. */
@@ -54,12 +63,16 @@ export function openedFile(
   if (size === null) return 'missing';
   if (size < named.saved.bytes) return 'cut-short';
   if (size > named.saved.bytes) return 'another-graph';
+  const expected = trailerOf(named.saved.generation, named.token);
+  const trailer = files.tail(path, expected.length);
+  if (trailer === null) return 'missing';
+  if (!Buffer.from(trailer).equals(expected)) return 'another-graph';
   const graph = empty();
   try {
     if (how === 'view') graph.view(path); else graph.load(path);
   } catch {
-    // The addon says of a file it cannot read only that it failed.
-    return 'another-graph';
+    // The addon says of a file it cannot read only that it failed: a file that is gone by now was removed since.
+    return files.size(path) === null ? 'missing' : 'another-graph';
   }
   // The file itself says its dimensions, its connectivity and its number of keys.
   const same = graph.dimensions() === dimensions && graph.connectivity() === GRAPH_CONNECTIVITY && graph.size() === named.saved.vectors;
@@ -76,10 +89,12 @@ function namedOf(row: Row): NamedGraph {
 /** The saved graphs of one index. Its statements are made when the table is there: a reader makes no table. */
 export class SavedGraphs {
   private readonly store: Store;
+  private readonly selectTable: StatementSync;
   private statements: { readonly select: StatementSync; readonly selectAll: StatementSync; readonly upsert: StatementSync; readonly deleteOrphans: StatementSync } | null = null;
 
   constructor(store: Store) {
     this.store = store;
+    this.selectTable = store.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
   }
 
   /** Makes the table where there is none: what a writer does when it is opened. */
@@ -113,11 +128,13 @@ export class SavedGraphs {
     statements.deleteOrphans.run();
   }
 
+  /** The statements, where the table is there now: it goes with the vectors when they are removed for other
+   *  versions, and a writer that comes later makes it again. */
   private prepared(): typeof this.statements {
-    if (this.statements !== null) return this.statements;
     const database = this.store.database;
-    const held = this.store.reading(() => database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(TABLE) !== undefined);
-    if (!held) return null;
+    const held = this.store.reading(() => this.selectTable.get(TABLE) !== undefined);
+    if (!held) this.statements = null;
+    if (!held || this.statements !== null) return this.statements;
     this.statements = {
       select: database.prepare(`SELECT ${COLUMNS} FROM ${TABLE} WHERE space = ?`),
       selectAll: database.prepare(`SELECT ${COLUMNS} FROM ${TABLE}`),

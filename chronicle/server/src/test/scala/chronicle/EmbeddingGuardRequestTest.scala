@@ -30,7 +30,7 @@ final class EmbeddingGuardRequestTest extends munit.FunSuite {
       def answer(headers: Headers): IO[Unit] = event("answer:"+headers.headers.filter(_.name==CIString(EmbeddingService.SpaceHeader)).map(_.value).mkString(",")) *> IO.raiseWhen(refuse=="answer")(refusal)
     }
     val http=ModelFixtures.http(Client.fromHttpApp(app),config)
-    val result=http.postGuarded(context,"http://127.0.0.1:1/embedding",config.embedding.credentialFile,1,65536,Json.obj(),event("dispatch"),guard) { json => events.add("decode"); json }
+    val result=http.postGuarded(ModelFixtures.unmarked,context,"http://127.0.0.1:1/embedding",config.embedding.credentialFile,1,65536,Json.obj(),event("dispatch"),guard) { json => events.add("decode"); json }
       .attempt.unsafeRunSync().left.map { case error @ DomainError(code,detail) => (code,detail,error.isInstanceOf[EmbeddingHeld]) }
     (events.asScala.toList,result)
   }
@@ -51,7 +51,7 @@ final class EmbeddingGuardRequestTest extends munit.FunSuite {
   test("the annotation's path asks no guard: postDecoded is as before") {
     val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity("""{"choices":[]}""")))
     val http=ModelFixtures.http(Client.fromHttpApp(app),config)
-    assertEquals(http.post(ModelCallContext("a",ModelWorkload.IndexAnnotation),"http://127.0.0.1:1/chat",config.annotation.credentialFile,1,65536,Json.obj()).unsafeRunSync(),Json.obj("choices"->Json.arr()))
+    assertEquals(http.post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.IndexAnnotation),"http://127.0.0.1:1/chat",config.annotation.credentialFile,1,65536,Json.obj()).unsafeRunSync(),Json.obj("choices"->Json.arr()))
   }
   test("the embedder is wired with the identity of its configuration's embedding space, and is on hold exactly while its service reports another manifest") {
     val http=ModelFixtures.http(Client.fromHttpApp(HttpApp.notFound[IO]),config)
