@@ -125,7 +125,7 @@ function pairedDifference(onlyFirst, onlySecond, n) {
 
 const redaction = repositoryRedaction();
 const root = join(scratch, 'index');
-const sources = nodeMeaning(options.agentDirectory, root, new AbortController().signal);
+const sources = nodeMeaning(options.agentDirectory, root, new AbortController().signal, () => Date.now());
 console.log(`setting ${SETTING}; deadline ${options.deadlineMinutes} min; load at the start ${load()}`);
 
 // ------------------------------------------------------------------------------------------- 1. index and embed
@@ -277,7 +277,7 @@ async function placeOf(mode, task, filter) {
   if (mode === 'hybrid') {
     const expiry = new AbortController();
     const timer = setTimeout(() => expiry.abort(), QUESTION_BOUND_MILLISECONDS * CHECKING_SHARE);
-    try { answer = await rank(asking, questionOf(mode, task.query, filter), nodeMeaning(options.agentDirectory, root, expiry.signal)); } finally { clearTimeout(timer); }
+    try { answer = await rank(asking, questionOf(mode, task.query, filter), nodeMeaning(options.agentDirectory, root, expiry.signal, () => Date.now())); } finally { clearTimeout(timer); }
   } else answer = find(asking, questionOf(mode, task.query, filter), { over: () => Date.now() >= until });
   if (answer.kind === 'refused') return { place: null, refused: true };
   const at = answer.hits.findIndex((hit) => hit.session.session === task.target.session);

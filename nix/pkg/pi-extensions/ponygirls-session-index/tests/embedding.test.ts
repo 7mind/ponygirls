@@ -54,7 +54,7 @@ test('without a service a worker embeds nothing, asks nothing and makes no direc
     try {
       await runOf(without, clock, () => true).run;
       assert.ok(!without.steps.includes('embedded') && service.asked.length === 0 && !existsSync(join(root, GRAPH_DIRECTORY)));
-      assert.deepEqual(without.index.catalogue.embedding(), { complete: false, unembedded: null, countedAt: null, failure: null });
+      assert.deepEqual({ ...without.index.catalogue.embedding(), changes: 0 }, { changes: 0, complete: false, unembedded: null, countedAt: null, failure: null });
     } finally {
       without.close();
     }
@@ -244,7 +244,7 @@ test('another model at the service: everything is embedded again, by the next wo
         if (asked.kind !== 'documents' || said.length > 0) return;
         const answer = await ranked({ ...scene, meaning: { ...scene.meaning, now: () => clock.now() } }, 'alpha', ALL, { limit: 3, offset: 0, view: null });
         said.push(answer.kind === 'refused' ? answer.reason : 'ranked');
-        assert.deepEqual(next.index.catalogue.embedding(), { complete: false, unembedded: parts.length, countedAt: START, failure: null }, 'the worker said "not complete" before it adopted the model, and counted when it had');
+        assert.deepEqual({ ...next.index.catalogue.embedding(), changes: 0 }, { changes: 0, complete: false, unembedded: parts.length, countedAt: START, failure: null }, 'the worker said "not complete" before it adopted the model, and counted when it had');
       };
       await runOf(next, clock, () => next.index.catalogue.embedding().complete).run;
       assert.deepEqual(said, ['mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet; modes "words" and "literal" answer meanwhile']);
@@ -358,7 +358,7 @@ test('a service that fails is recorded and asked again only after the engine\'s 
       const parts = conversationParts(worker.index, files, NO_REDACTION);
       // The three requests that failed sent the same sixteen passages; each passage was embedded once.
       assert.deepEqual(sorted(service.documents().slice(48)), sorted(parts.map((part) => part.text)));
-      assert.deepEqual({ ...worker.index.catalogue.embedding(), countedAt: 0 }, { complete: true, unembedded: 0, countedAt: 0, failure: null });
+      assert.deepEqual({ ...worker.index.catalogue.embedding(), countedAt: 0, changes: 0 }, { changes: 0, complete: true, unembedded: 0, countedAt: 0, failure: null });
 
       // They name none: what is appended is indexed and not sent anywhere.
       rmSync(join(corpus.agentDirectory, SEARCH_SETTINGS_FILE));

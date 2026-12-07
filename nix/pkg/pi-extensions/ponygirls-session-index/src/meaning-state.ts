@@ -92,5 +92,5 @@ export const MEANING_THREAD = new URL('./meaning-thread.ts', import.meta.url);
 /** The state as a Node process reads it: the count of the passages with a vector reads every chunk, so it runs
  *  where a pane's reading of the index runs, and not in a session's process. */
 export function readMeaning(asked: MeaningAsked): Promise<MeaningState | null> {
-  return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal));
+  return meaningState(asked.root, nodeMeaning(asked.agentDirectory, asked.root, new AbortController().signal, () => Date.now()));
 }

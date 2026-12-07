@@ -405,7 +405,7 @@ test('without an embedding service in the account\'s search settings: the same t
   assert.deepEqual(words.details.hits.map(hit => hit.session.session), ['meant']);
   await f.end();
   assert.equal(existsSync(join(f.root, GRAPH_DIRECTORY)), false);
-  assert.deepEqual(index.catalogue.embedding(), { complete: false, unembedded: null, countedAt: null, failure: null });
+  assert.deepEqual(index.catalogue.embedding(), { complete: false, changes: 0, unembedded: null, countedAt: null, failure: null });
   assert.equal(service.asked.length, 0);
   assert.deepEqual(f.errors, []);
 });
