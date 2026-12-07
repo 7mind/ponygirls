@@ -127,15 +127,25 @@ EARLIER_SPACE = os.environ.get('EARLIER_SPACE')
 PLANT = """CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL);
 INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'space',:'descriptor'::jsonb) ON CONFLICT DO NOTHING;
 """
-OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
-assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
-DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
-assert Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OWNED)
-JDBC = re.fullmatch(r'jdbc:postgresql://(127\.0\.0\.1):(\d+)/([A-Za-z0-9_]+)', DATABASE['jdbcUrl'])
-assert JDBC is not None, 'an owned loopback database'
-READY_SECONDS, REFUSAL_SECONDS = 60, 60
 EXIT_AUTH = 3
 EXIT_NOT_COVERED, EXIT_CLOSED = 2, 3
+
+
+def owned_only(holds, what):
+    """A guard of the owned database: a refusal that python3 -O does not strip, as it strips an `assert`."""
+    if not holds:
+        print('refused - this is not the wrapper\'s owned test fixture:', what, flush=True)
+        raise SystemExit(EXIT_NOT_COVERED)
+
+
+OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
+owned_only((OWNED / '.owned-test-only').is_file() and (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n',
+           'PONYGIRLS_OWNED_FIXTURE_ROOT has no marker .owned-test-only of the wrapper')
+DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
+owned_only(Path(DATABASE['passwordFile']).resolve(strict=True).is_relative_to(OWNED), 'the database\'s password file is not under PONYGIRLS_OWNED_FIXTURE_ROOT')
+JDBC = re.fullmatch(r'jdbc:postgresql://(127\.0\.0\.1):(\d+)/([A-Za-z0-9_]+)', DATABASE['jdbcUrl'])
+owned_only(JDBC is not None, 'the database\'s URL is not jdbc:postgresql://127.0.0.1:<port>/<name>, a loopback one')
+READY_SECONDS, REFUSAL_SECONDS = 60, 60
 CLIENTS = {'previous': PREVIOUS_CLI, 'this': THIS_CLI}
 # A migration of the difference: its way back, whether the previous release cannot start without it, and the section of
 # docs/operations.md that says so. One line a migration; the releases before migration 034 have none (not covered).
@@ -249,8 +259,10 @@ def psql(*arguments, script=None):
 
 
 def sql(statement):
+    """The rows of a statement. One that fails is an error, also under python3 -O: no `assert` reads its status."""
     result = psql('-At', '-F', '|', '-c', statement)
-    assert result.returncode == 0, f'{statement[:120]}: {result.stderr}'
+    if result.returncode != 0:
+        raise AssertionError(f'{statement[:120]}: {result.stderr}')
     return result.stdout.splitlines()
 
 
