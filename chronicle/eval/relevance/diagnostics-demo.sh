@@ -275,7 +275,7 @@ if (( documented == 0 )) && [[ -s "$NEW_CAPTURE" && -s "$NEW_REPORT" ]]; then
   echo "  capture-all.json $(stat -c %s "$NEW_CAPTURE") bytes, report-all.json $(stat -c %s "$NEW_REPORT") bytes"
   helper verdicts "$NEW_REPORT"
 else
-  verdict "both steps on the three cases" 'capture and report' "failed (exit $documented): $(sed 's/\x1b\[[0-9;]*m//g' "$run/sbt-documented.log" | grep -E 'search-diagnostics failed|ValueError|\[error\]' | head -n 1)"
+  verdict "both steps on the three cases" 'capture and report' "failed (exit $documented): $(sed 's/\x1b\[[0-9;]*m//g' "$run/sbt-documented.log" | grep -E '^search-diagnostics failed: |^ValueError: ' | tail -n 1)"
 fi
 
 echo "diagnostics-demo: $differing of $checks observations differ from what the document says"
