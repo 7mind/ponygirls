@@ -51,8 +51,14 @@ function tokens(expression: string, strict: boolean): Token[] {
   if (groups.length !== 0) throw new IncompleteExpression('Close quotes and groups before applying a quick filter.');
   return result;
 }
-function operator(token: Token | undefined, value: string): boolean { return token !== undefined && !token.literal && token.text.toUpperCase() === value; }
-function validateStructure(scanned: readonly Token[]) {
+// A conversation expression (Archive, Search) has its operators AND, OR and NOT in capitals only: in any other
+// spelling they are words. A metadata expression (Activity) reads them in any letter case. The server's rule:
+// ExpressionSyntax.Dialect.
+function operatorOf(token: Token | undefined, value: string, anyCase: boolean): boolean {
+  return token !== undefined && !token.literal && (anyCase ? token.text.toUpperCase() : token.text) === value;
+}
+function validateStructure(scanned: readonly Token[], anyCase: boolean) {
+  const operator = (token: Token | undefined, value: string) => operatorOf(token, value, anyCase);
   let needsOperand = true;
   const invalid = () => { throw new Error('Complete Boolean operands and field values before applying a quick filter.'); };
   for (let index = 0; index < scanned.length; index++) {
@@ -78,14 +84,15 @@ export function incompleteExpression(expression: string): boolean {
   try { scanned = tokens(expression, false); } catch (cause) { if (cause instanceof IncompleteExpression) return true; throw cause; }
   const last = scanned.at(-1), previous = scanned.at(-2);
   if (last === undefined) return false;
-  if (['AND', 'OR', 'NOT'].some(value => operator(last, value)) && previous?.text !== ':') return true;
+  if (['AND', 'OR', 'NOT'].some(value => operatorOf(last, value, false)) && previous?.text !== ':') return true;
   return last.text === ':' && !last.literal;
 }
 
 // Validate structure before removing a directive; fields and search policy remain server-authoritative.
 export function splitGlobalMode(expression: string): ExpressionParts {
   const scanned = tokens(expression, true), modes: number[] = [];
-  validateStructure(scanned);
+  const operator = (token: Token | undefined, value: string) => operatorOf(token, value, false);
+  validateStructure(scanned, false);
   for (let index = 0; index < scanned.length; index++) {
     const token = scanned[index]!;
     if (!token.literal && token.text.toLowerCase() === 'mode' && scanned[index + 1]?.text === ':') modes.push(index);
@@ -102,10 +109,12 @@ export function splitGlobalMode(expression: string): ExpressionParts {
   if (mode === null) throw new Error('Search mode must be lexical, semantic or hybrid.');
   let start = first.start, end = last.end;
   const before = scanned[modeIndex - 1], after = scanned[modeIndex + 3];
-  if (operator(before, 'AND')) start = before!.start;
-  else if (operator(after, 'AND')) end = after!.end;
+  // A written AND goes with the directive only when the directive was one of its two sides and no other operand is
+  // left for it to join. Between two operands it stays: what stands together without it is one term to the server.
+  if (operator(before, 'AND') && (after === undefined || operator(after, 'AND'))) start = before!.start;
+  else if (operator(after, 'AND') && before === undefined) end = after!.end;
   const body = [expression.slice(0, start).trim(), expression.slice(end).trim()].filter(Boolean).join(' ');
-  validateStructure(tokens(body, true));
+  validateStructure(tokens(body, true), false);
   return { body, modeDirective: expression.slice(first.start, last.end), mode };
 }
 function filterAttribute(attribute: string): string {
@@ -125,7 +134,7 @@ export function addExpressionFilter(expression: string, attribute: string, value
   return [modeDirective, conjoin(body, clause)].filter(part => part !== null).join(' ');
 }
 export function validateMetadataExpression(expression: string): void {
-  const scanned = tokens(expression, true); validateStructure(scanned);
+  const scanned = tokens(expression, true); validateStructure(scanned, true);
   for (let index = 0; index < scanned.length; index++) {
     const token = scanned[index]!;
     if (!token.literal && token.text.toLowerCase() === 'mode' && scanned[index + 1]?.text === ':') throw new Error('Search mode directives are not supported in Activity. Search metadata without a mode.');

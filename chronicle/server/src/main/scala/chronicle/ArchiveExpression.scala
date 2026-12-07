@@ -37,17 +37,32 @@ enum ArchivePredicate {
 
 type ArchiveExpression = BooleanExpression[ArchivePredicate]
 
-final case class ParsedArchiveExpression(expression: ArchiveExpression, mode: SearchMode, textOperands: List[String], candidateFilter: ArchiveExpression)
+/** An Archive expression as parsed. `terms`: its distinct text operands in the order of their first occurrence, each
+  * with its items; a text node of `expression` holds its term's name ([[TextTerm.name]]). In the modes `Semantic` and
+  * `Hybrid` a term is the items that were typed together (ExpressionSyntax.Dialect.Archive); in `Lexical` every term
+  * has one item. */
+final case class ParsedArchiveExpression(expression: ArchiveExpression, mode: SearchMode, terms: List[TextTerm], candidateFilter: ArchiveExpression) {
+  /** The texts of the terms, each once, in the terms' order: what is embedded, one vector a text ([[ArchiveVector]]).
+    * Two terms of one text (`a "b c" d` and `a b c d`) share it. */
+  def textOperands: List[String] = terms.map(_.text).distinct
+  /** The place in `terms` of the term that a text node names. */
+  def termIndex(name: String): Int = {
+    val index=terms.indexWhere(_.name==name)
+    Check(index>=0,"query","unregistered text operand")
+    index
+  }
+}
 
 object ArchiveExpression {
   export BooleanExpression.{True, Text, Field, And, Or, Not}
 
   def parse(input: String): ParsedArchiveExpression = {
-    val parsed=ExpressionSyntax.parse(input,ExpressionSyntax.Directives.ArchiveMode,predicate)
+    val parsed=ExpressionSyntax.parse(input,ExpressionSyntax.Dialect.Archive,predicate)
     val candidateFilter=candidateConjuncts(parsed.expression).reduceLeftOption(And.apply).getOrElse(True)
-    ParsedArchiveExpression(parsed.expression,parsed.mode.getOrElse(SearchMode.Hybrid),parsed.textOperands,candidateFilter)
+    ParsedArchiveExpression(parsed.expression,parsed.mode.getOrElse(SearchMode.Hybrid),parsed.terms,candidateFilter)
   }
 
+  /** The names of the terms of the text nodes that are not negated, in the tree's order, each as often as it stands. */
   private[chronicle] def positive(value: ArchiveExpression,negated: Boolean): List[String] = value match {
     case Text(text) => if(negated) Nil else List(text)
     case And(left,right) => positive(left,negated)++positive(right,negated)
@@ -55,7 +70,11 @@ object ArchiveExpression {
     case Not(nested) => positive(nested,!negated)
     case _ => Nil
   }
-  def positiveTextOperands(parsed: ParsedArchiveExpression): List[String] = positive(parsed.expression,false).distinct
+  /** The places in `parsed.terms` of the terms that stand somewhere not negated, in the order of their first such
+    * occurrence. */
+  def positiveTerms(parsed: ParsedArchiveExpression): List[Int] = positive(parsed.expression,false).distinct.map(parsed.termIndex)
+  /** The texts of those terms, each once. */
+  def positiveTextOperands(parsed: ParsedArchiveExpression): List[String] = positiveTerms(parsed).map(index => parsed.terms(index).text).distinct
   def relevanceOrdered(query: ArchiveQuery,parsed: ParsedArchiveExpression): Boolean = query.preferRelevance && positiveTextOperands(parsed).nonEmpty
 
   private[chronicle] def predicate(field: ExpressionSyntax.Field): ArchivePredicate = field.name match {

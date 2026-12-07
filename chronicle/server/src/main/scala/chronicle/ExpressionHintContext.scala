@@ -1,5 +1,6 @@
 package chronicle
 
+import chronicle.api.ExpressionHintTarget
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Locale
 import scala.collection.mutable
@@ -11,6 +12,7 @@ private[chronicle] object ExpressionHintBounds {
   val nodes=64
   val nesting=16
   val textOperands=16
+  val termCharacters=2048
   val maximumHints=20
   val responseBytes=48*1024
 }
@@ -92,7 +94,8 @@ private[chronicle] object ExpressionHintContext {
     val finish=if(token.quoted && token.closed) token.end-1 else token.end
     input.substring(start,math.max(start,math.min(end,finish)))
   }
-  private def tokenize(input: String): Vector[Token] = {
+  /** The tokens of an expression of `dialect`, which decides the spelling of an operator (ExpressionSyntax.operator). */
+  private def tokenize(input: String,dialect: ExpressionSyntax.Dialect): Vector[Token] = {
     val result=Vector.newBuilder[Token]
     var count=0
     var position=0
@@ -129,8 +132,7 @@ private[chronicle] object ExpressionHintContext {
                 }
               } else position+=Character.charCount(input.codePointAt(position))
             }
-            val word=input.substring(start,position).toUpperCase(Locale.ROOT)
-            if(!escaped && Set("AND","OR","NOT").contains(word)) Kind.Operator else Kind.Word
+            if(!escaped && ExpressionSyntax.operator(input.substring(start,position),dialect).nonEmpty) Kind.Operator else Kind.Word
         }
         count+=1
         if(count>ExpressionHintBounds.tokens) invalid("token limit exceeded")
@@ -168,10 +170,16 @@ private[chronicle] object ExpressionHintContext {
     }
     result.result()
   }
-  def read(input: String,caret: Int): ExpressionHintContext = {
+  /** The context of the caret in an expression of `target`'s view, read by that view's rule
+    * (ExpressionSyntax.Dialect): for the Archive target AND, OR and NOT are operators only in capitals, and the bounds
+    * count the items of a run as one term unless the expression says `mode:lexical`; for the Activity targets an
+    * operator is one in any letter case and every item counts. */
+  def read(input: String,caret: Int,target: ExpressionHintTarget): ExpressionHintContext = {
     boundary(input,caret)
-    val lexical=tokenize(input)
+    val archive=target.isInstanceOf[ExpressionHintTarget.Archive]
+    val lexical=tokenize(input,if(archive) ExpressionSyntax.Dialect.Archive else ExpressionSyntax.Dialect.Activity)
     val parsed=atoms(input,lexical,caret)
+    val runs=archive && !parsed.exists(atom => atom.field.contains("mode") && atom.decoded.exists(_.toLowerCase(Locale.ROOT)=="lexical"))
     val located=Vector.newBuilder[Located]
     var stack=List.empty[Int]
     var negation=0
@@ -186,21 +194,36 @@ private[chronicle] object ExpressionHintContext {
     var operands=0
     var nots=0
     val texts=mutable.HashSet.empty[String]
+    // The items of the run that is being read, where runs are terms: a written operator and a group end it, a field does
+    // not, and the operand of a NOT stands by itself.
+    val run=mutable.ListBuffer.empty[Atom]
+    def term(items: List[Atom]): Unit = if(items.nonEmpty) {
+      operands+=1
+      val decoded=items.flatMap(_.decoded).filter(_.nonEmpty)
+      if(decoded.mkString(" ").length>ExpressionHintBounds.termCharacters) invalid("text term character limit exceeded")
+      if(decoded.nonEmpty) texts+=decoded.mkString("\u0000")
+    }
+    def endRun(): Unit = { term(run.toList); run.clear() }
     parsed.foreach { atom =>
       val depth=stack.headOption.getOrElse(0)
       val negated=negation>0
       atom.decoded.foreach(value => if(value.getBytes(UTF_8).length>ExpressionHintBounds.literalBytes) invalid("literal byte limit exceeded"))
       if(atom.field.nonEmpty || atom.first.kind==Kind.Word) {
-        if(!atom.field.contains("mode")) operands+=1
-        if(atom.field.isEmpty) atom.decoded.foreach(value => if(value.nonEmpty) texts+=value)
+        if(!runs) {
+          if(!atom.field.contains("mode")) operands+=1
+          if(atom.field.isEmpty) atom.decoded.foreach(value => if(value.nonEmpty) texts+=value)
+        } else if(atom.field.nonEmpty) { if(!atom.field.contains("mode")) operands+=1 }
+        else if(negation>0) term(List(atom))
+        else run+=atom
         negation=0
       } else atom.first.kind match {
         case Kind.Open =>
+          endRun()
           val next=depth+negation+1
           if(next>ExpressionHintBounds.nesting) invalid("nesting limit exceeded")
           stack=next::stack; negation=0
-        case Kind.Close => stack=stack.drop(1); negation=0
-        case Kind.Operator => input.substring(atom.first.start,atom.first.end).toUpperCase(Locale.ROOT) match {
+        case Kind.Close => endRun(); stack=stack.drop(1); negation=0
+        case Kind.Operator => endRun(); input.substring(atom.first.start,atom.first.end).toUpperCase(Locale.ROOT) match {
           case "NOT" => negation+=1; nots+=1; if(depth+negation>ExpressionHintBounds.nesting) invalid("nesting limit exceeded")
           case "OR" => negation=0
           case _ => negation=0
@@ -209,6 +232,7 @@ private[chronicle] object ExpressionHintContext {
       }
       located+=Located(atom,depth,negated,stack.headOption.getOrElse(0),negation>0)
     }
+    endRun()
     if(math.max(0,operands*2-1)+nots>ExpressionHintBounds.nodes) invalid("AST node limit exceeded")
     if(texts.size>ExpressionHintBounds.textOperands) invalid("distinct text operand limit exceeded")
     val values=located.result()
