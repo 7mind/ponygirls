@@ -286,7 +286,7 @@ reason. The tool is declared the same either way.
 **What is embedded.** The chunks of the conversation index (the kinds `user`, `assistant`, `summary`), each as
 the text that `read(key)` gives for its document: the redacted text that was indexed. The activity index is
 never embedded. A part that can no longer be read back, or reads back as another text than the index holds a
-digest of, is not embedded; the worker counts such passages, and an answer names them. The vectors live in the
+digest of, is not embedded; the worker counts such passages, and an answer says how many there are. The vectors live in the
 conversation index's own store, and go when their document goes: a file that is retired (it changed other than
 by an append, it is gone, the rules of redaction changed) loses its documents as before and its vectors with
 them.
@@ -297,8 +297,9 @@ the query in one passage, BM25) and the nearest 100 by meaning, joined by recipr
 are the ranking. The question is narrowed as every `find` is: the filters leave session files, and the engine
 ranks in the groups of those files and in no other.
 - **One hit a session**: the sessions of those 100 passages, in the ranking's order, each at its best passage,
-  with how many of the ranked passages are its own. A hit has what a hit by words has, and its place is read
-  by `read` in the same way. The excerpt begins at the first of the query's words in the passage, or at the
+  with how many of the ranked passages are its own. A hit says the session, the kind of the passage and an
+  excerpt as a hit by words does, and its place is read by `read` in the same way; it has no count of further
+  parts that match. The excerpt begins at the first of the query's words in the passage, or at the
   passage's beginning where it holds none.
 - **A ranking, not a count of matches.** Every passage is somewhere in a ranking by meaning: that a session is
   ranked does not say that it matches. The answer says so, how many passages are ranked (at most 100,
