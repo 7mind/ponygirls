@@ -99,17 +99,21 @@ print run's text and the reading's cost: Manure artifact `312aa7b5527878acf6085d
 
 The words, in the order of the segments:
 
-| State | The fact |
-|---|---|
-| no service | `off · no embedding service in the search settings` |
-| search settings unreadable | the reader's reason, for example `the account's search settings cannot be read (not-json)` |
-| not counted yet | `N passages · how many have a vector is not counted yet · mode hybrid has nothing to rank with yet` |
-| counted, no graph saved | `U of N passages not embedded 40s ago · mode hybrid has nothing to rank with yet · model M, D wide` |
-| embedding | `U of N passages not embedded 40s ago · model M, D wide · graph of G vectors saved 30s ago · K not in it yet` |
-| complete | `N passages embedded · model M, D wide · graph of G vectors saved 3m ago` |
-| complete, some cannot be embedded | `embedding complete · U of N passages cannot be embedded · model … · graph …` |
-| a failure stands | first an `Error` fact `embedding failed 2m ago: <reason>`, the title `attention`; `Meaning` as above |
-| the reading of it failed | `could not be read · <reason>` |
+- no service: `off · no embedding service in the search settings`
+- search settings unreadable: the reader's reason, for example
+  `the account's search settings cannot be read (not-json)`
+- not counted yet:
+  `N passages · how many have a vector is not counted yet · mode hybrid has nothing to rank with yet`
+- counted, no graph saved:
+  `U of N passages not embedded 40s ago · mode hybrid has nothing to rank with yet · model M, D wide`
+- embedding:
+  `U of N passages not embedded 40s ago · model M, D wide · graph of G vectors saved 30s ago · K not in it yet`
+- complete: `N passages embedded · model M, D wide · graph of G vectors saved 3m ago`
+- complete, some cannot be embedded:
+  `embedding complete · U of N passages cannot be embedded · model … · graph …`
+- a failure stands: first an `Error` fact `embedding failed 2m ago: <reason>`, the title `attention`;
+  `Meaning` as above
+- the reading of it failed: `could not be read · <reason>`
 
 Differences from the mockup, each with its reason:
 
