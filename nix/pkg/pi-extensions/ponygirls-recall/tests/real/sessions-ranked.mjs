@@ -75,6 +75,8 @@ try {
   const beyondCall = { tool: SESSIONS_TOOL, args: { action: 'find', query: BY_MEANING, mode: 'hybrid', scope: 'project', offset: first.sessions + 50, view: first.view, limit: 10 } };
   const refusals = {};
   refusals['a page beyond the ranking'] = await recorded(session, asked(BY_MEANING), beyondCall);
+  // A page that no ranking has: an offset of the most passages a ranking holds, which the tool refuses before it asks anything.
+  refusals['a page beyond every ranking'] = await recorded(session, asked(BY_MEANING), { tool: SESSIONS_TOOL, args: { ...beyondCall.args, offset: first.window } });
 
   // The service holds back what it is asked to embed of documents, and a session of sixty long messages is written.
   // The worker reads it and asks for the vectors of its first passages: the answer says that the conversation is not

@@ -131,7 +131,7 @@ test('sessions, ranked: the answers the real tool gave in its mode hybrid read a
   // The embedding is complete, and a passage whose line was changed in the session file has no vector and gets none.
   const unembeddable = FIXTURE.unembeddable.outcome.details;
   assert.deepEqual([unembeddable.embedding.complete, unembeddable.embedding.unembedded, unembeddable.notRanked], [true, 1, 0]);
-  assert.equal(verifyRanked(FIXTURE.unembeddable, FIXTURE.unembeddable.query).partial, `1 passage cannot be embedded and rank by words alone (counted ${age(unembeddable.embedding.countedAgo)} ago)`);
+  assert.equal(verifyRanked(FIXTURE.unembeddable, FIXTURE.unembeddable.query).partial, `1 passage of the whole conversation cannot be embedded and rank by words alone (counted ${age(unembeddable.embedding.countedAgo)} ago)`);
   // More passages have a vector than the saved graph holds and a question ranks beside it: the ranking by meaning was made without some.
   const lacking = FIXTURE.notRanked.outcome.details;
   assert.ok(lacking.notRanked > 0 && !lacking.embedding.complete, JSON.stringify([lacking.notRanked, lacking.embedding]));
@@ -202,11 +202,11 @@ test('a ranking is never shown as a count of matches: the heading says what the 
   // A complete embedding in which every passage has its vector is no note.
   assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 0, countedAgo: 9 }; }), null);
   // Complete with passages without a vector: those cannot be embedded, which is another thing than work that is still to do.
-  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 3, countedAgo: 7_200_000 }; }), '3 passages cannot be embedded and rank by words alone (counted 2 h ago)');
-  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 1, countedAgo: 900 }; }), '1 passage cannot be embedded and rank by words alone (counted 0 s ago)');
-  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 2, countedAgo: null }; }), '2 passages cannot be embedded and rank by words alone');
+  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 3, countedAgo: 7_200_000 }; }), '3 passages of the whole conversation cannot be embedded and rank by words alone (counted 2 h ago)');
+  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 1, countedAgo: 900 }; }), '1 passage of the whole conversation cannot be embedded and rank by words alone (counted 0 s ago)');
+  assert.equal(await noteOf(answer => { answer.embedding = { complete: true, unembedded: 2, countedAgo: null }; }), '2 passages of the whole conversation cannot be embedded and rank by words alone');
   assert.equal(await noteOf(answer => { answer.state.built = false; answer.embedding = { complete: true, unembedded: 3, countedAgo: 61_000 }; answer.notRanked = 2; }),
-    'the index is not built yet, or is being built again: this answer is not whole; 3 passages cannot be embedded and rank by words alone (counted 1 min ago); the ranking by meaning was made without 2 embedded passages of the sessions asked about, not in the saved graph yet');
+    'the index is not built yet, or is being built again: this answer is not whole; 3 passages of the whole conversation cannot be embedded and rank by words alone (counted 1 min ago); the ranking by meaning was made without 2 embedded passages of the sessions asked about, not in the saved graph yet');
   // All at once, in the order: the index, the embedding, what was not ranked, what else the index does, this session.
   const everything = answer => { answer.state.built = false; answer.state.unread = { files: 3, bytes: 4096 }; answer.embedding = { complete: false, unembedded: 12_345, countedAgo: 59_400 }; answer.notRanked = 5000; answer.state.retired = 2; answer.ownAmong = true; };
   assert.equal(SESSIONS.read(changed(everything), { ...FIXTURE.cases[0].query }).partial, 'the index is not built yet, or is being built again: this answer is not whole; the index has not read 3 session files yet (4096 bytes); ' +

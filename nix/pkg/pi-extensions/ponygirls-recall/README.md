@@ -246,8 +246,9 @@ after the Historian's and before Chronicle's. The adapter (`src/sessions.ts`) im
     Not complete, work that is still to do: `the conversation is not all embedded, so some passages rank by words
     alone: 40 had no vector 12 s ago` (the count is the worker's last and may be 0 while new passages wait; before
     a first count, `they are not counted yet`). Complete with passages that have no vector, which get none (their
-    text can no longer be read from the session file, or is more than the service takes): `1 passage cannot be
-    embedded and rank by words alone (counted 2 h ago)`. The first three clauses are whole within the note's 300
+    text can no longer be read from the session file, or is more than the service takes): `1 passage of the whole
+    conversation cannot be embedded and rank by words alone (counted 2 h ago)`; the count is of every session, as
+    the tool says, and not of the sessions asked about. The first three clauses are whole within the note's 300
     characters with every figure at its longest.
   - Every member that the tool documents for this form is held to its type, those too that no line is made of
     (the view, the model, a session's size and last entry, the bytes of the index's state): one of another type
@@ -449,7 +450,8 @@ more sessions say `golf` and `hotel`, and the question `the fairway of the lodgi
 script waits until the worker has embedded the conversation and saved its graph, records the cases with every
 hit's read call, and then produces each state and each refusal in turn:
 
-- a page beyond the ranking;
+- a page beyond the ranking, and a page that no ranking has (an offset of 100, which the tool refuses before it
+  asks anything);
 - an embedding that is not complete: the service holds its answers for documents back while a session of sixty
   long messages is written;
 - a complete embedding with a passage that cannot be embedded: a line of that session which the worker has not

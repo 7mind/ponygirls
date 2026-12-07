@@ -114,6 +114,7 @@ export const RANKED_REFUSALS = {
   'a late service': /^Not answered: the embedding service did not answer the query within the time a question has for it: nothing was ranked, and mode "hybrid" is not answered in another mode\.$/,
   'another model': /^Not answered: the query could not be embedded: the embedding service answers as another model than the one the index adopted: nothing was ranked, and mode "hybrid" is not answered in another mode\.$/,
   'a page beyond the ranking': /^Not answered: the ranking holds \d+ sessions?, those of its best \d+ passages?, and it ranks 100 passages at most: there is no page at offset \d+\.$/,
+  'a page beyond every ranking': /^Not answered: a ranking holds 100 passages at most, and no more sessions than passages: there is no page at offset 100\.$/,
 };
 /** Each recorded refusal is an error of the tool, and is the source's failure with the tool's reason: never a hit, never another mode's answer. */
 export function verifyRankedRefusals(refusals) {
