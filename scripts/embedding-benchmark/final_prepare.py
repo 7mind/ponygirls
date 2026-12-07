@@ -95,9 +95,10 @@ import student_deliver
 
 NO_CHOICE = "refused: no recorded choice; the final test is of a chosen checkpoint, and none was chosen"
 
-# The window of the later queries (the coordinator's ruling 5): from the benchmark's limit until 72 hours after it.
+# The window of the later queries: from the benchmark's limit until the owner's decision of 2026-12-06T21:58:09Z
+# (inbox Q500; the plan's 12.10, which amends the coordinator's ruling 5 and its 72 hours).
 LIMIT = "2026-12-05T01:00:00Z"
-WINDOW_END = "2026-12-08T01:00:00Z"
+WINDOW_END = "2026-12-06T21:58:09Z"
 LIMIT_MS, WINDOW_END_MS = benchmark_data.instant_ms(LIMIT), benchmark_data.instant_ms(WINDOW_END)
 HELD_OUT_COHORT, LATER_COHORT = "held-out", "later"
 # The two runs of the final test below <student-dir>/runs: over the whole corpus, and over the reserved corpus.
