@@ -72,8 +72,10 @@ type Found = Static<typeof found>;
 
 // The answer of `find` in the mode hybrid: a ranking of passages of the conversation, a session placed by its best
 // one. It is another form than a count of matches, and has none of that form's members that say how exact a count is.
+// Every member that the tool documents for this form is held to its type, those too that no line is made of (a
+// session's size and last entry, the view, the model); a member that the tool does not document may be there.
 const rankedHit = Type.Object({
-  session,
+  session: Type.Object({ ...session.properties, lastEntry: text, bytes: count }),
   place: hit.properties.place,
   // A ranking is of the conversation alone.
   kind: Type.Union([Type.Literal('user'), Type.Literal('assistant'), Type.Literal('summary'), Type.Null()]),
@@ -86,12 +88,12 @@ const ranked = Type.Object({
   hits: Type.Array(rankedHit),
   // The sessions that the ranked passages are of, the passages ranked, and the most that are ranked: no count of what matches.
   sessions: count, passages: count, window: wholeFrom(1),
-  ownAmong: Type.Boolean(),
+  ownAmong: Type.Boolean(), view: Type.String(), model: Type.String(),
   // Passages of the sessions asked about that have a vector and were not ranked by meaning.
   notRanked: count,
   // The worker's record of the embedding of the whole conversation: how many passages had no vector when it last counted, and how many milliseconds ago.
   embedding: Type.Object({ complete: Type.Boolean(), unembedded: Type.Union([count, Type.Null()]), countedAgo: Type.Union([count, Type.Null()]) }),
-  state: found.properties.state,
+  state: Type.Object({ ...found.properties.state.properties, activityMissing: Type.Object({ files: count, bytes: count }) }),
 });
 type Ranked = Static<typeof ranked>;
 
@@ -133,14 +135,15 @@ function hitOf(each: Pick<Static<typeof hit>, 'session' | 'place' | 'kind' | 'ex
     ...(gone ? ['no read line: its text can no longer be read from the session file'] : fits ? [] : [`no read line: its id has ${of.session.length} characters`]),
     ...(of.origin === 'subagent' ? [`a subagent's session${of.governing === null ? '' : ` of session ${idText(of.governing)}`}`] : [])];
   const where = each.body === 'conversation' ? 'in the conversation' : 'in the activity only';
-  // Of a ranking: how many of the ranked passages are of this session, of which this is the best.
-  const share = rankedPassages === null ? '' : rankedPassages === 1 ? ', its one ranked passage' : `, the best of its ${rankedPassages} ranked passages`;
-  const matched = `${each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`}${share}`;
+  // Of a ranking: how many of the ranked passages are of this session, of which this is the best. It stands first,
+  // before every text of the session's file, so that no id or mark of any length pushes it out of the line.
+  const share = rankedPassages === null ? '' : rankedPassages === 1 ? 'the one ranked passage of ' : `the best of ${rankedPassages} ranked passages of `;
+  const matched = each.kind === null ? `matches ${where}` : `${KINDS[each.kind]} ${where}`;
   const called = of.name !== null ? `; named ${quoted(of.name)}` : of.prompt !== null ? `; beginning ${quoted(of.prompt)}` : '';
   const project = `; project ${of.project === null ? 'none' : quotedEnd(of.project)}`;
   const started = of.started === null ? 'at an unknown time' : PLAIN_START.test(of.started) ? of.started : quoted(of.started);
   return {
-    what: `session ${idText(of.session)}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${started}${scope === 'all' ? `${project}${called}` : `${called}${project}`}`,
+    what: `${share}session ${idText(of.session)}${marks.length === 0 ? '' : ` (${marks.join('; ')})`}: ${matched}; started ${started}${scope === 'all' ? `${project}${called}` : `${called}${project}`}`,
     excerpt: gone ? null : each.excerpt,
     read: gone || !fits ? null : readCall(READ, { session: of.session, place: each.place }),
   };
@@ -195,11 +198,14 @@ function rankedNoteOf(answer: Ranked): string | null {
   const said: string[] = [];
   if (!state.built) said.push('the index is not built yet, or is being built again: this answer is not whole');
   if (state.unread.files > 0) said.push(`the index has not read ${many(state.unread.files, 'session file', 'session files')} yet (${state.unread.bytes} bytes)`);
+  // The worker's record is of its last count, which is older than what it has read since: the count may be 0.
+  // The words are few: with the two clauses before, and every figure at its longest, the note's bound holds them.
   if (!embedding.complete) {
-    // The worker's record is of its last count, which is older than what it has read since: the count may be 0.
-    // The words are few: with the two clauses before, and every figure at its longest, the note's bound holds them.
     said.push(`the conversation is not all embedded, so some passages rank by words alone: ${embedding.unembedded === null || embedding.countedAgo === null ? 'they are not counted yet'
       : `${embedding.unembedded} had no vector ${ageText(embedding.countedAgo)} ago`}`);
+  } else if (embedding.unembedded !== null && embedding.unembedded > 0) {
+    // Complete, and passages without a vector: those have none to come.
+    said.push(`${many(embedding.unembedded, 'passage', 'passages')} cannot be embedded and rank by words alone${embedding.countedAgo === null ? '' : ` (counted ${ageText(embedding.countedAgo)} ago)`}`);
   }
   if (answer.notRanked > 0) said.push(`the ranking by meaning was made without ${many(answer.notRanked, 'embedded passage', 'embedded passages')} of the sessions asked about, not in the saved graph yet`);
   if (state.activityToRemove + state.retired > 0) said.push(`what the index holds of ${many(state.activityToRemove + state.retired, 'session file', 'session files')} is being removed`);

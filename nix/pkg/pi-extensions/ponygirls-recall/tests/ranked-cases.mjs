@@ -47,7 +47,7 @@ export function verifyRanked(recorded, asked) {
   assert.equal(recorded.reads.length, reading.hits.length);
   reading.hits.forEach((hit, index) => {
     const from = answer.hits[index];
-    assert.ok(hit.what.includes(from.passages === 1 ? ' in the conversation, its one ranked passage; ' : ` in the conversation, the best of its ${from.passages} ranked passages; `), hit.what);
+    assert.ok(hit.what.startsWith(from.passages === 1 ? 'the one ranked passage of session ' : `the best of ${from.passages} ranked passages of session `) && hit.what.includes(' in the conversation; started '), hit.what);
     assert.equal(hit.excerpt, from.excerpt);
     const read = recorded.reads[index];
     assert.deepEqual(read.call, hit.read);
@@ -86,7 +86,7 @@ export function verifyRankedCases(cases) {
   // The session that means the question stands first, though it shares no word with it; the whole ranking is whole: no note.
   const project = readings.get('by meaning, the project');
   assert.deepEqual([sessionsOf(project)[0], project.partial], [MEANT, null]);
-  assert.match(project.hits[0].what, new RegExp(`^session ${MEANT}: (user|assistant) text in the conversation, the best of its 2 ranked passages; started 2026-12-06T12:00:00\\.000Z; named "Weekend plan"; project "`));
+  assert.match(project.hits[0].what, new RegExp(`^the best of 2 ranked passages of session ${MEANT}: (user|assistant) text in the conversation; started 2026-12-06T12:00:00\\.000Z; named "Weekend plan"; project "`));
   assert.ok(!sessionsOf(project).includes(MEANT_ELSEWHERE) && !sessionsOf(project).includes(PALETTE), 'the sessions of the project');
   const every = readings.get('by meaning, every project');
   assert.deepEqual(sessionsOf(every).slice(0, 2).sort(), [MEANT, MEANT_ELSEWHERE].sort(), 'both sessions that mean it stand first where every project is searched');
@@ -107,11 +107,13 @@ export function verifyRankedCases(cases) {
 
 /** The refusals of the mode that the recording produces through the real tool, by name, each with how its reason begins. */
 export const RANKED_REFUSALS = {
-  'no embedding service': /^Not answered: mode "hybrid" is not available: no embedding service is configured in this account's search settings; /,
-  'nothing embedded yet': /^Not answered: mode "hybrid" has nothing to rank with yet: /,
-  'a service that fails': /^Not answered: the query could not be embedded: /,
-  'another model': /^Not answered: /,
-  'a page beyond the ranking': /^Not answered: the ranking holds \d+ sessions?, those of its best \d+ passages?, and it ranks 100 passages at most: there is no page at offset \d+/,
+  'no embedding service': /^Not answered: mode "hybrid" is not available: no embedding service is configured in this account's search settings; modes "words" and "literal" need no embedding service\.$/,
+  'nothing embedded yet': /^Not answered: mode "hybrid" has nothing to rank with yet: nothing of the conversation is embedded so far; modes "words" and "literal" answer meanwhile\.$/,
+  'no graph saved yet': /^Not answered: mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet; modes "words" and "literal" answer meanwhile\.$/,
+  'a service that fails': /^Not answered: the query could not be embedded: the embedding service answered with status 503: nothing was ranked, and mode "hybrid" is not answered in another mode\.$/,
+  'a late service': /^Not answered: the embedding service did not answer the query within the time a question has for it: nothing was ranked, and mode "hybrid" is not answered in another mode\.$/,
+  'another model': /^Not answered: the query could not be embedded: the embedding service answers as another model than the one the index adopted: nothing was ranked, and mode "hybrid" is not answered in another mode\.$/,
+  'a page beyond the ranking': /^Not answered: the ranking holds \d+ sessions?, those of its best \d+ passages?, and it ranks 100 passages at most: there is no page at offset \d+\.$/,
 };
 /** Each recorded refusal is an error of the tool, and is the source's failure with the tool's reason: never a hit, never another mode's answer. */
 export function verifyRankedRefusals(refusals) {
