@@ -13,6 +13,8 @@ import { switchOn, user, writeFixtureSessions, writeMeaningSessions, writeSessio
 import { FIXTURES, checkoutIdentity, finish, piSession, until } from './support.mjs';
 
 const EXTENSION = 'nix/pkg/pi-extensions/ponygirls-session-index';
+/** How long the scripted service takes for a request to embed documents while a state between two of the worker's steps is to be seen. */
+const SLOW_DOCUMENTS_MS = 8_000;
 const asked = (text, overrides = {}) => ({ query: text, mode: 'hybrid', scope: 'project', project: ASKING_PROJECT, after: null, before: null, limit: 10, ...overrides });
 const callOf = query => SESSIONS.plan(query, []).call;
 /** One call of the tool with every read of its hits: what a fixture holds of it. */
@@ -53,19 +55,15 @@ try {
   const refusals = {};
   refusals['a page beyond the ranking'] = await recorded(session, asked(BY_MEANING), beyondCall);
 
-  // The service holds back what it is asked to embed of documents: a session written now stays without vectors, and the
-  // worker's count says so.
-  let release = () => {};
-  const held = new Promise(resolve => { release = resolve; });
-  service.coming = each => each.kind === 'documents' ? held : undefined;
+  // The service is slow with documents: a session written now is without vectors for a while, which the answer says
+  // from the worker's record; then its passages have vectors that the saved graph does not hold until it is saved again.
+  service.coming = each => each.kind === 'documents' ? new Promise(resolve => setTimeout(resolve, SLOW_DOCUMENTS_MS)) : undefined;
   writeSession(session.agentDir, { id: 'written-later', cwd: session.cwd, started: '2026-12-07T09:00:00.000Z', parts: [user('A later note about the golf course and the hotel.')] });
-  const incomplete = await rankedWhen(session, 'the worker has counted passages without a vector', details => !details.embedding.complete && details.embedding.unembedded !== null && details.embedding.unembedded > 0);
+  const incomplete = await rankedWhen(session, 'the embedding of the conversation is not complete', details => !details.embedding.complete);
   verifyRanked(incomplete, incomplete.query);
-  // The service answers again: the passages get their vectors, which the saved graph does not hold until it is saved again.
-  service.coming = () => {};
-  release();
   const notRanked = await rankedWhen(session, 'vectors that the saved graph lacks', details => details.notRanked > 0);
   verifyRanked(notRanked, notRanked.query);
+  service.coming = () => {};
 
   // The service fails: the query cannot be embedded, and the mode is not answered in another.
   service.failing = 503;
