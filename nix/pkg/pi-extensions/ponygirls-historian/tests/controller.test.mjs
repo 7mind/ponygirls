@@ -57,17 +57,18 @@ test('managed journal root routes new storage without moving old journals; switc
   const { make, preferences, dir, defaults } = fixture(t);
   preferences.write({ ...defaults, enabled: false, model: null });
   const first = make(); const oldDirectory = first.directory;
-  first.journal(); await first.dispose();
+  // A journal at the old root, as an earlier session left it.
+  new JournalStore(join(oldDirectory, 'journal.sqlite'), dir).close(); await first.dispose();
   const managedRoot = join(dir, 'custom-journals');
   writeFileSync(join(dir, 'historian-defaults.json'), JSON.stringify({ version: 1, journalRoot: managedRoot, model: defaults.model }));
   const second = make(); t.after(() => second.dispose());
   assert.equal(second.directory, join(managedRoot, 'projects', oldDirectory.split('/').at(-1)));
   assert.match(second.status(), /Historian OFF/);
   assert.deepEqual(second.effective().model, defaults.model);
-  second.journal();
+  assert.equal(existsSync(join(second.directory, 'journal.sqlite')), false);
+  preferences.update(() => ({ enabled: true })); await second.reconcile();
   assert.equal(existsSync(join(oldDirectory, 'journal.sqlite')), true);
   assert.equal(existsSync(join(second.directory, 'journal.sqlite')), true);
-  preferences.update(() => ({ enabled: true })); await second.reconcile();
   const on = second.statusSnapshot();
   assert.deepEqual([on.enabled, on.enabledSource, on.model, on.capturing, on.error], [true, 'global', defaults.model, true, null]);
 });
@@ -231,11 +232,11 @@ for (const stage of ['capture', 'commit']) test(`global OFF cannot complete betw
   await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 1);
   assert.equal(attempted.status, 1, 'OFF must report contention rather than complete ahead of an already-authorized operation');
-  assert.match(controller.journal(), /Authorized experiment/); assert.match(controller.status(), /pending events: 0/);
+  assert.match(controller.journalReader().render(), /Authorized experiment/); assert.match(controller.status(), /pending events: 0/);
   assert.match(attempted.stderr, /Historian global settings lock timed out after 5000ms/); assert.equal(preferences.read().enabled, true);
   const retry = disableGlobally(preferences); assert.equal(retry.status, 0, retry.stderr); assert.equal(preferences.read().enabled, false);
   entries.push({ type: 'message', id: 'after-off', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'PRIVATE_AFTER_OFF', timestamp: 1 } });
-  await controller.reconcile(); assert.match(controller.status(), /pending events: 0/); assert.doesNotMatch(controller.journal(), /PRIVATE_AFTER_OFF/);
+  await controller.reconcile(); assert.match(controller.status(), /pending events: 0/); assert.doesNotMatch(controller.journalReader().render(), /PRIVATE_AFTER_OFF/);
 });
 
 test('global OFF is available during inference and fences its late result without discarding pending evidence', async t => {
@@ -645,7 +646,7 @@ test('details show the validation rule with its receipt after the same batch rec
   assert.match(details, /Recent response validation failures \(project; latest 10\):\n.*invalid-proposals/);
   assert.ok(details.includes(`${validation.rule} at ${validation.path}`));
   assert.doesNotMatch(details, /PRIVATE_RESPONSE/);
-  assert.doesNotMatch(controller.journal(), /Recent response validation failures|invalid-evidence-reference|PRIVATE_RESPONSE/);
+  assert.doesNotMatch(controller.journalReader().render(), /Recent response validation failures|invalid-evidence-reference|PRIVATE_RESPONSE/);
 });
 
 test('the wait after the third failure in a row is ten minutes', () => {
@@ -732,7 +733,7 @@ test('a commit that the store rejects is a failure of the attempt, paced like an
   assert.deepEqual(shown(), { ...first, calls: 2, failures: 2, nextAttemptInMs: 20000 }, 'the same failure again is counted and not notified');
   await pass(20000);
   assert.deepEqual(shown(), { calls: 3, failures: 0, nextAttemptInMs: null, error: null, pending: 0, coverageNotices, notices: first.notices });
-  assert.match(controller.journal(), /Synthetic episode/);
+  assert.match(controller.journalReader().render(), /Synthetic episode/);
 });
 
 test('a streak ends with its error when Historian is found off; switched on again from elsewhere it starts fresh', async t => {

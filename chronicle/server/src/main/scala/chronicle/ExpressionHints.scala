@@ -60,7 +60,7 @@ private[chronicle] final class CorpusExpressionHintIndex(store: ExpressionHintSt
   private def encodedBytes(result: ExpressionHintsResult): Int = Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(envelopeId,Result.ExpressionHints(result))).noSpaces.getBytes(UTF_8).length
   def hints(reader: String,query: ExpressionHintQuery): ExpressionHintsResult = {
     Check(query.limit>=1 && query.limit<=ExpressionHintBounds.maximumHints,"invalid","invalid hint limit")
-    val context=ExpressionHintContext.read(query.expression,query.caretUtf16)
+    val context=ExpressionHintContext.read(query.expression,query.caretUtf16,query.target)
     Check(context.start>=0 && context.start<=query.caretUtf16 && query.caretUtf16<=context.end && context.end<=query.expression.length && UTF_8.newEncoder().canEncode(query.expression.substring(0,context.start)) && UTF_8.newEncoder().canEncode(query.expression.substring(0,context.end)),"internal","invalid hint replacement range")
     val fields=ExpressionHintVocabulary.fields(query.target)
     val selected=context.focus match {

@@ -318,20 +318,57 @@ Archive is all authorized live raw HEADs, not the published-only Search corpus.
 Empty/metadata-only browsing never requires annotation, embeddings or an available
 semantic profile. Default mode is Hybrid; initial browsing sort is LastTimestamp Desc.
 The explicit relevance preference is described below.
+A text operand is a *term* (owner decisions Q111 and Q112). In an expression of the
+Archive and Search views `AND`, `OR` and `NOT` are operators only when written in
+capitals, unquoted and unescaped; in any other spelling (`and`, `Or`, `"NOT"`,
+`\AND`) they are words. An *item* is a bare word or a quoted phrase. The items
+that stand together without a written operator are a *run*: a written `AND`, `OR`
+or `NOT`, a parenthesis and a brace end a run; the operand of a `NOT` is the one
+item, field or group after it, by itself (`a NOT b c` is `a`, `NOT b`, `c`); the
+content of a group is read by itself. A field, and the mode directive, inside a
+run stays what it is: it does not end the run and is no part of the term
+(`a project:x b` is the term `a b` and the field).
+
+In Hybrid and Semantic the items of a run are ONE term, in the order typed: one
+query embedding, of the term's text (its items joined by one space, a quoted item
+without its quotation marks), one candidate window, one rank, one score and one
+place of evidence. Written operators keep making terms of their own: `a AND b` is
+two terms. A term is its items' texts in order, quoted or not: `a "b c" d` (items
+`a`, `b c`, `d`) and `a b c d` are two terms of one text, embedded once, each with
+its own word match. In Lexical nothing merges: every item is a term and a
+substring search, as before terms; the operators' spelling is the same in every
+mode. A term of one item is what a text operand was before terms: for an
+expression whose every term has one item (single words, single quoted phrases,
+items joined by written operators) the statements and the answers are unchanged.
+Bounds: at most 16 distinct terms; a term's text at most 2,048 characters, the
+bound of an MCP query; at most 64 nodes of the tree, a term counting one; the
+bounds on the expression's bytes, tokens, nesting and a literal's bytes are
+unchanged, and in Lexical every item counts as a term and a node, as before. The
+Activity views' expressions keep their rule: operators in any letter case, every
+item an operand, no mode.
+
 Text membership is exact normalized HEAD literal matching in Lexical and bounded
 published ANN membership in Semantic. In Hybrid it is that ANN membership or a
-word match: a piece of the published generation, or a metadata value of the HEAD,
-holds the operand's words as a phrase under the store's word rule. The word match
-has no candidate bound. On PostgreSQL the rule cuts at every character that is
+word match: ONE piece of the published generation, or ONE metadata value of the
+HEAD, holds every item of the term under the store's word rule, each item as it
+was held before terms (its words as a phrase; a quoted item is a phrase of
+several words). An item without a word, or one whose words the store drops as
+stop words, adds nothing; a term of such items alone has no word match and is
+found by its window only. Accepted: a session that holds one item of a term in
+one passage and another item in a different passage is no word match of that
+term; it can still be found by the term's window, and `a AND b` asks for each
+word by itself. The word match
+has no candidate bound: what is read of a term of several items is the word lists
+that hold them all. On PostgreSQL the rule cuts at every character that is
 not a letter or a digit, also at a change of case while keeping the compound, and
 stems with the `english` configuration (`WordRule`,
 `docs/drafts/20261204-2000-chronicle-word-search-spec.md`). A HEAD that is not
 published, and text newer than its publication, match in Hybrid only by metadata;
-Lexical finds them. annChunkLimitPerOperand=1000 bounds chunks before session
-deduplication, not Archive rows. A short ANN operand is completed or fails `unavailable` as in
+Lexical finds them. annChunkLimitPerOperand=1000 bounds a term's chunks before session
+deduplication, not Archive rows. A short ANN term is completed or fails `unavailable` as in
 Indexed search. NOT excludes the retrieved set, not a proof of
-semantic unrelatedness. Mode directives must be outer conjuncts; operators,
-field names and mode values are case-insensitive. Literal text and metadata
+semantic unrelatedness. Mode directives must be outer conjuncts; field names and
+mode values are case-insensitive, the operators are not (above). Literal text and metadata
 strings use deterministic Unicode lowercase matching, except opaque owner IDs.
 
 ### Claim order in Activity (additive in 1.9.0: two new operations)
@@ -350,7 +387,7 @@ Why a job is not running and where the claim order in force puts it (indexing cl
 `ArchiveQuery` appends required `preferRelevance:bit`; `ArchiveResult` appends
 required `relevanceOrdered:bit`. The server applies relevance only when the
 preference is true and the parsed expression has at least one distinct positive
-text operand under even NOT parity. Otherwise it applies the requested existing
+term under even NOT parity. Otherwise it applies the requested existing
 `sort`/`direction`; this is an explicit preference contract, not a model fallback.
 The result reports which ordering was applied. Empty, metadata-only, mode-only
 and negative-only queries retain column ordering. Negative-only Semantic/Hybrid
@@ -367,37 +404,51 @@ alone do not reject an absent or incorrectly typed field.
 
 Boolean membership, HEAD substring fragments, published ANN candidate sets,
 authorization and `matchedView` provenance are unchanged. For every distinct
-positive text operand, Lexical literal membership and Hybrid word membership
-contribute `1/61`.
+positive term, Lexical literal membership and Hybrid word membership
+contribute `1/61`, once a term however many items it has.
 Semantic/Hybrid contributes `1/(60+rank)`, where SQL `rank()` orders sessions by
-their nearest stored-vector cosine distance among that operand's same
+their nearest stored-vector cosine distance among that term's same
 bounded ANN candidates. Chunks are deduplicated into sessions before ranking;
 equal distances share a rank. Sum contributions as PostgreSQL numeric, then order
 by score descending, last message time descending with nulls last, and UUID
-ascending. Negative operands contribute nothing; rows admitted only through
+ascending. Negative terms contribute nothing; rows admitted only through
 metadata/negative branches remain with score zero. Lexical literal membership
 stays unbounded, including stale or unindexed heads; Hybrid word membership is
 unbounded over published pieces and HEAD metadata.
 
 Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
-operands. Semantic noise is ordered, not removed. RRF scores are not confidence
+terms. Semantic noise is ordered, not removed. RRF scores are not confidence
 and have no acceptance threshold. Dashboard Lexical substring retrieval remains
 distinct from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid
 and MCP read the same word lists.
 
 Column ordering retains version2 opaque cursors. Relevance uses version4 with
-the name of the store's ranking (`postgres-words-1`), exact numeric score text
+the name of the store's ranking (`postgres-terms-1`), exact numeric score text
 and nullable timestamp, binding the exact expression, reader, requested column
-tuple and UUID. A relevance cursor of another ranking, or the unnamed version3
-cursor of a release before the word search, fails `invalid`: the page is asked
-again from its start. Mixed ordering versions and malformed
+tuple and UUID. A relevance cursor of another ranking (`postgres-words-1` of the
+release before terms, which scored every item of a run by itself, among them), or
+the unnamed version3 cursor of a release before the word search, fails `invalid`:
+the page is asked again from its start. Mixed ordering versions and malformed
 numeric positions fail before embedding calls. Counts retain their existing
 retrieved-set scope. These are live keysets, not search snapshots: publication,
 ACL, ANN or query-vector changes can shift ranks and cause duplicates or omissions
 between pages; client deduplication does not guarantee complete enumeration.
 
 Both relevance flags are required in the current wire format; missing flags do not receive compatibility defaults. All column enums, limits, model failures and query language remain unchanged. No migration, embedding/profile change or reindex is required.
+
+`ArchiveRow.tags` is the first 32 of the session's tags, not the whole list
+(owner decision Q111; no wire change, 1.9.0), on a page of `Archive` and of
+`ArchiveSearch` alike. A session's tags are its HEAD metadata's and, while its
+owner's indexing is on, the generated ones of its published generation, each
+once, in the order of their Unicode-lowercase folds and then of the tags
+themselves, both by code point. A session with at most 32 shows all of them; of
+a longer list no reply carries the rest or their number: the length of `tags`
+is what the row carries, not how many tags the session has. `tag:` and the Tags
+column order read the whole list: `tag:` selects a session by any of its tags,
+also one its row does not show, and Tags orders by the session's first tag,
+which is the row's first. `head.metadata.tags` is unchanged: the HEAD
+metadata's own, at most 32.
 
 ArchiveRow.head.view is archive-only HEAD; publishedView and matchedView are
 separate immutable pins. A representative matchedView does not prove that every
@@ -582,8 +633,9 @@ shared `page:ArchiveResult` and one ordered `ArchiveSearchEvidence{sessionId,mat
 per page row. Existing `Operation.Search`, `SearchQuery`, structured `SearchFilter`
 and all MCP tools are unchanged; no Archive-expression MCP tool is added.
 
-The application shares Archive expression parsing, validation and per-operand
-query embeddings with ordinary Archive browsing. One shared PostgreSQL kernel
+The application shares Archive expression parsing, validation and the query
+embeddings (one request for each distinct text of a term, none in Lexical) with
+ordinary Archive browsing. One shared PostgreSQL kernel
 implements both paths: identical all-authorized-live-HEAD universe, Boolean
 membership, candidate restrictions before ANN limits, ranking by the distance
 to the stored vectors, keysets, i64 totals and count scope. Source cards use the same
@@ -592,7 +644,7 @@ REPEATABLE READ transaction for page selection and evidence. The selected page
 transaction-local relation; admission does not rerun candidate retrieval.
 
 Each `ArchiveSourceMatch{view,span,kind,operand,summary}` has its own immutable
-view and exact normalized-source UTF8 byte span. In Lexical, literal evidence
+view and exact normalized-source UTF8 byte span; `operand` is the term's text. In Lexical, literal evidence
 selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never
 metadata fragments or a fabricated first chunk. Whole-field folded character coordinates
 are mapped to original scalar boundaries by bounded binary search over lengths
@@ -602,27 +654,34 @@ contextual sigma changes character value but not length; prefix lengths remain
 strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
 projection invariant fails rather than returning an unrelated preview. In
-Hybrid, `Literal` evidence is a word match: the published view and the bytes
-where the operand's words stand in the lowest matching piece's text as typed,
-else that piece's whole span (a match by stem, or in the piece's summary or
-tags).
+Hybrid, `Literal` evidence is a term's word match: the published view and, in the
+piece of the lowest ordinal that holds every item of the term, the bytes of the
+first item, in typed order, that the word match asks for and that stands in the
+piece's text as typed; else that piece's whole span (every asked-for item held by
+stem, or in the piece's summary or tags). An item is asked for when its own word
+query is not empty: not an item without a word, and not one all of whose words
+the store drops (on PostgreSQL the stop words of the `english` configuration):
+`a zebra and a quince` shows `zebra`, never an `a` or `and` that stands in the
+piece. Which items the store drops is asked of the store, once a search and only
+for a term of several items that has a word place on the page.
 
-Semantic evidence comes only from retained positive-operand ANN candidate IDs,
-ordered deterministically by the distance to the stored vector, operand order, the chunk's
+Semantic evidence comes only from retained positive-term ANN candidate IDs,
+ordered deterministically by the distance to the stored vector, term order, the chunk's
 place in its session and chunk ID. The selected chunk is fetched without
 retrieval or model calls, after validating
 its exact same-session generation/revision pin. At most two representative
 matches are returned: word or literal places first (in Hybrid one a positive
-operand, in the operands' order), then semantic chunks not already shown, two in
+term, in the terms' order), then semantic chunks not already shown, two in
 all. Representatives are bounded, not exhaustive and not
-proof of every Boolean term. Negated operands do not supply evidence (double
+proof of every Boolean operand. Negated terms do not supply evidence (double
 negation is positive). Metadata-only, negative-only and metadata-text-only rows
 may have no evidence. HEAD and older published matches can coexist without
 pretending their revisions are identical. Summary is null for Literal and the
 selected stored chunk summary for Semantic.
 
 `ArchiveSearchPolicy` bounds page size to10 and matches per row to2. Mandatory
-cumulative source/locator admission is256KiB, including selected page metadata,
+cumulative source/locator admission is256KiB, including selected page metadata
+(of a session's tags the at most 32 its row carries, once),
 lookahead, cursor-anchor materialization, view projections and selected complete
 chunk JSON; admission occurs before selected variable-sized fields are fetched
 or decoded. Caller source budgets are additionally charged, never enlarged.

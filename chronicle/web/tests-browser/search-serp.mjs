@@ -3,10 +3,12 @@
 // Communication: the real React app and production browser transport against a scripted Chronicle server (SearchFixture), not
 // backend ranking or SQL. Every wait is for rendered state; page time moves only through the page clock.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { SearchFixture, api } from './search-fixture.mjs';
+import { SYNTAX_HELP, helpParagraphs } from './search-syntax-text.mjs';
 import { advanceClock, advanceClockUntil, retryBudgetMillis } from './fixture.mjs';
 import { connectionConfig } from '../src/transport/types.ts';
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Provisioned browsers required; no downloads.');
@@ -89,6 +91,10 @@ function mixedPins(result) {
 function wordPlace(result) {
   return result.with({ evidence: result.evidence.map((evidence, index) => evidence.with({ matches: [evidence.matches[1].with({ view: result.page.rows[index].publishedView, kind: api.ArchiveMatchKind.Literal, operand: 'Separate', summary: undefined }), evidence.matches[0]] })) });
 }
+// A page whose every place shows `operand`, as the server reports a term's text for each of the term's places.
+const withOperand = (result, operand) => result.with({ evidence: result.evidence.map(evidence => evidence.with({ matches: evidence.matches.map(match => match.with({ operand })) })) });
+// What a session link carries of its landing: the message, the Find text (null: Find does not start) and the matched bytes.
+const landingOf = href => { const params = new URLSearchParams(href.slice(href.indexOf('?') + 1)); return { at: params.get('at'), find: params.get('find'), span: params.get('span') }; };
 const denials = page => page.evaluate(() => window.__denials);
 const watchDenials = page => page.evaluate(() => { window.__denials = []; document.addEventListener('chronicle:source-unavailable', event => window.__denials.push(event.detail)); });
 const reportDenial = (page, detail) => page.evaluate(value => document.dispatchEvent(new CustomEvent('chronicle:source-unavailable', { detail: value })), detail);
@@ -214,7 +220,7 @@ try {
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
       await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
+      await page.getByText('Up to 1000 published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
       await page.keyboard.press('Escape');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
@@ -258,6 +264,19 @@ try {
     assert.equal(await input(page).inputValue(), ''); await barText(page, 'Query edited · Enter to update'); assert.equal(await rows(page).count(), FIRST_BATCH, 'the cleared query keeps its results, dimmed');
     assert.equal(calls(fixture, api.Operation_ArchiveSearch).length, 1); await context.close();
   });
+  await group('a result card at the bound of 32 tags says "or more" after its count; a card below it shows the count as before', async () => {
+    // The first card's row carries 32 tags (the bound: its conversation may have more), the second 31, the third 3.
+    const numbered = count => Array.from({ length: count }, (_, index) => `tag-${String(index).padStart(2, '0')}`), counts = [32, 31, 3];
+    const { page, context } = await scene(f => { f.archiveSearchTransform = result => result.with({ page: result.page.with({ rows: result.page.rows.map((row, index) => index < counts.length ? row.with({ tags: numbered(counts[index]) }) : row) }) }); });
+    await submit(page); await ready(page);
+    const crumb = index => rows(page).nth(index).locator('.result-crumb .chip').evaluateAll(items => items.map(item => [item.className, item.textContent]));
+    const first = numbered(3).map(tag => ['chip chip-outline', tag]);
+    assert.deepEqual(await crumb(0), [...first, ['chip chip-outline', '+29 or more']]);
+    assert.deepEqual(await crumb(1), [...first, ['chip chip-outline', '+28']]);
+    assert.deepEqual(await crumb(2), first);
+    assert.equal(await rows(page).nth(1).locator('.result-crumb').evaluate(element => [...element.querySelectorAll('.chip')].map(item => item.outerHTML).join('')), `${numbered(3).map(tag => `<span class="chip chip-outline">${tag}</span>`).join('')}<span class="chip chip-outline">+28</span>`, 'below the bound: the markup of before');
+    await context.close();
+  });
   await group('metadata and negative criteria keep unindexed rows without fabricated snippets and link the explicit HEAD revision', async () => {
     const { page, fixture, context } = await scene(f => {
       f.archiveSearchScope = api.ArchiveTextScope.ExactLexical; f.archiveSearchRelevance = false;
@@ -270,7 +289,7 @@ try {
     assert.equal(await link(first, TITLE(1)).getAttribute('href'), `#/session/${fixture.session.id}?rev=${fixture.session.revision}`); await context.close();
   });
   await group('mixed HEAD literals and published semantic witnesses keep independent context reads and session links', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = mixedPins; });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = mixedPins; }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first();
     const literal = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), published = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
@@ -283,7 +302,7 @@ try {
     assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
   });
   await group('the place of a word in a published piece is a text match: its hint names it, its context is read at the published pin and its link lands on the span in the published view', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = wordPlace; });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = wordPlace; }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first(), word = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), piece = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
     await word.locator('mark').first().waitFor(); assert.equal(await word.locator('mark').first().textContent(), 'Separate ');
@@ -298,12 +317,71 @@ try {
     assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
   });
   await group('session links keep the complete pin: published and archive-only views of one revision stay distinct and decode back', async () => {
-    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => mixedPins(result.with({ page: result.page.with({ rows: result.page.rows.map(row => row.with({ head: row.head.with({ revision: 1, indexedRevision: 1, view: new api.ContentView(1, undefined) }) })) }) })); });
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => mixedPins(result.with({ page: result.page.with({ rows: result.page.rows.map(row => row.with({ head: row.head.with({ revision: 1, indexedRevision: 1, view: new api.ContentView(1, undefined) }) })) }) })); }, { text: 'mode:semantic (source OR Separate)' });
     await submit(page); await ready(page);
     const first = rows(page).first(), published = await hits(first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`)).getAttribute('href'), archiveOnly = await hits(first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`)).getAttribute('href');
     assert.notEqual(published.replace(/at=[^&]*&find=[^&]*&/, ''), archiveOnly.replace(/at=[^&]*&find=[^&]*&/, ''), 'the same revision with and without a generation gives different links');
     assert.deepEqual(await sessionPinOf(page, published), pinOf(fixture.view)); assert.deepEqual(await sessionPinOf(page, archiveOnly), { revision: 1, generationId: null });
     assert.match(await link(first, TITLE(1)).getAttribute('href'), /\?at=m65&find=source&gen=[^&]+&rev=1&span=0-21$/, 'the title link keeps the published pin of its landing match'); await context.close();
+  });
+  await group('the Search syntax help reads as the owner confirmed it, paragraph by paragraph and code span by code span', async () => {
+    const { page, context } = await scene();
+    await searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }).click();
+    assert.deepEqual(await helpParagraphs(page), SYNTAX_HELP, 'Search shows the paragraphs of the help and no note of its own'); await context.close();
+  });
+  await group('a bounded result names its candidates and its spans by term: "per term", "every Boolean term"', async () => {
+    const { page, context } = await scene(); await submit(page); await ready(page);
+    await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
+    const panel = page.getByRole('dialog', { name: 'How these results were found', exact: true });
+    assert.deepEqual(await panel.locator('dl').evaluate(list => [...list.children].map(item => item.textContent)), ['Order', 'relevance', 'Retrieval', 'semantic candidates', 'Candidates', 'bounded, 1000 published chunks per term', 'Evidence', 'up to two representative source spans per conversation']);
+    assert.equal(await panel.locator('p').textContent(), 'Up to 1000 published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.');
+    await context.close();
+  });
+  await group('the tooltip of a match of a term of several words carries the term\'s whole text', async () => {
+    const term = 'how the read budget of a search is charged';
+    const { page, context } = await scene(f => { f.archiveSearchTransform = result => withOperand(wordPlace(result), term); }, { text: term });
+    await submit(page); await ready(page);
+    const first = rows(page).first(), word = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), piece = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
+    await word.locator('mark').first().waitFor();
+    assert.equal(await hits(word).getAttribute('title'), `Text match for ${term}`); assert.equal(await hits(piece).first().getAttribute('title'), `Semantic match for ${term}`);
+    await context.close();
+  });
+  // The link of a match starts the conversation's Find only for an operand that is the text of a term of ONE item of
+  // the submitted expression; otherwise it lands at the place (message and bytes) without Find. Each scene's server
+  // reports `operand` for every place: the place of a word (m66, bytes 0 to 9) and a semantic piece (m65).
+  for (const [name, expression, operand, find] of [
+    ['one word', 'budget', 'budget', true],
+    ['one quoted phrase', '"read budget"', 'read budget', true],
+    ['two bare words', 'read budget', 'read budget', false],
+    ['a AND b with the operand a', 'read AND budget', 'read', true],
+    ['mode:lexical with two words', 'mode:lexical read budget', 'read', true],
+    ['a term of one item beside a term of several items of the same text', '(read budget) OR "read budget"', 'read budget', true],
+    ['an operand that the expression does not have at all', 'mode:semantic source', 'Separate', false],
+    ['a word beside a field whose unquoted value is an Instant', 'budget after:2026-12-01T00:00:00Z', 'budget', true],
+    ['a quoted phrase beside a field whose unquoted value has a colon', '"read budget" project:a:b', 'read budget', true],
+    ['a word that holds an escaped quotation mark', String.raw`a\"b`, 'a"b', true],
+  ]) await group(`the link of a match, ${name}: ${find ? 'starts Find with the operand' : 'lands at the place without Find'}`, async () => {
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => withOperand(wordPlace(result), operand); }, { text: expression });
+    await submit(page); await ready(page);
+    assert.equal(calls(fixture, api.Operation_ArchiveSearch)[0].query.expression, expression);
+    const first = rows(page).first(), word = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), piece = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
+    await word.locator('mark').first().waitFor();
+    const expected = find ? operand : null, place = { at: 'm66', find: expected, span: '0-9' };
+    assert.deepEqual(landingOf(await hits(word).getAttribute('href')), place, 'the place of the word');
+    assert.deepEqual(landingOf(await link(first, TITLE(1)).getAttribute('href')), place, 'the title');
+    assert.deepEqual(landingOf(await first.getByRole('link', { name: 'Open at first match' }).getAttribute('href')), place, 'Open at first match');
+    const semantic = landingOf(await hits(piece).first().getAttribute('href'));
+    assert.deepEqual([semantic.at, semantic.find], ['m65', expected], 'the semantic piece');
+    // The pin of the view is carried whether or not Find starts.
+    assert.deepEqual(await sessionPinOf(page, await hits(word).getAttribute('href')), pinOf(fixture.view));
+    await context.close();
+  });
+  await group('a result card is rendered as it was before the texts of terms: its markup, byte for byte', async () => {
+    const { page, context } = await scene(); await submit(page); await ready(page);
+    const first = rows(page).first(); await first.locator('mark').first().waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-view="search"] [data-row-id]').querySelectorAll('[aria-busy="true"], .hit-loading').length === 0);
+    assert.equal(`${await first.evaluate(element => element.outerHTML)}\n`, readFileSync(new URL('./golden/search-result-card.html', import.meta.url), 'utf8'));
+    await context.close();
   });
   await group('expanded hits show the messages between non-adjacent matches', async () => {
     const { page, context } = await scene(f => { f.archiveSearchTransform = result => result.with({ evidence: result.evidence.map(evidence => evidence.with({ matches: [evidence.matches[0], evidence.matches[1].with({ span: new api.Span('m80', 0, 3) })] })) }); });

@@ -220,7 +220,8 @@ export default function bgTasks(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId() as SessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
-    const activation = new Activation({ sessionId, sessionFile, config });
+    const pipeSession = process.platform === "darwin" && process.env.SMIND_SANDBOXED === "1" ? ctx.sessionManager : undefined;
+    const activation = new Activation({ sessionId, sessionFile, config, pipeSession });
     const self: { value: Bound | null } = { value: null };
     const dispatcher = new NoticeDispatcher({
       sessionId,

@@ -60,7 +60,7 @@ async function eventually(check) {
 
 test('controller uploads only commits made while explicitly enabled; first remote CAS does not equal local revision', async t => {
   const { controller, received, publish } = await fixture(t);
-  await publish('old'); assert.match(controller.journal(), /Summary revision 1/);
+  await publish('old'); assert.match(controller.journalReader().render(), /Summary revision 1/);
   await controller.enableChronicle(true, null); await controller.reconcile();
   assert.equal(received.length, 0, 'enable must not enumerate old revisions');
   await publish('new'); await controller.reconcile();
@@ -69,7 +69,7 @@ test('controller uploads only commits made while explicitly enabled; first remot
   assert.equal(JSON.parse(received[0].files[0].content).episode.revision, 2);
   assert.doesNotMatch(JSON.stringify(received), /PRIVATE_SESSION_BODY|synthetic-secret/);
   await controller.enableChronicle(false, null); await publish('off'); await controller.reconcile();
-  assert.equal(received.length, 1); assert.match(controller.journal(), /Summary revision 3/);
+  assert.equal(received.length, 1); assert.match(controller.journalReader().render(), /Summary revision 3/);
   assert.match(controller.chronicleStatus(), /acknowledged: 1/, 'OFF must not erase the observable receipt count for the configured binding');
 });
 
@@ -79,7 +79,7 @@ test('credential disappearance does not prevent new canonical summaries or lose 
   await publish('first'); await controller.reconcile();
   await eventually(() => controller.chronicleStatus().includes('token-file-unavailable'));
   await publish('second');
-  assert.match(controller.journal(), /Summary revision 2/);
+  assert.match(controller.journalReader().render(), /Summary revision 2/);
   assert.match(controller.chronicleStatus(), /pending: 2/);
   assert.equal(received.length, 0); assert.match(controller.status(), /Error: none/);
 });
@@ -120,7 +120,7 @@ test('invalid upload settings deny export without discarding local summaries or 
   const { controller, publish, directory, received } = await fixture(t);
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');
   await publish('local-with-invalid-upload');
-  assert.match(controller.journal(), /Summary revision 1/);
+  assert.match(controller.journalReader().render(), /Summary revision 1/);
   assert.match(controller.status(), /failed attempts in a row: 0\n/);
   assert.match(controller.chronicleStatus(), /unavailable/); assert.equal(received.length, 0);
 });
@@ -130,7 +130,7 @@ test('empty local publication does not report a nonexistent summary when upload 
   t.mock.method(HistorianWorker.prototype, 'run', async () => ({ proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null } }));
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');
   await publish('mechanical');
-  assert.doesNotMatch(controller.journal(), /Summary revision/);
+  assert.doesNotMatch(controller.journalReader().render(), /Summary revision/);
   assert.doesNotMatch(notices.join('\n'), /summar(?:y|ies) saved locally|revisions? (?:was|were) not queued/);
 });
 
@@ -177,7 +177,7 @@ test('ordinary Historian capture ON does not enable Chronicle upload or read an 
   unlinkSync(token); await publish('local'); await controller.reconcile();
   assert.equal(controller.chronicleConfiguration().enabled, false);
   assert.match(controller.chronicleStatus(), /Chronicle upload: OFF/);
-  assert.equal(received.length, 0); assert.match(controller.journal(), /Summary revision 1/);
+  assert.equal(received.length, 0); assert.match(controller.journalReader().render(), /Summary revision 1/);
 });
 
 test('an uploader lock held by another session is not an upload error; the summary is delivered once the lock is free', async t => {

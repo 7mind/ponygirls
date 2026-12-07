@@ -1,69 +1,19 @@
 // Specified Behavioral-Active / Blackbox-Group: every status entry point shows the same facts pane.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { homeRelative } from '@ponygirls/pi-ui';
-import registerHistorian from '../index.ts';
 import { HistorianController } from '../src/controller.ts';
 import { digest } from '../src/evidence.ts';
 import { DEFAULT_FOCUS, PreferenceStore } from '../src/preferences.ts';
 import { HistorianWorker } from '../src/worker.ts';
+import { extensionFixture, theme } from './pane-fixtures.mjs';
 
 const model = Object.freeze({ provider: 'fixture', id: 'scripted', thinking: 'off' });
-const theme = { fg: (_color, value) => value, bg: (_color, value) => value, bold: value => value };
-const keys = { matches: (data, action) => data === '\x1b' && action === 'tui.select.cancel' };
 const click = { type: 'click', button: 'left', x: 0, y: 0 };
-
-function uiFixture() {
-  const h = { panels: [], notices: [], widgets: new Map() };
-  h.ui = {
-    setWidget(key, factory) { h.widgets.set(key, factory); },
-    notify(message, level) { h.notices.push({ message, level }); },
-    custom(factory) {
-      return new Promise(resolve => {
-        const record = { component: null, closed: false };
-        h.panels.push(record);
-        record.component = factory({ terminal: { rows: 40 }, requestRender() {} }, theme, keys, value => { record.closed = true; resolve(value); });
-      });
-    },
-  };
-  return h;
-}
-
-async function extensionFixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'historian-status-view-'));
-  const agentDir = join(directory, 'agent'), cwd = join(directory, 'project');
-  mkdirSync(agentDir); mkdirSync(cwd);
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  const manager = SessionManager.inMemory();
-  const handlers = new Map(), commands = new Map();
-  const startUI = uiFixture(), commandUI = uiFixture();
-  const ctxA = { cwd, mode: 'tui', hasUI: true, isProjectTrusted: () => true, sessionManager: manager,
-    modelRegistry: { find: () => undefined, getAvailable: () => [] }, ui: startUI.ui };
-  registerHistorian({
-    on(name, handler) { handlers.set(name, handler); },
-    registerCommand(name, command) { commands.set(name, command); },
-    registerTool() {},
-    appendEntry(type, data) { manager.appendCustomEntry(type, data); },
-    events: { emit() {}, on: () => () => {} },
-  });
-  t.after(async () => {
-    try { await handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, ctxA); }
-    finally {
-      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-  await handlers.get('session_start')({ type: 'session_start' }, ctxA);
-  // Commands get a fresh context object, not the session_start object.
-  return { agentDir, cwd, startUI, commandUI, ctxA, ctxB: { ...ctxA, ui: commandUI.ui }, command: commands.get('historian'),
-    preferences: new PreferenceStore(join(agentDir, 'historian.json')) };
-}
 
 test('bare /historian and /historian status open the facts pane in the TUI; details keep the complete text', async t => {
   const f = await extensionFixture(t);
@@ -76,12 +26,12 @@ test('bare /historian and /historian status open the facts pane in the TUI; deta
     const pane = f.commandUI.panels.at(-1).component;
     for (const width of [60, 80, 100, 120, 170]) assert.ok(pane.render(width).every(line => visibleWidth(line) <= width), `width ${width}`);
     const facts = pane.render(120);
-    assert.match(facts[0], /^── Historian ─+ off · global ──$/);
+    assert.match(facts[0], /^── Historian {3}Status {3}Journal {2}─+ off · global ──$/);
     assert.equal(facts[1], '  State      off (global setting) · not capturing this session');
     assert.equal(facts[2], '  Model      not configured');
     assert.equal(facts[3], `  Project    ${homeRelative(f.cwd, homedir())}`);
     assert.equal(facts[4], `  Journal    ${homeRelative(join(f.agentDir, 'historian', 'projects'), homedir())}/${digest(f.cwd).slice(0, 8)}…/journal.md`);
-    assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
+    assert.equal(facts.at(-1), '↑↓ scroll  d details  tab journal  esc close');
     assert.doesNotMatch(facts.join('\n'), /Historian OFF|Model origin:|Coverage:/);
     pane.handleInput('d');
     const details = pane.render(400).slice(1, -2).map(line => line.trimEnd()).filter(line => line !== '');
@@ -120,11 +70,11 @@ test('the badge click toggles the same facts pane', async t => {
   await new Promise(setImmediate);
   assert.equal(f.startUI.panels.length, 1);
   const facts = f.startUI.panels[0].component.render(120);
-  assert.match(facts[0], /^── Historian ─+ on · session ──$/);
+  assert.match(facts[0], /^── Historian {3}Status {3}Journal {2}─+ on · session ──$/);
   // Two notices: no subagent history feed in this fixture, and the activation boundary.
   assert.equal(facts[1], '  State      on (session setting) · capturing this session · 2 coverage notices');
   assert.equal(facts[2], '  Model      fixture/scripted · off');
-  assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
+  assert.equal(facts.at(-1), '↑↓ scroll  d details  tab journal  esc close');
   f.startUI.panels[0].component.handleInput('d');
   assert.match(f.startUI.panels[0].component.render(120).join('\n'), /Historian ON \(session\)/);
   assert.equal(badge().handleMouse(click).handled, true);

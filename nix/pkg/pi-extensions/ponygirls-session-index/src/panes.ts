@@ -4,6 +4,7 @@
 import type { ScopedSettingsOrigin } from '@ponygirls/pi-settings';
 import { cutText, formatAgo, formatBytes, formatCount, homeRelative, type Fact, type FactGroup, type FactSegment, type FactsState, type PonySummary } from '@ponygirls/pi-ui';
 import type { TextCounts } from './catalogue.ts';
+import type { MeaningState } from './meaning-state.ts';
 import type { IndexReading } from './pane-reading.ts';
 import { ACTIVITY_KINDS, CONVERSATION_KINDS } from './parts.ts';
 import { DEFAULT_SETTING, SETTINGS, activityWanted, type Origin, type Setting } from './setting.ts';
@@ -16,6 +17,8 @@ const ACTIVITY_FACT: Readonly<Record<Setting, string>> = {
 const ORIGINS: readonly Origin[] = ['main', 'subagent'];
 const SECOND_MILLISECONDS = 1_000;
 const MINUTE_MILLISECONDS = 60 * SECOND_MILLISECONDS;
+const HOUR_MILLISECONDS = 60 * MINUTE_MILLISECONDS;
+const DAY_MILLISECONDS = 24 * HOUR_MILLISECONDS;
 /** How much of a text that a worker wrote (a failure, what it was doing) a fact shows. */
 const WORKER_TEXT_CHARACTERS = 300;
 /** The worker's `doing` while it waits for its next look, and while it reads session files into the index. */
@@ -192,7 +195,63 @@ function errors(state: PaneState): Fact[] {
   if (index.kind === 'read' && index.reading.failure !== null && failureStands(index.reading)) {
     facts.push({ label: 'Error', value: [{ text: `failed ${ago(index.reading.failure.at, index.reading.at)}: ${shown(index.reading.failure.text)}`, state: 'error' }] });
   }
+  // A failure of embedding stands while the worker's record holds one: the worker clears it when a request succeeds.
+  const embedding = index.kind === 'read' && index.reading.meaning.kind === 'state' ? index.reading.meaning.state.recorded.failure : null;
+  if (index.kind === 'read' && embedding !== null) {
+    facts.push({ label: 'Error', value: [{ text: `embedding failed ${ago(embedding.at, index.reading.at)}: ${shown(embedding.text)}`, state: 'error' }] });
+  }
   return facts;
+}
+
+// --------------------------------------------------------------------------------------- the search by meaning
+
+/** A model's name is cut at this many characters, as the confirmed mockup has it. */
+const MODEL_NAME_CHARACTERS = 24;
+/** An age of this fact in its largest unit alone from an hour on (`2h ago`, not `2h 13m ago`): with the
+ *  confirmed mockup's figures the count with its age then stays one line of 60 columns. */
+function roughAgo(instant: number, now: number): string {
+  const elapsed = Math.max(0, now - instant);
+  if (elapsed >= DAY_MILLISECONDS) return `${Math.floor(elapsed / DAY_MILLISECONDS)}d ago`;
+  return elapsed >= HOUR_MILLISECONDS ? `${Math.floor(elapsed / HOUR_MILLISECONDS)}h ago` : ago(instant, now);
+}
+const NOTHING_TO_RANK = 'mode hybrid has nothing to rank with yet';
+const passages = (count: number): string => `${formatCount(count)} ${count === 1 ? 'passage' : 'passages'}`;
+
+/** How far the embedding is, by the worker's own record: the worker counts the passages without a vector and
+ *  writes down when; the number of passages is of now. Nothing here says more embedded than the record does. */
+function embeddedSoFar(state: MeaningState, at: number): FactSegment[] {
+  const { recorded, chunks } = state;
+  const failing = recorded.failure !== null;
+  // The passages are of now and the worker's count is of when it counted: two segments, the count with its age.
+  // Only a record that said "complete" throughout the reading, with a count of none, makes them one figure.
+  const complete = recorded.complete && state.completeThroughout;
+  const now: FactSegment = { text: passages(chunks), state: failing ? 'attention' : 'running' };
+  if (recorded.unembedded === null || recorded.countedAt === null) return [now, { text: 'how many have a vector is not counted yet' }];
+  if (complete && recorded.unembedded === 0) return [{ text: `${passages(chunks)} embedded`, state: 'ok' }];
+  const counted = `${formatCount(recorded.unembedded)} ${complete ? 'could not be' : 'not'} embedded ${roughAgo(recorded.countedAt, at)}`;
+  return complete ? [{ text: 'embedding complete', state: 'ok' }, { text: passages(chunks) }, { text: counted, state: 'attention' }] : [now, { text: counted }];
+}
+
+/** The fact `Meaning`: off where no embedding service is configured; otherwise how far the embedding is, what
+ *  stands in its way, the model the index adopted and the graph that a question maps. None where the index has
+ *  no conversation index yet. */
+function meaningFact(reading: IndexReading): Fact | null {
+  const { meaning } = reading;
+  if (meaning.kind === 'none') return null;
+  if (meaning.kind === 'failed') return { label: 'Meaning', value: [{ text: 'could not be read', state: 'error' }, { text: shown(meaning.reason), state: 'error' }] };
+  const { state } = meaning;
+  if (state.service === false) return { label: 'Meaning', value: [{ text: 'off', state: 'settled' }, { text: 'no embedding service in the search settings' }] };
+  if (state.service === null) return { label: 'Meaning', value: [{ text: shown(state.unavailable === null ? 'the search settings cannot be read' : state.unavailable), state: 'attention' }] };
+  const value = embeddedSoFar(state, reading.at);
+  const { model, graph } = state;
+  if (state.unavailable !== null) value.push({ text: shown(state.unavailable), state: 'attention' });
+  else if (model === null || graph === null || graph.saved === null) value.push({ text: NOTHING_TO_RANK });
+  if (model !== null) value.push({ text: `model ${cutText(shown(model.name), MODEL_NAME_CHARACTERS)}, ${formatCount(model.dimensions)} wide` });
+  if (graph !== null && graph.saved !== null) {
+    value.push({ text: `graph of ${formatCount(graph.saved.vectors)} vectors${graph.savedAt === null ? ' saved' : ` saved ${roughAgo(graph.savedAt, reading.at)}`}` });
+    if (graph.newer > 0) value.push({ text: `${formatCount(graph.newer)} not in it yet` });
+  } else if (graph !== null && graph.unusable !== null && graph.unusable !== 'not-saved') value.push({ text: `the saved graph cannot be used (${graph.unusable})`, state: 'attention' });
+  return { label: 'Meaning', value };
 }
 
 /** `first build` exactly while no pass has begun or no file was settled yet. */
@@ -260,6 +319,8 @@ export function statusFacts(state: PaneState): { readonly state: FactsState; rea
       { label: 'Indexed', value: [{ text: `${formatCount(filesRead(reading))} of ${sessionFiles(reading.files)} in full`, ...(reading.progress.unread.files === 0 ? {} : { state: 'running' as const }) },
         { text: `${formatBytes(textIndexed(reading, state.setting))} of text counted for this setting` }] },
       { label: 'Waiting', value: waiting.length === 0 ? [{ text: 'nothing' }] : waiting });
+    const meaning = meaningFact(reading);
+    if (meaning !== null) first.push(meaning);
   } else first.push({ label: 'Indexes', value: indexes });
   const attention = failed.length > 0 || faulty !== null;
   return { state: attention ? { text: 'attention', state: 'attention' } : { text: `on · ${source}`, state: 'ok' }, groups: [first, [workerFact(state), indexFact(state)]] };

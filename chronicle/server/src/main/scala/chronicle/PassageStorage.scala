@@ -424,7 +424,8 @@ object PassageStorage {
         claim.owner,array(accepted.map(_._1.toString)),array(accepted.map(_._2)))
     }
   }
-  /** P2 rows: chunks as the in-memory publication stored them (its JSON, document and vector text) and their pieces, the
+  /** P2 rows: chunks as the in-memory publication stored them (its JSON and vector text; the old `document` column
+    * gets no value, which no search reads: word-search specification R24) and their pieces, the
     * generation tags of a root (the distinct tags of its chunks, as the in-memory publication stored them), and the tag
     * counts of the chunks this batch inserts (a resumed step writes rows again that an earlier batch committed with their
     * counts): a root's lineage tag counts (pieces per tag), an incremental publication's staged changes of its lineage's
@@ -444,17 +445,16 @@ object PassageStorage {
     }
     val ordinals=pieces.map(_.ordinal)
     val present=Sql.rows(c,"SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<=?",generation,ordinals.min,ordinals.max)(_.getObject(1,classOf[UUID])).toSet
-    def document(chunk: Chunk): String = s"${chunk.text} ${chunk.summary} ${chunk.tags.mkString(" ")}"
     stored match {
       case StoredVector.Piece =>
-        batch(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),?::vector,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
+        batch(c,"INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,?::vector,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
           val chunk=piece.chunk
-          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,document(chunk),piece.vector.getOrElse(throw DomainError("internal","a piece of a space of the form piece without its vector")).mkString("[",",","]"),piece.ordinal)
+          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,piece.vector.getOrElse(throw DomainError("internal","a piece of a space of the form piece without its vector")).mkString("[",",","]"),piece.ordinal)
         })
       case _: StoredVector.Text =>
-        batch(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,to_tsvector('english',?),NULL,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
+        batch(c,"INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,NULL,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
           val chunk=piece.chunk
-          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,document(chunk),piece.ordinal)
+          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,piece.ordinal)
         })
     }
     batch(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",pieces.map(piece => List(generation,piece.chunk.id,piece.passageOrdinal,piece.ordinal)))
@@ -553,9 +553,10 @@ object PassageStorage {
     Sql.rows(c,"SELECT value FROM ch_problem_passages WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal",generation,from,from+limit) { r =>
       val value=Wire.decode(PassageInfo.codecJson,Sql.json(r,"value")); ProblemRows.Final(value.summary,value.tags)
     }.toVector
-  /** P3: the search rows of the staged chunks with ordinals in [from, until), today's statement. */
+  /** P3: the search rows of the staged chunks with ordinals in [from, until), today's statement without the old
+    * `document` column: a search row gets no value there, whatever its chunk has. */
   def writeSearchRows(c: Connection,generation: UUID,from: Int,until: Int): Unit = {
-    Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING",generation,from,until)
+    Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING",generation,from,until)
     ()
   }
 

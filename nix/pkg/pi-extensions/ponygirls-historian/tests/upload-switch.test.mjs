@@ -119,7 +119,7 @@ test(`U5 ${scope}${held ? ', which also holds capture ON and a focus' : ''}: swi
   }
   attempts[0].finish();
   await eventually(() => attempts.length === 2);
-  assert.match(root.controller.journal(), /Summary revision 1/, 'the attempt that ran through the switches was committed');
+  assert.match(root.controller.journalReader().render(), /Summary revision 1/, 'the attempt that ran through the switches was committed');
   assert.deepEqual(attempts.map(attempt => attempt.ids), [['first'], said], 'what was said before each switch was captured');
 });
 
@@ -216,7 +216,7 @@ test('U3: project OFF under a global ON commits without queueing; the status nam
   const root = f.session('root');
   await root.controller.enableChronicle(true, null); await root.apply('project', [OFF]);
   root.say('local-only'); await root.pass(); await root.pass();
-  assert.match(root.controller.journal(), /Summary revision 1/);
+  assert.match(root.controller.journalReader().render(), /Summary revision 1/);
   assert.match(root.controller.chronicleStatus(), /^Chronicle upload: OFF \(project setting; new commits only\)\n/);
   assert.match(root.controller.chronicleStatus(), /Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 0; paused\/other destinations: 0\nChronicle error: none\n/);
   assert.deepEqual([f.received.length, f.stored().enabled, root.controller.badge()], [0, true, 'idle']);
@@ -235,7 +235,7 @@ test('U3/U4: session ON under a global OFF queues and delivers; `/historian chro
   await root.apply('session', [OFF]); await root.controller.enableChronicle(true, null);
   assert.deepEqual([f.stored().enabled, effective(root)], [true, [false, 'session']]);
   root.say('not-uploaded'); await root.pass(); await root.pass();
-  assert.match(root.controller.journal(), /Summary revision 2/);
+  assert.match(root.controller.journalReader().render(), /Summary revision 2/);
   assert.match(root.controller.chronicleStatus(), /^Chronicle upload: OFF \(session setting; new commits only\)\n/);
   assert.equal(f.received.length, 1);
 });
@@ -285,7 +285,7 @@ test('U3: a destination reconfigured under a session ON queues nothing and is `u
   assert.deepEqual([f.stored().tokenHash, f.stored().enabled, effective(root)], [null, false, [true, 'session']]);
   assert.match(root.controller.chronicleStatus(), /^Chronicle upload: ON \(session setting; new commits only\)\n(?:.*\n)*Chronicle error: upload-binding-required\n/);
   root.say('local-only'); await root.pass(); await root.pass();
-  assert.match(root.controller.journal(), /Summary revision 1/);
+  assert.match(root.controller.journalReader().render(), /Summary revision 1/);
   assert.match(root.controller.status(), /pending events: 0\n(?:.*\n)*Chronicle error: upload-binding-required\n(?:.*\n)*Error: none\n/);
   assert.deepEqual([f.received.length, root.controller.statusSnapshot().chronicle.error, root.controller.badge()], [0, 'upload-binding-required', 'attention']);
   await assert.rejects(root.controller.retryChronicle(null), /^Error: upload-binding-required$/);
@@ -354,7 +354,7 @@ test('review 2: an ON whose session record cannot be appended stores no fingerpr
   await assert.rejects(b.apply('session', [ON]), /^Error: Synthetic journal failure$/);
   assert.deepEqual([f.stored().tokenHash, b.records(), b.controller.statusSnapshot().chronicle.enabled], [null, [], false], 'the session that failed is not on and has bound nothing');
   a.say('local-only'); await a.pass(); await a.pass();
-  assert.match(a.controller.journal(), /Summary revision 1/);
+  assert.match(a.controller.journalReader().render(), /Summary revision 1/);
   assert.match(a.controller.chronicleStatus(), /Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 0;.*\nChronicle error: upload-binding-required\n/);
   assert.equal(f.received.length, 0);
 });

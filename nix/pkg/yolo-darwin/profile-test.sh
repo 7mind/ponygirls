@@ -1125,8 +1125,9 @@ assert_zero "default marker child launch succeeds" "$?"
 assert_eq "default marker overrides ambient and CLI env in child" 0 "$OUT"
 
 UNIX_DENY='(deny network-outbound (regex #".+"))'
-assert_eq "pathname socket denial is final after explicit file grants" "$UNIX_DENY" \
-  "$(printf '%s\n' "$RENDERED_PATHS" | tail -1)"
+DNS_ALLOW='(allow network-outbound (literal "/private/var/run/mDNSResponder"))'
+assert_eq "only the system DNS socket is allowed after explicit file grants" "$UNIX_DENY"$'\n'"$DNS_ALLOW" \
+  "$(printf '%s\n' "$RENDERED_PATHS" | tail -2)"
 
 ORIGIN_SOCKET="$PROJECT_DIR/tmux.sock"
 ORIGIN_ALIAS="$PROJECT_DIR/origin-link.sock"

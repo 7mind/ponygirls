@@ -22,6 +22,8 @@ import './session.css';
 import { RequestFailure, type ManagerStats } from './transport/types.ts';
 const MESSAGE_PAGE_SIZE = 40;
 const SOURCE_SCROLL_GAP = 8;
+// Scroll offsets differ by up to a pixel through rounding alone.
+const SCROLL_ROUNDING = 1;
 const RELATED_LIMIT = 6;
 // Prose messages fold after about seven lines (session.css `.msg-fold`). Rendered lines are estimated from the text: a
 // source line wraps every LINE_CHARACTERS characters at the 720 px measure. A system prompt longer than one line folds to one.
@@ -258,9 +260,20 @@ function transcript(messages: readonly Message[], offset: number, render: (messa
   return out;
 }
 
+const DIGIT = /\d/g;
 function PositionBar({ pane, total, loading, items, goTo }: { pane: HTMLElement | null; total: number | null; loading: boolean; items: number; goTo(position: number): void }) {
   const [range, setRange] = useState<{ first: number; last: number } | null>(null), [asking, setAsking] = useState(false), [draft, setDraft] = useState('');
+  // The message position under a pointer on the track: what the marker's label names and where a click goes (a click's
+  // own coordinates are whole pixels, a moving pointer's are not, and a pixel of the track can be many messages). The ref
+  // holds it for a click that comes before the label is rendered. A touch leaves the track when it ends, before its
+  // click: a tap goes to its own place, also while a mouse pointer rests on the track.
+  const [aimed, setAimed] = useState<number | null>(null), aiming = useRef<number | null>(null);
+  function aimAt(position: number | null) { aiming.current = position; setAimed(position); }
   const track = useRef<HTMLSpanElement>(null);
+  // The widest text the label can show for this session, in zeros (the digits are tabular). It holds the label's width
+  // while the numbers change and while a jump reads its page, so that the track stays where the pointer aims at it.
+  const widest = useRef<{ number: string; count: string } | null>(null);
+  if (total !== null && total > 0) widest.current = { number: String(total).replace(DIGIT, '0'), count: total.toLocaleString().replace(DIGIT, '0') };
   useEffect(() => {
     if (pane === null) return;
     const measure = () => {
@@ -285,9 +298,24 @@ function PositionBar({ pane, total, loading, items, goTo }: { pane: HTMLElement 
     track.current.style.setProperty('--position-fill', total === null || total === 0 || range === null ? '0%' : `${Math.max(1, Math.round((range.last + 1) / total * 100))}%`);
   }, [range, total]);
   const last = total === null ? 0 : total - 1;
+  /** The message position at a pointer's place on the track (the session's messages spread evenly over its width); the place goes to the marker and its label. */
+  function aim(event: { clientX: number; currentTarget: HTMLElement }): number | null {
+    if (total === null || total === 0) return null;
+    const bounds = event.currentTarget.getBoundingClientRect(), offset = Math.min(bounds.width, Math.max(0, event.clientX - bounds.left));
+    event.currentTarget.style.setProperty('--position-aim', `${offset}px`);
+    return Math.min(last, Math.floor(offset / bounds.width * total));
+  }
   return <div className="position" role="group" aria-label="Position in the transcript">
-    <span className="nowrap" role="status" aria-label="Visible messages">{total === null ? loading ? 'Loading messages…' : 'Message count unavailable' : range === null ? `${total.toLocaleString()} messages` : <>Messages <strong>{range.first + 1}–{range.last + 1}</strong> of {total.toLocaleString()}</>}</span>
-    <span className="position-track" ref={track} title="Position in the whole session"><span className="position-fill"/></span>
+    <span className="position-status nowrap">
+      {widest.current !== null && <span className="position-sizer" aria-hidden="true">Messages <strong>{widest.current.number}–{widest.current.number}</strong> of {widest.current.count}</span>}
+      <span role="status" aria-label="Visible messages">{total === null ? loading ? 'Loading messages…' : 'Message count unavailable' : range === null ? `${total.toLocaleString()} messages` : <>Messages <strong>{range.first + 1}–{range.last + 1}</strong> of {total.toLocaleString()}</>}</span>
+    </span>
+    <span className="position-track" ref={track} data-position-track={total === null || total === 0 ? 'idle' : 'seek'}
+      onPointerMove={event => aimAt(aim(event))} onPointerLeave={() => aimAt(null)}
+      onClick={event => { const position = aiming.current ?? aim(event); if (position !== null) goTo(position); }}>
+      <span className="position-rail"><span className="position-fill"/></span>
+      {aimed !== null && <><span className="position-aim" data-position-aim aria-hidden="true"/><span className="position-tip" aria-hidden="true">Message {aimed + 1}</span></>}
+    </span>
     <button type="button" className="btn btn-sm" disabled={total === null || total === 0} onClick={() => goTo(0)}><Icon name="arrow-up" small={true}/>Start</button>
     <button type="button" className="btn btn-sm" disabled={total === null || total === 0} onClick={() => goTo(last)}><Icon name="arrow-down" small={true}/>End</button>
     {asking ? <form className="row" onSubmit={event => { event.preventDefault(); const value = Number(draft); if (Number.isInteger(value) && value >= 1 && value <= last + 1) { setAsking(false); setDraft(''); goTo(value - 1); } }}>
@@ -462,14 +490,32 @@ function ConversationSnapshot({ connection, stats, user, sessionId, relatedHref,
   const related = useResource(connection, stats, sessionId, '', snapshot !== null, () => readSource(new Operation_Related(sessionId, RELATED_LIMIT), value => value instanceof Result_Related ? value.result : null, null));
   const messageOffset = messages.meta === null ? 0 : messages.meta.offset;
   function messageAt(position: number): Message | undefined { return messages.meta === null ? undefined : messages.items[position - messageOffset]; }
+  // A scroll that left its message below the top of the pane, because the loaded messages end before the pane can scroll
+  // that far (the last messages of a page): the navigation it belongs to and where in the pane the message stopped.
+  const shortScroll = useRef<{ operation: number; messageId: string; offset: number } | null>(null);
+  function paneOffset(element: HTMLElement, pane: HTMLElement): number { return element.getBoundingClientRect().top - pane.getBoundingClientRect().top; }
   // Instant: a smooth scroll would be cut short by ScrollAnchor's corrections when the highlighted rows render.
   function scrollToMessage(messageId: string): boolean {
     const target = document.getElementById(`message-${messageId}`);
     if (sourcePane === null || target === null || !sourcePane.contains(target)) return false;
-    const top = target.getBoundingClientRect().top - sourcePane.getBoundingClientRect().top + sourcePane.scrollTop - SOURCE_SCROLL_GAP;
+    const top = paneOffset(target, sourcePane) + sourcePane.scrollTop - SOURCE_SCROLL_GAP;
     sourcePane.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    const offset = paneOffset(target, sourcePane);
+    shortScroll.current = offset - SOURCE_SCROLL_GAP > SCROLL_ROUNDING ? { operation: navigation.current, messageId, offset } : null;
     return true;
   }
+  // A short scroll is repeated when the loaded messages change, and asks for the page that follows while it stays short
+  // (the trigger at the end of the list does not ask again after a request that an earlier page's read turned away). It is
+  // given up when another navigation began, or when the message is no longer where the scroll left it in the pane: the
+  // reader scrolled. ScrollAnchor keeps that place when earlier messages arrive above.
+  useEffect(() => {
+    const short = shortScroll.current;
+    if (short === null) return;
+    const target = document.getElementById(`message-${short.messageId}`);
+    if (short.operation !== navigation.current || sourcePane === null || target === null || Math.abs(paneOffset(target, sourcePane) - short.offset) > SCROLL_ROUNDING) { shortScroll.current = null; return; }
+    scrollToMessage(short.messageId);
+    if (shortScroll.current !== null && messages.hasMore) messages.loadMore();
+  }, [messages.items]);
   function finishSourceScroll(pending: PendingSourceScroll & { messageId: string }) {
     if (pending.origin === 'find' || pending.origin === 'search') setLanded(pending);
     else scrollToMessage(pending.messageId);

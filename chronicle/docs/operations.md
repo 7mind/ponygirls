@@ -1037,14 +1037,24 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   statement took 1,662 ms (a word in 3,010 passages under 1,000 sessions; the copy's times). The corrected statement has
   not been measured on production.
 - **A page of the search view refused by its byte budget.** One page of an archive search reads at most 256 KiB of
-  stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored
-  passage. On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word
-  search of the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages,
-  with `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows
-  such a request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission
-  is64KiB". What the bound still refuses is a page of very large rows, and a row is large by its tags, which it
-  carries twice: one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359. Three or
-  four of these on one page are refused. The bound is a constant of the release, not configuration.
+  stored JSON (`CONTRACT.md`): its eleven rows, and for every passage a row shows, up to two, the whole stored passage.
+  On production on 2026-12-05 the largest of 120 sampled pages read 180 KB. The first release with the word search of
+  the search view had a bound of 64 KiB and refused 36 of them, most pages whose rows show two passages, with
+  `read-budget` and "archive search source byte budget exceeded"; the operation record (`CONTRACT.md`) shows such a
+  request with that outcome. Deploy no release of the word search whose `CONTRACT.md` still says "admission is64KiB".
+  Until the release that bounds a row's tags (unit U11 of the word-search specification) the bound also refused a page
+  of very large rows, whatever was asked. A row carried all of its conversation's tags, twice, and was large by them:
+  one conversation there has 2,761 tags (85 KB of its row), seven more have 756 to 1,359, and by their sizes three or
+  four of these on one page exceed the bound (this text said so from 2026-12-05; such a page was not observed then). On
+  2026-12-07 a sentence typed into the search view was refused in those words: the record shows `ArchiveSearch` with
+  `read-budget` after 20.1, 21.7 and 21.0 s, and once after 1.8 s. That its page held such conversations is inferred
+  from the sizes of their rows; the page was not observed. From that release on a row carries the first 32 of its
+  conversation's tags, once, and `tag:` still finds a conversation by any of its tags. In that release's test, whose
+  eleven conversations have the tag counts of production's eleven largest rows (about 386 KB together there), the page's
+  rows are charged about 25 KB (a test's figure, not production's) and the search is answered; the release has not run
+  on production. A page is still refused when its rows and the passages it shows read more than the bound, or when its
+  result is over 128 KiB ("archive search result byte budget exceeded"). The bound is a constant of the release, not
+  configuration.
 - **Roles.** From the release whose searches read the lists, a database role of its own that runs the read tools
   (the MCP search under a SELECT-only role, for example) needs `SELECT` on `ch_search_words` as on the service's
   other tables. The table belongs to the owner of the service's tables, so the service's own role needs nothing.
@@ -1055,6 +1065,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
   search rows whose generation and revision the lists repeat. With the table the script drops the index of migration
   042, whose ledger row 42 it leaves ("The way back" of the next section).
+  From the release with migration 043 on there is a step before all of that: a release before migration 043 starts on a
+  large archive only where an index `ch_search_fts` exists ("Rollback." under
+  [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
@@ -1170,9 +1183,169 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   the lists' table and with it this index, and leaves ledger row 42; the next start of this release builds the lists and
   the index again on a small archive, whatever the ledger says (a case holds both), and on a large one is refused twice,
   as under "The lists first".
+  From the release with migration 043 on the earlier release needs one thing after all: an index `ch_search_fts`, which
+  it builds inside its start otherwise ("Rollback." under
+  [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 043)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
+
+## The old search columns and their index (migration 043)
+
+From this release on no publication writes the two old `tsvector` columns named `document` (`ch_chunks.document`,
+`ch_search_chunks.document`), and the full-text index `ch_search_fts` over the second is dropped. No statement of the
+server reads either (the reading of its sources by the unit's author and by its reviewer): every search reads the word
+lists ([Word lists](#word-lists-migration-036)). No answer of a search, a publication, a read or a count changes. The
+specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R24 and O6.
+
+**This release has not run on production, and nothing of this section was tried there:** no start, no drop, no build and
+no way back. What is called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
+release and of the release before it, on one test cluster of his own: a local disk, `fsync` off, 128 MB of shared
+buffers, small or synthetic data, a host loaded by other work. Its times are that cluster's and say nothing of
+production's. Sizes in MB are as PostgreSQL prints them. "The release before" is the release without migration 043; what
+is said of its start holds of every earlier release as well: `002.sql` has had the same statement since the file's first
+commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's header says the same.
+
+- **Migration 043 and a start.** The file is run by every start, after the file of migration 041. It reads the catalog
+  and executes a statement only while the catalog shows what the statement takes away: `DROP INDEX ch_search_fts` while
+  a relation of that name exists in the schema where the start makes its relations, and `ALTER TABLE … ALTER COLUMN
+  document DROP NOT NULL` for each of the two tables while its column is `NOT NULL`. Then it writes ledger row 43.
+  `chronicle/migrations/002.sql` no longer has the statement that made the index: until this release every start made it
+  where no relation of the name existed. Each of the three statements changes the catalog alone, under the `ACCESS
+  EXCLUSIVE` lock of its table, which a start holds by then in any case and keeps to the end of its first transaction
+  (`ch_chunks` from `001.sql` on, `ch_search_chunks` from migration 028 on; the reviewer read both in `pg_locks` before
+  the file ran). Measured with a start's files, run in order by psql in one transaction on a database of the release
+  before: 1.2 ms for the three statements together; both tables kept their file nodes and their sizes, and the
+  transaction's counters showed no scan and no write of either, so no scan and no rewrite. The index's files are removed
+  when the start's first transaction commits. Measured with the file alone, on tables reduced to the columns it names:
+  3.7 ms for the statements and 77 ms for the commit with an index of 401 MB, 7.9 ms and 257 ms with one of 1,198 MB.
+  For production's index, 3.3 GB when it was last read, the reviewer infers under a second on a disk like his; that was
+  not measured on production's storage or with its shared buffers. A whole start of this release on the database of the
+  release before took 319 ms, and one that dropped an index of 277 MB took 476 ms.
+- **A later start** finds nothing to take away. The file reads `pg_class` once and `pg_attribute` twice, executes none
+  of the three statements, asks for no lock on either table and raises no NOTICE; the ledger's insert inserts nothing.
+  Measured, by psql again: 1.3 ms for the file alone, with the ledger's lock and the catalog's read locks as its only
+  locks, and 0.5 ms among the files of a start.
+- **Whatever has the name.** The statements go by the catalog and not by the ledger. An index named `ch_search_fts` is
+  dropped by every start that finds one, whoever built it (an operator, a start of an earlier release), valid or
+  invalid, also where the ledger holds row 43 already, and also where it stands on another table of the schema (each
+  measured: by whole starts, by the file in psql, and the invalid one by a case of the unit). An index of the name in a
+  later schema of the search path is left alone. A relation of the name that is no index (the reviewer tried a table and
+  a view) ends the file with PostgreSQL's `"ch_search_fts" is not an index`: the start then fails and rolls back, at
+  every attempt, while the relation has that name (inferred for a whole start; the file was run in psql). The release
+  before skipped such a name with a NOTICE and started. Nothing in the repository makes such a relation, and the guard
+  was left so on the reviewer's reading: a start that passed over it would leave a relation of the name in place and say
+  nothing. In a schema whose name is not lower case the guard's expression fails, as the same expression of migration
+  042 does in the release before, so that no start worked there before either.
+- **What is no longer written, and what stays.** A piece and a search row that this release writes have NULL in
+  `document` (`PassageStorage.writePieces` and `writeSearchRows`, by the author's and the reviewer's reading the only
+  statements of the server's sources that insert into the two tables). The text, summary and tags are sent once, inside
+  the piece's JSON, and no longer a second time for the column. A search row gets NULL also where its piece has a value:
+  a publication that the release before staged and this release resumes at its search rows (a case holds that). The rows
+  that earlier releases wrote keep their values. Both columns stay, at their positions and of their type: dropping them
+  would rewrite both tables, 47 GB and 128 GB by the specification's R24. So the space of the stored values is not
+  reclaimed, about 12 GB in `ch_search_chunks` and more in `ch_chunks` by the specification's section 13 (both pairs of
+  figures are the specification's and older than this unit); rows written from now on add nothing to it. What the first
+  start gives back is the index's files.
+- **Beside a process of the release before.** The file adds no table to those a start locks: both are held exclusively
+  before it runs. The reviewer kept a connection with the two INSERT statements of the release before prepared on the
+  server, started this release on that database (319 ms) and executed the same prepared statements again: each inserted
+  its row with its document. Two server processes side by side were not run.
+- **The release before on a database after this one.** It does not mind ledger row 43, runs with both columns nullable
+  and writes both again: in the reviewer's runs its publication stored 30 documents for 30 pieces, and its search found
+  the sessions that either release had published. The rows that this release wrote keep NULL there. That costs it
+  nothing: no statement of either release's server reads a `document` column (the reviewer's reading of both). A release
+  from before the searches read the word lists would not find such a row by its text (read in the code, not run). With
+  an index of the name present the release before starts and serves: after the operator's build of the next item it
+  started in 418 ms under a statement timeout of 3 s, found the index, built nothing, published and searched (measured).
+  Without one its start builds the index, which is the next item.
+- **Rollback.** The migration has no down-script. Where the build of the index outlasts the statement timeout, the
+  release before does not start until an operator has built the index again. Nothing of this item was tried on
+  production: the unit has not run there. The item rests on the review of the unit (2026-12-07), which ran the way back
+  with the code of both releases on the cluster described above; every time is that cluster's and none is production's,
+  and a sentence that has another source names it.
+  - *Why a step is needed.* `002.sql` of the release before has `CREATE INDEX IF NOT EXISTS ch_search_fts ON
+    ch_search_chunks USING gin(document)`. On a database without a relation of that name its start builds the index:
+    inside the start's first transaction, not concurrently, with no bound of size, under the start's statement timeout
+    (`databaseLimits.statementTimeoutMs`: 30 s in `chronicle/config.example.json` and in the reviewer's runs;
+    production's configured value was not read, and the service's role there had `statement_timeout` 30 s when its
+    settings were read on 2026-12-06). Measured: on a small database that start took 394 ms and the index was there
+    again. On a database whose index would be 277 MB (20,000 synthetic documents of 2,000 lexemes each) the start failed
+    after 30.3 s, and after 3.3 s under a timeout of 3 s, twice: at each of three attempts, and each left nothing
+    behind. The build alone, timed outside a start with PostgreSQL's default settings on the loaded host: 48 s for an
+    index of 401 MB and 184 s for one of 1,198 MB (synthetic documents of 100 lexemes). Inferred by the reviewer, not
+    measured: the build of production's index is far beyond 30 s. That index was 3.3 GB when it was last read, by the
+    specification's O6 and the coordinator's brief for this text; a reading of another campaign, committed on
+    2026-12-05, has 3,297,665,024 bytes
+    (`docs/drafts/20261205-0030-embedding-models/production-readings/out/03-index-sizes.tsv`), by arithmetic 3,145 MB as
+    PostgreSQL prints sizes. No build of it was timed. The nearest figure from production is another index's: the GIN
+    index of the word lists (`ch_search_words_fts`: 6.08 million lists then, one for each search row) took about 7
+    minutes there on 2026-12-05, built by its script beside the serving release ([Word
+    lists](#word-lists-migration-036), "How long"). So expect that the release before does not start on production while
+    no index of that name exists.
+  - *What the operator sees without the step.* A database that is "unavailable". The start fails, in the reviewer's test
+    process as `chronicle.StorageFailure: database-unavailable` with SQLSTATE 57014, and nothing in the failure names
+    the index. Only PostgreSQL's log has the cause: `canceling statement due to statement timeout`, with the statement
+    `CREATE INDEX IF NOT EXISTS ch_search_fts ON ch_search_chunks USING gin(document)`. The line that a server process
+    prints for it was not observed; by the code that prints the one line of a failed start (`StartFailure`) and by that
+    line's form for other failed starts in this text it is `chronicle failure stage=migrate code=jdbc-57014
+    error=JdbcFailure message="database-unavailable"` (read by this text's author, not run). The next attempt fails the
+    same way.
+  - *Step 1: build the index while this release keeps serving.* In psql, in autocommit as the reviewer ran them, as the
+    table's owner, the two lines of the migration file's header (`chronicle/migrations/043_old_search_columns.sql`,
+    lines 21 and 22):
+
+    ```
+    SET statement_timeout=0; SET lock_timeout=0;
+    CREATE INDEX CONCURRENTLY ch_search_fts ON ch_search_chunks USING gin(document);
+    ```
+
+    Measured: 2 min 54 s for the index of 277 MB, valid at its end, with no other session writing; a second build of the
+    same index, beside which a start was tried, took 2 min 58 s. Not measured: the build at production's size, on
+    production's disks, and beside the service's writes. As for the place index's build ([The place index of the word
+    lists](#the-place-index-of-the-word-lists-migration-042)): run no `ANALYZE` of the table by hand while the build
+    runs; there a manual `ANALYZE` ended a concurrent build with a deadlock error and left the index invalid (reproduced
+    for that index, on a small local table).
+  - *While the build runs, start nothing.* Measured once: a start of this release, begun about 30 s into the build,
+    waited at `002.sql`'s `CREATE INDEX IF NOT EXISTS ch_search_session` for the table's `SHARE` lock and failed after
+    30.3 s with the same `database-unavailable` and SQLSTATE 57014; the build went on and ended valid. That a start
+    fails so at any moment of the build is inferred from that one attempt and from the lock a concurrent build keeps to
+    its end. By the reviewer's reading, not run, a start of the release before waits in the same way: its `002.sql` asks
+    for the same lock one statement earlier. So a serving process that stops while the build runs cannot be started
+    again before the build has ended, and how long that is on production is not known.
+  - *Step 2: read the index's validity.* An interrupted build leaves an invalid index of the name. The statement of the
+    release before skips an index of the name, valid or not, with a NOTICE: measured with that statement alone, on an
+    index marked invalid in the catalog; no build was interrupted for it and no start was made on one. From that the
+    reviewer concludes that the release before starts with the index still invalid and reports nothing; he names no
+    consequence for that release, which reads no `document`, and advises all the same to read `indisvalid` first, in a
+    session whose schema is the service's (the read of his own script, shortened):
+
+    ```
+    SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass('ch_search_fts');
+    ```
+
+    `t`: the index is valid. `f`: `DROP INDEX CONCURRENTLY ch_search_fts;` and step 1 again (the reviewer's advice; that
+    sequence was not run). No row: there is no index of the name.
+  - *Step 3: start the release before, and no process of this release before it.* A start of this release drops an index
+    of the name whoever built it: measured, it dropped the operator's index of 277 MB and started in 476 ms, and in 490
+    ms after the second build. Where a process of this release starts between the build and the start of the release
+    before (a restart of the serving process is enough), steps 1 and 2 have to be made again. With the index present the
+    release before started in 418 ms under a statement timeout of 3 s, published and searched (measured). There is no
+    further step: no row is changed, both columns stay nullable and ledger row 43 stays.
+  - *Forward again.* The next start of this release drops the index again and leaves every value that the release before
+    wrote meanwhile (measured for the start; a case of the unit holds the values).
+  - *A release older than the one before.* It has the same statement in its `002.sql`, so the same step comes first; the
+    rules of the sections above for the migrations in between apply besides and were not examined for this unit. A
+    release from before the searches read the word lists reads `document` and would not find by text what this release
+    wrote (read, not run).
+  - *Measured, inferred, not tried.* Measured on the reviewer's cluster: every time above; the failure of the release
+    before's start and its SQLSTATE; the operator's build and the start after it; the one failed start of this release
+    beside the build; the drop of the rebuilt index by this release; the skipped invalid index, by the statement alone.
+    Inferred: that the build of production's index outlasts the timeout; that no start succeeds at any moment of the
+    build; the wait of the release before beside the build; its start with an invalid index; the line a server process
+    prints; the time of the drop's commit at production's size. Not read: production's statement timeout, settings and
+    hardware. Not run anywhere: two server processes at once, a native image on the way back, the sequence after an
+    invalid index. Not tried on production: all of it.
 
 ## Embedding parts of ended runs (migration 038)
 

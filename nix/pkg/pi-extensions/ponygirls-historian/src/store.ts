@@ -8,7 +8,8 @@ import { CHRONICLE_MAX_ATTEMPTS, chronicleTarget, summaryDocument, type Chronicl
 import { FAILURE_MESSAGES, MAX_RESPONSE_FAILURES, type Attempt, type AttemptFinish, type AttemptSummary, type ResponseFailureReceipt } from './attempt.ts';
 import { copyValidationDiagnostic } from './validation.ts';
 import type { WorkerModel } from './worker.ts';
-import { text, MAX_BATCH_CHARS, MAX_BATCH_EVENTS, MAX_PENDING_EVENTS, validateProposals, type Batch, type CaptureState, type Evidence, type Proposal, type ReceiptMeta, type Revision, type SourceCursor } from './model.ts';
+import { text, object, BASES, EPISODE_KINDS, EPISODE_STATUSES, MAX_BATCH_CHARS, MAX_BATCH_EVENTS, MAX_PENDING_EVENTS, SECTIONS, validateProposals,
+  type Batch, type CaptureState, type EpisodeKind, type EpisodeStatus, type Evidence, type Proposal, type ReceiptMeta, type Revision, type SourceCursor } from './model.ts';
 
 function privatePath(path: string): string {
   if (path === ':memory:') return path;
@@ -74,7 +75,57 @@ export interface JournalReader {
   evidenceSource(ref: string): EvidenceSource;
 }
 
-export class JournalStore implements JournalReader {
+/** An episode as a list shows it: its latest revision without its claims. */
+export interface EpisodeHead {
+  readonly episodeId: string; readonly title: string; readonly kind: EpisodeKind; readonly status: EpisodeStatus;
+  /** The number of its latest revision, which is how many revisions it has. */
+  readonly revision: number;
+  readonly recordedAt: string;
+}
+/**
+ * The journal as a pane of its episodes reads it; nothing here writes. What these reads return is checked: a revision
+ * with a value that this build does not know, as a later build may have written it, is refused and not drawn as
+ * something else. The refusal names nothing of the record.
+ */
+export interface JournalBrowser {
+  /** The sequence number of the revision written last, 0 without one: it changes whenever the journal gains a revision. */
+  lastSequence(): number;
+  /** The latest revision of every episode without its claims, the newest first; with a session, only the episodes that the session wrote a revision of. */
+  episodeHeads(session: string | null): EpisodeHead[];
+  /** Every revision of an episode, the newest first; none for an episode that the journal does not have. */
+  revisions(episodeId: string): Revision[];
+  /** Throws, naming nothing of the record, where the journal holds no well-formed source for the reference. */
+  evidenceSource(ref: string): EvidenceSource;
+}
+
+const INVALID_RETAINED_REVISION = 'Invalid retained revision';
+/** The checks of what a pane reads. A text is not held to the bounds of an answer: redaction at the commit may have made it longer. */
+const retained = {
+  text(value: unknown): string { if (typeof value !== 'string') throw new Error(INVALID_RETAINED_REVISION); return value; },
+  instant(value: unknown): string { const at = retained.text(value); if (!Number.isFinite(Date.parse(at))) throw new Error(INVALID_RETAINED_REVISION); return at; },
+  number(value: unknown): number { if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(INVALID_RETAINED_REVISION); return value; },
+  choice<T extends string>(value: unknown, values: readonly T[]): T {
+    const found = values.find(candidate => candidate === value);
+    if (found === undefined) throw new Error(INVALID_RETAINED_REVISION);
+    return found;
+  },
+  list(value: unknown): unknown[] { if (!Array.isArray(value)) throw new Error(INVALID_RETAINED_REVISION); return value; },
+};
+function retainedRevision(body: string): Revision {
+  let revision: Record<string, unknown>;
+  try { revision = object(JSON.parse(body)); } catch { throw new Error(INVALID_RETAINED_REVISION); }
+  return {
+    episodeId: retained.text(revision.episodeId), revision: retained.number(revision.revision), owner: retained.text(revision.owner), recordedAt: retained.instant(revision.recordedAt),
+    title: retained.text(revision.title), kind: retained.choice(revision.kind, EPISODE_KINDS), status: retained.choice(revision.status, EPISODE_STATUSES),
+    claims: retained.list(revision.claims).map(raw => {
+      let claim: Record<string, unknown>;
+      try { claim = object(raw); } catch { throw new Error(INVALID_RETAINED_REVISION); }
+      return { section: retained.choice(claim.section, SECTIONS), basis: retained.choice(claim.basis, BASES), text: retained.text(claim.text), evidence: retained.list(claim.evidence).map(retained.text) };
+    }),
+  };
+}
+
+export class JournalStore implements JournalReader, JournalBrowser {
   private readonly db: DatabaseSync;
   private readonly path: string;
   private closed = false;
@@ -251,6 +302,22 @@ export class JournalStore implements JournalReader {
       LEFT JOIN revisions r ON r.episode=? AND r.revision=coalesce(?, head.latest)`).get(episodeId, episodeId, revision)!;
     if (row.latest === null) return null;
     return { latest: Number(row.latest), revision: row.body === null ? null : JSON.parse(String(row.body)) as Revision };
+  }
+  lastSequence(): number { return Number(this.db.prepare('SELECT coalesce(max(seq), 0) AS last FROM revisions').get()!.last); }
+  episodeHeads(session: string | null): EpisodeHead[] {
+    // The latest revision of each episode is found in the index of (episode, revision), so only those revisions' bodies are read.
+    // A session is in the body alone: its episodes are found by reading every revision.
+    const ofSession = session === null ? '' : "WHERE r.episode IN (SELECT episode FROM revisions WHERE json_extract(body,'$.owner')=?)";
+    // A member that is no JSON string is no text: json_extract would hand an object over as its JSON.
+    const member = (name: string): string => `CASE WHEN json_type(r.body,'$.${name}')='text' THEN json_extract(r.body,'$.${name}') END AS ${name}`;
+    const rows = this.db.prepare(`SELECT r.episode AS episode, r.revision AS revision, ${member('title')}, ${member('kind')}, ${member('status')}, ${member('recordedAt')}
+      FROM (SELECT episode, max(revision) AS revision FROM revisions GROUP BY episode) head JOIN revisions r ON r.episode=head.episode AND r.revision=head.revision
+      ${ofSession} ORDER BY r.seq DESC`).all(...(session === null ? [] : [session]));
+    return rows.map(row => ({ episodeId: retained.text(row.episode), title: retained.text(row.title), kind: retained.choice(row.kind, EPISODE_KINDS),
+      status: retained.choice(row.status, EPISODE_STATUSES), revision: retained.number(row.revision), recordedAt: retained.instant(row.recordedAt) }));
+  }
+  revisions(episodeId: string): Revision[] {
+    return this.db.prepare('SELECT body FROM revisions WHERE episode=? ORDER BY revision DESC').all(episodeId).map(row => retainedRevision(String(row.body)));
   }
   evidenceSource(ref: string): EvidenceSource {
     // The body is read inside SQLite: the text of the evidence is never brought into the process. A member that is

@@ -13,7 +13,9 @@ import scala.concurrent.duration.*
   *    text is 1,477 in the mean and at most 2,048 ([[Fragments.maxBytes]]), the summary 420 (largest 1,018), the tags
   *    146 (largest 320), the spans 54 and each of the two ids 38;
   *  - a page row: median 2,200, p90 2,900. Of it the metadata is 462 in the mean and the source 228; a row has a median
-  *    of 12 tags, which stand in it twice, 376 bytes for both copies.
+  *    of 12 tags, which stood in it twice then, 376 bytes for both copies. A row carries its tags once since owner
+  *    decision Q111 (the first [[ArchiveRows.shownTags]], ArchiveRowTagsTest): the median row less one copy of twelve
+  *    tags, 198 bytes with its key as this fixture has them, is charged about 2,000.
   *
   * In the default mode a row shows the place of each of up to two typed words, and each place is computed from the
   * whole stored piece ([[WordRule.place]]), so a page of ten rows that each show two places reads twenty pieces. The
@@ -26,8 +28,8 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   /** The median stored piece of production, as charged. */
   private val productionPieceBytes=2659
-  /** The median page row of production, as charged. */
-  private val productionRowBytes=2200
+  /** The median page row of production, as charged: the 2,200 measured with the tags twice, less one copy of 198. */
+  private val productionRowBytes=2002
   /** The tags of the median row of production. */
   private val productionRowTags=12
   /** What a fixture's piece or row may differ by from production's median and still be called of its size. */
@@ -45,8 +47,8 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   private val production=Sizes(pieceTextBytes=1877,summaryBytes=420,pieceTags=8)
   /** Pieces of a sentence without a summary, as the other suites publish them; the rows stay production's. */
   private val short=production.copy(pieceTextBytes=64,summaryBytes=0)
-  /** The tags of a session's metadata; with the eight of its pieces they are the row's twelve, 376 bytes for both
-    * copies. A row is charged 2,283 bytes: beside the tags a source of 231, a metadata of 356 with a title of 40, the
+  /** The tags of a session's metadata; with the eight of its pieces they are the row's twelve, 188 bytes as the row
+    * carries them. A row is charged 2,085 bytes: beside the tags a source of 231, a metadata of 356 with a title of 40, the
     * references of the session's semantic pieces (every piece of this small corpus is in every operand's window), and
     * the columns every row has. The metadata is shorter than production's mean, so that the row is the median row. */
   private val sessionTags=List.tabulate(productionRowTags-production.pieceTags)(tag => s"topic-$tag")
@@ -78,7 +80,7 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     assert(s.postgres.publish(claim,pieces))
     Session(id,s.postgres.session("a",id).view)
   }
-  private val expression=s"$first $second"
+  private val expression=s"$first AND $second"
   private val parsed=ArchiveExpression.parse(expression)
   /** The web client's default search: the newest first unless relevance orders, ten rows a page. */
   private def query(cursor: Option[String]): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
@@ -126,10 +128,10 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     assert(near(page/sessions,productionRowBytes),s"a row of the page is charged ${page/sessions} bytes")
     assert(pieces.forall(near(_,productionPieceBytes)),s"the pieces are charged $pieces")
     assert(views.forall(bytes => bytes>=70 && bytes<=90),s"the views are charged $views")
-    // Observed: 11 rows of 2,283 are 25,113; 20 views of 77 are 1,540; 20 pieces of 2,659 are 53,180: 79,833 in all, of
-    // which the pieces are two thirds. The rows and the views alone are 26,653.
+    // Observed: 11 rows of 2,085 are 22,935; 20 views of 77 are 1,540; 20 pieces of 2,659 are 53,180: 77,655 in all, of
+    // which the pieces are two thirds. The rows and the views alone are 24,475.
     val total=charges.result().sum
-    assert(total>=79000 && total<=80600,s"the page charges $total bytes")
+    assert(total>=76800 && total<=78400,s"the page charges $total bytes")
     assert(total>64L*1024 && total<=ArchiveSearchPolicy.maximumSourceBytes,s"the page charges $total bytes")
   }}
   test("specified: a page whose rows are over the source budget is refused in the source budget's words") { database { s =>

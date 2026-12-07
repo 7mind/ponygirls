@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Operation_ArchiveSearch, Result_ArchiveSearch, ArchiveQuery, ArchiveSort, ContentView, type ArchiveResult, ArchiveTextScope, ExpressionHintTarget_Archive, SortDirection, ArchiveMatchKind, Operation_ReadMessageContext, Result_MessageContext, Span, type ArchiveRow, type ArchiveSourceMatch, type MessageContextResult, type PassageSourceSpan, type UserInfo } from './api.ts';
 import { read, type ChronicleConnection } from './client.ts';
@@ -13,8 +13,12 @@ import { contentViewKey, sameContentView } from './source-view.ts';
 import { CONTEXT_BYTES, SEARCH_PAGE_SIZE, SNIPPET_BYTES, snippetAnchor, sourceDenialAffectsResults, validateContext, validateArchiveSearchPage, contextParts, type SearchResultRow, type SearchSourceFailure } from './search-source.ts';
 import { useSearchChain } from './search-chain.ts';
 import { ExpressionEditor, archiveFields } from './ExpressionEditor.tsx';
+import { oneItemTermTexts } from './expression.ts';
+import { moreTagsLabel } from './row-tags.ts';
 import './search.css';
 interface SearchScope { connection: ChronicleConnection; stats: ManagerStats; user: UserInfo }
+// The operands a link may start the conversation's Find with: the texts of the submitted expression's terms of one item.
+interface FindTexts { findable: ReadonlySet<string> }
 interface ContextPage { anchor: Span; before: number; after: number }
 interface SourceExcerpt { source: PassageSourceSpan; role: string; parts: TextPart[] }
 interface MessageRange { first: number; last: number }
@@ -34,19 +38,22 @@ function Notice({ title, children, actions }: { title: string; children: ReactNo
 function sentence(text: string): string { return `${text.replace(/[.\s]+$/, '')}.`; }
 function timestamp(value: string): string { return new Date(value).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }); }
 // Links to the session route (spec §5) carry the complete pin of the view they read (router sessionPlaceRoute) and the match to land on.
-// A match link lands on the exact matched bytes (`span`), which the session page highlights, unfolds and focuses.
+// A match link lands on the exact matched bytes (`span`), which the session page highlights, unfolds and focuses. It
+// starts the conversation's Find (`find`, a literal search) only with an operand that is the text of a term of one
+// item (one bare word or one quoted phrase; in mode:lexical every item): the text of a term of several items need not
+// occur anywhere, so its link lands at the place without Find.
 function sessionLink(sessionId: string, view: ContentView, landing: Pick<SessionPlace, 'at' | 'find' | 'span'>): string {
   return formatRoute(sessionPlaceRoute(sessionId, { pin: { revision: view.revision, generationId: view.generationId ?? null }, ...landing, pane: null, passage: null }));
 }
-function matchLink(sessionId: string, match: ArchiveSourceMatch): string { return sessionLink(sessionId, match.view, { at: match.span.messageId, find: match.operand, span: match.span.end > match.span.start ? { start: match.span.start, end: match.span.end } : null }); }
-function titleLink(sessionId: string, view: ContentView, landing: ArchiveSourceMatch | undefined): string {
-  return landing === undefined ? sessionLink(sessionId, view, { at: null, find: null, span: null }) : matchLink(sessionId, landing);
+function matchLink(sessionId: string, match: ArchiveSourceMatch, findable: ReadonlySet<string>): string { return sessionLink(sessionId, match.view, { at: match.span.messageId, find: findable.has(match.operand) ? match.operand : null, span: match.span.end > match.span.start ? { start: match.span.start, end: match.span.end } : null }); }
+function titleLink(sessionId: string, view: ContentView, landing: ArchiveSourceMatch | undefined, findable: ReadonlySet<string>): string {
+  return landing === undefined ? sessionLink(sessionId, view, { at: null, find: null, span: null }) : matchLink(sessionId, landing, findable);
 }
 function matchTitle(match: ArchiveSourceMatch): string { return `${match.kind === ArchiveMatchKind.Literal ? 'Text' : 'Semantic'} match for ${match.operand}`; }
 function Highlighted({ parts }: { parts: readonly TextPart[] }) {
   return <>{parts.map((part, index) => part.highlighted ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>)}</>;
 }
-function SearchHit({ connection, stats, user, sessionId, match, ordinal, expanded, positions, fail }: SearchScope & { sessionId: string; match: ArchiveSourceMatch; ordinal: number; expanded: boolean; positions: (range: MessageRange | null) => void; fail: (failure: SearchSourceFailure) => void }) {
+function SearchHit({ connection, stats, user, findable, sessionId, match, ordinal, expanded, positions, fail }: SearchScope & FindTexts & { sessionId: string; match: ArchiveSourceMatch; ordinal: number; expanded: boolean; positions: (range: MessageRange | null) => void; fail: (failure: SearchSourceFailure) => void }) {
   const { span, view } = match;
   const [moved, setMoved] = useState<ContextPage | null>(null), page = moved ?? { anchor: snippetAnchor(span), before: 0, after: SNIPPET_BYTES };
   useEffect(() => { if (!expanded) setMoved(null); }, [expanded]);
@@ -71,7 +78,7 @@ function SearchHit({ connection, stats, user, sessionId, match, ordinal, expande
   const first = source === null ? undefined : source.excerpts[0]?.source, last = source === null ? undefined : source.excerpts.at(-1)?.source;
   const firstPosition = first === undefined ? null : first.messagePosition, lastPosition = last === undefined ? null : last.messagePosition;
   useEffect(() => { positions(firstPosition === null || lastPosition === null ? null : { first: firstPosition, last: lastPosition }); }, [firstPosition, lastPosition, positions]);
-  const href = matchLink(sessionId, match), matched = (excerpt: SourceExcerpt) => excerpt.source.messageId === span.messageId && excerpt.parts.some(part => part.highlighted || moved === null);
+  const href = matchLink(sessionId, match, findable), matched = (excerpt: SourceExcerpt) => excerpt.source.messageId === span.messageId && excerpt.parts.some(part => part.highlighted || moved === null);
   const shown = source === null ? [] : expanded ? source.excerpts : source.excerpts.filter(matched).slice(0, 1);
   return <div className="hit-group" data-match-kind={match.kind} aria-busy={context.loading}>
     {context.loading && <p className="hit hit-loading" role="status"><span className="skeleton"/><span className="sr-only">Loading source excerpts…</span></p>}
@@ -87,12 +94,12 @@ function SearchHit({ connection, stats, user, sessionId, match, ordinal, expande
   </div>;
 }
 function Crumb({ row }: { row: ArchiveRow }) {
-  const metadata = row.head.metadata, tags = row.tags.slice(0, VISIBLE_TAGS), more = row.tags.length - tags.length;
+  const metadata = row.head.metadata, tags = row.tags.slice(0, VISIBLE_TAGS), more = moreTagsLabel(row.tags, VISIBLE_TAGS);
   return <div className="result-crumb"><span>{metadata.producer}</span><span className="sep">{metadata.project ?? 'No project'}</span>{metadata.gitBranch !== undefined && <span className="sep branch">{metadata.gitBranch}</span>}<span className="sep">{row.messageCount.toLocaleString()} messages</span>
     {row.publishedView === undefined && <span className="chip" title="Not indexed yet: found by its metadata, or by exact text with mode:lexical">not indexed</span>}
-    {tags.map(tag => <span className="chip chip-outline" key={tag}>{tag}</span>)}{more > 0 && <span className="chip chip-outline">+{more}</span>}</div>;
+    {tags.map(tag => <span className="chip chip-outline" key={tag}>{tag}</span>)}{more !== null && <span className="chip chip-outline">{more}</span>}</div>;
 }
-function SearchResult({ item: { row, matches }, ...scope }: SearchScope & { item: SearchResultRow }) {
+function SearchResult({ item: { row, matches }, ...scope }: SearchScope & FindTexts & { item: SearchResultRow }) {
   const [unavailable, setUnavailable] = useState<string | null>(null), [expanded, setExpanded] = useState(false), [ranges, setRanges] = useState<(MessageRange | null)[]>([]);
   const view = row.matchedView ?? row.publishedView ?? row.head.view, landing = matches.find(match => sameContentView(match.view, view)), firstMatch = matches[0];
   const title = row.head.metadata.title || 'Untitled conversation', summaries = [...new Set(matches.flatMap(match => match.summary === undefined ? [] : [match.summary]))];
@@ -100,7 +107,7 @@ function SearchResult({ item: { row, matches }, ...scope }: SearchScope & { item
   function fail(failure: SearchSourceFailure) { setUnavailable(failure.message); }
   const reports = useRef(matches.map((_, index) => (range: MessageRange | null) => setRanges(value => { const next = [...value]; next[index] = range; return next; })));
   return <article className="result" data-row-id={row.head.id} data-open={expanded}>
-    <div className="result-head"><h2 className="result-title">{unavailable === null ? <a href={titleLink(row.head.id, view, landing)} data-focus-key={`title:${row.head.id}`}>{title}</a> : <span aria-disabled="true">{title}</span>}</h2>{row.lastTimestamp !== undefined && <time className="result-time" dateTime={row.lastTimestamp} title={row.lastTimestamp}>{timestamp(row.lastTimestamp)}</time>}</div>
+    <div className="result-head"><h2 className="result-title">{unavailable === null ? <a href={titleLink(row.head.id, view, landing, scope.findable)} data-focus-key={`title:${row.head.id}`}>{title}</a> : <span aria-disabled="true">{title}</span>}</h2>{row.lastTimestamp !== undefined && <time className="result-time" dateTime={row.lastTimestamp} title={row.lastTimestamp}>{timestamp(row.lastTimestamp)}</time>}</div>
     <Crumb row={row}/>
     {unavailable !== null ? <Notice title="Source unavailable" actions={null}>{sentence(unavailable)} This result's source excerpts have been cleared. Submit a new search to recheck access; no HEAD fallback is used.</Notice>
       : matches.length === 0 ? <p className="result-note">No positive source spans. Open the conversation to read its source.</p>
@@ -111,7 +118,7 @@ function SearchResult({ item: { row, matches }, ...scope }: SearchScope & { item
         {summaries.map(summary => <p className="result-note" key={summary}><b>Generated annotation</b> · {summary}</p>)}
         <div className="result-foot">
           <button type="button" className="btn btn-sm" aria-expanded={expanded} onClick={() => setExpanded(value => !value)} data-focus-key={`expand:${row.head.id}`}><Icon name={expanded ? 'chevron-up' : 'chevron-down'} small={true}/>{expanded ? 'Collapse' : 'Context'}</button>
-          {firstMatch !== undefined && <a className="btn btn-sm btn-ghost" href={matchLink(row.head.id, firstMatch)} data-focus-key={`open:${row.head.id}`}>Open at first match<Icon name="arrow-right" small={true}/></a>}
+          {firstMatch !== undefined && <a className="btn btn-sm btn-ghost" href={matchLink(row.head.id, firstMatch, scope.findable)} data-focus-key={`open:${row.head.id}`}>Open at first match<Icon name="arrow-right" small={true}/></a>}
           {expanded && <span className="push xs muted">{matches.length} representative {matches.length === 1 ? 'match' : 'matches'} shown</span>}
         </div></>}
   </article>;
@@ -121,8 +128,8 @@ function ResultsInfo({ meta }: { meta: ArchiveResult }) {
   return <Anchored className="search-info" buttonClassName="btn btn-ghost btn-icon" buttonState={undefined} ariaLabel="How these results were found" describedBy={undefined} panel="dialog" panelClassName="popover" panelLabel="How these results were found" label={<Icon name="info" small={false}/>}>
     <div className="stack-sm"><strong>How these results were found</strong>
       <dl className="dl xs"><dt>Order</dt><dd>{meta.relevanceOrdered ? 'relevance' : 'last activity'}</dd><dt>Retrieval</dt><dd>{bounded ? 'semantic candidates' : 'exact lexical and metadata'}</dd>
-        {bounded && <><dt>Candidates</dt><dd>bounded, {meta.annChunkLimitPerOperand} published chunks per text operand</dd></>}<dt>Evidence</dt><dd>up to two representative source spans per conversation</dd></dl>
-      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean operand.</p></div>
+        {bounded && <><dt>Candidates</dt><dd>bounded, {meta.annChunkLimitPerOperand} published chunks per term</dd></>}<dt>Evidence</dt><dd>up to two representative source spans per conversation</dd></dl>
+      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.</p></div>
   </Anchored>;
 }
 function ResultsFoot({ enabled, settled, end, loading, load, children }: { enabled: boolean; settled: number; end: boolean; loading: boolean; load: () => void; children: ReactNode }) {
@@ -174,6 +181,7 @@ export function Search({ connection, stats, user, query, presentation }: SearchS
   }), [setSubmitted]);
   const root = useRef<HTMLElement>(null), returnFocus = useReturnFocus(root);
   const edited = submitted !== null && draft !== submitted, meta = chain.meta;
+  const findable = useMemo(() => new Set(submitted === null ? [] : oneItemTermTexts(submitted)), [submitted]);
   const counter = edited ? <span className="stale-hint">Query edited · Enter to update</span>
     : chain.loading ? 'Searching…' : chain.error !== null ? 'Not loaded' : meta === null ? '' : chain.rows.length === 0 ? 'No matches' : <><strong>{meta.total.toString()}</strong> conversations · {chain.rows.length} loaded</>;
   return <main className="search-page" aria-label="Search" data-view="search" ref={root} onFocus={returnFocus}>
@@ -185,7 +193,7 @@ export function Search({ connection, stats, user, query, presentation }: SearchS
       : chain.error !== null ? <div className="search-notice"><Notice title="Search failed" actions={<button type="button" className="btn btn-sm" onClick={() => submit(submitted)}>Retry</button>}>{sentence(chain.error)} Search results cleared; your query is kept. No fallback search was used.</Notice></div>
       : chain.loading ? <div className="results" data-state="loading" aria-busy="true">{Array.from({ length: SKELETON_RESULTS }, (_, index) => <div className="result" key={index}><span className="skeleton sk-30"/><span className="skeleton sk-60"/><span className="skeleton"/><span className="skeleton sk-60"/></div>)}</div>
       : meta !== null && chain.rows.length === 0 ? <section className="empty" data-state="empty"><Icon name="search" small={false}/><h2>No conversations match</h2><p>Nothing matches <code>{submitted}</code>. Try fewer words, remove a filter, or search the text without quotes.</p><div className="row"><a className="btn btn-ghost" href={formatRoute(viewRoute('archive'))}>Browse the Archive</a></div></section>
-      : <><div className="results" data-list="results" data-state={edited ? 'stale' : 'current'}>{chain.rows.map(item => <SearchResult key={`${item.row.head.id}:${contentViewKey(item.row.head.view)}`} {...{ connection, stats, user }} item={item}/>)}</div>
+      : <><div className="results" data-list="results" data-state={edited ? 'stale' : 'current'}>{chain.rows.map(item => <SearchResult key={`${item.row.head.id}:${contentViewKey(item.row.head.view)}`} {...{ connection, stats, user, findable }} item={item}/>)}</div>
         <ResultsFoot enabled={chain.hasMore && chain.appendError === null} settled={chain.settled} end={!chain.hasMore && meta !== null} loading={chain.loadingMore} load={chain.loadMore}>
           {chain.appendError !== null ? <Notice title="Could not load more results" actions={<button type="button" className="btn btn-sm" onClick={chain.loadMore}>Retry</button>}>{sentence(chain.appendError)}</Notice>
             : !chain.hasMore && meta !== null ? `End of results · ${meta.total.toString()} conversations` : null}

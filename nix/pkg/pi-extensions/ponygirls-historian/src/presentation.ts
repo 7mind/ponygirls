@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
+import { formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { AttemptSummary } from './attempt.ts';
 import { formatDuration } from './duration.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
@@ -15,15 +15,6 @@ export function styleHistorianStatus(text: string, theme: UiTheme): string {
     const color = error ? (value === 'none' ? 'muted' : 'error') : label === 'Coverage' ? 'warning' : 'text';
     const gap = ['Project', 'Activity', 'Attempt totals', 'Attempt diagnostics', 'Error', 'Coverage'].includes(label) ? '\n' : '';
     return `${gap}${theme.fg('accent', label + ':')} ${theme.fg(color, value)}`;
-  }).join('\n');
-}
-
-export function styleHistorianJournal(text: string, theme: UiTheme): string {
-  return text.split('\n').map(line => {
-    if (/^#{1,3} /.test(line)) return theme.bold(theme.fg(line.startsWith('### ') ? 'accent' : 'success', line));
-    if (line.startsWith('- Evidence ') || line.startsWith('Episode ')) return theme.fg('muted', line);
-    if (line.includes('Coverage:') || line.startsWith('- Session ')) return theme.fg('warning', line);
-    return line;
   }).join('\n');
 }
 
@@ -155,19 +146,16 @@ export function meaningFact(meaning: RecallMeaning): Fact {
 }
 
 /**
- * What the status pane shows: the structured status and the complete text it summarises. `meaning` is the mode
- * hybrid of the recall tool as the session has it; without it the pane has no fact of the mode.
+ * What the Status tab of the pane shows: the structured status and the complete text it summarises. `meaning` is the
+ * mode hybrid of the recall tool as the session has it; without it the tab has no fact of the mode.
  */
 export interface HistorianStatusContent { status: HistorianStatus; text: string; home: string; nowMs: number; meaning?: RecallMeaning }
-export type HistorianStatusHost = Pick<FactsViewOptions, 'theme' | 'keys' | 'rows' | 'requestRender' | 'close'>;
 
-/** The one status pane: facts first, the complete status text behind `d`. */
-export function historianStatusView(content: HistorianStatusContent, host: HistorianStatusHost): FactsView {
+/** The facts of the Status tab: those of the status and, last among what the Historian does for the session, the mode hybrid. */
+export function historianStatusFacts(content: HistorianStatusContent): HistorianFacts {
   const facts = historianFacts(content.status, content.home, content.nowMs);
   const { meaning } = content;
-  // The fact stands last in the group of what the Historian does for the session; a fault of the Historian is shown alone.
-  const groups = meaning === undefined || content.status.kind === 'fault' ? facts.groups
-    : facts.groups.map((group, index) => index === facts.groups.length - 1 ? [...group, meaningFact(meaning)] : group);
-  return new FactsView({ ...host, title: 'Historian', state: facts.state, facts: () => groups,
-    details: () => styleHistorianStatus(content.text, host.theme) });
+  // A fault of the Historian is shown alone.
+  if (meaning === undefined || content.status.kind === 'fault') return facts;
+  return { state: facts.state, groups: facts.groups.map((group, index) => index === facts.groups.length - 1 ? [...group, meaningFact(meaning)] : group) };
 }

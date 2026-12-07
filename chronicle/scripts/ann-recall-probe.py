@@ -53,8 +53,8 @@ PUBLISHED_INFO = {
            "WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) "
            "AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))")}
 # The product's fields of the leg (Search.statement `fields`).
-FIELDS = {'pre-l5': 'ch.id,ch.generation,ch.session_id,ch.revision,ch.document,ch.embedding',
-          'l5': 'ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding'}
+FIELDS = {'pre-l5': 'ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding',
+          'l5': 'ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.embedding'}
 # The product's order of equal distances (CandidateSql.rerankCtes and LegPass.Exact): before L5 (4dfd4f48) the row id; from
 # L5 on SearchPolicy.tieBreak (session_id, ordinal, id; ascending, NULLs last).
 TIE_BREAK = {'pre-l5': ('id',), 'l5': ('session_id', 'ordinal', 'id')}

@@ -31,10 +31,10 @@ enum ActivityCollectorPredicate {
 
 object ActivityExpression {
   def jobs(input: String): BooleanExpression[ActivityJobPredicate] =
-    ExpressionSyntax.parse(input,ExpressionSyntax.Directives.Forbidden,job).expression
+    ExpressionSyntax.parse(input,ExpressionSyntax.Dialect.Activity,job).expression
 
   def collectors(input: String): BooleanExpression[ActivityCollectorPredicate] =
-    ExpressionSyntax.parse(input,ExpressionSyntax.Directives.Forbidden,collector).expression
+    ExpressionSyntax.parse(input,ExpressionSyntax.Dialect.Activity,collector).expression
 
   private def job(field: ExpressionSyntax.Field): ActivityJobPredicate = field.name match {
     case "collector" => ActivityJobPredicate.Collector(field.value)

@@ -190,7 +190,7 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
     val (relation,vectorIndex)=access(s)
     // A semantic search, a two-word search of the default mode (two legs, and the word part beside them) and a search
     // with a metadata restriction, whose argument the membership in the corpus carries.
-    for(expression <- List("mode:semantic needle","needle thread","project:main mode:semantic needle"); generic <- List(false,true)) {
+    for(expression <- List("mode:semantic needle","needle AND thread","project:main mode:semantic needle"); generic <- List(false,true)) {
       val (parsed,sql)=statement(s,"a",expression)
       val plan=executed(s,parsed,sql,generic)
       val legs=s.db.transaction { c => configure(c,parsed); legRows(c,sql,parsed.textOperands.size) }
@@ -343,8 +343,8 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
     s.db.transaction(c => Sql.exec(c,"ANALYZE"))
     val all=count(s,"SELECT count(*) FROM ch_search_chunks")
 
-    val expressions=List("mode:semantic needle","needle","needle thread","needle OR thread","project:main needle","mode:semantic project:rare needle thread","NOT project:main needle",
-      "user:b mode:semantic needle","tag:wordtag needle","project:main user:a needle thread")
+    val expressions=List("mode:semantic needle","needle","needle AND thread","needle OR thread","project:main needle","mode:semantic project:rare needle AND thread","NOT project:main needle",
+      "user:b mode:semantic needle","tag:wordtag needle","project:main user:a needle AND thread")
     val (relation,vectorIndex)=access(s)
     val indexed=List(("Index Scan",vectorIndex))
     /** The legs of `expression` for `reader` by the previous text, after they were found equal to the product's, and
@@ -378,18 +378,18 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
     assert(on.values.forall(rows => rows.count(_.operand==0)<math.min(all,SearchPolicy.candidatesPerLeg)))
     // Two legs of two vectors: the first is the semantic search's, the second holds rows of the same sessions at other
     // distances (which of them a scan of the vector index reaches from another vector is the index's matter).
-    val two=on(("a","needle thread"))
+    val two=on(("a","needle AND thread"))
     val other=two.filter(_.operand==1)
     assertEquals(two.filter(_.operand==0),leg)
     assertEquals((sessions(other),other.map(_.id).toSet.subsetOf(leg.map(_.id).toSet)),(sessions(leg),true))
     assertNotEquals(other.map(row => row.id -> row.distance).toSet,leg.map(row => row.id -> row.distance).toSet)
     // The restrictions, with their arguments, each alone and two beside two operands.
     assertEquals(sessions(on(("a","project:main needle"))),Set(plain,again,shared))
-    assertEquals(sessions(on(("a","mode:semantic project:rare needle thread"))),Set(rare,sharedRare))
+    assertEquals(sessions(on(("a","mode:semantic project:rare needle AND thread"))),Set(rare,sharedRare))
     assertEquals(sessions(on(("a","NOT project:main needle"))),Set(rare,grown,rewritten,sharedRare))
     assertEquals(sessions(on(("a","user:b mode:semantic needle"))),Set(shared,sharedRare))
     assertEquals(sessions(on(("a","tag:wordtag needle"))),Set(grown,rewritten))
-    assertEquals(sessions(on(("a","project:main user:a needle thread"))),Set(plain,again))
+    assertEquals(sessions(on(("a","project:main user:a needle AND thread"))),Set(plain,again))
     // The other readers: the group's other member reads the same sessions, the owner outside it its own alone.
     assertEquals((sessions(on(("b","mode:semantic needle"))),sessions(on(("c","mode:semantic needle")))),(sessions(leg),Set(unread)))
 
@@ -400,7 +400,7 @@ abstract class SemanticLegCorpusCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((sessions(off(("a","mode:semantic needle"))),sessions(off(("b","mode:semantic needle"))),sessions(off(("c","mode:semantic needle")))),
       (Set(plain,rare,again,grown,rewritten),Set(plain,rare,again,grown,rewritten),Set(unread)))
     assertEquals((sessions(off(("a","user:b mode:semantic needle"))),sessions(off(("a","project:main needle")))),(Set.empty[UUID],Set(plain,again)))
-  }}
+      }}
 }
 class SemanticLegCorpusTest extends SemanticLegCorpusCases(SpaceForm.Text)
 class SemanticLegCorpusPieceTest extends SemanticLegCorpusCases(SpaceForm.Piece)

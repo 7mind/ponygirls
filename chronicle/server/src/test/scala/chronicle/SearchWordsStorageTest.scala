@@ -108,6 +108,33 @@ final class SearchWordsStorageTest extends munit.FunSuite {
     assertEquals(count(db,"SELECT count(*) FROM ch_staged_generations"),0)
     complete(db,pieces+600)
   }}
+  // The old document columns (word-search specification R24; OldSearchColumnsTest has the schema's cases): no search
+  // reads them, so a publication writes no value there. It would miss a writer that no publication of this case runs
+  // (the two statements of PassageStorage, writePieces and writeSearchRows, are the product's only ones), and what a
+  // statement sends: a value that is sent and not stored.
+  test("specified: a publication writes NULL into the old document columns of every piece and every search row: a root, an incremental publication, and a publication stopped in its search rows and resumed") { database { (config,db,archive) =>
+    val steady=worker(archive,config,false)
+    /** Chunks, chunks with a document, search rows, search rows with a document. */
+    def written(): (Int,Int,Int,Int) = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_chunks),(SELECT count(document) FROM ch_chunks),(SELECT count(*) FROM ch_search_chunks),(SELECT count(document) FROM ch_search_chunks)")(r =>
+      (r.getInt(1),r.getInt(2),r.getInt(3),r.getInt(4))).get)
+    val first=archive.ingest("a",request(messages(130,"opening kubectl"),None,0))
+    drain(steady)
+    val root=published(archive,"a",first.sessionId)
+    assertEquals(written(),(130,0,130,0),"a root")
+    archive.ingest("a",request(messages(200,"opening kubectl"),Some(archive.headSnapshot("a",first.sessionId).source),1))
+    drain(steady)
+    assertEquals(parent(db,published(archive,"a",first.sessionId)),Some(root))
+    // The incremental publication writes the pieces of the root's last window again: 2 more chunks than search rows.
+    assertEquals(written(),(202,0,200,0),"an incremental publication")
+    val second=archive.ingest("b",request(messages(600,"opening terraform"),None,0))
+    stopped(db)(assert(steady.once.unsafeRunSync()))
+    assertEquals(written(),(802,0,700,0),"stopped in its search rows")
+    assert(steady.once.unsafeRunSync())
+    assertEquals(archive.pageChunks("b",second.sessionId,0,1,None).total,600)
+    assertEquals(written(),(802,0,800,0),"resumed")
+    // The lists, which every search reads, are complete beside them.
+    complete(db,800)
+  }}
   test("specified: a list goes with its search row") { database { (config,db,archive) =>
     // A replaced generation: a revision that changes the first message is published as a root, and the worker retires the one before.
     val first=archive.ingest("a",request(messages(130,"opening kubectl"),None,0))
@@ -160,7 +187,8 @@ final class SearchWordsStorageTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) VALUES(?,?,?::jsonb,''::tsvector,'[1,0,0]'::vector,?)",id,generation,value,ordinal); id
     }
     db.transaction(c => Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,'ContextAwareProblems',0,?)",generation,receipt.sessionId,receipt.revision,config.profile,UUID.randomUUID()))
-    // The statement of PassageStorage.writeSearchRows, for the chunks of the given ordinals.
+    // The statement of PassageStorage.writeSearchRows as it was while it copied the old `document` column (this
+    // release's no longer names that column), for the chunks of the given ordinals.
     def search(from: Int,until: Int): Unit = db.transaction { c =>
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING",generation,from,until); ()
     }

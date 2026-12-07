@@ -19,7 +19,9 @@ import { INDEXED_FILE, SWITCH_ENTRY, SWITCH_FILE } from '../src/settings.ts';
 import { QUESTION_THREAD, ask } from '../src/asking.ts';
 import { DEFAULT_SETTING } from '../src/setting.ts';
 import { RECALL_TOOL, recallTool } from '../src/tool.ts';
-import { DOWN, ENTER, ESCAPE, KEYS, SAVE, SPACE, TAB, WIDE, factsOf, ended } from './pane-support.mjs';
+import { GRAPH_DIRECTORY } from '../src/embedding.ts';
+import { scriptedService, writeSettings } from './meaning-support.ts';
+import { DOWN, ENTER, ESCAPE, KEYS, SAVE, SPACE, TAB, WIDE, factsOf, ended, harness } from './pane-support.mjs';
 import { Corpus, MARKER, header, user, write } from './support.ts';
 
 const EXTENSION = process.env.PI_SESSION_INDEX_EXTENSION ?? resolve(import.meta.dirname, '../index.ts');
@@ -225,6 +227,36 @@ test('while the file of the setting is faulty, a session that has the switch on 
   f.pane().handleInput(ESCAPE);
   await ended(settings.showing, 'the command of the settings pane ends');
   assert.equal(f.declared.length, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a real session whose worker embeds through a scripted service: the fact while a request is held, and when the embedding is complete', async t => {
+  const service = await scriptedService();
+  t.after(() => service.close());
+  // The service answers what it is asked about itself, and holds every request for vectors until the test lets go.
+  let release = () => {};
+  const held = new Promise(resolve => { release = resolve; });
+  service.coming = asked => asked.kind === 'documents' ? held : undefined;
+  const texts = ['the harbour light at the quay', 'a ledger of the tide tables', 'where the gantry signal stands'];
+  const f = await realSession(t, (agentDir, _cwd, directory) => {
+    const corpus = new Corpus(directory);
+    texts.forEach((text, at) => write(corpus.mainPath('--p--', `session-${at}`), [header(`session-${at}`, directory), user(1, text)]));
+    writeFileSync(join(agentDir, SWITCH_FILE), JSON.stringify({ version: 2, enabled: true }));
+    writeSettings(agentDir, service);
+  });
+  const record = () => { const catalogue = readCatalogue(f.root); if (catalogue === null) return null; try { return catalogue.embedding(); } finally { catalogue.close(); } };
+  // The pane's own reading over this session's index, in this process and by this host's clock: the session's
+  // own pane reads the same in a process under a bound, which this test does not wait on.
+  const h = harness({ agentDir: f.agentDir, cwd: f.cwd, root: f.root, clock: { now: () => Date.now() } });
+  const meaning = async () => factsOf((await h.status([WIDE])).drawn[0]).Meaning;
+  await until('the worker to have adopted the model and counted, with its request for vectors held', () => { const now = record(); return now !== null && now.countedAt !== null && service.asked.some(asked => asked.kind === 'documents'); });
+  assert.deepEqual([record().complete, record().unembedded], [false, texts.length]);
+  assert.match(await meaning(), /^3 passages · 3 not embedded (\d+s|\d+m( \d+s)?) ago · mode hybrid has nothing to rank with yet$/);
+  release();
+  service.coming = () => {};
+  await until('the worker to have embedded the conversation and saved its graph', () => { const now = record(); return now !== null && now.complete && existsSync(join(f.root, GRAPH_DIRECTORY)) && readdirSync(join(f.root, GRAPH_DIRECTORY)).length === 1; });
+  assert.match(await meaning(), /^3 passages embedded · model scripted\/model, 256 wide · graph of 3 vectors saved (\d+s|\d+m( \d+s)?) ago$/);
+  assert.deepEqual(service.queries(), [], 'no pane asked the service a question');
   assert.deepEqual(f.errors, []);
 });
 

@@ -809,6 +809,7 @@ _render_socket_policy() {
   [[ -z "$CLIP_PROXY_DIR" ]] || _render_pinned_path "$CLIP_PROXY_DIR" dir || return 1
   [[ -z "$PODMAN_SOCKET" ]] || _render_pinned_path "$PODMAN_SOCKET" socket || return 1
   printf '\n(deny network-outbound (regex #".+"))\n' || return 1
+  printf '(allow network-outbound (literal "/private/var/run/mDNSResponder"))\n' || return 1
   for socket in "$CLIP_BROKER_SOCKET" "$PODMAN_SOCKET"; do
     [[ -n "$socket" ]] || continue
     esc_socket="$(_sb_escape "$socket")" || return 1

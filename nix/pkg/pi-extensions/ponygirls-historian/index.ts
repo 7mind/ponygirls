@@ -1,11 +1,13 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, StatusView, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { HistorianController } from './src/controller.ts';
 import { completeHistorianArguments } from './src/complete.ts';
-import { historianOverview, historianStatusView, styleHistorianJournal, type RecallMeaning } from './src/presentation.ts';
+import { journalListing } from './src/journal-display.ts';
+import { HistorianPane, REFRESH_MS, type HistorianTab } from './src/pane.ts';
+import { historianOverview, type RecallMeaning } from './src/presentation.ts';
 import { createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
@@ -86,29 +88,37 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
       renderCompact: width => borderBadgeCompact(theme, badge, width), invalidate() {},
       handleMouse: event => {
         if (event.type !== 'click' || event.button !== 'left' || ctx.mode !== 'tui') return undefined;
-        void show(ctx, false); return { handled: true };
+        void show(ctx, 'status'); return { handled: true };
       },
     }), { placement: 'borderBottomLeft', order: BORDER_ORDER.historian });
   };
   /** What the status line of the index says of the search by meaning; nothing on a host without settings for it. */
   const meaningClause = (): string =>
     hybrid !== null ? ` ${hybrid.statusClause()}` : settingsFault === null ? '' : ` Search by meaning: no embedding service (${settingsFault}).`;
-  async function show(ctx: ExtensionContext, journal: boolean): Promise<void> {
+  /** The complete status text: the Historian's, and the line of the recall tool's search index. */
+  const statusText = (selected: HistorianController): string => `${selected.status()}${search === null ? '' : `\n${search.statusLine()}${meaningClause()}`}`;
+  /**
+   * The pane on one of its tabs. Where there is no pane, the notification is the complete status text, or for the
+   * journal its newest episodes, a line each: Pi hands a notification to a client of RPC mode and shows none in print
+   * mode. The journal is read as the session has it open: nothing is opened or created for it.
+   */
+  async function show(ctx: ExtensionContext, tab: HistorianTab): Promise<void> {
     if (controller === null) { ctx.ui.notify('Historian is unavailable for this session', 'error'); return; }
+    const selected = controller;
     settingsView.dispose(); settingsView = newHistorianSettingsView(); cancelChronicleDialog();
-    const value = journal ? controller.journal() : `${controller.status()}${search === null ? '' : `\n${search.statusLine()}${meaningClause()}`}`;
-    if (ctx.mode !== 'tui' || !ctx.hasUI) { ctx.ui.notify(value, 'info'); return; }
-    if (journal) {
-      await pane.toggle(ctx.ui, (tui, theme, keys, done) => new StatusView({ title: 'Historian project journal',
-        text: () => styleHistorianJournal(value, theme), theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
+    if (ctx.mode !== 'tui' || !ctx.hasUI) {
+      if (tab === 'status') { ctx.ui.notify(statusText(selected), 'info'); return; }
+      const status = selected.statusSnapshot(), journal = selected.journalReader();
+      ctx.ui.notify(journalListing(journal === null ? null : journal.episodeHeads(null), selected.journalMarkdown,
+        status.kind !== 'ready' || status.projectionError === null, status.kind === 'ready' && status.enabled), 'info');
       return;
     }
     // The mode hybrid as the session's one reading of the host's settings left it; nothing is read for the pane.
     const meaning: RecallMeaning | undefined = !toolKnown ? undefined : hybrid === null ? { kind: 'unavailable', fault: settingsFault }
       : { kind: 'available', host: semanticPorts.host === undefined ? null : semanticPorts.host(), status: hybrid.status() };
-    const content = { status: controller.statusSnapshot(), text: value, home: homedir(), nowMs: Date.now(), meaning };
-    await pane.toggle(ctx.ui, (tui, theme, keys, done) => historianStatusView(content,
-      { theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done }));
+    const content = { status: selected.statusSnapshot(), text: statusText(selected), home: homedir(), nowMs: Date.now(), meaning };
+    await pane.toggle(ctx.ui, (tui, theme, keys, done) => new HistorianPane({ tab, status: content, journal: () => selected.journalReader(), session: selected.owner, now: Date.now,
+      theme, keys, rows: () => tui.terminal.rows, refreshEveryMs: REFRESH_MS, requestRender: () => tui.requestRender(), close: done }));
   }
   async function showSettings(ctx: ExtensionContext): Promise<void> {
     const selected = controller;
@@ -186,9 +196,9 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
         const trimmed = args.trim();
         if (trimmed === 'chronicle' || trimmed.startsWith('chronicle ')) { await chronicleCommand(trimmed.slice('chronicle'.length), ctx); return; }
         if (trimmed === 'settings') { await showSettings(ctx); return; }
-        if (trimmed === 'journal') { await show(ctx, true); return; }
+        if (trimmed === 'journal') { await show(ctx, 'journal'); return; }
         const toggle = parseToggleCommand(trimmed);
-        if (toggle?.kind === 'status') { await show(ctx, false); return; }
+        if (toggle?.kind === 'status') { await show(ctx, 'status'); return; }
         const selected = controller, current = currentOwner(selected, ctx);
         let scope: 'global' | 'session';
         let changes: readonly ProjectChange[];

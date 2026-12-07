@@ -9,7 +9,6 @@ CREATE TABLE IF NOT EXISTS ch_search_chunks(
   document tsvector NOT NULL,
   embedding vector NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ch_search_fts ON ch_search_chunks USING gin(document);
 CREATE INDEX IF NOT EXISTS ch_search_session ON ch_search_chunks(session_id);
 INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding)
 SELECT ch.id,ch.generation,s.id,g.revision,g.profile,ch.document,ch.embedding

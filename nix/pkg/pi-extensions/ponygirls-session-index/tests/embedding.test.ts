@@ -11,7 +11,7 @@ import { COUNT_INTERVAL_MILLISECONDS, GRAPH_DIRECTORY, STEP_BUDGET, STEP_MILLISE
 import { Indexer, LEASE_EXPIRY_MILLISECONDS, LIMITS, PASS_INTERVAL_MILLISECONDS, TIMES, type Control, type Step } from '../src/indexer.ts';
 import { meaningState } from '../src/meaning-state.ts';
 import { ALL, againstOracle, ranked, withScene, type Scene } from './hybrid-support.ts';
-import { clientOf, conversationParts, writeSettings } from './meaning-support.ts';
+import { clientOf, conversationParts, writeSettings, vectorsNow } from './meaning-support.ts';
 import { ACTIVITY_WORD } from './recall-support.ts';
 import { STOP_GRACE_MILLISECONDS } from '../src/worker-host.ts';
 import { openSessionIndex } from '../src/session-index.ts';
@@ -76,7 +76,7 @@ test('without a service a worker embeds nothing, asks nothing and makes no direc
       assert.equal(worker.index.catalogue.lease(), null, 'the lease is given back');
       assert.equal(graphFiles(scene).length, 1, 'a graph is saved');
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.chunks, state!.withVector, state!.graph!.saved!.vectors, state!.recorded.complete], [parts.length, parts.length, parts.length, true]);
+      assert.deepEqual([state!.chunks, await vectorsNow(root, scene.meaning), state!.graph!.saved!.vectors, state!.recorded.complete], [parts.length, parts.length, parts.length, true]);
       // Nothing is left: a worker that runs on makes no step and no request.
       const asked = service.asked.length;
       const rests = bench({ root, agentDirectory: corpus.agentDirectory, clock, holder: 'rests', embedding: sources(scene) });
@@ -156,7 +156,7 @@ test('a worker that is told to stop makes no further step and saves its graph; t
       assert.equal(service.documents().length, 48);
       assert.equal(first.index.catalogue.lease(), null);
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.withVector, state!.graph!.saved!.vectors, state!.graph!.saved!.generation, state!.graph!.newer, state!.recorded.complete], [48, 48, 1, 0, false], 'what was embedded is in the graph that the stop saved');
+      assert.deepEqual([await vectorsNow(root, scene.meaning), state!.graph!.saved!.vectors, state!.graph!.saved!.generation, state!.graph!.newer, state!.recorded.complete], [48, 48, 1, 0, false], 'what was embedded is in the graph that the stop saved');
     } finally {
       first.close();
     }
@@ -168,7 +168,7 @@ test('a worker that is told to stop makes no further step and saves its graph; t
       service.coming = (asked) => { if (asked.kind === 'documents' && service.documents().length === 64) { running.halt(); halted.abort(); } };
       await running.run;
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([service.documents().length, state!.withVector, state!.graph!.saved!.vectors], [64, 48, 48]);
+      assert.deepEqual([service.documents().length, await vectorsNow(root, scene.meaning), state!.graph!.saved!.vectors], [64, 48, 48]);
     } finally {
       second.close();
     }
@@ -183,7 +183,7 @@ test('a worker that is told to stop makes no further step and saves its graph; t
       assert.equal(service.documents().length - asked, parts.length - 48, 'only what had no vector was sent');
       assert.deepEqual(sorted([...new Set(service.documents())]), sorted([...new Set(parts.map((part) => part.text))]));
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.withVector, state!.graph!.saved!.vectors, state!.graph!.saved!.generation, state!.graph!.newer], [parts.length, parts.length, 2, 0], 'the graph that this stop saved holds every vector');
+      assert.deepEqual([await vectorsNow(root, scene.meaning), state!.graph!.saved!.vectors, state!.graph!.saved!.generation, state!.graph!.newer], [parts.length, parts.length, 2, 0], 'the graph that this stop saved holds every vector');
       await againstOracle(scene, parts, 'the apex of applause', ALL, 'after two restarts', () => true);
     } finally {
       third.close();
@@ -250,7 +250,7 @@ test('another model at the service: everything is embedded again, by the next wo
       assert.deepEqual(said, ['mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet; modes "words" and "literal" answer meanwhile']);
       assert.deepEqual(sorted(documentsOf(scene, 'r2')), sorted(parts.map((part) => part.text)), 'every part again, under the new model');
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.model!.revision, state!.withVector, state!.graph!.saved!.vectors], ['r2', parts.length, parts.length]);
+      assert.deepEqual([state!.model!.revision, await vectorsNow(root, scene.meaning), state!.graph!.saved!.vectors], ['r2', parts.length, parts.length]);
       await againstOracle(scene, parts, 'the apex of applause', ALL, 'under the second model', () => true);
     } finally {
       next.close();
@@ -300,7 +300,7 @@ test('a file that is replaced takes its vectors with its documents, and texts of
       assert.equal(now.length, before.length - gone.length + 1);
       assert.deepEqual(service.documents().slice(asked), ['hotel hotel written anew'], 'only the new text was sent');
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.chunks, state!.withVector, state!.recorded.unembedded], [now.length, now.length, 0], 'no vector of the old documents is counted');
+      assert.deepEqual([state!.chunks, await vectorsNow(root, scene.meaning), state!.recorded.unembedded], [now.length, now.length, 0], 'no vector of the old documents is counted');
       for (const query of ['alpha bravo', 'the apex of applause', 'lodging']) await againstOracle(scene, now, query, ALL, `"${query}" after a file was replaced`, () => true);
     } finally {
       worker.close();
@@ -314,7 +314,7 @@ test('a file that is replaced takes its vectors with its documents, and texts of
       const now = conversationParts(again.index, files, other);
       assert.deepEqual(sorted(service.documents().slice(sent)), sorted(now.map((part) => part.text)));
       const state = await meaningState(root, scene.meaning);
-      assert.deepEqual([state!.chunks, state!.withVector], [now.length, now.length]);
+      assert.deepEqual([state!.chunks, await vectorsNow(root, scene.meaning)], [now.length, now.length]);
       await againstOracle({ ...scene, bench: again }, now, 'alpha bravo', ALL, 'after every file was retired', () => true);
     } finally {
       again.close();
@@ -369,7 +369,7 @@ test('a service that fails is recorded and asked again only after the engine\'s 
       assert.equal(service.asked.length, sent);
       assert.equal(worker.index.catalogue.embedding().complete, false, 'text was put that has no vector');
       const state = await meaningState(root, { ...scene.meaning, configured: read.configured });
-      assert.deepEqual([state!.service, state!.model, state!.withVector, state!.chunks], [false, null, null, parts.length + 1]);
+      assert.deepEqual([state!.service, state!.model, await vectorsNow(root, { ...scene.meaning, configured: read.configured }), state!.chunks], [false, null, null, parts.length + 1]);
     } finally {
       worker.close();
     }

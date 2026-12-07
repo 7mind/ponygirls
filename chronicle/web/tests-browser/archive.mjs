@@ -3,11 +3,13 @@
 // spec §8 items 1–5, 7 and 9. Every scene pauses the page clock before loading: debounce, polling, hint and reconnect timers
 // fire only when a case advances the clock, so "nothing was sent" is asserted after advancing it (reliability report §7).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { Goal50Fixture, api } from './goal50-fixture.mjs';
 import { advanceClock, advanceClockUntil, connectionConfig, pauseClock, retryBudgetMillis } from './fixture.mjs';
+import { SYNTAX_HELP, helpParagraphs } from './search-syntax-text.mjs';
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH; tests never download browsers.');
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0, watch: null }, logLevel: 'error' });
 await server.listen();
@@ -20,8 +22,9 @@ const DESKTOP = { width: 1440, height: 900 }, WIDE = { width: 1280, height: 900 
 const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, REFRESH_READ_MULTIPLE = 9, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56, GUTTER_PHONE = 12;
 const SCROLL_TOLERANCE = 2, MAX_APPENDS = 20, QUIESCE_TASKS = 20;
 
-async function sceneAt(viewport, scheme, configure) {
-  const context = await browser.newContext({ viewport, colorScheme: scheme }), page = await context.newPage(), fixture = new Goal50Fixture();
+// `options`: further options of the browser context (a case whose assertion holds a formatted date names its time zone).
+async function sceneAt(viewport, scheme, configure, options = {}) {
+  const context = await browser.newContext({ viewport, colorScheme: scheme, ...options }), page = await context.newPage(), fixture = new Goal50Fixture();
   page.on('pageerror', error => errors.push(error.message));
   // Spec §8 item 7: the view never opens a native dialog.
   await page.addInitScript(() => { for (const name of ['alert', 'confirm', 'prompt']) window[name] = () => { throw new Error(`native ${name}() called`); }; });
@@ -275,11 +278,11 @@ try {
     assert.equal(await query(page).inputValue(), 'yolo-profile:');
     await button(page, 'Search syntax').click();
     const help = await page.locator('.expression-help-content:visible').innerText();
-    for (const pattern of [/NOT text/, /literal substring/, /not proof/, /recorded subagent ID/, /yolo-profile:.*case-sensitive.*recorded source-root claim, not launch attestation/s]) assert.match(help, pattern);
+    for (const pattern of [/NOT term/, /literal substring/, /not proof/, /recorded subagent ID/, /yolo-profile:.*case-sensitive.*recorded source-root claim, not launch attestation/s]) assert.match(help, pattern);
     await page.keyboard.press('Escape');
     await archiveRead(page, fixture, () => submit(page, '(original source) mode:hybrid'));
     await counter(page).filter({ hasText: /^1 conversation · all loaded$/ }).waitFor();
-    await button(page, 'Search syntax').click(); await page.getByText(/This result uses up to 1000 authorized published chunks per distinct text operand/).waitFor();
+    await button(page, 'Search syntax').click(); await page.getByText(/This result uses up to 1000 authorized published chunks per distinct term/).waitFor();
     assert.match(await page.locator('.expression-help-content:visible').textContent(), /not a row limit.*total is exact under those bounded candidate sets/);
     await page.keyboard.press('Escape');
     await archiveRead(page, fixture, () => submit(page, '(original source) mode:lexical'));
@@ -342,6 +345,54 @@ try {
     await context.close();
   });
 
+  await run('a row at the bound of 32 tags says "or more" and that its tags are the first 32; a row below it is rendered as before', async () => {
+    // The first row carries 32 tags (the bound: its conversation may have more), the second 31, the third one.
+    const numbered = count => Array.from({ length: count }, (_, index) => `tag-${String(index).padStart(2, '0')}`), bound = numbered(32), below = numbered(31);
+    const note = 'The first 32 tags in alphabetical order; this conversation may have more.';
+    const { context, page, fixture } = await sceneAt(WIDE, 'light', fixture => { fixture.archiveRows = [fixture.archiveAt(0).with({ tags: bound }), fixture.archiveAt(1).with({ tags: below }), fixture.archiveAt(2)]; });
+    await rows(page).first().waitFor(); await idle(page);
+    const preview = index => rows(page).nth(index).locator('td[data-column-id="Title"] .row-tags'), chipTexts = locator => locator.locator('.chip').evaluateAll(items => items.map(item => [item.className, item.textContent]));
+    // The line under the title: the first three tags, then the count of the carried ones, "or more" at the bound.
+    assert.deepEqual(await chipTexts(preview(0)), [...bound.slice(0, 3).map(tag => ['chip', tag]), ['chip chip-outline', '+29 or more']]);
+    assert.equal(await preview(0).getAttribute('title'), `${bound.join(', ')}\n${note} tag:"name" finds it by any of its tags.`);
+    // Below the bound: the markup and the tooltip the view had before a row's tags were bounded.
+    const producer = index => fixture.archiveRows[index].head.metadata.producer, chip = tag => `<span class="chip">${tag}</span>`;
+    assert.equal(await preview(1).evaluate(element => element.innerHTML), `${below.slice(0, 3).map(chip).join('')}<span class="chip chip-outline">+28</span><span class="cell-sep">${producer(1)}</span>`);
+    assert.equal(await preview(1).getAttribute('title'), below.join(', '));
+    assert.equal(await preview(2).evaluate(element => element.innerHTML), `${chip('tag-2')}<span class="cell-sep">${producer(2)}</span>`);
+    assert.equal(await preview(2).getAttribute('title'), 'tag-2');
+    // The Tags column: every carried tag, and at the bound a last element that is no tag and no control.
+    await chooseTableOption(page, 'Show all columns');
+    const cell = index => rows(page).nth(index).locator('td[data-column-id="Tags"]');
+    assert.deepEqual(await chipTexts(cell(0)), [...bound.map(tag => ['chip', tag]), ['chip chip-outline', 'more…']]);
+    assert.equal(await cell(0).getAttribute('title'), `${bound.join(', ')}\n${note} tag:"name" finds it by any of its tags.`);
+    const more = cell(0).locator('.chip-outline');
+    assert.deepEqual(await more.evaluate(element => [element.tagName, element.getAttribute('title'), element.getAttribute('role'), element.tabIndex, element.closest('a,button') === null]), ['SPAN', note, null, -1, true]);
+    assert.equal(await cell(1).evaluate(element => element.innerHTML), `<span class="cell-chips">${below.map(chip).join('')}</span>`);
+    assert.equal(await cell(1).getAttribute('title'), below.join(', '));
+    assert.equal(await main(page).getByText(/\bof \d+ tags|\ball tags\b|\d+ tags in total/i).count(), 0, 'no total');
+    await context.close();
+  });
+
+  await run('the Search syntax help reads as the owner confirmed it; the note of a bounded result follows it and says "per distinct term"', async () => {
+    const { context, page, fixture } = await scene(undefined);
+    await button(page, 'Search syntax').click();
+    assert.deepEqual(await helpParagraphs(page), SYNTAX_HELP, 'a list without a bounded result shows the paragraphs of the help alone');
+    await page.keyboard.press('Escape');
+    await archiveRead(page, fixture, () => submit(page, '(original source) mode:hybrid'));
+    await counter(page).filter({ hasText: /^1 conversation · all loaded$/ }).waitFor();
+    await button(page, 'Search syntax').click();
+    const bounded = 'This result uses up to 1000 authorized published chunks per distinct term before session deduplication, not a row limit. Its total is exact under those bounded candidate sets. Text also matches whole words in published passages and metadata.';
+    assert.deepEqual(await helpParagraphs(page), [...SYNTAX_HELP, { text: bounded, code: [] }], 'the note is the last paragraph');
+    await context.close();
+  });
+  await run('a row of the list is rendered as it was before the texts of terms: its markup, byte for byte', async () => {
+    // The row shows its last activity as a date of the browser's time zone: the scene names its own, so that the markup
+    // does not depend on the host's.
+    const { context, page } = await sceneAt(DESKTOP, 'light', undefined, { timezoneId: 'UTC' }); await rows(page).first().waitFor(); await idle(page);
+    assert.equal(`${await rows(page).first().evaluate(element => element.outerHTML)}\n`, readFileSync(new URL('./golden/archive-row.html', import.meta.url), 'utf8'));
+    await context.close();
+  });
   await run('the table options menu is keyboard operable, closes on Escape or focus elsewhere and reads nothing', async () => {
     const { context, page, fixture } = await scene(fixture => { fixture.archiveRowCount = 3; });
     const trigger = button(page, 'Conversations table options'), menu = page.getByRole('menu', { name: 'Conversations table options', exact: true }), before = fixture.calls.length;
@@ -378,7 +429,7 @@ try {
     fixture.archiveRows = []; await submit(page, 'project:"atlantis"'); await listState(page, 'empty').waitFor();
     assert.equal(await main(page).getByRole('button', { name: 'Search syntax', exact: true }).count(), 1, 'one Search syntax control');
     await listState(page, 'empty').getByRole('button', { name: 'Show search syntax', exact: true }).click();
-    assert.match(await page.locator('.expression-help-content:visible').innerText(), /NOT text/); await page.keyboard.press('Escape');
+    assert.match(await page.locator('.expression-help-content:visible').innerText(), /NOT term/); await page.keyboard.press('Escape');
     fixture.archiveFailure = 'Synthetic archive outage'; await button(page, 'Refresh archive').click();
     const notice = main(page).getByRole('alert').filter({ hasText: 'Synthetic archive outage' }); await notice.waitFor();
     await notice.getByRole('button', { name: 'Connection details', exact: true }).click();

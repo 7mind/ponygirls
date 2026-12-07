@@ -235,12 +235,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     * invalid, and a table grown across the bound, since the first ask refuse the start by it, and its transaction
     * rolls back, with what its migrations did. It reads what is committed when it is made, since the phase runs at
     * READ COMMITTED. No lock is taken for it. Every start holds the table from migration 002's `CREATE INDEX IF NOT
-    * EXISTS ch_search_fts` on in `SHARE` mode, and from migration 028's `ALTER TABLE` on exclusively, both to the end
-    * of its transaction (observed in `pg_locks` with the statements of the migration files in psql, on a database
-    * that had them, PostgreSQL 18.7): a drop of the index, a concurrent build of it and a write of a search row by
-    * another transaction can complete after the first ask only until migration 002 has its lock. Those locks, which
-    * are not the gate's, keep all three out between the second ask and the build: without them what remains there
-    * is two consecutive statements of one transaction. So the bound is of the table as the second ask measures it.
+    * EXISTS ch_search_session` on in `SHARE` mode, and from migration 028's `ALTER TABLE` on exclusively, both to the
+    * end of its transaction (observed in `pg_locks` with the statements of the migration files, on a database that
+    * had them, PostgreSQL 18.7; OldSearchColumnsTest holds the first): a drop of the index, a concurrent build of it
+    * and a write of a search row by another transaction can complete after the first ask only until migration 002 has
+    * its lock. Those locks, which are not the gate's, keep all three out between the second ask and the build: without
+    * them what remains there is two consecutive statements of one transaction. So the bound is of the table as the
+    * second ask measures it.
     *
     * The index is found by its name and its validity: a valid index of the name with another definition is not
     * detected. The name is the start's own, and the command of the refusal builds the definition a start builds
@@ -435,6 +436,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"039_chunk_vector_nullable.sql")
     migrate(c,"040_embedding_space_change.sql")
     migrate(c,"041_model_readings.sql")
+    // The old search columns (word-search specification R24): the index ch_search_fts goes, both document columns are nullable.
+    migrate(c,"043_old_search_columns.sql")
     migrate(c,"043_text_vectors.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))

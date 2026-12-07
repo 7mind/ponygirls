@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { PLAIN_THEME } from '@ponygirls/pi-ui';
-import { historianOverview, historianStatusView, styleHistorianStatus, styleHistorianJournal } from '../src/presentation.ts';
+import { HistorianPane, REFRESH_MS } from '../src/pane.ts';
+import { historianOverview, styleHistorianStatus } from '../src/presentation.ts';
 import { formatDuration } from '../src/duration.ts';
 
 const theme = { fg: (color, text) => `<${color}>${text}</${color}>`, bold: text => `<bold>${text}</bold>` };
@@ -17,16 +18,8 @@ test('status separates groups and gives errors, coverage and enabled state disti
   assert.match(styleHistorianStatus('Historian OFF (default)', theme), /<muted>Historian OFF/);
   assert.match(styleHistorianStatus('Historian ERROR: invalid preferences', theme), /<error>Historian ERROR/);
 });
-test('journal styling preserves every evidence and qualification line', () => {
-  const text = '# Historian project journal\n\n## Experiment — ongoing\nEpisode e, revision 2\n### objective (reported)\nA claim\n- Evidence ref: session s, entry x, SHA-256 digest\n  - Coverage: truncated';
-  const styled = styleHistorianJournal(text, theme);
-  assert.equal(styled.replace(/<\/?\w+>/g, ''), text);
-  assert.match(styled, /<accent>### objective \(reported\)/);
-  assert.match(styled, /<muted>- Evidence/);
-  assert.match(styled, /<warning>  - Coverage:/);
-});
 
-// Specified Behavioral-Active / Blackbox-Group: the status pane is rendered through the shared facts view.
+// Specified Behavioral-Active / Blackbox-Group: the Status tab of the pane, drawn with the shared facts.
 const HOME = '/home/u';
 const NOW = Date.parse('2026-11-17T12:00:00.000Z');
 const HASH = '4be1c0a97d3f52e86a1b09c4d7f3e2a5b8c6d1e0f9a7b4c3d2e1f0a9b8c7d6e5';
@@ -75,8 +68,17 @@ const failing = Object.freeze({
 const CODES = { text: 1, muted: 2, dim: 3, accent: 4, border: 5, success: 6, warning: 7, error: 8 };
 const colored = (color, text) => `\x1b[38;5;${CODES[color]}m${text}\x1b[39m`;
 const COLORS = { fg: colored, bg: (_color, text) => text, bold: text => text };
-const view = (status, theme) => historianStatusView({ status, text: OBSERVED, home: HOME, nowMs: NOW },
-  { theme, keys: { matches: () => false }, rows: () => 400, requestRender() {}, close() {} });
+const opened = [];
+afterEach(() => { for (const pane of opened.splice(0)) pane.dispose(); });
+/** The pane on its Status tab, in a project without a journal. */
+function view(status, theme) {
+  const pane = new HistorianPane({ tab: 'status', status: { status, text: OBSERVED, home: HOME, nowMs: NOW }, journal: () => null, session: 'session', now: () => NOW,
+    theme, keys: { matches: () => false }, rows: () => 400, refreshEveryMs: REFRESH_MS, requestRender() {}, close() {} });
+  opened.push(pane);
+  return pane;
+}
+/** The title rule up to its fill: the name and the two tabs, the first of them shown. */
+const TITLE = '── Historian   Status   Journal  ';
 const plain = (status, width) => view(status, PLAIN_THEME).render(width);
 /** The value of one labelled fact, unwrapped. */
 const fact = (status, label) => {
@@ -86,7 +88,7 @@ const fact = (status, label) => {
 
 test('the quiet OFF status reads state first, as the specified 120-column pane', () => {
   assert.deepEqual(plain(quiet, 120), [
-    `── Historian ${'─'.repeat(91)} off · global ──`,
+    `${TITLE}${'─'.repeat(71)} off · global ──`,
     '  State      off (global setting) · not capturing this session',
     '  Model      openai-codex/gpt-6.1-sol · medium',
     '  Project    ~/work/flakes/ponygirls',
@@ -96,7 +98,7 @@ test('the quiet OFF status reads state first, as the specified 120-column pane',
     '  Chronicle  upload on → chronicle.example · idle · nothing pending',
     '  Attempts   none this session',
     '─'.repeat(120),
-    '↑↓ scroll  d details  esc close',
+    '↑↓ scroll  d details  tab journal  esc close',
   ]);
 });
 
@@ -107,7 +109,7 @@ test('facts and details fit every supported width for quiet, busy, failing and f
     const facts = pane.render(width);
     assert.equal(visibleWidth(facts[0]), width, `${name} title at ${width}`);
     assert.ok(facts.every(line => visibleWidth(line) <= width), `${name} facts at ${width}`);
-    assert.match(facts[0].replace(/\x1b\[[0-9;]*m/g, ''), /^── Historian ─/, `${name} keeps its name at ${width}`);
+    assert.ok(facts[0].replace(/\x1b\[[0-9;]*m/g, '').startsWith(`${TITLE}─`), `${name} keeps its name and its tabs at ${width}`);
     pane.handleInput('d');
     const details = pane.render(width);
     assert.ok(details.every(line => visibleWidth(line) <= width), `${name} details at ${width}`);
@@ -118,8 +120,8 @@ test('details are the complete earlier status text under the same title', () => 
   const pane = view(quiet, PLAIN_THEME);
   pane.handleInput('d');
   const details = pane.render(400);
-  assert.equal(details[0].startsWith('── Historian ─'), true);
-  assert.equal(details.at(-1), '↑↓ scroll  d facts  esc close');
+  assert.equal(details[0].startsWith(`${TITLE}─`), true);
+  assert.equal(details.at(-1), '↑↓ scroll  d facts  tab journal  esc close');
   // The status styling separates groups with blank lines; no status line may be lost or reworded.
   assert.deepEqual(details.slice(1, -2).map(line => line.trimEnd()).filter(line => line !== ''), OBSERVED.split('\n'));
 });
@@ -203,7 +205,7 @@ test('unknown journal state and unusable upload settings are said, never shown a
 
 test('a configuration fault shows the error alone and asks for attention', () => {
   const lines = plain({ kind: 'fault', message: 'Invalid Historian defaults' }, 80);
-  assert.match(lines[0], /^── Historian ─+ attention ──$/);
+  assert.match(lines[0], /^── Historian {3}Status {3}Journal {2}─+ attention ──$/);
   assert.deepEqual(lines.slice(1, -2), ['  Error  Invalid Historian defaults']);
   assert.ok(view({ kind: 'fault', message: 'Invalid Historian defaults' }, COLORS).render(80)[1].includes(colored('error', 'Invalid Historian defaults')));
 });

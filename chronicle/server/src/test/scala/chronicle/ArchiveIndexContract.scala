@@ -457,6 +457,127 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     s.purge(everything.head.head.id)
     assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.map(_.head.id),everything.drop(1).map(_.head.id))
   }}
+  /** A session of reader a with the tags `own` in its metadata, published with one piece a message: the pieces carry
+    * `generated` between them, in the order given, each at most as many as a piece may (ProblemPassages.maximumTags). */
+  private def tagged(s: ContractStore,title: String,own: List[String],generated: List[String]): UUID = {
+    val groups=generated.grouped(ProblemPassages.maximumTags).toList
+    val base=source(List.tabulate(groups.size.max(1))(piece => s"needle $title piece $piece"))
+    val request=base.copy(metadata=base.metadata.copy(title=title,tags=own))
+    val out=s.archive.ingest("a",request); val taken=claim(s,"a")
+    assertEquals(taken.sessionId,out.sessionId)
+    val pieces=Fragments.split(request.messages)
+    assertEquals(pieces.size,groups.size.max(1),"one piece a message")
+    assert(s.archive.publish(taken,pieces.zipWithIndex.map((chunk,piece) => IndexedChunk(chunk.copy(sessionId=out.sessionId,tags=groups.lift(piece).getOrElse(Nil)),east))))
+    out.sessionId
+  }
+  test("a row carries the first 32 of its session's tags in the port's order, on a page of the list and of a search; tag: selects a session by any of its tags, also one its row does not show, and the order by Tags is by the session's first tag") { withStore { s =>
+    assertEquals(ArchiveRows.shownTags,32,"the port's number, of every store")
+    // The web's bound (web/src/row-tags.ts) is held to the same file by web/tests/row-tags.test.ts.
+    assertEquals(Wire.parse(java.nio.file.Files.readString(java.nio.file.Path.of("tests/archive-row-tags.json"))).hcursor.get[Int]("shownTags"),Right(ArchiveRows.shownTags),"the bound the web is held to")
+    def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
+    // Forty tags: three of the metadata and thirty-seven generated ones, given to the pieces from the last to the first.
+    // In the port's order: Kiwi-00, kiwi-00, kiwi-01 to kiwi-37, zulu. The row shows the first 32, up to kiwi-30.
+    // A fourth tag of the metadata, kiwi-05, is a generated one too: among the first 32, and in the list once.
+    val ownOfLong=List("zulu","kiwi-00","Kiwi-00","kiwi-05"); val generatedOfLong=numbered("kiwi",1 to 37).reverse
+    val long=tagged(s,"long",ownOfLong,generatedOfLong)
+    val shownOfLong=List("Kiwi-00","kiwi-00")++numbered("kiwi",1 to 30)
+    val hiddenOfLong=numbered("kiwi",31 to 37):+"zulu"
+    assertEquals(ArchiveRows.tags(ownOfLong++generatedOfLong),shownOfLong++hiddenOfLong,"the case's own values, in the port's order")
+    val apple=tagged(s,"apple",List("apple"),Nil)
+    val between=tagged(s,"between",Nil,List("kiwi-15"))
+    val exact=tagged(s,"exact",Nil,numbered("melon",0 to 31).reverse)
+    val over=tagged(s,"over",List("nectar-32"),numbered("nectar",0 to 31))
+    val untagged=tagged(s,"untagged",Nil,Nil)
+    val shown=Map(long -> shownOfLong,apple -> List("apple"),between -> List("kiwi-15"),exact -> numbered("melon",0 to 31),over -> numbered("nectar",0 to 31),untagged -> Nil)
+    assertEquals(shown.values.map(_.size).max,32)
+    def list(expression: String,sort: ArchiveSort=ArchiveSort.Tags,direction: SortDirection=SortDirection.Asc): ArchiveResult = browse(s,"a",query(expression,sort,direction,None,100))
+    // What a row carries, on a page of the list and on a page of a search.
+    val listed=list("")
+    // Each tag once, also the one that the metadata and a piece both carry: the row is the first 32 of the session's
+    // list, not what is left of the first 32 stored values.
+    val tagsOfLong=listed.rows.find(_.head.id==long).map(_.tags).getOrElse(Nil)
+    assertEquals((tagsOfLong.size,tagsOfLong.distinct.size,tagsOfLong.count(_=="kiwi-05")),(32,32,1),s"the row of the session whose metadata and pieces both carry kiwi-05: $tagsOfLong")
+    assertEquals(listed.rows.map(row => row.head.metadata.title -> row.tags),listed.rows.map(row => row.head.metadata.title -> shown(row.head.id)),"the list")
+    assertEquals(listed.rows.size,shown.size)
+    val searched=cards(s,"a",ArchiveQuery("",ArchiveSort.Tags,SortDirection.Asc,None,10,false))
+    assertEquals(searched.page,listed,"a search's page is the list's")
+    // The head keeps its metadata's tags, all of them as they are stored, also the one the row does not show.
+    assert(ownOfLong.contains("zulu") && !tagsOfLong.contains("zulu"))
+    for((page,where) <- List(listed -> "the list",searched.page -> "a search"))
+      assertEquals(page.rows.find(_.head.id==long).map(_.head.metadata.tags),Some(ownOfLong),s"the head's metadata keeps its tags, $where")
+    // With a text operand, in every mode: each statement of a store carries the same list.
+    List("needle","mode:semantic needle","mode:lexical needle","needle AND tag:zulu").foreach { expression =>
+      val rows=list(expression).rows
+      assertEquals(rows.find(_.head.id==long).map(_.tags),Some(shownOfLong),expression)
+      assertEquals(cards(s,"a",card(expression)).page.rows.find(_.head.id==long).map(_.tags),Some(shownOfLong),s"$expression, searched")
+    }
+    // tag: reads all of a session's tags: a tag beyond the 32nd selects the session, whose row does not show it.
+    (hiddenOfLong.map(_ -> long)++List("KIWI-37" -> long,"Zulu" -> long,"nectar-32" -> over)).foreach { (tag,session) =>
+      val found=list(s"tag:$tag")
+      assertEquals((found.rows.map(_.head.id),found.total),(List(session),1L),tag)
+      assert(!found.rows.head.tags.exists(TextFold.same(_,tag)),s"the row shows $tag")
+      assertEquals(cards(s,"a",card(s"tag:$tag")).page.rows.map(_.head.id),List(session),s"$tag, searched")
+      assertEquals(list(s"NOT tag:$tag").rows.map(_.head.id).toSet,shown.keySet-session,s"NOT $tag")
+    }
+    assertEquals(list("tag:kiwi-15").rows.map(_.head.id),List(long,between),"a tag that one row shows and that is another's only one")
+    // The port's rule of the field is of the session's whole list, of which the row is the start.
+    val rowOfLong=listed.rows.find(_.head.id==long).get
+    assert(!ArchiveRows.holds(ArchivePredicate.Tag("zulu"),rowOfLong) && ArchiveRows.holds(ArchivePredicate.Tag("zulu"),rowOfLong.copy(tags=shownOfLong++hiddenOfLong)))
+    // The order by Tags is by the session's first tag, which its row shows: a session with more tags than a row
+    // carries stands where its first tag does, and one without a tag last in both directions.
+    val ascending=List(apple,long,between,exact,over,untagged)
+    assertEquals(listed.rows.map(_.head.id),ascending,"ascending")
+    assertEquals(list("",ArchiveSort.Tags,SortDirection.Desc).rows.map(_.head.id),ascending.init.reverse:+untagged,"descending")
+    for(direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val page=list("",ArchiveSort.Tags,direction).rows
+      assertEquals(page.map(_.head.id),page.sorted(using ArchiveRows.ordering(ArchiveSort.Tags,direction)).map(_.head.id),s"$direction, by the port's ordering of the rows returned")
+      assertEquals(all(s,"",ArchiveSort.Tags,direction,1).map(row => row.head.id -> row.tags),page.map(row => row.head.id -> row.tags),s"$direction, a row a page")
+    }
+    assertEquals(ArchiveRows.key(ArchiveSort.Tags,rowOfLong),Some(ArchiveRows.Key.Text("kiwi-00")))
+  }}
+  test("beside a term of several items, tag: selects a session by a tag its row does not show and NOT tag: leaves it out, in every mode; the rows carry the first 32 of their sessions' tags") { withStore { s =>
+    def numbered(name: String,numbers: Range): List[String] = numbers.map(number => f"$name-$number%02d").toList
+    // Every piece of `tagged` holds «needle» and «piece»: typed together they are one term of two items, which every
+    // session here holds in one piece.
+    val term="needle piece"
+    assertEquals(ArchiveExpression.parse(term).terms.map(_.items),List(List("needle","piece")))
+    // Forty tags, of which the row shows kiwi-01 to kiwi-32; thirty-three; exactly thirty-two; one.
+    val ownOfLong=List("zulu","yam"); val generatedOfLong=numbered("kiwi",1 to 38).reverse
+    val long=tagged(s,"long",ownOfLong,generatedOfLong)
+    val over=tagged(s,"over",List("nectar-32"),numbered("nectar",0 to 31))
+    val exact=tagged(s,"exact",Nil,numbered("melon",0 to 31).reverse)
+    val few=tagged(s,"few",List("apple"),Nil)
+    val whole=Map(long -> ArchiveRows.tags(ownOfLong++generatedOfLong),over -> ArchiveRows.tags("nectar-32"::numbered("nectar",0 to 31)),exact -> numbered("melon",0 to 31),few -> List("apple"))
+    val shown=whole.view.mapValues(ArchiveRows.shown).toMap
+    assertEquals((whole(long).size,shown(long),whole(over).size,shown(over).size),(40,numbered("kiwi",1 to 32),33,32))
+    val hidden=List("zulu" -> long,"yam" -> long,"kiwi-33" -> long,"KIWI-38" -> long,"nectar-32" -> over)
+    for((tag,session) <- hidden) assert(!shown(session).exists(TextFold.same(_,tag)) && whole(session).exists(TextFold.same(_,tag)),s"$tag is a tag of its session that the row does not show")
+    def list(expression: String): ArchiveResult = browse(s,"a",query(expression,ArchiveSort.Tags,SortDirection.Asc,None,100))
+    def tagsOf(rows: List[ArchiveRow]): List[(UUID,List[String])] = rows.map(row => row.head.id -> row.tags)
+    // The term alone selects the four sessions in every mode, each row with the first 32 of its tags.
+    val modes=List("","mode:semantic ","mode:lexical ")
+    for(mode <- modes) {
+      val rows=list(mode+term).rows
+      assertEquals(rows.map(_.head.id).toSet,whole.keySet,mode+term)
+      assertEquals(tagsOf(rows),rows.map(row => row.head.id -> shown(row.head.id)),mode+term)
+    }
+    // tag: beside the term, before it, inside its run and after a written AND: the session's whole list decides.
+    val forms=List[String => String](tag => s"$term tag:$tag",tag => s"tag:$tag $term",tag => s"needle tag:$tag piece",tag => s"$term AND tag:$tag")
+    for((tag,session) <- hidden; mode <- modes; form <- forms) {
+      val expression=mode+form(tag)
+      val found=list(expression)
+      assertEquals((tagsOf(found.rows),found.total),(List(session -> shown(session)),1L),expression)
+      assertEquals(tagsOf(cards(s,"a",card(expression)).page.rows),List(session -> shown(session)),s"$expression, searched")
+    }
+    // NOT tag: leaves that session out and no other.
+    for((tag,session) <- hidden; mode <- modes) {
+      val expression=s"$mode$term NOT tag:$tag"
+      val rest=list(expression).rows
+      assertEquals(rest.map(_.head.id).toSet,whole.keySet-session,expression)
+      assertEquals(tagsOf(rest),rest.map(row => row.head.id -> shown(row.head.id)),expression)
+      assertEquals(cards(s,"a",card(expression)).page.rows.map(_.head.id).toSet,whole.keySet-session,s"$expression, searched")
+    }
+  }}
   test("a stored start that the time rule of search does not place is to the archive the instant the JVM reads of it: a head whose last timestamp it is is listed, ordered and bounded by that instant, for its owner, for a reader it is shared with and beside a reader of another corpus, and no page fails") { withStore { s =>
     // The year 0000 and a year with a sign, an offset of 16 hours or more, a second 60 with a fraction, the last instant of
     // the JVM: starts that a release before the start's domain stored (ContractStore.ingestLegacy).
@@ -703,6 +824,76 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val titled=s.archive.ingest("a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="quartz ledgerbook"))).sessionId
     val byTitle=cards(s,"a",card("quartz"))
     assertEquals(byTitle.evidence.find(_.sessionId==titled).map(_.matches),Some(Nil))
+  }}
+
+  // The two cases below hold what every store keeps of a term (owner decisions Q111 and Q112): the items that are typed
+  // together without a written operator are one text operand, whose words select a session only where one piece or one
+  // metadata value holds every item. Their words are in small letters, no stemmer changes them and no stop list holds
+  // them. What a quoted item asks beyond its words (a phrase) is a backend's.
+  test("specified: the words of a term select a session that holds every item in one piece or one metadata value, and a written AND asks for each word by itself") { withStore { s =>
+    val window=filler(s)
+    val together=publish(s,"a",source(List("the zinc stands before the copper")),_ => far)
+    val apart=publish(s,"a",source(List("copper in one piece","zinc in another")),_ => far)
+    val phrase=publish(s,"a",source(List("a copper zinc alloy")),_ => far)
+    val titled=publish(s,"a",source(List("unrelated")).copy(metadata=Fixtures.snapshot().metadata.copy(title="zinc beside copper")),_ => far)
+    val one=publish(s,"a",source(List("copper alone")),_ => far)
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    def view(id: UUID): Option[ContentView] = Option(s.archive.session("a",id).view)
+    assertEquals(selected(s,window,"copper zinc"),Map(together -> view(together),phrase -> view(phrase),titled -> Option(ContentView(1,None))),"every item in one piece, or in one metadata value: not the session that holds them in two pieces")
+    assertEquals(selected(s,window,"zinc copper").keySet,Set(together,phrase,titled),"in any order")
+    assertEquals(selected(s,window,"copper AND zinc").keySet,Set(together,apart,phrase,titled),"each word by itself")
+    assertEquals(selected(s,window,"copper zinc OR copper").keySet,Set(together,apart,phrase,titled,one))
+    assertEquals(selected(s,window,"copper AND NOT (copper zinc)").keySet,Set(apart,one))
+    val quoted=selected(s,window,"\"copper zinc\"").keySet
+    assert(quoted(phrase) && !quoted(apart) && !quoted(one),quoted.toString)
+    assertEquals(selected(s,window,"mode:lexical copper zinc").keySet,Set(together,apart,phrase,titled),"mode:lexical: every item an operand, as before")
+    val page=browse(s,"a",card("copper zinc"))
+    assertEquals((page.total,page.textScope,page.annChunkLimitPerOperand,page.relevanceOrdered),(4L,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true))
+    // One vector a term, found by the term's text: the read fails without it, and needs no vector of an item.
+    val q=card("copper zinc"); val parsed=ArchiveExpression.parse(q.expression)
+    assertEquals(parsed.textOperands,List("copper zinc"))
+    assertEquals(intercept[DomainError](s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper",east),ArchiveVector("zinc",east)))).code,"unavailable")
+    assertEquals(s.archiveIndex.browse("a",q,parsed,List(ArchiveVector("copper zinc",east))).total,4L)
+  }}
+  test("specified: a metadata value that holds one item of a term and no other is no word match of the term") { withStore { s =>
+    val window=filler(s)
+    def titled(title: String,text: String): UUID = publish(s,"a",source(List(text)).copy(metadata=Fixtures.snapshot().metadata.copy(title=title)),_ => far)
+    // A title with the first item and nothing else of the term anywhere; a title with one item and a piece with the
+    // other; a title with both.
+    val one=titled("copper ledger","unrelated"); val split=titled("copper notes","the zinc inside"); val whole=titled("zinc beside copper","unrelated")
+    assertEquals(selected(s,window,"absent"),Map.empty[UUID,Option[ContentView]],"the window selects the filler alone")
+    assertEquals((selected(s,window,"copper").keySet,selected(s,window,"zinc").keySet),(Set(one,split,whole),Set(split,whole)))
+    assertEquals(selected(s,window,"copper zinc"),Map(whole -> Option(ContentView(1,None))),"one metadata value, or one piece, holds every item")
+    assertEquals(selected(s,window,"zinc copper").keySet,Set(whole))
+    assertEquals(selected(s,window,"copper AND zinc").keySet,Set(split,whole))
+  }}
+  test("specified: a term has one place of evidence, in the piece of the lowest ordinal that holds all its items: the first item, in typed order, that stands there; the operand shown is the term's text") { withStore { s =>
+    val request=source(List("copper bridge","zinc then copper","copper zinc"))
+    val id=publish(s,"a",request)
+    val published=s.archive.session("a",id).view
+    def matches(expression: String): List[ArchiveSourceMatch] = cards(s,"a",card(expression)).evidence.find(_.sessionId==id).get.matches
+    def place(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(published,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
+    val term=matches("copper zinc")
+    assertEquals(term.head,place("copper zinc",1,10,16),"the first piece that holds both words, and the first item's place in it")
+    assertEquals(term.size,ArchiveSearchPolicy.maximumMatches)
+    assert(term.tail.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc" && found.view==published && found.span.messageId!="m1"),term.toString)
+    assertEquals(matches("zinc copper").head,place("zinc copper",1,0,4),"the first item in typed order")
+    assertEquals(matches("copper AND zinc"),List(place("copper",0,0,6),place("zinc",1,0,4)),"written operators keep making terms of their own, a place each")
+    assertEquals(matches("copper zinc OR bridge"),List(place("copper zinc",1,10,16),place("bridge",0,7,13)),"one place a term, in the terms' order")
+    val semantic=matches("mode:semantic copper zinc")
+    assert(semantic.nonEmpty && semantic.forall(found => found.kind==ArchiveMatchKind.Semantic && found.operand=="copper zinc"),semantic.toString)
+    // Two terms of one text and other items are told apart: each has its place, under the text they share.
+    val twice=matches("(copper zinc) OR \"copper zinc\"")
+    assertEquals(twice.map(found => (found.kind,found.operand)),List.fill(2)((ArchiveMatchKind.Literal,"copper zinc")))
+    assertEquals(twice.head,place("copper zinc",1,10,16))
+    // A session that holds the words in two pieces is no word match of the term. Its pieces lie in the term's window, as
+    // every piece of a corpus smaller than a window does: the window selects it, and it has no word place.
+    val apart=publish(s,"a",source(List("copper in one piece","zinc in another")))
+    val both=cards(s,"a",card("copper zinc"))
+    assertEquals(both.page.rows.map(_.head.id).toSet,Set(id,apart))
+    assertEquals(both.page.rows.find(_.head.id==apart).map(row => row.matchedView==row.publishedView),Some(true))
+    assertEquals(both.evidence.find(_.sessionId==apart).map(_.matches.map(_.kind).distinct),Some(List(ArchiveMatchKind.Semantic)))
+    assertEquals(cards(s,"a",card("copper AND zinc")).evidence.find(_.sessionId==apart).map(_.matches.map(found => (found.kind,found.operand))),Some(List((ArchiveMatchKind.Literal,"copper"),(ArchiveMatchKind.Literal,"zinc"))))
   }}
 
   test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>
