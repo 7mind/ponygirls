@@ -130,10 +130,11 @@ What a call counts of its writes:
   found, the entries that the one it leaves has not: each label that is gone, and its place in the queue where that
   changes. A deleted document counts all its entries.
 
-**Bytes are the library's own bound**, since the runtime counts none: `RetrievalLimits.unitBytes`, in production
-32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the documents and pages that the library's
-calls write in one unit, by an upper estimate, and is counted for the unit over all its views and indexes. What the
-caller writes besides is not in it.
+**Bytes are the index's own bound**, since the runtime counts none: `RetrievalLimits.unitBytes`, in production
+32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the sources' documents and the pages that
+the calls of an index write in one unit, by an upper estimate, and is counted for the unit over all the views and
+indexes of the library. It is of the index's own writes: the document of an adoption in the ledger is not in it,
+and neither is what the caller writes besides.
 
 With C the chunks of a source, P its pages of chunks (391 for 100 000 small chunks), Q = ⌈C/64⌉ its pages of vectors
 (1 563 at the most), A the labels of its audience and E = 2 + A (3 without a label), a call writes and deletes:
@@ -154,12 +155,13 @@ With C the chunks of a source, P its pages of chunks (391 for 100 000 small chun
 
 ### The room of one source
 
-**A source that is projected can always be removed, purged, and replaced by a projection as large, each in one
-unit.** A stored source that no unit can take away is not acceptable: a purge is how data is taken out on request.
-So a projection (`put`, and each source of `putAll`) is refused `unit-too-large`, before its first write, unless a
-unit of the store has the room its source needs: what the largest call about the source can come to declare while
-the source is projected with audiences of no more labels and heads of no more pages, of chunks and of their jobs'
-vectors. For a source of A labels whose head is P pages of chunks and whose job's vectors are Q pages, the room is:
+**What a projection admits can always be removed and purged, each in one unit, and replaced by a projection as
+large as far as documents and index entries go.** A stored source that no unit can take away is not acceptable: a
+purge is how data is taken out on request. So a projection (`put`, and each source of `putAll`) is refused
+`unit-too-large`, before its first write, unless a unit of the store has the room its source needs: what the
+largest call about the source can come to declare while the source is projected with audiences of no more labels
+and heads of no more pages, of chunks and of their jobs' vectors. For a source of A labels whose head is P pages of
+chunks and whose job's vectors are Q pages, the room is:
 
 - **documents: 1 + 3 P + 2 Q**
 - **index entries: the greater of 4 + A + 3 P + 2 Q and 3 + 2 A + 3 P + Q**
@@ -186,13 +188,14 @@ chunks of three heads, so its purge is more than two halves. The rule here is th
 themselves, and nothing beside: under a store whose unit is 18 documents and 39 index entries the suite makes both,
 and the purge of the largest document is 18 documents, the replacement over a parked head 39 index entries.
 
-The room is of documents and index entries, which is what bounds a unit. A unit's bytes need none: a removal writes
-a smaller document and a purge none, and a replacement as large writes what the projection wrote. **One bound is
-not covered, and it is not a unit's.** A source's document comes to hold its head again, as the indexed one and in
-its publication, with the publication's own fields: a few kilobytes at the most. A source whose document is within
-that of what a document holds (16 MiB) is projected, and then a call that makes its document grow so fails
-`unit-too-large`: its publication, or the projection that makes a head indexed that was projected while its owner
-refused. It is removed and purged all the same.
+The room is of documents and index entries, and the rule is not extended to bytes. A removal and a purge need
+none: a removal writes a smaller document than the projection wrote, and a purge writes none. **A replacement can
+be refused for its bytes**, `unit-too-large`. The document it writes also holds the source's publication (its
+version, its owners and a number for each page of its chunks) and, beside a parked head, the head that was indexed
+before: it is larger than the document of the first projection. With the new chunks it can be beyond the index's
+bound of a unit's bytes, and by itself beyond what a document holds (16 MiB), as the document that a publication
+writes can be. A replacement that is refused so is made as a removal and a projection, in two units: after the
+removal the document holds no publication and no earlier head.
 
 The largest audience of one source under the production bounds (25 000 documents and 100 000 index entries a unit):
 
@@ -219,10 +222,10 @@ What exceeds under the production bounds, and what its caller does:
 - **`putAll` beyond 12 500 small new sources, `purgeAll` beyond 8 333 small ones:** the caller gives fewer a unit (the
   port gives a purge no steps).
 - **A source beyond its room** cannot be projected on this store: its caller gives it fewer labels, or fewer chunks.
-  Every source that is projected can be removed, purged and replaced.
+  Every source that is projected can be removed and purged, and replaced as far as documents and index entries go.
 - **A source by its bytes:** a new head whose chunks are more than 32 MiB cannot be projected on this store; an
   acceptance of more than 32 MiB of vectors (about 2 080 of 4 000 dimensions) is refused, and a worker's batch is at
-  most 1 024.
+  most 1 024. A replacement that is refused for its bytes is made as a removal and a projection, in two units.
 
 Beside the bound of a unit, one document holds 16 MiB (`MongoStore.DocumentBytes`): a source whose audience,
 attributes and owners (with a number for each page of its chunks) do not fit its document is refused
@@ -351,7 +354,7 @@ where PostgreSQL and ClickHouse fail with an `IllegalStateException`.
 
 A refusal of the port is a `RetrievalError`. The store's own failures reach a caller as the runtime raises them: the
 four classes every storage port names (`ponygirls.storage.StorageFailure`: `unit-too-large`, also from the unit's
-count and from the library's count of bytes; `unit-too-long`; `conflict-with-writer`; `outcome-unknown`), the
+count and from the indexes' count of bytes; `unit-too-long`; `conflict-with-writer`; `outcome-unknown`), the
 runtime's own (`MongoFailure`: `store-unavailable`, `store-fault`, `store-layout`, `stored-row`) and those of its
 admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its code. After each of them but
 `outcome-unknown` nothing of the unit exists.
@@ -361,10 +364,10 @@ admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its cod
 - No index of words, and a query's id prefixes are ignored ("Search rules"): ClickHouse has the server's text index
   over the words and reads the sources under a query's prefixes.
 - A unit is bounded by what its calls declare to it ("The bound of a unit"): `putAll` beyond 12 500 small new sources
-  and `purgeAll` beyond 8 333 fail `unit-too-large`. A source is projected only where a unit has the room to remove,
-  purge and replace it ("The room of one source"): one of more than 49 998 audience labels (fewer by its pages), or
-  of more than 32 MiB of chunks, cannot be projected. ClickHouse bounds a unit by its engine's block and a source's
-  audience by nothing.
+  and `purgeAll` beyond 8 333 fail `unit-too-large`. A source is projected only where a unit has the room, in
+  documents and index entries, to remove, purge and replace it ("The room of one source"): one of more than 49 998
+  audience labels (fewer by its pages), or of more than 32 MiB of chunks, cannot be projected. ClickHouse bounds a
+  unit by its engine's block and a source's audience by nothing.
 - Audience, attributes and owners are kept as written, in the source's document, which holds 16 MiB; ClickHouse keeps
   digests of them, which always fit and are exact up to SHA-256. A chunk's text of any size the unit admits is kept
   (cut over pages); a chunk whose distinct words do not fit a page of 8 MiB is refused.
@@ -437,9 +440,10 @@ own.
     replaced in each of its states, removed and purged, each in one unit, and one entry more refused; for three
     shapes of source under a store whose unit is exactly their room, through four kinds of index, every call about
     the document that names the most, and three hundred calls taken by chance, none refused; a source whose document
-    names a larger earlier job; and, without a server, that the room is closed, on what the calls leave of a
-    document and on what they count, over 20 000 histories taken by chance); the entries that a call deletes; one
-    count for the views, the indexes, the ledger and the caller's own writes of a unit; the library's bytes of a
+    names a larger earlier job; a replacement that is refused for its bytes and made as a removal and a
+    projection; and, without a server, that the room is closed, on what the calls leave of a document and on what
+    they count, over 20 000 histories taken by chance); the entries that a call deletes; one
+    count for the views, the indexes, the ledger and the caller's own writes of a unit; the indexes' bytes of a
     unit; a call that is refused, of which nothing is counted.
   - `MongoPollSuite`: a poll beside a held unit that writes, a job taken between the look and the unit, two stores
     that poll one index, the look against the claim, a lease at its own instant, instants that microseconds do not

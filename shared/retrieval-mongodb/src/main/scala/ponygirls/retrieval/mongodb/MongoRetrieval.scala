@@ -46,8 +46,9 @@ final case class PreferenceDocuments(collection: String, prefix: String, key: St
   * entries a unit may write is no bound of the library: it is the store's (`MongoLimits.unitDocuments`,
   * `unitIndexEntries`), held by the unit, to which every call declares what it writes.
   *
-  * @param unitBytes the most bytes of the documents that the library's calls write in one unit, by an upper estimate
-  *   of their encoding: counted for the unit, whichever of the library's views and indexes the calls are made through
+  * @param unitBytes the most bytes of the sources' documents and the pages that the calls of an index write in one
+  *   unit, by an upper estimate of their encoding: counted for the unit, whichever of the library's views and indexes
+  *   the calls are made through. The document of an adoption in the ledger is not counted
   * @param pageChunks the most chunks a page of chunks holds
   * @param pageBytes the most bytes a page of chunks has, by an upper estimate of its encoding; at most what a document
   *   may hold (`MongoStore.DocumentBytes`). A chunk whose text does not fit is cut over several pages */
@@ -122,11 +123,14 @@ object RetrievalLimits {
   * store's bound of a unit (`MongoLimits.unitDocuments`, `unitIndexEntries`; production's are 25 000 and 100 000);
   * the unit is to be abandoned, as after any failed call; nothing of a call that is refused is counted, so a caller
   * that goes on with the unit has what the unit had counted before. A write of the caller that the caller does not
-  * declare is counted by nobody. Beside it the library bounds the bytes of what its own calls write in a unit
-  * (`limits.unitBytes`), counted for the unit over all its views and indexes, with the same failure.
+  * declare is counted by nobody. Beside it the index bounds the bytes of the sources' documents and the pages that
+  * its calls write in a unit (`limits.unitBytes`), counted for the unit over all the views and indexes of the
+  * library, with the same failure; the document of an adoption in the ledger is not in that count.
   *
-  * '''The room of one source.''' A source that is projected can always be removed, purged, and replaced by a
-  * projection as large, each in one unit. So a projection is refused `unit-too-large`, before its first write,
+  * '''The room of one source.''' What a projection admits can always be removed and purged, each in one unit, and
+  * replaced by a projection as large as far as documents and index entries go; the rule is not of bytes, and a
+  * replacement that is refused for its bytes (its document holds the publication beside the new head) is made as a
+  * removal and a projection, in two units. So a projection is refused `unit-too-large`, before its first write,
   * unless a unit of the store has the room its source needs (`SourceDoc.need`): what the largest call about the
   * source can come to declare while it is projected with audiences of no more labels and heads of no more pages, of
   * chunks and of their jobs' vectors. For a source of A labels whose head is P pages of chunks and whose job's

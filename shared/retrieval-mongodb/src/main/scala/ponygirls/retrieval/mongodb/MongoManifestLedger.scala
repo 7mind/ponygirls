@@ -57,7 +57,8 @@ final class MongoManifestLedger(val namespace: String) {
   /** The ledger inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
     * Nothing here opens or ends a unit. An adoption writes one document, which it declares to the unit before
     * (one document, one index entry, counted with what the library's other calls write in the unit:
-    * [[UnitCounts]]). */
+    * [[UnitCounts]]). Its bytes are counted by nobody: the bound of a unit's bytes is an index's, of the index's own
+    * writes (`RetrievalLimits.unitBytes`). */
   def on(unit: WriteUnit): ManifestLedger = new ManifestLedger {
     def current: Option[AdoptedManifest] = MongoManifestLedger.this.current(unit)
     def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): AdoptedManifest = {

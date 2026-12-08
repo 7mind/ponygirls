@@ -12,9 +12,10 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
   * unit's: what each call declares to it, that the declarations of every view and of the caller add up, and that a
   * call beyond the store's bound of a unit fails `unit-too-large` before its first write, at the production bounds
   * where the refusal costs little and at small ones elsewhere. A projection is admitted only where a unit has the
-  * room its source needs to be removed, purged and replaced; that this room is closed is also held without the
-  * server, over many histories of one document. The count of bytes is the library's, for a unit. Each case that
-  * uses the server has a database of its own. */
+  * room, in documents and index entries, that its source needs to be removed, purged and replaced; that this room
+  * is closed is also held without the server, over many histories of one document. The count of bytes is of the
+  * indexes' own writes, for a unit, and the room is not of bytes. Each case that uses the server has a database of
+  * its own. */
 final class MongoBoundsSuite extends ServerSuite {
   import ControlledFixtures.{profile, provenance, source, vector}
   private val Window = CandidatePolicy.candidatesPerLeg
@@ -112,7 +113,7 @@ final class MongoBoundsSuite extends ServerSuite {
     opened.backend.consistent()
   }
 
-  database.test("a projection leaves its source removable, purgeable and replaceable by one as large, each in one unit: where a unit of the store is 18 documents and 39 index entries, the largest source a projection admits has ten labels and five pages of chunks, and one label more, or one page more, is refused and nothing of it is written; that source is replaced by one as large while it is new, after its removal, while it is published, while its owner refuses and when the owner allows again, and it is purged; the two largest calls about it are a unit of the store each, its purge where its document names the most, which is 18 documents, and its replacement over a parked head whose job was superseded, which is 39 index entries") { db =>
+  database.test("a projection leaves its source removable and purgeable, each in one unit, and replaceable by one as large as far as documents and index entries go: where a unit of the store is 18 documents and 39 index entries, the largest source a projection admits has ten labels and five pages of chunks, and one label more, or one page more, is refused and nothing of it is written; that source is replaced by one as large while it is new, after its removal, while it is published, while its owner refuses and when the owner allows again, and it is purged; the two largest calls about it are a unit of the store each, its purge where its document names the most, which is 18 documents, and its replacement over a parked head whose job was superseded, which is 39 index entries") { db =>
     val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
     val backend = new MongoBackend(db, bounded(db, 18, 39))
     // A chunk a page: a head of five chunks is five pages of chunks, and its job's vectors are one page.
@@ -170,7 +171,7 @@ final class MongoBoundsSuite extends ServerSuite {
     backend.consistent()
   }
 
-  database.test("whatever a source of the largest size goes through, each call about it fits a unit of its own: for a source of many pages of chunks, for one of more pages of vectors and for one without chunks, each under a store whose unit is exactly the room of that source, through four indexes over the same documents (with a profile and without, account-controlled and not), one label more is refused; where the source's document names the most, the pages of three such heads' chunks and of two such jobs' vectors, its purge is every document of a unit, its replacement every index entry, and its removal, its publication, its attribution and its projection as large through each index, while the owner refuses and when the owner allows, are admitted; and of three hundred calls taken by chance none is refused for the size of its unit, and no document names more pages") { db =>
+  database.test("whatever a source of the largest size goes through, each call about it fits a unit of its own by its documents and index entries: for a source of many pages of chunks, for one of more pages of vectors and for one without chunks, each under a store whose unit is exactly the room of that source, through four indexes over the same documents (with a profile and without, account-controlled and not), one label more is refused; where the source's document names the most, the pages of three such heads' chunks and of two such jobs' vectors, its purge is every document of a unit, its replacement every index entry, and its removal, its publication, its attribution and its projection as large through each index, while the owner refuses and when the owner allows, are admitted; and of three hundred calls taken by chance none is refused for the size of its unit, and no document names more pages") { db =>
     val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
     // Labels, chunks, and the chunks a page holds: five pages of chunks and one of vectors; one page of chunks and three of vectors; none.
     List((10, 5, 1), (4, 130, 256), (12, 0, 256)).zipWithIndex.foreach { case ((audience, chunks, pageChunks), shape) =>
@@ -472,7 +473,38 @@ final class MongoBoundsSuite extends ServerSuite {
     backend.consistent()
   }
 
-  database.test("with a small bound of index entries, and small bounds of the library's bytes: a source's labels, a head's pages, a head's text and the vectors of an acceptance are refused beyond them and written within them; the bytes of a unit are counted over its views, and another unit begins at nothing") { db =>
+  database.test("what a projection admits is removed and purged, each in one unit, and replaced as far as documents and index entries go: under a store whose unit is exactly the room of the source, six documents and ten index entries, and an index whose bound of a unit's bytes is 8 000, a source of a version of 2 000 characters and a chunk of 4 000 is projected and published, and its replacement by a source as large is refused for its bytes, since the source's document holds the publication's version beside its own; the replacement is made as a removal and a projection, in two units; through an index of the production's bytes the replacement is one unit; and the source is purged in one unit") { db =>
+    val backend = new MongoBackend(db, bounded(db, 6, 10))
+    val (tight, wide) = (backend.adapter("bytes", Some(profile), Window, None, production.copy(unitBytes = 8000)), backend.adapter("bytes", Some(profile), Window, None, production))
+    def unit[A](through: MongoRetrieval)(work: RetrievalUnit => A): A = backend.store.write(opened => work(through.on(opened)))
+    def version(letter: Char): SourceProjection = source("one", s"$letter$letter$letter " * 1000, Set("reader")).copy(version = letter.toString * 2000)
+    def published(): Unit = {
+      val claim = unit(tight)(_.claim(600, Instant.now())).getOrElse(fail("no job is due"))
+      unit(tight)(_.accept(claim, 0, List(vector)))
+      unit(tight)(_.publish(claim))
+    }
+    def held: (Long, (Int, Int, Int), Vector[String]) = (backend.store.read(_.head), stored(db), backend.sources("bytes").map(_._2.version.take(1)))
+    unit(tight)(_.put(version('a')))
+    published()
+    // The replacement's document has two versions of 2 000 characters, its own and the publication's, and its page a chunk of 4 000.
+    val before = held
+    assertEquals(intercept[StorageFailure](unit(tight)(_.put(version('b')))).failureClass, StorageFailureClass.UnitTooLarge)
+    assertEquals(held, before)
+    // In two units: the removal, which writes the document without its publication, and the projection.
+    unit(tight)(_.remove("one"))
+    assertEquals(stored(db), (1, 0, 1))
+    unit(tight)(_.put(version('b')))
+    published()
+    assertEquals(held._3, Vector("b"))
+    // Where bytes do not bound it, the replacement is one unit of the store, whose unit is the room of the source.
+    backend.counted(wide, 6, 10)(_.put(version('c')))
+    assertEquals((stored(db), held._3), ((1, 2, 1), Vector("c")))
+    backend.counted(tight, 5, 7)(_.purge("one"))
+    assertEquals(stored(db), (0, 0, 0))
+    backend.consistent()
+  }
+
+  database.test("with a small bound of index entries, and small bounds of an index's bytes: a source's labels, a head's pages, a head's text and the vectors of an acceptance are refused beyond them and written within them; the bytes of a unit are counted over its views, and another unit begins at nothing") { db =>
     val backend = new MongoBackend(db, bounded(db, 25000, 40))
     def under(limits: RetrievalLimits): Opened = new Opened(backend, limits, None)
     def paged(id: String, chunks: Int): SourceProjection = source(id, "", Set("reader", "writer")).copy(chunks = (0 until chunks).map(n => InputChunk(s"c$n", s"alpha $n", provenance)).toList)

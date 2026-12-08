@@ -45,8 +45,9 @@ private[mongodb] final case class Change(key: String, old: Option[SourceDoc], ne
   * asks the unit in this way. A batch that writes more than its largest source needs declares what it writes, and no
   * more. Where the caller has declared writes of its own in the unit, the room is asked for beside them.
   *
-  * '''Bytes''' are the library's own count, since the runtime counts none: of the documents and pages that its calls
-  * write, by an upper estimate. What the caller writes besides is not in it. */
+  * '''Bytes''' are counted here, since the runtime counts none: of the sources' documents and the pages that the
+  * calls of the indexes write, by an upper estimate, each call holding the count against its own index's bound. The
+  * document of an adoption in the ledger, the layout's number and what the caller writes besides are not in it. */
 private[mongodb] object UnitCounts {
   private final class Counted { var bytes = 0L; var documents = 0L; var entries = 0L; var needDocuments = 0L; var needEntries = 0L }
   private val units = new java.util.WeakHashMap[WriteUnit, Counted]
@@ -120,10 +121,11 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     * one for each page; and the bytes of the documents and pages that are written. `unit-too-large` also for a
     * source's document beyond what a document holds.
     *
-    * `projection`: the changes are projections of their sources. Each must leave its source removable, purgeable
-    * and replaceable by a projection as large, each in one unit: the unit is held to have the room that the largest
-    * of the documents they leave needs ([[SourceDoc.need]]), and refuses the call where it has not. No other call
-    * makes that room greater, so none asks for it. */
+    * `projection`: the changes are projections of their sources. Each must leave its source removable and
+    * purgeable, each in one unit, and replaceable by a projection as large as far as documents and index entries go:
+    * the unit is held to have the room that the largest of the documents they leave needs ([[SourceDoc.need]]), and
+    * refuses the call where it has not. No other call makes that room greater, so none asks for it. The room is not
+    * of bytes. */
   private def make(changes: Vector[Change], projection: Boolean = false): Unit = {
     val effective = changes.filterNot(_.nothing)
     if (effective.nonEmpty) {
