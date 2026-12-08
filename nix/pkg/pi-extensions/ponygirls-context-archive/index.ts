@@ -14,6 +14,7 @@ import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS, type Searc
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, createArchiveSettingsControllerWith, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
 import { stripStaleThinking } from "./src/stale-thinking.ts";
+import { decidePass, firstChanged, latestAnswer, markBefore, markRoom, type Pass } from "./src/cache-mark.ts";
 
 export const PREFERENCE_FILENAME = "context-archive.json";
 export const BADGE_KEY = "context-archive";
@@ -153,6 +154,10 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
   let visible = false;
   /** The branch a `context` handler read, when the request ended ON there: for the `context_with_system` handler of the same request, which empties it. */
   let handedOver: SessionEntry[] | null = null;
+  /** The cache mark that requests carry for a batch that waits for it or was applied under it (src/cache-mark.ts). */
+  let pass: Pass | null = null;
+  /** Whether the latest request seen had room for a cache mark. */
+  let markable = false;
 
   // What a find call is checked against before the host coerces its arguments: the literal and the cursor are
   // searched as given, never as a converted value. Fields of the other actions are not its concern.
@@ -304,15 +309,17 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
       let additions: SessionBoundaryDraft[];
       let planned: PlannedOriginal[] = [];
       if (!enabled || mode.kind === "fault") {
+        pass = null;
         additions = restoreArchiveWith(ledger, branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
       } else {
         const usage = ctx.getContextUsage();
         const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
         if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+          pass = null;
           lastReason = "model context capacity unknown; no archival";
           return;
         }
-        if (!pi.getActiveTools().includes(RECALL_TOOL)) { lastReason = "recall tool inactive; no archival"; return; }
+        if (!pi.getActiveTools().includes(RECALL_TOOL)) { pass = null; lastReason = "recall tool inactive; no archival"; return; }
         // Pi invalidates usage after persisted edits/compaction, but not earlier handlers' pending drafts.
         const invalidatesUsage = event.entries.some((e) => e.type === "context_edit" || e.type === "compaction");
         const addedTokens = event.entries.reduce((n, e) => e.type === "custom_message"
@@ -321,9 +328,13 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
         const policy = { ...DEFAULT_POLICY, highWatermark: mode.effective.highWatermark, lowWatermark: mode.effective.lowWatermark };
         const payloads = new Map<string, string>();
         const plan = planArchiveWith(keepingPayloads(ledger, payloads), branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
-        additions = plan.entries;
-        lastReason = plan.reason;
-        planned = plannedOriginals(plan.entries, (id) => ctx.sessionManager.getEntry(id), payloads);
+        // The request after a batch reads the prompt cache only up to a mark that a request before the batch carried.
+        const decision = decidePass(pass, firstChanged(plan.entries, branch), latestAnswer(branch), markable);
+        pass = decision.pass;
+        const waits = plan.entries.length > 0 && !decision.apply;
+        additions = waits ? [] : plan.entries;
+        lastReason = waits ? `${plan.reason}; applied after one request that marks the prompt cache before it` : plan.reason;
+        planned = plannedOriginals(additions, (id) => ctx.sessionManager.getEntry(id), payloads);
       }
       // The index is filled here and nowhere else. The branch was verified just above, by the restoration or the plan.
       const archives = archivesOnBranch(branch, ledger);
@@ -473,8 +484,8 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
     actions: [{ key: PONY_ENTER, label: "status", command: "context-archive" }, { key: "s", label: "settings", command: "context-archive settings" }],
     summary: (ctx) => archiveOverview(status(ctx), homedir()),
   });
-  pi.on("session_start", (_event, ctx) => { releaseHybrid(); search.close(); startHybrid(); statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
-  pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
+  pi.on("session_start", (_event, ctx) => { releaseHybrid(); search.close(); startHybrid(); statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; pass = null; markable = false; refresh(ctx, true); });
+  pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; pass = null; refresh(ctx, true); });
   pi.on("context", (event, ctx) => {
     handedOver = null;
     try {
@@ -495,9 +506,17 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
     const messages = stripStaleThinking(branch, event.messages);
     if (messages !== event.messages) return { messages };
   });
+  // What it is given is the request as the provider's adapter built it from the context above.
+  pi.on("before_provider_request", (event) => {
+    const room = markRoom(event.payload);
+    markable = room !== null;
+    if (room === null || pass === null) return;
+    const marked = markBefore(event.payload as Record<string, unknown>, pass.key, room.cacheControl);
+    if (marked !== null && marked !== event.payload) return marked;
+  });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
-  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); releaseHybrid(); search.close(); handedOver = null; ctx.ui.setWidget(BADGE_KEY, undefined); });
+  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); releaseHybrid(); search.close(); handedOver = null; pass = null; markable = false; ctx.ui.setWidget(BADGE_KEY, undefined); });
 }
 
 export default function (pi: ExtensionAPI): void {

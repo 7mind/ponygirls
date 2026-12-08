@@ -386,6 +386,55 @@ symbol) keeps its blocks: a copy might not hold all of it.
   replaced again is not tested; if it does, the first request after the
   archive is switched ON again leaves some of them out once more.
 
+## A cache mark before a batch
+
+The Anthropic Messages API writes a prompt-cache entry only at a block that
+carries `cache_control`, and a request finds an entry only at such a block of
+its own or within 20 blocks before it. Pi marks the system prompt, the last
+tool and the last block of the conversation. A batch changes blocks far before
+the end, so the request after it found nothing behind its last block and wrote
+the whole conversation to the cache again: 593,000 tokens at the median of 696
+batches (journals of 17 November to 7 December 2026), 30% of all cache-write
+tokens of those sessions, although most of a conversation stands before the
+first block a batch changes.
+
+While the archive is ON, a request of that API therefore carries one more
+breakpoint, the mark, in two places of a batch's life:
+
+1. **Before the batch.** At the boundary where a batch is planned, the batch is
+   not applied. The next request carries the mark on the last text or tool
+   result before the first block the batch will change. This costs nothing: the
+   request reads its cache as before, and the API writes an entry at the mark.
+2. **After the batch.** At the next boundary the batch planned then is applied,
+   and the request after it carries the mark in the same place. It reads
+   everything up to the mark and writes what follows.
+
+A batch that begins at or after a mark which the request before it carried is
+applied at once and keeps that mark, so a run of batches waits only once. The
+mark is dropped at the first boundary after a marked request at which no batch
+is planned.
+
+The wait is needed: an entry that no request marks is gone after five minutes
+(an hour with `PI_CACHE_RETENTION=long`), however often longer prefixes are
+read, and the entry nearest before a batch's first block was last read 57
+minutes earlier at the median of those 696 batches.
+
+- A batch is applied one request later than before, with what the plan of that
+  boundary holds. The context grows by one turn before it is released.
+- A batch is applied at once, as before, where a request cannot be marked: the
+  latest request was not of the Anthropic Messages API, carried no breakpoint
+  (no caching), carried four already (a session on an OAuth token), or belonged
+  to a message thread, whose requests hold only what is new.
+- Where the block of the batch's first entry is not found in the request, or
+  nothing before it can carry a mark, the request goes out unmarked and the
+  batch is still applied at the next boundary: it then costs what it cost
+  before.
+- The mark stands on a text or a tool result, the kinds of block that Pi's
+  adapter marks itself; a text that a message gives as a string is sent as one
+  text block. Nothing else of a request changes, and no message of the session.
+- What the mark is for is lost when the next request comes after the entries
+  have expired: it then writes everything, as any request does.
+
 ## Disable, compaction and failures
 
 Idle commands cannot append native context edits through Pi's public extension
@@ -441,7 +490,10 @@ entry and over damaged variants of a branch.
 The hybrid mode is tested off and on: off, a session's calls of Pi, the tool's texts and its answers are compared
 with those of a registration that knows no such mode and with the strings of the version before it; on, it runs
 over the engine's real store and graph with a scripted embedding service that records what it is sent and can
-fail, wait and change its identity. No test opens a socket.
+fail, wait and change its identity. No test of the hybrid mode opens a socket.
+The cache mark is tested through Pi's own adapter of the Anthropic Messages API, which sends its requests to an
+endpoint on the loopback interface: the test reads the requests as that endpoint received them, with their
+breakpoints, and compares what stands before the mark in the request before a batch and in the one after it.
 The switch in the panes is tested through the panes: each test makes an agent directory, opens the settings pane or
 the status pane as the command does, sends keys, and reads the rows, the facts and the directory afterwards. The
 file that a save leaves is read with the extension's own reader.
