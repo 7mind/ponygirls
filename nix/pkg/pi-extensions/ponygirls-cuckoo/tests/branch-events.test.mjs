@@ -52,7 +52,7 @@ function fixture() {
     emit('before_agent_start', { messageType: 'user', systemPromptOptions: { sections: {} } });
     emit('message_start', { message: { role: 'user', content: 'go on', timestamp: 1 } });
     emit('turn_start', {});
-    const context = emit('context', { messages: [inquiry] });
+    const context = emit('context_with_system', { messages: [inquiry] });
     assert.notEqual(context.messages[0].content, inquiry.content, 'the closed inquiry is replaced: the saved report was found');
     assert.equal(emit('tool_call', { toolName: 'bash', input: {} }), undefined);
     const message = assistant('ordinary work');

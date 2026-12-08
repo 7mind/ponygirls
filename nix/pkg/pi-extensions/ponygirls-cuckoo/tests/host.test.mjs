@@ -286,6 +286,30 @@ test('real Pi abort preserves partial response and does not mistake the next use
   assert.deepEqual(f.errors, []);
 });
 
+test('real Pi: a closed inquiry is replaced in the request, and a system message that stands after it stays in its place', { timeout: 20000 }, async t => {
+  const f = await fixture(t); await f.session.prompt('/cuckoo off');
+  f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
+  f.replies.push({ text: report, tokens: 20100 });
+  await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
+  // A change of the active tools after the checkpoint: Pi declares it in a system message at the place of the change.
+  const active = f.session.getActiveToolNames();
+  assert.ok(active.includes('edit'), `edit is active: ${active}`);
+  f.session.setActiveToolsByName(active.filter(name => name !== 'edit'));
+  f.replies.push({ text: 'More', tokens: 20200 }); await f.session.prompt('More work');
+  const sent = f.contexts.at(-1).messages;
+  // Pi hands a custom message to the provider as a user message: the inquiry is told by its replaced text.
+  const inquiry = sent.findIndex(message => message.role !== 'system' && JSON.stringify(message.content).includes('This Cuckoo checkpoint is closed or cancelled.'));
+  assert.ok(inquiry > 0, 'the closed inquiry is in the request, replaced');
+  assert.doesNotMatch(JSON.stringify(sent), /Restate me your objectives/);
+  const systems = sent.flatMap((message, index) => message.role === 'system' ? [index] : []);
+  assert.equal(systems[0], 0);
+  assert.ok(systems.at(-1) > inquiry, `the tool change is declared after the checkpoint, where it happened: system messages at ${systems}, the inquiry at ${inquiry}`);
+  assert.deepEqual(sent[systems.at(-1)].toolsRemoved.map(tool => tool.name), ['edit']);
+  // The head still declares the tool: what stood at the beginning of the request before the change stands there after it.
+  assert.ok(sent[0].toolsAdded.some(tool => tool.name === 'edit'));
+  assert.deepEqual(f.errors, []);
+});
+
 test('real Pi manual inquiry runs while off, persists JSON and does not become a new user task', { timeout: 20000 }, async t => {
   const f = await fixture(t); await f.session.prompt('/cuckoo off');
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');

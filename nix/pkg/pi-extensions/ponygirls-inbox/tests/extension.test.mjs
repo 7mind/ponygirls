@@ -157,9 +157,9 @@ test("inherited notices identify their origin separately and foreign IDs cannot 
   await f.command("answer Q1 current project answer");
   const original = { role: "custom", ...f.messages[0].message };
   f.ctx.sessionManager.getSessionId = () => "fork"; f.start();
-  const inherited = f.handlers.get("context")({ messages: [original] }, f.ctx).messages;
+  const inherited = f.handlers.get("context_with_system")({ messages: [original] }, f.ctx).messages;
   const foreign = { ...original, details: { ...original.details, project: "another-project" } };
-  const projected = f.handlers.get("context")({ messages: [original, foreign] }, f.ctx).messages;
+  const projected = f.handlers.get("context_with_system")({ messages: [original, foreign] }, f.ctx).messages;
   assert.deepEqual({ originCorrect: inherited[0].content.includes("Origin: other session"), answers: projected.filter(m => m.content.includes("current project answer")).length }, { originCorrect: true, answers: 1 });
   assert.ok(projected.some(m => m.content.includes("verification is unavailable")));
 });
@@ -172,7 +172,7 @@ test("null notification/index metadata fails closed instead of throwing and forw
   const malformed = { ...original, details: null };
   const index = { role: "custom", customType: "decisions-context", details: null, content: "HISTORICAL_APPROVAL" };
   f.setUnavailable(true);
-  const projected = f.handlers.get("context")({ messages: [original, malformed, index] }, f.ctx).messages;
+  const projected = f.handlers.get("context_with_system")({ messages: [original, malformed, index] }, f.ctx).messages;
   assert.ok(projected.every(m => !m.content.includes("HISTORICAL_APPROVAL")));
   assert.ok(projected.some(m => m.content.includes("verification is unavailable")));
 });
@@ -184,7 +184,7 @@ test("automatic index projection is scoped to the project and recipient session"
   const foreign = { ...current, details: { ...current.details, project: "foreign-project" } };
   const parent = { ...current, details: { ...current.details, recipientSessionId: "parent-session" } };
   const input = [foreign, parent, current];
-  assert.deepEqual(f.handlers.get("context")({ messages: input }, f.ctx).messages, [current]);
+  assert.deepEqual(f.handlers.get("context_with_system")({ messages: input }, f.ctx).messages, [current]);
   assert.equal(input.length, 3, "raw inherited transcript is not mutated");
 });
 
@@ -194,7 +194,7 @@ test("historical answer revisions do not replay identical current answers", asyn
   await f.command("answer Q1 OLD");
   await f.command("answer Q1 NEW");
   const messages = f.messages.map(({ message }) => ({ role: "custom", ...message }));
-  const projected = f.handlers.get("context")({ messages }, f.ctx).messages;
+  const projected = f.handlers.get("context_with_system")({ messages }, f.ctx).messages;
   assert.equal(projected.filter((m) => m.content.includes("NEW")).length, 1);
   assert.ok(projected.every((m) => !m.content.includes("OLD")));
 });
@@ -474,7 +474,7 @@ test("notification verification failure removes historical answer from provider 
   await f.command("answer Q1 Historical approval");
   f.setUnavailable(true);
   const original = { role: "custom", ...f.messages[0].message };
-  const transformed = f.handlers.get("context")({ messages: [original] }, f.ctx);
+  const transformed = f.handlers.get("context_with_system")({ messages: [original] }, f.ctx);
   assert.match(transformed.messages[0].content, /verification is unavailable/);
   assert.doesNotMatch(transformed.messages[0].content, /Historical approval/);
   assert.match(original.content, /Historical approval/, "historical transcript event remains unchanged");
@@ -562,7 +562,7 @@ test("a failed session start never lets historical answers reach the provider", 
   f.failProject();
   assert.throws(() => f.start(), /project resolution failed/);
   // Pi reports a throwing context handler and sends the messages unchanged, so failure must be expressed in the result.
-  const transformed = f.handlers.get("context")({ messages: [original] }, f.ctx);
+  const transformed = f.handlers.get("context_with_system")({ messages: [original] }, f.ctx);
   assert.match(transformed.messages[0].content, /verification is unavailable/);
   assert.doesNotMatch(transformed.messages[0].content, /Historical approval/);
 });
@@ -601,7 +601,7 @@ test("disabled context omits automatic inbox messages without mutating transcrip
   const user = { role: "user", content: "Continue independent work" };
   await f.command("off");
   const messages = [user, reminder, answer];
-  assert.deepEqual(f.handlers.get("context")({ messages }, f.ctx).messages, [user]);
+  assert.deepEqual(f.handlers.get("context_with_system")({ messages }, f.ctx).messages, [user]);
   assert.match(answer.content, /Old answer/);
   assert.equal(messages.length, 3);
 });
@@ -626,7 +626,7 @@ test("global defaults are observed on requests and polls; explicit session setti
   assert.ok(!f.active().includes("inbox"));
   await f.command("inherit"); assert.ok(f.active().includes("inbox"));
   f.preferences.write({ enabled: false });
-  f.handlers.get("context")({ messages: [] }, f.ctx);
+  f.handlers.get("context_with_system")({ messages: [] }, f.ctx);
   assert.ok(!f.active().includes("inbox"));
 });
 
@@ -706,7 +706,7 @@ test("status and ordinary refreshes respect manual tool deactivation; ON and tre
   const f = fixture(t); f.start();
   f.setActive(["bash"]);
   await f.command("status"); f.tick();
-  f.handlers.get("context")({ messages: [] }, f.ctx);
+  f.handlers.get("context_with_system")({ messages: [] }, f.ctx);
   assert.deepEqual(f.active(), ["bash"]);
   await f.command("on"); assert.ok(f.active().includes("inbox"));
   f.setActive(["bash"]);
@@ -1132,7 +1132,7 @@ test("a legacy read at the same numeric revision does not acknowledge the blocke
   assert.match(f.messages[0].message.content, /Current blocker:\nReview outstanding/);
   const message = { role: "custom", ...f.messages[0].message };
   f.entries.push({ type: "custom_message", ...f.messages[0].message });
-  const projection = f.handlers.get("context")({ messages: [legacyRead, message] }, f.ctx).messages;
+  const projection = f.handlers.get("context_with_system")({ messages: [legacyRead, message] }, f.ctx).messages;
   assert.equal(projection.length, 2, "the legacy read does not suppress the new notice in the provider context");
   external.discuss("project-a", "Q1", blocked.revision, { kind: "unblock" });
   writeOldRead();
@@ -1456,7 +1456,7 @@ test("journals written under the extension's earlier names keep their receipts a
   assert.equal(f.messages.length, 1, "a notice journaled under the earlier type is a receipt");
   await f.command("answer Q1 SECOND");
   assert.equal(f.messages.length, 2);
-  const projected = f.handlers.get("context")({ messages: [{ role: "custom", ...earlier }] }, f.ctx).messages;
+  const projected = f.handlers.get("context_with_system")({ messages: [{ role: "custom", ...earlier }] }, f.ctx).messages;
   assert.match(projected[0].content, /^Decision Q1: historical revision 2 is superseded\. Current status: answered \(revision 3\)\. Do not act on the historical answer\. Use inbox get for current details\.$/);
   const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
@@ -1466,7 +1466,7 @@ test("journals written under the extension's earlier names keep their receipts a
   assert.equal(f.messages.length, 2, "a revision the tool showed in full under its earlier name is not delivered again");
   await f.command("off");
   const index = { role: "custom", customType: "decisions-context", content: "Q1 [pending] x", details: null };
-  assert.deepEqual(f.handlers.get("context")({ messages: [{ role: "custom", ...earlier }, index] }, f.ctx).messages, [], "OFF filters the earlier types as well");
+  assert.deepEqual(f.handlers.get("context_with_system")({ messages: [{ role: "custom", ...earlier }, index] }, f.ctx).messages, [], "OFF filters the earlier types as well");
 });
 
 test("the pane reports an action done through the store, and the requesting session is told", async (t) => {

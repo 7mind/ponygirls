@@ -186,6 +186,27 @@ test("real Pi: async ask returns, answer wakes idle agent, receipt survives relo
   assert.deepEqual(f.errors, []);
 });
 
+test("real Pi: a notice in the context leaves a system message that stands after it in its place", { timeout: 15000 }, async (t) => {
+  const f = await fixture(t, [[ask], "Continuing independent work", "Answer received", "After the tool change"]);
+  await f.session.prompt("Ask which storage, then continue independent work");
+  await f.session.prompt("/inbox answer Q1 SQLite with transactions");
+  await eventually(() => f.calls() === 3, "answer must wake idle origin");
+  await f.session.waitForIdle();
+  // A change of the active tools after the notice: Pi declares it in a system message at the place of the change.
+  f.session.setActiveToolsByName(["inbox"]);
+  await f.session.prompt("Go on");
+  const sent = JSON.parse(f.contexts[3]).messages;
+  // Pi hands a custom message to the provider as a user message: the notice is told by the answer it carries.
+  const notice = sent.findIndex((m) => m.role !== "system" && JSON.stringify(m.content).includes("SQLite with transactions"));
+  const systems = sent.flatMap((m, index) => m.role === "system" ? [index] : []);
+  assert.ok(notice > 0, "the notice is in the request");
+  assert.equal(systems[0], 0);
+  assert.ok(systems.at(-1) > notice, `the tool change is declared after the notice, where it happened: system messages at ${systems}, the notice at ${notice}`);
+  assert.deepEqual(sent[systems.at(-1)].toolsRemoved.map((tool) => tool.name), ["hold"]);
+  assert.ok(sent[0].toolsAdded.some((tool) => tool.name === "hold"), "the head declares what it declared before the change");
+  assert.deepEqual(f.errors, []);
+});
+
 test("real Pi: agent records chat answers and dismissals through the declared schema", { timeout: 15000 }, async (t) => {
   const dismissQuestion = { ...ask, id: "ask-2", arguments: { action: "ask", question: "Superseded question?" } };
   const resolveCall = (action, id, answer) => ({ type: "toolCall", id: `record-${id}`, name: "inbox",

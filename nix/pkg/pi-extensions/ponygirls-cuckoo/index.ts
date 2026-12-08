@@ -414,15 +414,23 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       try { cancel(ctx, 'Checkpoint superseded by delivered user input'); } catch (error) { warn(ctx, error); }
     }
   });
-  pi.on('context', (event, ctx) => {
+  // In `context_with_system`, not `context`: a `context` handler that returns another message object makes Pi put the
+  // whole prompt and every tool declaration into one leading system message, for every request from the first closed
+  // checkpoint on. A tool loaded later or a changed prompt section then changes the beginning of the request, and the
+  // provider's prompt cache is lost from there (21 of 25 tool searches in such sessions, 6 to 8 December 2026).
+  pi.on('context_with_system', (event, ctx) => {
     const closed = branch.closedCheckpoints(ctx.sessionManager);
-    return { messages: event.messages.map(message => {
+    let replaced = false;
+    const messages = event.messages.map(message => {
       if (message.role !== 'custom' || message.customType !== INQUIRY_TYPE) return message;
       const details: unknown = message.details;
       if (typeof details !== 'object' || details === null || !('requestId' in details) || typeof details.requestId !== 'string') return message;
       const report = closed.get(details.requestId);
-      return report === undefined ? message : { ...message, content: closedInquiryText(report) };
-    }) };
+      if (report === undefined) return message;
+      replaced = true;
+      return { ...message, content: closedInquiryText(report) };
+    });
+    if (replaced) return { messages };
   });
   pi.on('tool_call', (_event, ctx) => {
     const state = branch.stateOnBranch(ctx.sessionManager);

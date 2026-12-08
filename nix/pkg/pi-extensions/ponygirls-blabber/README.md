@@ -547,7 +547,7 @@ polling, and a session start whose token names another account than the saved
 state are `blabber-notice` custom messages: plain text, `display: true`,
 `triggerTurn: false`, `details {v:1, sessionId, room, kind}`. They are in the
 session journal, so a reload keeps them, and Pi shows them with its default
-rendering. The `context` handler leaves them out of every provider request,
+rendering. A `context_with_system` handler leaves them out of every provider request,
 enabled or not: they are for the user and carry nothing for the model. If Pi
 does not take a notice, it goes through `ctx.ui.notify` instead. Answers to
 `/blabber` commands and the notices about Pi refusing a batch go through
@@ -648,8 +648,10 @@ If the session journal refuses a state entry:
 | `enable` | the room is left again and the session stays disabled; within the same room the running session is kept as it was |
 | `wake`, `accept` | not applied; for `accept` the room is put back to the recorded value before anything is delivered |
 
-While the session is disabled, a `context` handler leaves `blabber-message`
-messages out of provider requests. While it is enabled, a batch is forwarded
+While the session is disabled, the `context_with_system` handler leaves `blabber-message`
+messages out of provider requests (in that hook, not in `context`: Pi sends its result as it is, with
+the system messages in their places, where a changed `context` result makes Pi rebuild the prompt and
+the tool declarations at the front of the request). While it is enabled, a batch is forwarded
 only when the account it was delivered under (`details.owner`) is the
 session's account now: the confirmed membership's, or while a resumed
 session's attach is pending, the recorded state's. A batch delivered under

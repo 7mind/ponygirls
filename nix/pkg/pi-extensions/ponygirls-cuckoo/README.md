@@ -1004,6 +1004,15 @@ outstanding capture rather than capturing an unrelated future answer. Closed
 inquiries are neutralized in future provider context; original session evidence
 is retained. There is no automatic retry after cancellation.
 
+The neutralizing edit is made in Pi's `context_with_system` hook, whose result
+Pi sends as it is. A `context` handler that returns another message object
+makes Pi rebuild the prompt and every tool declaration at the front of the
+request; from the first closed checkpoint on, a tool loaded later or a changed
+prompt section then changed the beginning of each request, and the provider
+wrote its whole prompt cache again (21 of 25 tool searches in such sessions,
+journals of 6 to 8 December 2026; none of 30 in sessions without a closed
+checkpoint or an inbox notice).
+
 The badge shows the number of active objectives in the current set; for a
 branch without one, the objective count of the latest valid report, if there
 is one. `!` means the latest attempt/settings failed (a count taken from a

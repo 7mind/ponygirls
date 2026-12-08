@@ -874,8 +874,11 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     pokePoller(s);
   });
 
-  pi.on("context", (event, ctx) => {
-    // Pi forwards the original messages when a context handler throws, so every path here returns.
+  // In `context_with_system`, not `context`: a `context` handler that returns another list makes Pi put the whole
+  // prompt and every tool declaration into one leading system message, and a tool loaded later or a changed prompt
+  // section then changes the beginning of the request (the provider's prompt cache is lost from there).
+  pi.on("context_with_system", (event, ctx) => {
+    // Pi forwards the original messages when the handler throws, so every path here returns.
     const s = current(ctx);
     const batches = s !== null && s.state.enabled;
     // The account a batch was delivered under must be the session's now: the confirmed membership's, or while a

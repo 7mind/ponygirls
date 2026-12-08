@@ -425,8 +425,10 @@ test("configured but not enabled, the extension stays inert across the session's
   f.userInput();
   f.selectModel("openai", "gpt-6");
   f.selectThinkingLevel("low");
-  const untouched = [{ role: "user", content: "hi" }, { role: "custom", customType: "decisions-answer", content: "x" }];
-  assert.equal(f.emit("context", { messages: untouched }), undefined, "an unchanged request is not rewritten");
+  const untouched = [{ role: "system", content: "The prompt" }, { role: "user", content: "hi" }, { role: "custom", customType: "decisions-answer", content: "x" }];
+  assert.equal(f.emit("context_with_system", { messages: untouched }), undefined, "an unchanged request is not rewritten");
+  // The request is not edited by a `context` handler: one that returns another list makes Pi move every system message to the front.
+  assert.equal(f.handlers.has("context"), false);
   await f.scheduler.advance(600_000);
   assert.deepEqual(f.service.log, []);
   assert.deepEqual(f.scheduler.pending(), []);
@@ -689,15 +691,15 @@ test("while disabled, delivered batches are left out of the provider request; th
   await alice.say([SELF], "Which commit should I review?");
   const batch = { role: "custom", ...f.enqueued[0].message };
   const messages = [{ role: "user", content: "hi" }, batch, { role: "custom", customType: "decisions-answer", content: "kept" }, { role: "assistant", content: [] }];
-  assert.equal(f.emit("context", { messages }), undefined, "an enabled session sends them");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "an enabled session sends them");
   await f.command("disable");
   const journal = structuredClone(f.entries);
-  const filtered = f.emit("context", { messages });
+  const filtered = f.emit("context_with_system", { messages });
   assert.deepEqual(filtered, { messages: [messages[0], messages[2], messages[3]] });
   assert.equal(messages.length, 4, "the event's list is not mutated");
   assert.deepEqual(f.entries, journal, "the stored transcript is untouched");
   await f.command(`enable ${ROOM}`);
-  assert.equal(f.emit("context", { messages }), undefined, "enabled again, they are sent again");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "enabled again, they are sent again");
 });
 
 test("a reload re-attaches and resumes after the last delivered message, without detaching", async () => {
@@ -860,7 +862,7 @@ test("a fork starts disabled: nothing is polled and the inherited batches are le
   assert.equal(f.service.log.length, before);
   assert.deepEqual(f.scheduler.pending(), []);
   const inherited = { role: "custom", ...f.enqueued[0].message };
-  assert.deepEqual(f.emit("context", { messages: [{ role: "user", content: "hi" }, inherited] }), { messages: [{ role: "user", content: "hi" }] });
+  assert.deepEqual(f.emit("context_with_system", { messages: [{ role: "user", content: "hi" }, inherited] }), { messages: [{ role: "user", content: "hi" }] });
   f.notifications.length = 0;
   await f.command("");
   assert.match(f.notifications[0].message, /^Blabber: disabled in this session\./);
@@ -978,9 +980,9 @@ test("transcript notices never reach a provider, enabled or not", async () => {
   const batch = { role: "custom", ...f.enqueued[0].message };
   assert.equal(typeof notice.content, "string", "plain text, shown by Pi's default rendering");
   const messages = [{ role: "user", content: "hi" }, batch, notice, { role: "assistant", content: [] }];
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], batch, messages[3]] });
+  assert.deepEqual(f.emit("context_with_system", { messages }), { messages: [messages[0], batch, messages[3]] });
   await f.command("disable");
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], messages[3]] });
+  assert.deepEqual(f.emit("context_with_system", { messages }), { messages: [messages[0], messages[3]] });
 });
 
 test("enabling another room detaches from the old one first and keeps a cursor per room", async () => {
@@ -1204,7 +1206,7 @@ test("a search's result is sent as it stands after a change of room or of accoun
   const batch = { role: "custom", ...f.enqueued[0].message };
   assert.equal(batch.details.owner, "pavel");
   const messages = [{ role: "user", content: "find it" }, call, result, marked, read, batch];
-  const sent = () => f.emit("context", { messages });
+  const sent = () => f.emit("context_with_system", { messages });
   assert.equal(sent(), undefined, "under the membership of the search");
   await f.command("enable perf-hunt");
   assert.equal(sent(), undefined, "another room");
@@ -1224,9 +1226,9 @@ test("results that carry `guarded` and `forwarded` in their details, as an earli
   const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: { ...written, ...marks }, isError: false, timestamp: 1 };
   const other = { role: "toolResult", toolCallId: "call_o", toolName: "recall", content: [{ type: "text", text: "an answer with harbour notes" }], details: { notice: "values", ...marks }, isError: false, timestamp: 2 };
   const messages = [{ role: "user", content: "find it" }, result, other];
-  assert.equal(f.emit("context", { messages }), undefined, "under the search's membership");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "under the search's membership");
   await f.command("disable");
-  assert.equal(f.emit("context", { messages }), undefined, "disabled");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "disabled");
 });
 
 test("a search whose membership changed while it ran fails and returns nothing of what it found", async () => {
@@ -1528,7 +1530,7 @@ test("a disable the session journal refuses still disables the runtime, hides th
   await f.scheduler.advance(600_000);
   assert.equal(f.enqueued.length, 0, "nothing is polled in this run of the session");
   const messages = [{ role: "user", content: "hi" }, { role: "custom", customType: "blabber-message", content: "x", details: {} }];
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] }, "the runtime treats the session as disabled");
+  assert.deepEqual(f.emit("context_with_system", { messages }), { messages: [messages[0]] }, "the runtime treats the session as disabled");
   await f.command("");
   assert.match(f.notifications.at(-1).message, /^Blabber: disabled in this session\..*\nNot saved: the session journal still says enabled and the session will attach again when it is reopened; run \/blabber disable again\.$/m);
   // A second attempt while the journal still refuses says so again; one that succeeds makes it durable.
@@ -2818,16 +2820,16 @@ test("a batch delivered under another account than the session's current one is 
   assert.equal(delivered.options.triggerTurn, false);
   const batch = { role: "custom", ...delivered.message };
   const messages = [{ role: "user", content: "hi" }, batch];
-  assert.equal(f.emit("context", { messages }), undefined, "under the account it was delivered for it is sent");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "under the account it was delivered for it is sent");
   f.host.token = CAROL_TOKEN;
   await f.command(`enable ${ROOM}`);
   assert.match(f.notifications.at(-1).message, /under another account than before/);
   const journal = structuredClone(f.entries);
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] });
+  assert.deepEqual(f.emit("context_with_system", { messages }), { messages: [messages[0]] });
   assert.deepEqual(f.entries, journal, "the stored transcript is untouched");
   // An entry that records no account (written before accounts were recorded) carries no own-user block and is sent as before.
   const unowned = { ...batch, details: { ...batch.details, owner: null } };
-  assert.equal(f.emit("context", { messages: [messages[0], unowned] }), undefined);
+  assert.equal(f.emit("context_with_system", { messages: [messages[0], unowned] }), undefined);
 });
 
 test("while a resumed session's attach is pending a batch is judged by the saved account; once the attach confirms another one it is left out", async () => {
@@ -2840,11 +2842,11 @@ test("while a resumed session's attach is pending a batch is judged by the saved
   let release;
   f.host.attachGate = new Promise((resolve) => { release = resolve; });
   await f.start("reload");
-  assert.equal(f.emit("context", { messages }), undefined, "the saved account is pavel's");
+  assert.equal(f.emit("context_with_system", { messages }), undefined, "the saved account is pavel's");
   release();
   await settle();
   await settle();
-  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] });
+  assert.deepEqual(f.emit("context_with_system", { messages }), { messages: [messages[0]] });
 });
 
 test("accept: a live position ahead of the head the attach reports is discarded for the attach's cursor and not written back", async () => {
@@ -2937,7 +2939,7 @@ test("/blabber in the terminal interface opens the pane: the session's state fro
   assert.equal(f.calls("roster").length, 2, "read again one interval later");
   assert.deepEqual({ entries: f.entries.length, notifications: f.notifications.length, accepted: f.enqueued.length + f.noticeMessages().length, after: f.lastPull().after }, before);
   const context = [{ role: "user", content: "hi" }];
-  assert.equal(f.emit("context", { messages: context }), undefined);
+  assert.equal(f.emit("context_with_system", { messages: context }), undefined);
   // The long poll's timer and the pane's.
   assert.deepEqual(f.scheduler.pending(), [5_000, 20_000]);
   await f.key(ESC);

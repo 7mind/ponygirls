@@ -180,7 +180,7 @@ test('delivered steering cancels checkpoint before tools and neutralizes the sta
   const inquiry = f.manager.buildSessionProjection().messages.findLast(message => message.role === 'custom' && message.customType === INQUIRY_TYPE);
   f.handlers.get('message_start')?.({ message: { role: 'user', content: 'New instruction', timestamp: 2 } }, f.ctx);
   assert.equal(f.handlers.get('tool_call')({}, f.ctx), undefined, 'new user turn must not be tool-blocked as a checkpoint');
-  const context = f.handlers.get('context')?.({ messages: [inquiry] }, f.ctx);
+  const context = f.handlers.get('context_with_system')?.({ messages: [inquiry] }, f.ctx);
   assert.ok(context, 'cancelled inquiry must be neutralized before provider dispatch');
   assert.doesNotMatch(context.messages[0].content, /JSON only/);
   assert.match(context.messages[0].content, /cancelled/i);
@@ -369,10 +369,16 @@ test('closed inquiries are replaced in model context even when a saved report on
   f.manager.appendCustomEntry(REPORT_TYPE, { version: 6, requestId: 'damaged', raw: '{"objectives":[],"rules":[]}', error: null, questions: [], assigned: 'not an object' });
   const closed = 'This Cuckoo checkpoint is closed or cancelled. Its historical inquiry is no longer active; follow the current user task.';
   const message = (content, requestId) => ({ role: 'custom', customType: INQUIRY_TYPE, content, display: false, details: { version: 1, requestId, tokens: 1 } });
-  const { messages } = f.handlers.get('context')({ messages: [message(inquiry.content, inquiry.details.requestId), message('What the damaged round asked', 'damaged'), message('Still open', 'not-closed'), { role: 'user', content: 'Untouched' }] }, f.ctx);
-  assert.ok(messages[0].content.startsWith(`${closed} `), 'the readable round is closed'); assert.ok(messages[0].content.includes('"id":"AO1"'), 'and names what it numbered');
-  assert.equal(messages[1].content, closed, 'the unreadable round is closed without that note');
-  assert.equal(messages[2].content, 'Still open'); assert.equal(messages[3].content, 'Untouched');
+  const given = [{ role: 'system', content: 'The prompt' }, message(inquiry.content, inquiry.details.requestId), message('What the damaged round asked', 'damaged'), message('Still open', 'not-closed'), { role: 'user', content: 'Untouched' }];
+  const { messages } = f.handlers.get('context_with_system')({ messages: given }, f.ctx);
+  assert.ok(messages[1].content.startsWith(`${closed} `), 'the readable round is closed'); assert.ok(messages[1].content.includes('"id":"AO1"'), 'and names what it numbered');
+  assert.equal(messages[2].content, closed, 'the unreadable round is closed without that note');
+  // What is not replaced is the object given, at its place: the system message too.
+  assert.deepEqual([0, 3, 4].map(index => messages[index] === given[index]), [true, true, true]);
+  assert.equal(given[1].content, inquiry.content, 'the message given is not written to');
+  // A request without a closed inquiry is left as it is; and the request is not edited by a `context` handler, which would move its system messages.
+  assert.equal(f.handlers.get('context_with_system')({ messages: [given[0], given[3], given[4]] }, f.ctx), undefined);
+  assert.equal(f.handlers.has('context'), false);
 });
 
 // Regression (mutation pass): titles from numbered reports must not come back through the list kept for older reports.

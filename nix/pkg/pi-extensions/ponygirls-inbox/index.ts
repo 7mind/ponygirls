@@ -471,8 +471,12 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     dispose(b);
   });
 
-  pi.on("context", (event, ctx) => {
-    // Pi forwards the original messages when a context handler throws, so an unbound session fails closed here.
+  // In `context_with_system`, not `context`: a `context` handler that returns another message object makes Pi put the
+  // whole prompt and every tool declaration into one leading system message, for every request while a notice is in
+  // the context. A tool loaded later or a changed prompt section then changes the beginning of the request, and the
+  // provider's prompt cache is lost from there.
+  pi.on("context_with_system", (event, ctx) => {
+    // Pi forwards the original messages when the handler throws, so an unbound session fails closed here.
     const enabled = refreshSettings(ctx, false);
     const b = current(ctx);
     const messages = enabled ? event.messages : event.messages.filter((message) =>

@@ -404,6 +404,11 @@ A full current tool result suppresses redundant notification bodies. Legacy
 title-summary messages are omitted from future provider requests, without
 rewriting the transcript. If verification fails, including failed session
 binding, the request sees an unavailable warning rather than historical approval.
+These edits of a request are made in Pi's `context_with_system` hook, whose
+result Pi sends as it is: a `context` handler that returns another message
+object makes Pi rebuild the prompt and every tool declaration at the front of
+the request, which costs the provider's prompt cache whenever a tool is loaded
+or a prompt section changes afterwards.
 This does not revoke an already-running action. Answers never expand the
 original question's authorization, and a report on an operator action authorizes
 nothing beyond it. Explicit reads may repeat data and ordinary
