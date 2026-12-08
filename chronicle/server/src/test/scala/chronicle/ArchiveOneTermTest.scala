@@ -85,6 +85,18 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   private def relations(sql: ArchiveSql): Map[Char,Int] =
     "[, ]([qwvarlge])[0-9]+ AS MATERIALIZED\\(".r.findAllMatchIn(sql.text).map(_.group(1).head).toList.groupMapReduce(identity)(_ => 1)(_+_)
   private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+  /** Leaves no entry of the word index pending, as a vacuumed index has none. A fixture whose case reads which
+    * relation the planner chose for the word lists ends with this. The index takes new entries into a pending list
+    * first (`fastupdate`). An insert that grows the list past `gin_pending_list_limit` merges it into the index, and
+    * so does an autovacuum worker when it visits the table; a manual `ANALYZE` does not. The planner charges a scan
+    * of the index for every page of the list, so what a fixture's last merge left decides between the index and a
+    * sequential scan of the lists, and an autovacuum pass while the fixture is written moves that merge. Measured on
+    * 2026-12-08 (PostgreSQL 18.7) with the 5,000 passages of the case of the sentence: written undisturbed they
+    * leave 222 pages pending and the index costs 1,050 against the sequential scan's 1,298; one merge more, after
+    * the 8th to 14th or the 24th to 31st of the 40 publications, leaves 282 to 500 pages, and the planner takes the
+    * sequential scan (index 1,301 to 2,228); with a pass every three seconds 8 of 14 runs of the case failed so.
+    * With the list empty the index costs 103 to 107, whenever a merge or a vacuum came before. */
+  private def settled(s: PostgresStore): Unit = s.db.transaction { c => Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex); () }
   private def text(s: PostgresStore,sql: String,args: Sql.Param*): String = s.db.transaction(c => Sql.one(c,sql,args*)(_.getString(1)).get)
   private def cursorJson(value: String): Json = Wire.parse(new String(Base64.getUrlDecoder.decode(value),UTF_8))
   private def changeCursor(value: String)(change: Json => Json): String = Base64.getUrlEncoder.withoutPadding.encodeToString(change(cursorJson(value)).noSpaces.getBytes(UTF_8))
@@ -383,27 +395,29 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     assert(sent.exists(_._1.contains(pageColumns)),expression)
     Wire.hash(sent.map((sql,bound) => subject(sql,bound)).mkString("\u0001"))
   }
-  /** Expressions whose every term has one item, with the digest of what the tree before terms (aff4db316) sent for each
-    * over this case's corpus. A digest that differs is printed with its expression. That tree's statements are of
+  /** Expressions whose every term has one item, with the digest of what this tree sends for each over this case's
+    * corpus: the statements of the tree before terms (aff4db316), except that since unit D4 an expression that neither
+    * filters by `tag:` nor is ordered by Tags builds the tag lists for the page's rows and not in `corpus`; the entry
+    * with `tag:` kept its value. A digest that differs is printed with its expression. That tree's statements are of
     * vectors stored with each piece, so the case's store states the stored form `piece`, in the class of either
     * form: in a space of the form `text`, as a new database's is on this tree, the window of a term is another
     * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
   private val oneItemTerms=List(
-    "needle" -> "7c67f0bde08a144278374eeffd9062845e14634d1f0e1e6af275f0df2fd1da87",
-    "\"copper bridge\"" -> "f1c543e5c4abe877e661a693eb423882782b60def3c89c31497f60d60b71f6a3",
-    "ArchiveIndex" -> "b945c9f74590ad80e113be6ccfc462cd6a232adfd58087f47a76567040d7793e",
-    "needle AND amber" -> "142ef1e382d5714bbd686c51e468d1722ee7ca285706212452119b8f04b654ab",
-    "needle OR NOT amber" -> "202359d150dc5d4d3757fa90d2c18bf6d04f9c6d130844c8a9540305f7b3ddbd",
-    "NOT needle" -> "3d922b1afb3117fdc666f374f865a2d77f8b65326514d778b5916162f9c99d8a",
+    "needle" -> "df57f968f94a846c1a7d9c336db1323e6a9a49fdd32a6986dafed397925c3f6a",
+    "\"copper bridge\"" -> "119a234d2687d0e4234f86cf58c48d2ec188386576cf3f0e7c33a64f636cf30e",
+    "ArchiveIndex" -> "1e2e59ea81abeda2c3cb026571c2f9f00a881f99438387962dc6ef76ab152b4e",
+    "needle AND amber" -> "ea1ed22f38bca9d4e00d174ed921ea55f14d28a8879c654a4c6981ff9b41fc21",
+    "needle OR NOT amber" -> "c8131ef3ad36a51cb113b46115b728f81492a9999300be439e6e085638db5837",
+    "NOT needle" -> "06b6be0fb6a16257595fffeefb16ed6ccdb350a72572263d2b0ec6fba2912f24",
     "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "10463ce0956b4e94ecdad381b0cab696ea536e0959d7ade60c49def742ba48e2",
-    "\"->\" OR needle" -> "579f2f18d903e8a4138c55d8fcb41df066f725e2271d962fdb892ba56cfe316b",
-    "which" -> "b027079fbc4a5fe66a3f24d301e05f15243ebbdc5886a50e7057b34203428c9f",
-    "mode:semantic needle AND amber" -> "f15de713d0dcadb395616f5d07968b63d7003d5d7570780d49dec9414cde46cd",
-    "mode:semantic NOT needle" -> "cbb1e3961df9714008ebbf677f68c06011982cb231e56c8251e89e7713ca3d7c",
-    "mode:lexical needle AND amber" -> "8632702e563a2dd7f8b068ed3a91ac449746ed08ab93cbf01c0bb97b9c7d356d",
-    "mode:lexical (ne OR \"copper bridge\")" -> "e051403d4000281bf74f42774735ef6822612252e4e15a7bd4947624ec8ca72e",
-    "project:project" -> "c5431441821a00736ba68857789ba9efa3360fd399609d11af74e02bb54ed55b",
-    "" -> "5e4fd507e5049148182e04d3df72e741d63ae3b60ac9e947d77c11ca01edef80")
+    "\"->\" OR needle" -> "aa262160382ec8ad1c518aebaaa006df4e0e85f5d5a7212c052a9ceb2823a63f",
+    "which" -> "95a65434d143857d5810f9380573edd520a397105c5ad769534293a1dfa383bd",
+    "mode:semantic needle AND amber" -> "527e392bfda7f09d17dd31fca1b97486d0d007a1a1fc06de982c824c4b59c15d",
+    "mode:semantic NOT needle" -> "5bec6c5864e48408a640bd1ca8b47168cb40124391a3ef476313da48fcebc611",
+    "mode:lexical needle AND amber" -> "3d051be77ca4dfcd8f0dd17c549e0121d2716040e17b90c65f8c438b031d8ccc",
+    "mode:lexical (ne OR \"copper bridge\")" -> "1a82fa4b119b3b2027105616da79cdc3d4237fb160bc1df57e084055a4b410c6",
+    "project:project" -> "de1f480997a76222a177a250467ac3db08f42dc7b272f60c374cad8a85f59478",
+    "" -> "fd0ab7452168f8031cb8c9433c23eac634a004c8378707e6f2f60f51fe933299")
   test("specified: for an expression whose every term has one item every statement sent is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
     val request=snapshot("needle ledger",List("a needle here","amber and a copper bridge","the ArchiveIndex of needles"))
     publish(s,"a",request,ordinal => List(-1.0,0.1*ordinal,0.0))
@@ -451,6 +465,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     }.toList
     val holding=all.map(n => ids(n/passagesEach)).toSet
     assertEquals(holding.size,13)
+    settled(s)
     // The fixture as the store reads it: each frequent word in nearly every passage, all items together in thirteen.
     def lists(word: String): Int = count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ phraseto_tsquery('english',?)",word)
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words"),sessions*passagesEach)

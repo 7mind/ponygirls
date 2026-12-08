@@ -274,14 +274,39 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   val ranking: ArchiveRanking = PostgresArchiveIndex.ranking
   private val unicode = "COLLATE \"pg_unicode_fast\""
   /** What a page row carries of the corpus, in every statement: its columns without the metadata lists, which only the
-    * word parts of a statement read, and without the session's tags, which the filter and the order read in the corpus
-    * (`predicate`, `sort`) and of which a row carries the first [[ArchiveRows.shownTags]], as `tag_values`
-    * ([[shownTags]]). */
+    * word parts of a statement read, and without the session's tags, of which a row carries the first
+    * [[ArchiveRows.shownTags]], as `tag_values` ([[shownTags]]). Among them are the columns a session's tag list is
+    * built from ([[tagList]]): `metadata`, `generation`, `lineage` and `lineage_version`. */
   private val pageColumns = List("id","owner","revision","published","metadata","source","completion","redacted","last_timestamp","last_timestamp_order","message_count","indexed_revision","generation","published_format","lineage","lineage_version","indexing_allowed",
     "job_id","job_state","job_attempts","job_error","failure_stage","completed_windows","total_windows").map(column => s"c.$column").mkString(",")
-  /** The tags a row carries, as a JSON array: the first [[ArchiveRows.shownTags]] of the corpus row's, which are in the
+  /** A session's whole tag list as an SQL array, in the port's order ([[ArchiveRows.tags]]), from the SQL expressions
+    * of the head's metadata and of the published generation's id, lineage and lineage version (all three NULL for a
+    * session that shows no publication): the tags of the metadata and the generated ones, each once. The one text of
+    * it: the corpus builds it of every session ([[corpus]]) and a page statement of the other form of each row of
+    * its page ([[tagsInCorpus]]). */
+  private def tagList(metadata: String,generation: String,lineage: String,version: String): String =
+    s"ARRAY(SELECT tag FROM (SELECT jsonb_array_elements_text($metadata->'tags') AS tag UNION SELECT generated.tag FROM ${GenerationRows.tags(generation,lineage,version)} generated) tag_values ORDER BY lower(tag $unicode),tag)"
+  /** The tags a row carries, as a JSON array: the first [[ArchiveRows.shownTags]] of `tags`, an SQL array in the
     * port's order. The only copy of a session's tags in a page, so the only one a search's page is charged for. */
-  private val shownTags = s"to_json(c.tags[1:${ArchiveRows.shownTags}]) AS tag_values"
+  private def shownTags(tags: String): String = s"to_json($tags[1:${ArchiveRows.shownTags}])"
+  /** Where the statements of a read build a session's tag list (owner decision Q130). In the corpus, of every session
+    * the reader may see, when a statement reads the whole lists there: the expression has a field `tag:` anywhere
+    * (`predicate`; also negated, in a group, and in the legs' restriction, which is of its conjuncts), or the query
+    * orders by Tags (`sort`; also where relevance orders the page and the column's key is not read); those are the
+    * statements as they were before the two forms. Else for the rows of the page alone, at most the limit and one, in
+    * the page statement's final select, and no other statement of the read builds one. Both forms give a row the same
+    * `tag_values`. One function for every statement that sends the corpus: the page statement in each pass
+    * ([[compile]]) and the count of a leg's visible set ([[visibleCount]]). */
+  private def tagsInCorpus(query: ArchiveQuery,parsed: ParsedArchiveExpression): Boolean = {
+    def tagged(value: ArchiveExpression): Boolean = value match {
+      case Field(ArchivePredicate.Tag(_)) => true
+      case And(left,right) => tagged(left) || tagged(right)
+      case Or(left,right) => tagged(left) || tagged(right)
+      case Not(nested) => tagged(nested)
+      case _ => false
+    }
+    query.sort==ArchiveSort.Tags || tagged(parsed.expression)
+  }
   private val wordWitnesses = "word_witnesses"
   /** `literalPositions`: by term index, the first matching message positions of the head's epoch, for the terms
     * whose candidates name every match (none for a legacy head). */
@@ -384,12 +409,11 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   }
 
   // Keep source metadata in the ACL-visible corpus. Only the indexed publication and text memberships are gated.
-  private def corpus: String = corpus("")
-  /** `lists`: the head's metadata lists as a further column, in a statement with a hybrid text operand that has a word;
+  /** `tags`: whether the corpus builds each session's whole tag list, as the column `tags` ([[tagsInCorpus]]).
+    * `lists`: the head's metadata lists as a further column, in a statement with a hybrid text operand that has a word;
     * in every other statement nothing, and the corpus is the text it was before the lists existed. */
-  private def corpus(lists: String): String = s"""corpus AS MATERIALIZED(SELECT s.id,s.owner,s.revision,g.id AS published,i.metadata,i.source,i.completion,i.redacted,i.last_timestamp,i.last_timestamp_order,i.message_count,g.revision AS indexed_revision,g.id AS generation,g.passage_format AS published_format,g.lineage,g.lineage_version,policy.indexing_allowed$lists,
-      j.id AS job_id,effective.state AS job_state,effective.attempts AS job_attempts,j.error AS job_error,j.failure_stage,effective.completed_windows,effective.total_windows,
-      ARRAY(SELECT tag FROM (SELECT jsonb_array_elements_text(i.metadata->'tags') AS tag UNION SELECT generated.tag FROM ${GenerationRows.tags("g.id","g.lineage","g.lineage_version")} generated) tag_values ORDER BY lower(tag $unicode),tag) AS tags
+  private def corpus(tags: Boolean,lists: String=""): String = s"""corpus AS MATERIALIZED(SELECT s.id,s.owner,s.revision,g.id AS published,i.metadata,i.source,i.completion,i.redacted,i.last_timestamp,i.last_timestamp_order,i.message_count,g.revision AS indexed_revision,g.id AS generation,g.passage_format AS published_format,g.lineage,g.lineage_version,policy.indexing_allowed$lists,
+      j.id AS job_id,effective.state AS job_state,effective.attempts AS job_attempts,j.error AS job_error,j.failure_stage,effective.completed_windows,effective.total_windows${if(tags) s",\n      ${tagList("i.metadata","g.id","g.lineage","g.lineage_version")} AS tags" else ""}
       FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision
       CROSS JOIN LATERAL (SELECT ${archive.indexingAllowed} AS indexing_allowed OFFSET 0) policy
       JOIN ch_owner_targets profile ON profile.owner=s.owner LEFT JOIN ch_generations g ON g.id=s.published AND policy.indexing_allowed
@@ -418,10 +442,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * `piece` the rows that hold a vector of the configured dimensions; of the form `text` every such search row,
     * with or without a reference, so that a served piece that has lost its reference makes a leg short
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12). */
-  private def visibleCount(c: Connection,reader: String,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
+  private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     val vector=stored match { case StoredVector.Piece => s"vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} AND "; case _: StoredVector.Text => "" }
-    Sql.one(c,s"WITH $corpus SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE $vector${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
+    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed))} SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE $vector${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
       (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
   }
 
@@ -438,7 +462,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val lexical=parsed.mode==SearchMode.Lexical
     val hybrid=parsed.mode==SearchMode.Hybrid
     val words=wordQueries(parsed)
-    val ctes=List.newBuilder[String]; ctes+=(if(words.isEmpty) corpus else corpus(",i.words AS metadata_words"))
+    val inCorpus=tagsInCorpus(query,parsed)
+    val ctes=List.newBuilder[String]; ctes+=corpus(inCorpus,if(words.isEmpty) "" else ",i.words AS metadata_words")
     val args=List.newBuilder[Sql.Param]; args++=List(reader,reader,reader)
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     parsed.terms.zipWithIndex.foreach { case (term,index) =>
@@ -522,7 +547,12 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val score=terms.result().mkString("+")
     val (columnKey,numeric)=sort(query)
     val sortKey=if(ranked) "c.last_timestamp_order" else columnKey
-    ctes+=s"matched AS MATERIALIZED(SELECT $pageColumns,$shownTags,$sortKey AS sort_key,($score) AS relevance,$matchedView FROM corpus c ${joins.result().mkString(" ")} WHERE (${compiled.text}))"
+    // A row's tags: the start of the corpus row's list, or, where the corpus has none, of the list built in the final
+    // select from the page row's own columns. The outer join's row of NULLs for an empty page has no list: NULL, as
+    // every column of a page row is there.
+    val (corpusTags,pageTags)=if(inCorpus) (s"${shownTags("c.tags")} AS tag_values,","")
+      else ("",s"CASE WHEN page.id IS NOT NULL THEN ${shownTags(s"(${tagList("page.metadata","page.generation","page.lineage","page.lineage_version")})")} END AS tag_values,")
+    ctes+=s"matched AS MATERIALIZED(SELECT $pageColumns,$corpusTags$sortKey AS sort_key,($score) AS relevance,$matchedView FROM corpus c ${joins.result().mkString(" ")} WHERE (${compiled.text}))"
     args++=compiled.args
     val cursor=if(ranked) seekRelevance(position) else seek(position,numeric,query.direction)
     val direction=if(ranked || query.direction==SortDirection.Desc) "DESC" else "ASC"
@@ -547,7 +577,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       s",(SELECT coalesce(jsonb_agg(jsonb_build_object('operand',w.operand,'ordinal',w.ordinal) ORDER BY w.place),'[]'::jsonb) FROM (SELECT place,operand,ordinal FROM ($candidates) candidates ORDER BY place LIMIT ${ArchiveSearchPolicy.maximumMatches}) w) AS $wordWitnesses"
     } else ""
     val legRows=if(semantic) parsed.terms.indices.map(index => s",(SELECT count(*) FROM a$index) AS ${annRows(index)}").mkString else ""
-    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$wordReferences$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(index => parsed.terms(index).text)++cursor.args++List(query.limit+1))
+    ArchiveSql("WITH "+ctes.result().mkString(",")+s" SELECT counted.total,page.*,${pageTags}page.sort_key::text AS sort_value,page.relevance::text AS relevance_value,$references AS witnesses$positions$wordReferences$legRows FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (${cursor.text}) ORDER BY ${order("r")} LIMIT ?) page ON true ORDER BY ${order("page")}",args.result()++literal.map(index => parsed.terms(index).text)++cursor.args++List(query.limit+1))
   }
   private def row(r: ResultSet): ArchiveRow = {
     val id=r.getObject("id",classOf[UUID])
@@ -607,7 +637,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val ranked=relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
     val legs=if(bounded) parsed.terms.indices.toList else Nil
-    lazy val visible=visibleCount(c,reader,parsed,PostgresSearch.compared(stored))
+    lazy val visible=visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored))
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,stored,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
