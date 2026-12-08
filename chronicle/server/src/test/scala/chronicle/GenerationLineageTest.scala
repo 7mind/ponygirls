@@ -363,9 +363,11 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
         }
       }
     }
-    /** Per tuple: the published generation's lineage and the row's origin (E7's hashed form probes by origin alone). */
+    /** Per tuple: the published generation's lineage and the row's origin (E7's hashed form probes by origin alone).
+      * The row is a search row `ch`, or in the word leg of the retrieval of pieces a list row `w` or a row `r` of
+      * the read through both indexes, which carries its session's lineage. */
     def correlated(scans: List[(String,String)],index: Boolean): Unit = scans.foreach { (node,condition) =>
-      assert(raw".*\(lineage = [pc](_[0-9]+)?\.lineage\).*".r.matches(condition) && raw".*\(origin = ch(_[0-9]+)?\.generation\).*".r.matches(condition) && (!index || node.startsWith("Index")),scans.mkString("\n"))
+      assert(raw".*\(lineage = [pcr](_[0-9]+)?\.lineage\).*".r.matches(condition) && raw".*\(origin = (ch|w|r)(_[0-9]+)?\.generation\).*".r.matches(condition) && (!index || node.startsWith("Index")),scans.mkString("\n"))
     }
     // E7's statistics: many generations analyzed, a near-empty segment table freshly analyzed.
     f.db.transaction { c =>
@@ -736,13 +738,17 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // Discriminating: the own rows each leg checks outnumber the bound of both legs.
     assert(h.visibleOwn>2*h.otherOrigin+limit,h.toString)
     /** Per relation, its executions (scan loops, or for a hashed scan the loops of the join probing it); and the aliases of
-      * the generation reads outside the page's view (`hp`) not under the other-origin gate (a one-time `<>` filter). */
-    def loops(sql: String,args: List[Sql.Param]): (Map[String,Long],List[String]) = {
+      * the generation reads outside the page's view (`hp`) not under the other-origin gate (a one-time `<>` filter).
+      * Both without the plan of the relation `admitted` of a search by meaning, which reads each admitted session's
+      * generation once a statement; and how often that plan was executed (none: the statement has no such relation). */
+    def loops(sql: String,args: List[Sql.Param]): (Map[String,Long],List[String],List[Long]) = {
       val plan=f.db.transaction { c =>
         SemanticLeg.configure(c,SemanticLegBudget.production)
         Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,args*)(_.getString(1)).get
       }
-      def ungated(node: io.circe.Json,gated: Boolean): List[String] = {
+      def admittedPlan(node: io.circe.Json): Boolean = node.hcursor.get[String]("Subplan Name").toOption.contains("CTE admitted")
+      def below(node: io.circe.Json): List[io.circe.Json] = node :: node.hcursor.downField("Plans").values.toList.flatten.flatMap(below)
+      def ungated(node: io.circe.Json,gated: Boolean): List[String] = if(admittedPlan(node)) Nil else {
         val c=node.hcursor
         val here=gated || c.get[String]("One-Time Filter").toOption.exists(_.contains("<>"))
         val alias=c.get[String]("Alias").getOrElse("")
@@ -751,7 +757,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       }
       // A relation's executions: its scan's loops, or for a hashed scan, the loops of the join probing the hash table.
       def loops(node: io.circe.Json): Long = node.hcursor.get[Long]("Actual Loops").getOrElse(fail(plan))
-      def scans(node: io.circe.Json,probes: Long): List[(String,Long)] = {
+      def scans(node: io.circe.Json,probes: Long): List[(String,Long)] = if(admittedPlan(node)) Nil else {
         val c=node.hcursor
         val children=c.downField("Plans").values.toList.flatten
         val hashed=c.get[String]("Node Type").toOption.contains("Hash Join")
@@ -759,7 +765,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
           children.flatMap(child => scans(child,if(hashed && child.hcursor.get[String]("Node Type").toOption.contains("Hash")) loops(node) else if(c.get[String]("Node Type").toOption.contains("Hash")) probes else 0L))
       }
       val root=Wire.parse(plan).asArray.get.head.hcursor.downField("Plan").focus.get
-      (scans(root,0L).groupMapReduce(_._1)(_._2)(_+_),ungated(root,false))
+      (scans(root,0L).groupMapReduce(_._1)(_._2)(_+_),ungated(root,false),below(root).filter(admittedPlan).map(loops))
     }
     // The semantic leg through the index, and its exact second pass over the visible set.
     val pages=List(SearchMode.Semantic,SearchMode.Hybrid,SearchMode.Lexical).flatMap { mode =>
@@ -769,10 +775,11 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     }
     pages.foreach { (name,page) =>
       val mode=if(name.startsWith("Hybrid")) SearchMode.Hybrid else SearchMode.Semantic
-      val (read,ungated)=loops(page.sql,page.args)
+      val (read,ungated,admitted)=loops(page.sql,page.args)
       val candidates=if(name.startsWith("Lexical")) "ch_search_words" else "ch_search_chunks"
       assert(read.getOrElse(candidates,0L)>0,s"$name $read")
       assertEquals(ungated,Nil,name)
+      assertEquals(admitted,if(name.startsWith("Lexical")) Nil else List(1L),s"$name: the relation of the admitted sessions is made once")
       // The page's hits read their view (limit); each leg's authorization reads the generation for another origin's rows.
       val legs=if(mode==SearchMode.Hybrid) 2 else 1
       assert(read.getOrElse("ch_generations",0L)<=legs*h.otherOrigin+limit,s"$name $read $h")
@@ -780,7 +787,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     }
     val parsed=ArchiveExpression.parse("mode:semantic goal")
     val archive=f.index.statement("a",ArchiveQuery("mode:semantic goal",ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true),parsed,parsed.textOperands.map(ArchiveVector(_,hiddenVector)),None,f.stored)
-    val (read,_)=loops(archive.text,archive.args)
+    val (read,_,_)=loops(archive.text,archive.args)
     // The corpus reads each readable source's published generation once; the semantic leg reads it only for a row of another origin.
     assert(read.getOrElse("ch_generations",0L)<=2+h.otherOrigin,read.toString)
     assert(read.getOrElse("ch_lineage_segments",0L)<=h.otherOrigin,read.toString)
