@@ -286,6 +286,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private val admittedSessions=96
   private val publishedSessions=106
   private val lastRare=29
+  /** The pieces of `rare` that lie at one distance from the query, at the vector of one of them: `tiedPlaces` pieces,
+    * as many of each of `tiedSessions` sessions, from the group's third session on. 700 of `rare`'s pieces lie
+    * nearer, so under a filter by `rare` the window's last 300 places are taken among 600 pieces at one distance. */
+  private val tiedSessions=6
+  private val tiedPlaces=600
   /** The words of a piece, in SQL over its group `g`, its session `n` and its place `o`. Every piece holds `needle`
     * but two of the last session of `rare` and the first of each session of `hidden`; every second `half`, every
     * tenth `tenth`. In the last session of `rare`, which lies outside every window: three hold `trio`, four `quad`,
@@ -325,11 +330,14 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // groups, sessions and places (SemanticLegCorpusTest.plant), with a gap of 0.11 rad after `hidden`, more than
       // a stored form rounds a vector by; the extra rows inside 0.0002 rad.
       val gap=2000
+      // The place whose vector the pieces at one distance have: the one in the middle of the first of their sessions.
+      val tiedAt=groups.take(rareGroup).map(group => group.sessions*group.pieces).sum+2*groups(rareGroup).pieces+150+1
       timed("the plan")(Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
-          md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble+gap)}*sqrt(place+CASE WHEN g=$hiddenGroup THEN 0 ELSE $gap END) AS theta,false AS extra,$wordsOf AS words
-        FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) placed"""))
+          md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble+gap)}*sqrt(at+CASE WHEN g=$hiddenGroup THEN 0 ELSE $gap END) AS theta,at*2.399 AS turn,false AS extra,$wordsOf AS words
+        FROM (SELECT numbered.*,CASE WHEN g=$rareGroup AND n>=2 AND n<${2+tiedSessions} AND o>=100 AND o<${100+tiedPlaces/tiedSessions} THEN $tiedAt ELSE place END AS at
+          FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) numbered) placed"""))
       timed("the extra rows")(Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
-          md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
+          md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),(-1-k*$extraRows-o)*2.399,true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
         FROM generate_series(0,${extraKinds-1}) k CROSS JOIN generate_series(0,${extraRows-1}) o"""))
       timed("the sources")(Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,owner,'piece-plan-'||g||'-'||n,1,CASE WHEN g=-3 THEN NULL ELSE gid END,g=-4 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)"))
       timed("the revisions")(Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_plan WHERE NOT extra OR g IN (-3,-4)"))
@@ -337,7 +345,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('plan '||g||' '||n)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)""",metadata,source))
       timed("the generations")(Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',g=-2 FROM piece_plan",s.config.profile))
       timed("the chunks")(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-        SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,o FROM piece_plan ORDER BY place""",chunk))
+        SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(turn),sin(theta)*sin(turn)]::vector,o FROM piece_plan ORDER BY place""",chunk))
       timed("the search rows and their lists")(Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.place"))
       timed("the form's vectors (4 statements)")(PostgresAdapter.settled(c,s.config))
     }
@@ -377,6 +385,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     case other => fail(s"$label: ${other.size} scans of the search rows\n$executed")
   }
 
+
+  test("specified: 4.1 (round 1): the product's bound of the word leg is 10,000 admitted pieces, and the product's ranking has it") {
+    assertEquals((SearchPolicy.hybridPieces,LexicalRanking.production.hybridPieces),(10000,10000))
+  }
 
   cases("the states",states)(
     "specified: OR.R2: a session is a row of admitted, once, exactly when the reader may read it, its owner's indexing is on, it has a published generation, it passes the filter and it is in the scope; without a filter the relation joins no revision's row and holds the sessions of today's corpus, with a filter it is the corpus's text less the metadata" -> { (s,f) =>
@@ -634,7 +646,26 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals(listIndexes(reached,true),Set(Database.wordIndex,Database.placeIndex),described)
           val joins=reached.filter(node => str(node,"Node Type").contains("Join") || str(node,"Node Type")=="Nested Loop").map(node => (str(node,"Node Type"),str(node,"Join Type")))
           assert(joins==List(("Hash Join","Full")) || joins==List(("Merge Join","Full")),s"$joins\n$described")
+          // The lists by their keys: the inner side of a loop over the rows of reached, once a row; 4,500 lists of
+          // rare's sessions hold the word.
+          val loop=matched.find(node => str(node,"Node Type")=="Nested Loop" && inputs(node).exists(input => str(input,"CTE Name")=="reached")).getOrElse(fail(s"no loop over reached\n$described"))
+          val outer=inputs(loop).find(input => str(input,"CTE Name")=="reached").get
+          assertEquals((str(outer,"Parent Relationship"),RankedSearches.returned(outer),RankedSearches.returned(root)),("Outer",4500L,4500L),described)
+          assertEquals(inputs(loop).filter(_!=outer).map(node => (str(node,"Parent Relationship"),str(node,"Node Type"),str(node,"Index Name"),str(node,"Index Cond").matches("\\(id = r(_[0-9]+)?\\.id\\)"),loops(node))),
+            List(("Inner","Index Scan","ch_search_words_pkey",true,4500L)),described)
         }
+      }
+    },
+    "specified: OR.R9 (round 1): for a text without an indexable part the word index form reads the word index with the query as its condition: the index answers with the lists of the whole archive that satisfy the query, the reader's or not, and those are tested; planned with values and generic" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val lists=count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ websearch_to_tsquery('english',?)",WordRule.websearch("-needle")).toLong
+      assertEquals((lists,matching(s,"a",project("rare"),"-needle").size),(12L,2))
+      for(generic <- List(false,true)) {
+        val executed=plan(s,module.candidates(admission(s,"a",project("rare")),hybrid("-needle"),form,VectorWay.Sessions),everything,generic,roomy)
+        val matched=of(RankedSearches.placed(executed),"matched")
+        val read=matched.filter(node => str(node,"Index Name").startsWith("ch_search_words") && loops(node)>0)
+        assertEquals(read.map(node => (str(node,"Node Type"),str(node,"Index Name"),str(node,"Index Cond").contains("words @@"),RankedSearches.returned(node))),List(("Bitmap Index Scan",Database.wordIndex,true,lists)),s"generic $generic\n$executed")
+        assertEquals(matched.filter(node => str(node,"Relation Name")=="ch_search_words" && loops(node)>0).map(str(_,"Node Type")),List("Bitmap Heap Scan"),s"generic $generic\n$executed")
       }
     },
     "specified: OR.R10: in an execution whose vector leg has fewer than 1,000 rows no branch of matched and nothing of reached is executed, and every candidate whose list satisfies the query has its credit; planned with values and generic" -> { (s,f) =>
@@ -738,6 +769,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(sent(starved,all,semantic),(List("Index","count","Index"),full))
         assertEquals(sent(starved.copy(exactScanChunks=30000),all,semantic),(List("Index","count","Sessions"),full))
         assertEquals(sent(exhausted,all,hybrid("half")),(List("Index","count","Index"),incomplete))
+        // The chooser's edge: a counted set of exactly the exact bound is ranked exactly, one piece more is walked.
+        assertEquals(sent(product.copy(exactScanChunks=9000),rare,semantic),(List("count","Sessions"),full))
+        assertEquals(sent(product.copy(exactScanChunks=8999),rare,semantic),(List("count","Index"),full))
         // In the form text a counted piece that lost its reference: the count has it, the leg has it not.
         form match {
           case text: StoredVector.Text =>
@@ -751,6 +785,55 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           case StoredVector.Piece => ()
         }
       } finally db.close()
+    },
+    "specified: OR.R12 (round 1): a candidate whose list holds a word of the query and a word the query negates has no credit, and one whose list satisfies the query has it, in each way" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val (satisfying,both)=(matching(s,"a",project("rare"),"needle -half").toSet,matching(s,"a",project("rare"),"needle half").toSet)
+      for(way <- List(VectorWay.Index,VectorWay.Sessions)) {
+        val rows=read(s,module.candidates(admission(s,"a",project("rare")),hybrid("needle -half"),form,way),"SELECT id,lex FROM scored")(r => uuid(r,1) -> r.getDouble(2))
+        val found=rows.map(_._1).toSet
+        assert(found.intersect(both).size>=100 && found.intersect(satisfying).size>=window,s"$way: ${found.intersect(both).size} hold both words, ${found.intersect(satisfying).size} satisfy the query")
+        assertEquals(rows.collect { case (id,lex) if both(id) => lex }.distinct,List(0.0),s"$way: the credit of a list that holds the negated word")
+        assertEquals(rows.collect { case (id,lex) if lex>0 => id }.toSet,found.intersect(satisfying),way.toString)
+      }
+    },
+    "specified: 4.1 (round 1): a typed value is a bound parameter: no word of a text, no word of an excluded term and no value of a filter stands in the text of a statement that a read sends, in any way; a text and an excluded term with a single quote are answered" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val recorded=new RecordedStatements(Some(s"-c work_mem=$roomy"))
+      val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+      try {
+        val page=SearchQuery("",SearchMode.Hybrid,none,10,0)
+        val tokens=List("tenth","trio","quad","rare")
+        /** The texts of the statements that a read of `text` under `built` sends; the read has a full window. */
+        def sent(built: Admission,text: PieceText): List[String] = {
+          recorded.taken()
+          val rows=IndexedRead.transaction(db) { c =>
+            SemanticLeg.configure(c,SemanticLegBudget.production)
+            module.run(c,built,text,form)(s.search.pageStatement(_,page))(_.getLong("ann_rows"))(_.head)
+          }
+          assertEquals(rows.head,window.toLong)
+          recorded.taken()
+        }
+        // A scope's ranking; the count and the admitted sessions' pieces; the walk.
+        val reads=List("a scope" -> admission(s,"a",project("rare"),Some(f.rare++f.hidden)),"a filter" -> admission(s,"a",project("rare")),"neither" -> admission(s,"a"))
+        for((label,built) <- reads) {
+          val texts=sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth trio")),List(words("quad"))))
+          assert(texts.exists(_.contains("asked AS MATERIALIZED(")) && texts.exists(_.contains("excluded AS MATERIALIZED(")),s"$label: the read's statement was recorded")
+          for(text <- texts; token <- tokens) assert(!text.toLowerCase.contains(token),s"$label: the typed token $token stands in a statement's text:\n$text")
+          sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth o'trio")),List(words("it's quad"))))
+        }
+      } finally db.close()
+    },
+    "specified: OR.R7 (round 1, [NF] c8): pieces at one distance across the window's end enter the window of the exact ways in the order of session, place and id" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val truth=oracle(s,"a",project("rare"))
+      val edge=truth(window-1).distance
+      val (first,last)=(truth.indexWhere(_.distance==edge),truth.lastIndexWhere(_.distance==edge))
+      assertEquals((first,last),(window-tiedPlaces/2,window+tiedPlaces/2-1),"the places of the pieces at the window's distance")
+      val level=truth.slice(first,last+1)
+      assert(level.map(_.session).distinct.size==tiedSessions && level.take(window-first).map(_.id).toSet!=level.sortBy(_.id.toString).take(window-first).map(_.id).toSet,"the order of the ids alone cuts the window otherwise")
+      assertEquals(scored(s,module.candidates(admission(s,"a",project("rare")),semantic,form,VectorWay.Sessions)),truth.take(window))
+      assertEquals(scored(s,module.candidates(admission(s,"a",none,Some(f.rare++f.hidden)),semantic,form,VectorWay.Scope)),truth.take(window))
     }
   )
 }
