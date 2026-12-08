@@ -23,6 +23,13 @@ object CandidateSql {
     case RetrievalMode.Semantic => "1.0-distance"
     case RetrievalMode.Hybrid => s"(CASE WHEN lex>0 THEN 1.0/(${CandidatePolicy.reciprocalRankConstant}+lr) ELSE 0 END)+1.0/(${CandidatePolicy.reciprocalRankConstant}+vr)"
   }
+  /** The second form of the hybrid score, for candidates of which some have no stored vector
+    * ([[CandidateVectors.Optional]]): the first form's lexical part, and the vector part of a candidate that has a
+    * distance alone. A candidate without a vector has a NULL distance, which the vector ranks order after every
+    * distance, so the ranks of the candidates that have one are numbered as without it; its own vector rank is not
+    * read, and its score is its lexical part. [[score]] is the first form and is not changed by this one. */
+  private def scoreWithoutVectors: String =
+    s"(CASE WHEN lex>0 THEN 1.0/(${CandidatePolicy.reciprocalRankConstant}+lr) ELSE 0 END)+(CASE WHEN distance IS NULL THEN 0 ELSE 1.0/(${CandidatePolicy.reciprocalRankConstant}+vr) END)"
   /** The type of a stored vector, to which a statement casts the query's vector that it is given as a parameter:
     * pgvector's `vector`, or its `halfvec` of a stated number of dimensions. A type's name, not an SQL fragment. */
   private def vectorType(value: String): String = {
@@ -33,14 +40,24 @@ object CandidateSql {
     * `tieBreak` columns, which order exactly equal scores (ascending, NULLs last; the last one unique). The distance
     * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`.
     * `lexical`: a column of the candidates of the type `tsquery` that holds the word query; none: the typed text,
-    * bound twice before the query's vector. */
+    * bound twice before the query's vector. `vectors`: with [[CandidateVectors.Required]], which every caller that
+    * names nothing has, the text is what it was before the parameter, to the character; with
+    * [[CandidateVectors.Optional]] a candidate's `embedding` may be NULL and the hybrid score is the second form
+    * ([[scoreWithoutVectors]]), every other relation unchanged. Only the hybrid mode has that form: a semantic
+    * score is a distance, and a lexical one reads no vector. */
   def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id"),lexical: Option[String]=None,vectors: CandidateVectors=CandidateVectors.Required): String = {
     val entity=column(entityColumn)
     RetrievalChecks(tieBreak.nonEmpty,"config","invalid ranking tie-break")
     val ties=tieBreak.map(column).mkString(",")
     val query=lexical.fold("websearch_to_tsquery('english',?)")(column)
     val credit=s"CASE WHEN document @@ $query THEN ts_rank_cd(document,$query) ELSE 0 END"
-    s"ranked AS(SELECT *,$credit AS lex,embedding <=> ?::${vectorType(stored)} AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,${score(mode)} AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
+    val fused=vectors match {
+      case CandidateVectors.Required => score(mode)
+      case CandidateVectors.Optional =>
+        RetrievalChecks(mode==RetrievalMode.Hybrid,"config","only the hybrid score has a form for candidates without a vector")
+        scoreWithoutVectors
+    }
+    s"ranked AS(SELECT *,$credit AS lex,embedding <=> ?::${vectorType(stored)} AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,$fused AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
   }
   val configureStatements: List[String] = List(
     "SET LOCAL hnsw.iterative_scan = strict_order",
