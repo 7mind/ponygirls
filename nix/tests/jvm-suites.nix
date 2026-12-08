@@ -60,6 +60,17 @@ in {
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
+  # Chronicle's storage on MongoDB: the MongoDB legs of the server's contract suites and what only that store has
+  # (the configuration MongoSuites of chronicleServer), against MongoDB servers the runner owns, as mongodb-runtime-jvm
+  # owns one, each started through `ownedMongod`. The in-memory and PostgreSQL legs of the same suites are
+  # chronicle-backend-full.
+  chronicle-mongodb-jvm = suite {
+    name = "chronicle-mongodb-jvm";
+    source = sources.chronicleMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
+    reports = [ "chronicle/target/test-reports" ];
+  };
   haystack-jvm = suite {
     name = "haystack-jvm";
     source = sources.haystackJvmTests;
