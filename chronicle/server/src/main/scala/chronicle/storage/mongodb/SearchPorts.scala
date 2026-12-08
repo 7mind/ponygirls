@@ -125,20 +125,21 @@ private[mongodb] object SearchPages {
   * exact, a comparison of every vector of the corpus's runs, under a scope too, so that no read is refused for a leg
   * that came short.
   *
-  * '''Bounds.''' Each statement of this concern's own in an admitted read, and the read of the hits' descriptions,
-  * is ended by the server at the bound of a statement of every read under an admitted budget ([[Reads.bound]]), and
-  * in any read at the store's bound of a statement: the read then fails `DeadlineExceeded` and returns nothing. The
-  * reads of the reader's user and target, of the indexing epoch and of sources by their ids (a scope's and a page's)
-  * run under the store's bound. A lexical read costs the entries that hold its rarest word, and the semantic leg
-  * every vector of the filtered corpus, on one thread: beyond some hundred thousand of either a read ends at its
-  * bound (the README has the measured costs). What reaches the process is a page: at most 100 hits, 300 facet values
-  * or 100 tags, the pieces of two legs, 1 000 each, and the ids of a scope's sessions. */
+  * '''Bounds.''' Every statement of a read under an admitted budget is ended by the server at the bound of a
+  * statement of such a read ([[Reads.bound]]): this concern's own, and the reads of the reader's user, of its
+  * target, of sources by their ids (a scope's and a page's), of the hits' descriptions and of the indexing epoch. A
+  * read without a budget is ended at the store's bound of a statement. The read then fails `DeadlineExceeded` and
+  * returns nothing. A lexical read costs the entries that hold its rarest word, and the semantic leg every vector of
+  * the filtered corpus, on one thread: beyond some hundred thousand of either a read ends at its bound (the README
+  * has the measured costs). What reaches the process is a page: at most 100 hits, 300 facet values or 100 tags, the
+  * pieces of two legs, 1 000 each, and the ids of a scope's sessions. */
 private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   import SearchStatements.{Corpus, Facts, Found, Page}
 
   private def bound(budget: ReadBudget): Option[FiniteDuration] = Reads.bound(this, budget)
-  /** A read's unit, with the port's last step of a read that can return indexed content ([[Reads.answered]]). */
-  private def indexed[A](work: ReadUnit => A): A = Reads.answered(this, indexed = true)(work)
+  /** A read's unit, with the port's last step of a read that can return indexed content ([[Reads.answered]]), whose
+    * two statements travel under the bound of the read's statements. */
+  private def indexed[A](within: Option[FiniteDuration])(work: ReadUnit => A): A = Reads.answered(this, indexed = true, within)(work)
   private def space: String = EmbeddingSpaceDescriptor.from(deployment.embedding).id
   private def compatible(profile: String): Boolean = executable.profiles.exists(known => known.profile == profile && known.embedding.id == space)
 
@@ -153,7 +154,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     /** Whether the reader has a corpus at all. */
     def reads: Boolean = owners.nonEmpty
   }
-  private def reader(unit: ReadUnit, id: String): Reader = Reader(id, Users.readable(unit, id))
+  private def reader(unit: ReadUnit, id: String, within: Option[FiniteDuration]): Reader = Reader(id, Users.readable(unit, id, within))
   private def refusal(check: => Unit): Option[DomainError] = try { check; None } catch { case refused: DomainError => Some(refused) }
   private def current(facts: Facts): Unit = Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
   /** What a semantic leg refuses of the reader and of the corpus as a whole (`IndexProfiles.semantic`): a reader
@@ -163,7 +164,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   private def semantic(unit: ReadUnit, of: Reader, within: Option[FiniteDuration]): Unit = {
     Check(of.enabled, "unauthorized", "owner disabled")
     if (of.reads) {
-      val target = Targets.get(unit, of.id).map(_.profile)
+      val target = Targets.get(unit, of.id, within).map(_.profile)
       Check(target.exists(executable.knownProfiles), "unavailable", "index profile has no verified descriptor")
       val facts = SearchStatements.facts(of.owners).in(unit, within)
       Check(facts.profiles.forall(compatible) && (target.exists(compatible) || !SearchStatements.owning(Vector(of.id)).in(unit, within)), "unavailable",
@@ -176,7 +177,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     * is no enabled user names nothing. */
   private def scoped(unit: ReadUnit, of: Reader, scope: SessionScope, within: Option[FiniteDuration]): Option[Vector[UUID]] = Option.when(!scope.isEmpty) {
     if (!of.enabled) Vector.empty else {
-      val named = Sources.all(unit, scope.sessionIds.distinct).values.filter(source => !source.tombstone && of.readable.contains(source.owner)).map(_.id)
+      val named = Sources.all(unit, scope.sessionIds.distinct, within).values.filter(source => !source.tombstone && of.readable.contains(source.owner)).map(_.id)
       val producers = scope.producerSessionIds.distinct
       val carrying = if (producers.isEmpty) Vector.empty else SearchStatements.carrying(of.readable, producers, SessionScopePolicy.resolutionRows).in(unit, within)
       val sessions = (named ++ carrying.groupMap(_._1)(_._2).values.flatMap(sources => SessionScopePolicy.named(of.id, sources.toList)).map(_.id)).toVector.distinct
@@ -189,8 +190,8 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     SearchPolicy.validateQuery(q, false)
     val leg = q.mode != SearchMode.Lexical
     val within = bound(readBudget)
-    indexed { unit =>
-      val of = this.reader(unit, reader)
+    indexed(within) { unit =>
+      val of = this.reader(unit, reader, within)
       if (leg) semantic(unit, of, within)
       SessionScopePolicy.validate(scope)
       SearchPolicy.validate(q.filter)
@@ -211,7 +212,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
       "generation" -> hit.fold(Json.Null)(found => Json.fromString(found.publication.generation.toString)), "session_id" -> hit.fold(Json.Null)(found => Json.fromString(found.publication.source.toString)),
       "revision" -> hit.fold(Json.Null)(found => Json.fromInt(found.publication.revision)), "score" -> hit.fold(Json.Null)(found => Json.fromDoubleOrNull(found.score))))
     budget.admit(if (page.hits.isEmpty) reference(None) else page.hits.iterator.map(hit => reference(Some(hit))).foldLeft(0L)(Math.addExact))
-    val sources = Sources.all(unit, page.hits.map(_.publication.source))
+    val sources = Sources.all(unit, page.hits.map(_.publication.source), within)
     val viewed = page.hits.map { hit =>
       val publication = hit.publication
       val source = sources.get(publication.source).filter(source => !source.tombstone && of.owners.contains(source.owner) &&
@@ -251,8 +252,8 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     * asks of the corpus as a whole, and it is charged, measured in the process, before it leaves the storage. */
   def facets(reader: String, f: SearchFilter, scope: SessionScope, readBudget: ReadBudget): FacetsResult = {
     val within = bound(readBudget)
-    indexed { unit =>
-      val of = this.reader(unit, reader)
+    indexed(within) { unit =>
+      val of = this.reader(unit, reader, within)
       val malformed = refusal { SessionScopePolicy.validate(scope); SearchPolicy.validate(f) }
       // The corpus's refusal comes before the filter's and the scope's: where one of those is to be refused or
       // resolved, the corpus is asked first; else the statement that counts answers it.
@@ -276,8 +277,8 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   def tags(reader: String, q: TagSearchQuery, readBudget: ReadBudget): List[Facet] = {
     TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter); SessionScopePolicy.validate(q.scope)
     val within = bound(readBudget)
-    indexed { unit =>
-      val of = this.reader(unit, reader)
+    indexed(within) { unit =>
+      val of = this.reader(unit, reader, within)
       if (of.reads && !q.scope.isEmpty) current(SearchStatements.facts(of.owners).in(unit, within))
       val sessions = scoped(unit, of, q.scope, within)
       val page = if (!of.reads) Nil else {
