@@ -1695,9 +1695,9 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   `CheckpointPorts.clearEnded()` removes it, for the maintenance to call until it answers false (the pass of unit
   C4): a call is one read where nothing is left, and else one unit that removes the next windows in the order of
   their keys, at most the bound's documents and no more than a unit holds beside the list's write, and takes the
-  jobs that have none left off the list. So a step is within the bounds of a unit whatever they are, and removes
-  at least a window; an ending unit writes up to the bound and its list beside what ends the jobs, so the bound is
-  to leave a unit that room (4097 of 25 000 documents in production).
+  jobs that have none left off the list. So a step is within the bounds of a unit, whatever they are, for what
+  units of those bounds kept, and removes at least a window; an ending unit writes up to the bound and its list
+  beside what ends the jobs, so the bound is to leave a unit that room (4097 of 25 000 documents in production).
 - **Bounds** (`CheckpointLimits`, in `JobLimits.checkpoints`). Every unit counts what it writes and is refused
   `UnitTooLarge` beyond the bounds of a unit before its first write. An acceptance writes the checkpoint with at
   most 16 chunks and the ledger's document and removes the window's documents; `continueAnnotation` writes and

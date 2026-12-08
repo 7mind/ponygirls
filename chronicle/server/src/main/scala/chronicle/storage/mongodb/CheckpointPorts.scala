@@ -269,10 +269,10 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * ([[CheckpointPorts.ClearEnded]]) decides again in its own state, removes windows with the chunks of their kept
     * parts and writes the list they were of ([[Windows.clearing]]). Everything that the unit writes is counted
     * before it is taken: the windows are at most [[CheckpointLimits.superseded]] documents, and no more than a unit
-    * holds beside the list's write, so the unit is within the bounds of a unit whatever they are, and writes at
-    * most 4097 documents and as many index entries in production. Every such unit removes a window or
-    * takes a job off its list, so the calls end. Nothing that a port reads changes by it: no claim reads what a
-    * superseded job kept.
+    * holds beside the list's write. So the unit is within the bounds of a unit, whatever they are, for everything
+    * that units of those bounds kept, and writes at most 4097 documents and as many index entries in production.
+    * Every such unit removes a window or takes a job off its list, so the calls end. Nothing that a port reads
+    * changes by it: no claim reads what a superseded job kept.
     *
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
