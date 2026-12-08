@@ -268,7 +268,11 @@ object PostgresArchiveIndex {
     * cursor that names it is of another rule, and is refused. */
   val ranking: ArchiveRanking = ArchiveRanking.named("postgres-terms-1",ArchiveRanking.unnamed.score)
 }
-final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends ArchiveIndex {
+/** `lexical`: the numbers of PostgreSQL's choice of lexical candidates ([[LexicalRanking]]), of which a search by
+  * clauses takes the bound of a clause's word leg, as [[PostgresSearch]] takes it; the product's unless a suite
+  * gives its own. */
+final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget,lexical: LexicalRanking) extends ArchiveIndex {
+  def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   import ArchiveExpression.*
   val ranking: ArchiveRanking = PostgresArchiveIndex.ranking
