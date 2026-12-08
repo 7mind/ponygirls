@@ -3023,18 +3023,18 @@ step" below), beside the one of a change of the model. The specification is
 `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`. In a quotation below `<id>` stands for the 64
 hexadecimal digits of a space's id and `<s>` for the first 32 of them. *The native run* below is one run, made once on
 2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: an earlier build of
-this release's code (`d682a6f70`, from before its merges with the word search: its migration carried the number 043
-then, and the word search's migration 043 was not in it); `main` at `6551bc573`, which has the gate of "The one-way
-step" and not the word search's migration 043; and `main` at `1936d9ca7`, a build without the gate. No run in this
-release's records starts the release that is deployed today (`main` at `8477286fa`, which has migration 043) natively
-beside this code; the rollback rehearsal does (`chronicle/scripts/test-rollback-rehearsal.sh`), and the landing's
-verification runs it. What the native run showed is in
-`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed rehearsal* below
-is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's code as it stood
-that day, before the old search columns stopped being written (migration 043). It ran on a sample that is a third of
-the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct texts, at 768
-dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's mean width in
-the old `document` column, once into a `piece` space that a release before the stored forms had registered and once
+this release's code (`d682a6f70`, from before the merges with `main` that brought the word search's migration 043:
+this release's own migration carried the number 043 then, and the word search's was not in it); `main` at `6551bc573`,
+which has the gate of "The one-way step" and not the word search's migration 043; and `main` at `1936d9ca7`, a build
+without the gate. No run in this release's records starts the release that is deployed today (`main` at `8477286fa`,
+which has migration 043) natively beside this code; the rollback rehearsal does
+(`chronicle/scripts/test-rollback-rehearsal.sh`), and the landing's verification runs it. What the native run showed
+is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed rehearsal*
+below is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's code as it
+stood that day, before the old search columns stopped being written (migration 043). It ran on a sample that is a
+third of the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct texts, at
+768 dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's mean width
+in the old `document` column, once into a `piece` space that a release before the stored forms had registered and once
 into a `text` space that the measured server's start registered; each space's vector index was built at once over the
 loaded rows, and both databases were read into memory. The service's role had 64 MB of `work_mem` and a statement
 timeout of 30 s; one search ran at a time, its query's vector given at once by a stub; other work shared the host
