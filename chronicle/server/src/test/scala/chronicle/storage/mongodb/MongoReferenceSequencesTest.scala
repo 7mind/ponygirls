@@ -84,4 +84,29 @@ final class MongoReferenceSequencesTest extends munit.FunSuite {
     assertEquals(here, reference)
     assertEquals(reference, (reused("the donor's"), Map((IndexingStage.Annotation, 300, 0) -> (true, 0, 0))))
   }
+
+  test("a kept answer is recorded for its reservation and its parts are the window's partial answer, also where the window was asked whole again between the reservation and the answer; this store keeps the window's chain marker then as the in-memory archive does (continueAnnotation: records the reservation's answer as kept and stores the window's kept parts; returns the epoch's non-final answers)") {
+    def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =
+      AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(stops.last, 0), false, "synthetic goal", Nil))), 8, stops.last, stops.size, stops, chain)
+    val continued = Some(AnnotationAttempts.continuedReason)
+    val (reference, here) = onBoth { store =>
+      val (_, held) = begun(store)
+      val key = IndexCheckpoints.annotation(held, 0, Json.fromString("the window's input"))
+      val chain = UUID.randomUUID()
+      val first = (store.archive.reserveAnnotation(held, key, false), store.archive.continueAnnotation(held, key, 1, partial(Vector(2), chain)))
+      val rest = store.archive.reserveAnnotation(held, key, true)
+      val whole = store.archive.reserveAnnotation(held, key, false)
+      val cleared = store.chainMarkers(held.jobId)
+      val late = store.archive.continueAnnotation(held, key, 2, partial(Vector(2, 5), chain))
+      val (loaded, active) = store.archive.loadPartial(held, key) match {
+        case PartialLoad.Found(stored, ledger, marker) => Some((stored.attempt, stored.coveredFragments, stored.continuations, stored.stops, ledger.map(row => (row.attempt, row.reason)))) -> marker.map(_ == chain)
+        case _ => None -> None
+      }
+      ((first, rest, whole, cleared, late, loaded, store.ledger(held.jobId, 0)), (active, store.chainMarkers(held.jobId).map(_.map(_ == chain))))
+    }
+    assertEquals(here, reference)
+    assertEquals(reference._1, ((AnnotationReservation.Reserved(1), 1), AnnotationReservation.Reserved(2), AnnotationReservation.Reserved(3), List(None), 2,
+      Some((Some("2"), Some("5"), Some("2"), Some("{2,5}"), Vector((1, continued), (2, continued), (3, None)))),
+      List(LedgerRecord(continued, true, None), LedgerRecord(continued, true, None), LedgerRecord(None, false, None))))
+  }
 }

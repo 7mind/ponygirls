@@ -1670,9 +1670,12 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
 - **The order of reusable work** is the port's: of the checkpoints that jobs of the claim's source and profile
   accepted for the key's content hash, the published lineage's first (one that the run of a version of the lineage
   accepted, of the versions up to the published one, or one that the run of the lineage's root took by reference),
-  then the newest revision's. The lineage is read only where the source has published and the candidates are of
-  more than one run: its versions by one statement, and the root run's references that name a candidate by one
-  range of that run's work. At most `CheckpointLimits.candidates` checkpoints of a content hash are read (256).
+  then the newest revision's. What the root took it took by its coordinates, which its reference names, also among
+  the decisions of one run. The lineage is read only where the source has published and there is more than one
+  candidate: its versions by one statement, and the root run's references that name a candidate by one range of
+  that run's work. The statement selects the candidates (the key's stage, another run than the claim's) and reads
+  at most `CheckpointLimits.candidates` of them (256), the first in the order of their keys: what the run itself
+  accepted for the content takes no place among them.
 - **`publishedContent`** reads the source's published generation and answers it for a claim whose profile and the
   generation's are registered profiles of one annotation identity (policy and descriptor) and whose revision
   continues the published one: the two profiles by their names, the two revisions' extents by one statement.
@@ -1691,7 +1694,10 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   read of a window is under a current claim of its job, and a superseded job has none again), and
   `CheckpointPorts.clearEnded()` removes it, for the maintenance to call until it answers false (the pass of unit
   C4): a call is one read where nothing is left, and else one unit that removes the next windows in the order of
-  their keys, at most the bound's documents, and takes the jobs that have none left off the list.
+  their keys, at most the bound's documents and no more than a unit holds beside the list's write, and takes the
+  jobs that have none left off the list. So a step is within the bounds of a unit whatever they are, and removes
+  at least a window; an ending unit writes up to the bound and its list beside what ends the jobs, so the bound is
+  to leave a unit that room (4097 of 25 000 documents in production).
 - **Bounds** (`CheckpointLimits`, in `JobLimits.checkpoints`). Every unit counts what it writes and is refused
   `UnitTooLarge` beyond the bounds of a unit before its first write. An acceptance writes the checkpoint with at
   most 16 chunks and the ledger's document and removes the window's documents; `continueAnnotation` writes and
@@ -1701,7 +1707,8 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   of these one atomic unit, so none is cut.
 - **Other than on ClickHouse.** Values are written inside the unit that names them and are bounded (there: staged
   before the unit under a stage that a row names, of any size). A reuse prefers what the published lineage's root
-  run took by reference, as the port says and PostgreSQL does (there it is left out). What a superseded job kept is
+  run took by reference, as the port says and PostgreSQL does (there it is left out), and its bound is of the
+  checkpoints that the run may take (there: of all of the content hash). What a superseded job kept is
   removed within a bound, and beyond it by the maintenance (there: all in the unit that ends the job). The
   operations judge the claim's lease once, at their unit's judging instant, and not again at the commit (there a
   lease that ends inside a unit leaves nothing of it). A claim of another store's attempt is refused `internal` by
@@ -1728,11 +1735,16 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   and the unit; the published lineage in the order of a reuse, with its root's references),
   `MongoWindowLeftoversTest` (within the bound nothing is left; beyond it the list, what stays, that no port reads
   it, and the steps of `clearEnded` to the last, also between two processes; both through an ingest that ends a
-  claimed job) and `MongoCheckpointCostsTest`. The suites plant their sources, revisions, jobs and generations
-  through the documents' own writers. Of the contract suites, `AnnotationAttemptsMongoTest`,
-  `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` run the cases that need content
-  and jobs alone; those of `AnnotationContinuationContract` and the rest wait for publications.
-  `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding space.
+  claimed job; a step under bounds of a unit that are no more than the storage's own), `MongoCheckpointCostsTest`
+  and `MongoReferenceSequencesTest` (sequences that no worker makes, each through the ports on the in-memory
+  archive and on this store, which answer alike: a kept answer recorded after its window was asked whole again;
+  what a lineage's root took among the decisions of one run; a run with hundreds of decisions of one content that
+  takes a donor's). The other suites plant their sources, revisions, jobs and generations through the documents'
+  own writers. Of the contract suites, `AnnotationAttemptsMongoTest`, `AnnotationContinuationMongoTest`,
+  `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` hold the ledger and the accepted
+  work; their cases of the account plane, of a second embedding space and of the removal of embedding parts are no
+  cases of this store. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
+  space.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
