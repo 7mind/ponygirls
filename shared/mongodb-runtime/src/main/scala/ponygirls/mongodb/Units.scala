@@ -97,6 +97,13 @@ sealed trait WriteUnit extends ReadUnit {
   def in(name: String): Writes
   /** Whether the unit has sent a write so far. A unit that sent none commits nothing and moves no head. */
   def wrote: Boolean
+  /** Counts what a store is about to write in this unit: so many documents (written, changed or deleted) and so many
+    * index entries (of each such document its `_id`, one for each index of its collection and one for every element
+    * of an indexed array). The counts of a unit add up, whoever of its stores declares them. A count that takes the
+    * unit beyond the store's bound of a unit ([[MongoLimits.unitDocuments]], [[MongoLimits.unitIndexEntries]]) fails
+    * the unit `unit-too-large`, here and not at the server, whose answer beyond that bound is not one
+    * ([[MongoStore.UnitDocuments]]). The runtime counts nothing itself: a write that no call declared is not counted. */
+  def admit(documents: Long, indexEntries: Long): Unit
 }
 
 /** The unit a store runs: a session with one transaction open. */
@@ -105,7 +112,17 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private var clock: Option[Instant] = None
   private var count: Option[Long] = None
   private var written = false
+  private var documents = 0L
+  private var indexEntries = 0L
   def wrote: Boolean = written
+  def admit(documents: Long, indexEntries: Long): Unit = {
+    require(documents >= 0 && indexEntries >= 0, "what a unit writes is counted from 0")
+    if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
+    this.documents = Math.addExact(this.documents, documents)
+    this.indexEntries = Math.addExact(this.indexEntries, indexEntries)
+    if (this.documents > limits.unitDocuments || this.indexEntries > limits.unitIndexEntries) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(new IllegalStateException(
+      s"a unit would write ${this.documents} documents and ${this.indexEntries} index entries, and one unit of this store writes at most ${limits.unitDocuments} and ${limits.unitIndexEntries}")))
+  }
   private[mongodb] def aged: Boolean = System.nanoTime() - opened >= limits.unit.toNanos
   /** The time a statement sent now may take on the server: `asked`, or the store's bound of a statement, and no more
     * than the unit has left. A unit with nothing left sends nothing more. */
