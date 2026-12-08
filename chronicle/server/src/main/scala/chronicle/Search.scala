@@ -61,8 +61,9 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,Vectors}
   *    and their times, the scope, the tag catalog's match ([[TextFold]]) and its order, the order of facet values,
   *    the order of hits ''given'' their scores, the charges. A backend's own: which pieces a non-empty text matches
   *    (the lexical query language), every score and, where a text matches very many pieces, which of a session's
-  *    matching pieces its score is taken from (PostgreSQL: [[LexicalRanking]]), and so which piece represents a
-  *    session and where a hit stands.
+  *    matching pieces its score is taken from and whether Hybrid's lexical part adds pieces of its own (PostgreSQL:
+  *    [[LexicalRanking]]), and so which piece represents a session, where a hit stands and which sessions a Hybrid
+  *    window holds beside its nearest pieces.
   *    Two backends may answer one text with different sessions in a different order; what follows holds for each of
   *    them. No value of this port carries a backend's ranking from one read to the next: a page of [[search]] is an
   *    offset into the order of the backend that answers, in the state of that read, and means nothing to another
@@ -181,10 +182,10 @@ object SearchPolicy {
   val reciprocalRankConstant = CandidatePolicy.reciprocalRankConstant
   val facetValuesPerField = 100
   val facetFields = 3
-  /** The number of matching pieces up to which a search with a text ranks every one of them (owner decision Q83):
+  /** The number of matching pieces up to which a lexical search with a text ranks every one of them (owner decision Q83):
     * [[LexicalRanking]]. */
   val rankedPieces = 200000
-  /** The number of a session's matching pieces by which a search ranks the session when its text matches more than
+  /** The number of a session's matching pieces by which a lexical search ranks the session when its text matches more than
     * [[rankedPieces]]: the session's first ones in the order of [[tieBreak]] (owner decision Q83). */
   val rankedSessionPieces = 8
   /** The number of the reader's admitted pieces that match a text's words up to which the word leg of the retrieval
@@ -316,10 +317,7 @@ object SearchPolicy {
     * as [[ArchiveSearchPolicy.configureLexical]] gives the archive's search its own floor: a session that has more
     * keeps what it has, and the session's own value is back when the transaction ends. For a lexical search with a
     * text only. A hybrid search keeps the session's value: there `work_mem` is also what the vector scan's memory is
-    * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change. So a hybrid search for
-    * a text of very many matches reads the lists through the index of a list's place only where its session has
-    * this much from the role or the database it runs as, and is sent the statement that reads every matching row
-    * where it has less ([[PostgresSearch]], `taken`). The statement's
+    * a multiple of ([[SearchPolicy.scanMemoryMultiplier]]), which is not the lists' to change. The statement's
     * one row is read to its end and nothing of it is taken: a read under a budget admits nothing while a result of
     * its transaction is open or was left unread. */
   def configureLists(c: Connection): Unit = {
@@ -352,17 +350,16 @@ private[chronicle] object ProducerSessionRows {
     rows.groupMap(_._1)(_._2)
   }
 }
-/** How [[PostgresSearch]] ranks for a text that matches very many pieces, in lexical mode and in the lexical leg of
-  * hybrid mode (owner decision Q83). To rank every matching piece a statement reads the piece's word list, computes
+/** How [[PostgresSearch]] ranks for a text that matches very many pieces, in lexical mode (owner decision Q83). To rank every matching piece a statement reads the piece's word list, computes
   * its score and decides the reader's access, piece by piece; a single word that stands in 1.5 million pieces ran
   * into the statement deadline that way.
   *
-  *  - While the text matches at most `rankedPieces` pieces of the reader's corpus (after authorization, the filter,
-  *    the scope and, in hybrid, the profile test) every one of them is ranked.
+  *  - While the text matches at most `rankedPieces` pieces of the reader's corpus (after authorization, the filter
+  *    and the scope) every one of them is ranked.
   *  - Above that every session with a matching piece is still found and counted, and a session is ranked by its first
   *    `sessionPieces` matching pieces alone, "first" in the order of [[SearchPolicy.tieBreak]] (a piece's place in its
-  *    session, then its id): its score and the piece that represents it are the best of those, and hybrid's lexical
-  *    leg takes its candidates among those. A session with at most `sessionPieces` matching pieces is ranked as ever.
+  *    session, then its id): its score and the piece that represents it are the best of those. A session with at
+  *    most `sessionPieces` matching pieces is ranked as ever.
   *
   * Two statements serve this ([[PostgresSearch.statement]]). `manyAbove` chooses between them before either runs, by
   * one count that reads no list ([[PostgresSearch.together]]): the number of word lists that hold the text's words
@@ -388,7 +385,15 @@ private[chronicle] object ProducerSessionRows {
   * least 0, with which every text that has a row below the window is dense; a suite sets it to both ends.
   *
   * `hybridPieces` is the bound of the word leg of the retrieval of pieces ([[SearchPolicy.hybridPieces]],
-  * [[PieceRetrieval]]) and of nothing in the statements above. At least 0; a suite sets it apart. */
+  * [[PieceRetrieval]]), which a hybrid search runs on, and of nothing in the statements above
+  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.4). The leg reads at most `hybridPieces`+1 of the
+  * reader's admitted pieces of a compatible profile whose list satisfies the text. At most `hybridPieces`: its
+  * candidates are the best [[SearchPolicy.candidatesPerLeg]] of them. More: it has none of its own, and the text's
+  * words only give the lexical credit to the vector leg's candidates that satisfy it. The leg reads in one of two
+  * forms: through the word index, with the admission tested on each list it returns, where the search admits at
+  * least half of the published sessions, where the text has no indexable part, or where the session's `work_mem`
+  * is under [[SearchPolicy.minimumListWorkMemory]]; else through the word index and the index of a list's place
+  * together, over the admitted sessions. No answer depends on the form. At least 0; a suite sets it apart. */
 final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity,hybridPieces: Int=SearchPolicy.hybridPieces) {
   Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0 && hybridPieces>=0,"config","invalid lexical ranking")
 }

@@ -976,7 +976,7 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   ranking also read the lists themselves, which are stored out of line. Before the release that reads the lists
   serves, the table, its out-of-line storage and the word index should be in memory (on production 3.1, 13.8 and 1.9
   GB); a deployment that warms relations at its start has to be told about them.
-- **Very frequent words in the MCP search.** A search whose text matches more than 200,000 passages is answered by a
+- **Very frequent words in the MCP search.** A lexical search whose text matches more than 200,000 passages is answered by a
   statement of its own that finds and counts every matching session and ranks each by its first 8 matching passages
   (`CONTRACT.md`). From the release with the index of a list's place on
   ([The place index of the word lists](#the-place-index-of-the-word-lists-migration-042)) that statement has two forms.
@@ -985,8 +985,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   statement deadline is 30 s.
   - *The statement that reads the row of every matching passage,* which is the only form of the release before: for a
     text with a phrase, without a scope (a quoted phrase, and every term that the word rule cuts into several words,
-    such as `gateway_deploy.py`); for a text without an indexable part (negations only), with a scope or without; and
-    for a hybrid search whose session has less than 64 MB of `work_mem` ("Memory" below). On production on 2026-12-06,
+    such as `gateway_deploy.py`); and for a text without an indexable part (negations only), with a scope or without.
+    On production on 2026-12-06,
     with 6.2 million passages in 13,100 sessions, it took 2.4 to 2.6 s for a word in 8 % of the passages, 5 to 6 s for
     one in 25 %, 5 to 9 s for one in 39 % and 7 to 10 s for the most frequent word tried (74 %). Its time grows with the
     passages that match (about a second a million) and with the sessions that hold the word, so with the archive: when
@@ -1017,13 +1017,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     in every one of 15 cases.
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
-    changes. A hybrid search sets nothing, because there `work_mem` also sizes the vector scan. It reads the lists
-    through the index only where its session has at least 64 MB of `work_mem` from the role or the database, and is sent
-    the statement of the release before where it has less. Production's role has 64 MB. Keep it so, and give the
+    changes. A hybrid search does not take these statements: its lexical leg reads at most 10001 matching passages
+    (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
+    indexes, and only where its session has at least 64 MB of `work_mem`, which it does not set; else through the word
+    index. Production's role has 64 MB. Keep it so, and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
     where the statement of the release before took 3.7 s, and did not end within 60 s for two more frequent words, which
-    is why it is not sent there; and the statement of the release before is itself slow below it (for the word in 8 % of
+    is why it does not read through both indexes there; and the statement of the release before is itself slow below it (for the word in 8 % of
     the passages 8.1 and 11.8 s under 16 MB, 2.8 s under 64 MB).
 - **A scoped search for a text of few matches.** In the releases since the scoped search, the statement for a text that
   at most 200,000 passages hold tested every row the word index returned against the scope by casting the scope's whole

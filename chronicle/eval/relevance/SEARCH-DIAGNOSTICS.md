@@ -274,19 +274,21 @@ otherwise, ranked in the order of equal values above; in a Semantic case it is
 0 for every chunk, as the product's is. The retained production1.0 path and
 historical captures are not rewritten.
 
-The production statement the tool captures is the one the product sends for a
-text of few matches, on its first pass: through the vector index, without a
-session scope, every matching piece ranked. Two things the product does beyond
-it are not followed. First, the product counts the lists that hold the text's
-words together and, above 200,000 of them in the whole database or for a text
-without an indexable part, sends the statement for many matches instead. Within
-the tool's bound of 100,000 chunks a case, both statements rank the same pieces
-(the server's own account of them; not run here), so the rows are the same, but
-`productionStatementSha256` is then the digest of a statement the product did
-not send. Following the choice needs the server's private decision, a product
-change that was not made. Second, the product repeats a semantic leg that came
-back short, exactly or under a larger budget; the tool captures the first pass
-only, so `production` can hold fewer ANN members than the product ranked. A
+The production statement the tool captures is the one the product sends on its
+first pass through the vector index, without a session scope: the relations of
+the retrieval of the pieces of one text. In a Hybrid case its lexical leg has
+candidates of its own only while at most 10,000 of the principal's pieces match
+the text: above that `lexicalMember` is false in every row, and the words only
+give their credit to the ANN members (within the tool's bound of 100,000 chunks
+a case a frequent word can pass that number). Two things the product does
+beyond it are not followed. First, under a structured filter the product counts
+the principal's admitted pieces before any leg and, where they are at most
+20,000, ranks them exactly through their sessions: the pass through the index
+that the tool captures is then a statement the product did not send, and
+`productionStatementSha256` is its digest all the same. Second, the product
+repeats a semantic leg that came back short, exactly or under a larger budget;
+the tool captures the first pass only, so `production` can hold fewer ANN
+members than the product ranked. A
 reader recognises such a case in the report by the product's own condition for
 the repetition: the case's `annChunks` is below the smaller of the capture's
 `candidateBudget` (1,000) and the case's `corpusChunks`. The case's layer
