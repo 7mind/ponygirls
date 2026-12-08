@@ -1247,6 +1247,34 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((shown.size,place==shown.size-1,shown(place)._3==0.0,uncredited(shown(place)._2)),(4,credited==0,credited==0,credited==0),s"$clue: the waiting session on the page")
         println(s"UNIT W ROUND 1, finding 2, form $form, $clue: ${rest.map(row => s"the candidate ${row._1}: lex ${row._2}, lr ${row._5}, no distance ${row._4}, score 0 ${row._3} (the reciprocal of its lexical rank were ${1.0/(SearchPolicy.reciprocalRankConstant+row._5)})").mkString("; ")}; ${positive.size} candidates with a positive score before them, the least ${wider.rows.filterNot(piece => uncredited(piece.id)).map(_.score).min}; the waiting session at place ${place+1} of ${shown.size} of the page, score ${shown(place)._3}")
       }
+    },
+    // ---- The addition from the runs of deliberate faults (unit W, ruling 5 of 2026-12-08) ----
+    "specified: unit W, ruling 5 (ii): under the wider reach a piece that both legs give is one candidate: for a text that embedded pieces of the vector leg and waiting pieces hold, each embedded piece that the vector leg and the word leg both give stands once among the candidates, with the vector rank, the lexical rank and the score that the model gives it, and the candidates number the rows of the two legs less the pieces of both; where the vector leg is a window and where it is shorter, in each form of the word leg" -> { (s,f) =>
+      val module=retrieval(s)
+      val text="wide or tenth"
+      val reads=forms.tail.map((label,project,memory,byWords) => (label,project,memory,byWords,window))++List(("narrow, 64 MB",Some("narrow"),roomy,false,900),("narrow, 4 MB",Some("narrow"),tight,true,900))
+      for((label,project,memory,byWords,nearest) <- reads) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val wider=answer(s,f,module,sessions,filter,text,WordReach.Every,memory,s"$label, the wider reach")
+        val credit=credits(wider.every)
+        // By the model: every piece that holds the text is the word leg's (at most a window hold it), the waiting
+        // ones among them; the pieces of both legs are the candidates with credit that the vector leg has, which
+        // are those with a vector rank within the leg's rows (a candidate of the word leg alone is farther).
+        val holding=wider.every.filter(_.holds).map(_.id).toSet
+        val ofBoth=wider.wanted.filter(piece => credit(piece.id)>0 && piece.vr.exists(_<=nearest)).map(_.id).toSet
+        assert(holding.size<=window && ofBoth.nonEmpty && wider.wanted.exists(piece => credit(piece.id)>0 && piece.distance.isEmpty),s"$label: ${holding.size} pieces hold the text, ${ofBoth.size} of them in the vector leg")
+        // The statement: the rows of each leg, and how often each piece stands among the candidates.
+        val rows=relations(s,wider.statement,memory,"ann","lexical")
+        val counted=read(s,wider.statement,"SELECT id,count(*) FROM scored GROUP BY id",memory)(r => uuid(r,1) -> r.getInt(2)).toMap
+        assertEquals((wordIndexForm(s,wider.statement,memory),rows("ann").size,rows("lexical").toSet,rows("ann").toSet.intersect(rows("lexical").toSet)),(byWords,nearest,holding,ofBoth),s"$label: the form, the vector leg's rows, the word leg's rows and the pieces of both legs")
+        assertEquals((counted.filter((_,times) => times!=1),counted.size,counted.keySet),(Map.empty[UUID,Int],rows("ann").size+rows("lexical").size-ofBoth.size,wider.wanted.map(_.id).toSet),s"$label: each piece is one candidate")
+        // Each piece of both legs, as the model has it: a vector rank, a lexical rank among the pieces with credit, a
+        // score of both parts.
+        val k=SearchPolicy.reciprocalRankConstant
+        for(piece <- wider.rows if ofBoth(piece.id)) assertEqualsDouble(piece.score,1.0/(k+piece.lr)+1.0/(k+piece.vr.get),1e-12,s"$label: the piece ${piece.id} of both legs")
+        assertEquals(wider.rows.filter(piece => ofBoth(piece.id)).map(_.lr).max<=holding.size,true,s"$label: the lexical ranks of the pieces of both legs are among those of the pieces that hold the text")
+        println(s"UNIT W ROUND 1, ruling 5 (ii), form $form, $label: ${rows("ann").size} rows of the vector leg, ${rows("lexical").size} of the word leg, ${ofBoth.size} pieces of both, ${counted.size} candidates, ${wider.wanted.count(_.distance.isEmpty)} without a vector")
+      }
     }
   )
 }
