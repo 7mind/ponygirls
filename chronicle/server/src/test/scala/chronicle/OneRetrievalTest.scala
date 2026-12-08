@@ -481,7 +481,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(d.product.search("a",asked("copper",mode).copy(offset=limit-1),Some(east)).hits,Nil,mode.toString)
       }
     }},
-    "specified: 4.8, 4.9, 5.1, OR.R16, OR.R22, OR.R51: what a search by meaning sends: the lock statement after the reads before a leg and before every statement that reads a piece; without a filter and a scope the walk, and the count after it where it gave fewer rows than a window; under a filter the count first, then the admitted sessions' pieces exactly where they are at most the exact bound, else the walk; under a scope the scope's ranking alone, whose leg is the leg of before to the character; no count of the lists that hold the words, no relation picked, no question of the session's working memory by a statement of its own, and no statement that reads the words of a revision's metadata" -> { (s,f) => door(s) { d =>
+    "specified: 4.8, 4.9, 5.1, OR.R16, OR.R22, OR.R51: what a search by meaning sends: the lock statement after the reads before a leg and before every statement that reads a piece; without a filter and a scope the walk, and the count after it where it gave fewer rows than a window; under a filter the count first, then the admitted sessions' pieces exactly where they are at most the exact bound, else the walk; under a scope the scope's ranking alone, whose leg is the leg of before to the character; no count of the lists that hold the words, no relation picked, no question of the session's working memory by a statement of its own and no setting of it, and no statement that reads the words of a revision's metadata" -> { (s,f) => door(s) { d =>
       def sends(label: String,ranking: LexicalRanking,budget: SemanticLegBudget,reader: String,q: SearchQuery,scope: Option[List[UUID]],expected: List[String]): List[String] = {
         val index=d.search(ranking,budget)
         val (result,sent)=d.sent(outcome(index.search(reader,q,scoped(scope),Some(east),ReadBudget.unrestricted)))
@@ -490,6 +490,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assert(sent.lastIndexWhere(_.startsWith("SET LOCAL hnsw."))<sent.indexOf(lock),s"$label: the lock statement follows the scan's settings\n${sent.mkString("\n")}")
         assert(!sent.contains(index.bound(q).sql) && !sent.exists(_.contains("picked AS")),s"$label: a count of the lists, or the relation picked\n${sent.mkString("\n")}")
         assert(!sent.exists(_.startsWith("SELECT pg_size_bytes(current_setting('work_mem'))")),s"$label: the session's working memory asked by a statement of its own")
+        assert(!sent.exists(_.contains("set_config('work_mem'")),s"$label: the session's working memory is set")
         for(statement <- sent; alias <- "ch_revision_info ([a-z_]+)".r.findAllMatchIn(statement).map(_.group(1)).toList.distinct)
           assert(s"\\b$alias\\.words\\b".r.findFirstIn(statement).isEmpty,s"$label: the words of a revision's metadata are read\n$statement")
         sent
@@ -527,6 +528,41 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         refused("an empty project",("invalid",None))(d.product.search("a",q.copy(filter=filter.copy(project=Some(""))),scoped(scope),Some(east),ReadBudget.unrestricted))
       }
     }},
+    "specified: ruling 4 (b): a reader whose own indexing is off finds, by meaning and in hybrid mode, the sessions that others share and none of its own" -> { (s,f) =>
+      s.chooseIndexing("a",false)
+      try door(s) { d =>
+        for(q <- asked("",SearchMode.Semantic) :: List("needle","copper","half","-later").map(asked(_,SearchMode.Hybrid))) {
+          val clue=s"${q.mode} `${q.query}`"
+          val result=d.product.search("a",q,Some(east))
+          assertEquals((result.hits.map(_.session.id).toSet,result.hits.map(_.session.id).filter(f.own)),(Set(f.shared,f.sharedRare),Nil),clue)
+          assertPage(shown(result),model(pieces(s,"a",none,q.query),q,SearchPolicy.hybridPieces),clue)
+          assertNothingHidden(result,f.hidden++f.own,f.hiddenPieces,clue)
+        }
+      } finally s.chooseIndexing("a",true)
+    },
+    "specified: ruling 4 (d): a hybrid search on a session with less than the lists' working memory answers what it answers on one that has it: with 16 MB the word leg reads through the word index where with 64 MB it reads through both indexes, and the pages are one, without a filter, under a filter and under a scope" -> { (s,f) =>
+      val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+      /** Which form the word leg of the search reads under `memory`, and how many pieces it matched. */
+      def read(memory: String,q: SearchQuery,scope: Option[List[UUID]]): (Boolean,Int) = {
+        val way=if(scope.isDefined) VectorWay.Scope else if(q.filter==none) VectorWay.Index else VectorWay.Sessions
+        val statement=module.candidates(s.search.admitted("a",q.filter,scope.map(literal)),typed(q),stored(s),way)
+        IndexedRead.transaction(s.db) { c =>
+          Sql.exec(c,s"SET LOCAL work_mem='$memory'"); SemanticLeg.configure(c,SemanticLegBudget.production)
+          Sql.one(c,statement.sql+" SELECT g.by_words,(SELECT count(*) FROM matched) FROM form g",statement.args*)(r => (r.getBoolean(1),r.getInt(2))).get
+        }
+      }
+      val scant="16MB"
+      door(s,roomy) { has => door(s,scant) { lacks =>
+        for(text <- List("needle","half","copper","\"needle thread\"","needle -later"); (filter,scope,name) <- List((none,None,"neither"),(project("wide"),None,"a filter"),(none,Some(f.everything),"a scope"))) {
+          val q=asked(text,SearchMode.Hybrid,filter); val clue=s"`$text`, $name"
+          def answer(d: Door): SearchResult = d.product.search("a",q,scoped(scope),Some(east),ReadBudget.unrestricted)
+          assertEquals(answer(lacks),answer(has),clue)
+          assert(answer(has).hits.nonEmpty,clue)
+          // Under the filter the reader is admitted to one session of many: the form is the memory's choice there.
+          if(filter!=none) assertEquals((read(roomy,q,scope),read(scant,q,scope)._1),((false,read(scant,q,scope)._2),true),clue)
+        }
+      }}
+    },
     "specified: OR.R51: a session whose only match is a metadata value of its head is no hit of a hybrid search, as before: the word of its title, which no piece holds, finds the vector leg's sessions alone and gives none a credit" -> { (s,f) => door(s) { d =>
       assertEquals((count(s,"SELECT count(*) FROM ch_revision_info WHERE session_id=? AND metadata->>'title'='harbour notes'",f.titled),pieces(s,"a",none,"harbour").count(_.holds)),(1,0))
       val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east))
@@ -577,6 +613,48 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals(shown(result),steady,s"$mode: the answer of the snapshot")
         } finally db.close()
         assertEquals(s.search.search("a",q,Some(east)).hits.headOption.map(_.session.id),late,s"$mode: the next search")
+      }
+    }
+  )
+
+  private final case class Profiled(filler: UUID,near: UUID,far: UUID,other: UUID)
+  /** SearchManyMatchesTest's fixture of the profile's test, with a window's worth of pieces before it so that the
+    * word leg reads: `near` holds the word in two pieces inside the window; `far`, outside it, holds it in three,
+    * of which the one that holds it most often has its search row and its list labelled with a profile of another
+    * embedding space of the same dimensions (the generation keeps its profile, the piece its stored vector).
+    * Reader `a` is admitted to 3 of the 8 published sessions, so that the form of the word leg is the memory's
+    * choice. */
+  private def profiled(s: PostgresStore): Profiled = {
+    val (filler,_)=publish(s,"a","filler","wide",List.tabulate(window+100)(index => s"plain filler $index"),0.1,0.0005)
+    val (near,_)=publish(s,"a","near","main",List("profword near 0","profword near 1"),0.05,0.001)
+    val (far,_)=publish(s,"a","far","main",List("profword profword profword profword zero","profword one","profword profword two"),1.2,0.001)
+    List.tabulate(5)(n => publish(s,"c",s"crowd $n","main",List(s"plain crowd $n"),1.3,0.0))
+    val zero=searchRows(s,"session_id=? AND ordinal=0",far).head
+    val other=s.config.copy(embedding=s.config.embedding.copy(revision="different-space-same-dimensions"))
+    s.db.transaction { c =>
+      PostgresAdapter.registered(c,IndexProfileCatalog.current(other),form)
+      assertEquals((Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",other.profile,zero),Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",other.profile,zero)),(1,1))
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE")
+    }
+    Profiled(filler,near,far,zero)
+  }
+
+  cases("the profiles",profiled)(
+    "specified: ruling 4 (a): a piece of a profile of another embedding space is no candidate of the word leg of a hybrid search, in each of the leg's two forms: the session that the words alone find is a hit and is represented by its best piece of a compatible profile, where the piece of the other space holds the word most often" -> { (s,f) =>
+      val q=asked("profword",SearchMode.Hybrid)
+      val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+      val statement=module.candidates(s.search.admitted("a",none,None),typed(q),stored(s),VectorWay.Index)
+      assertEquals(count(s,"SELECT count(*) FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english','profword')"),5)
+      for((memory,byWords) <- List(roomy -> false,tight -> true)) door(s,memory) { d =>
+        // The form that reads under this memory, and the pieces it matched: the four of a compatible profile.
+        val read=IndexedRead.transaction(s.db) { c =>
+          Sql.exec(c,s"SET LOCAL work_mem='$memory'"); SemanticLeg.configure(c,SemanticLegBudget.production)
+          Sql.one(c,statement.sql+" SELECT g.by_words,(SELECT count(*) FROM matched),(SELECT count(*) FROM ann) FROM form g",statement.args*)(r => (r.getBoolean(1),r.getInt(2),r.getInt(3))).get
+        }
+        assertEquals(read,(byWords,4,window),memory)
+        val result=d.product.search("a",q,Some(east))
+        assertEquals((result.hits.map(_.session.id).toSet,result.hits.find(_.session.id==f.far).map(_.chunks.head.text),result.hits.flatMap(_.chunks).map(_.id).filter(_==f.other)),
+          (Set(f.filler,f.near,f.far),Some("profword profword two"),Nil),memory)
       }
     }
   )
@@ -658,6 +736,34 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(sequence(s,d.product,ranking,budget,"a",q,Some(named),sent),List("lock","Scope"),clue)
         assertPage(shown(result),model(pieces(s,"a",none,q.query).filter(piece => f.rare.contains(piece.session)),q,SearchPolicy.hybridPieces),clue)
         assertEquals(shown(result),before(s,"a",q,LegPass.Exact,Some(literal(named))),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+    }},
+    "specified: ruling 4 (c): what a hybrid search sends when its first pass comes back short: the walk, the count, and then the admitted sessions' pieces exactly or the walk once more under the wider budget, each once, with one and the same word leg in both passes; and it answers what the search under the product's budget answers" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val q=asked("trio",SearchMode.Hybrid)
+      // SemanticLegBudgetTest's device: a first pass of one tuple ends after its first batch, every row of which is
+      // hidden here (3,020 hidden rows lie nearest the query).
+      val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+      /** The relations of the word leg in a statement's text: from the text's query to the candidates. */
+      def wordLeg(statement: String): String = {
+        val (from,to)=(statement.indexOf("asked AS MATERIALIZED("),statement.indexOf(",candidates AS("))
+        assert(from>0 && to>from,statement)
+        val leg=statement.substring(from,to)
+        leg.substring(0,leg.indexOf(",ann AS MATERIALIZED("))+leg.substring(leg.indexOf(",form AS MATERIALIZED("))
+      }
+      val product=d.product.search("a",q,Some(east))
+      assertEquals(shown(product),before(s,"a",q))
+      for((budget,expected) <- List(starved -> List("lock","Index","count","Index"),starved.copy(exactScanChunks=30000) -> List("lock","Index","count","Sessions"))) {
+        val clue=s"an exact bound of ${budget.exactScanChunks}"
+        val index=d.search(LexicalRanking.production,budget)
+        val (result,sent)=d.sent(index.search("a",q,Some(east)))
+        assertEquals(sequence(s,index,LexicalRanking.production,budget,"a",q,None,sent),expected,clue)
+        val passes=sent.filter(_.contains("ann AS MATERIALIZED("))
+        assertEquals((passes.size,passes.map(wordLeg).distinct.size,passes.forall(wordLeg(_).contains("lexical AS MATERIALIZED("))),(2,1,true),clue)
+        if(expected.last=="Index") assertEquals(shown(result),shown(product),clue)
+        else assertPage(shown(result),model(pieces(s,"a",none,q.query),q,SearchPolicy.hybridPieces),clue)
+        assertEquals(result.hits.map(_.session.id).toSet,product.hits.map(_.session.id).toSet,clue)
         assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
       }
     }}
