@@ -462,6 +462,41 @@ object PostgresSearch {
   }
   /** The type to which a statement of a space of that form casts the query's vector. */
   private[chronicle] def vectorType(stored: StoredVector): String = stored match { case StoredVector.Piece => "vector"; case text: StoredVector.Text => text.parameter }
+  /** The columns of a list row that the statement for many matches and the retrieval of pieces carry. */
+  private[chronicle] val listRow = "id,generation,session_id,revision,ordinal"
+  /** [[listRow]] of the row `alias`. */
+  private[chronicle] def listed(alias: String): String = listRow.split(',').map(alias+"."+_).mkString(",")
+  /** What a row `ch` of the lists carries of its session `c` beside itself: `own`, and for a row of another
+    * generation the lineage and version its test needs. */
+  private[chronicle] val kept = "c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version"
+  /** The compatible profiles, selected once a statement, as a condition on the list row `ch` with its AND: a list
+    * row is of one of them exactly when the test of one row (IndexProfiles.compatibleSql of its profile) passes.
+    * Argument: the space. */
+  private[chronicle] def compatibleProfiles: String = s"ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${IndexProfiles.compatibleSql("known.profile")})) AND "
+  /** The relation `name`: the matching list rows of the sessions of `sessions` (a relation of ids) at the
+    * ordinals `ordinals` (a condition, or none), as `matched` has its rows, read through the index of a list's
+    * place. Inside the fence (OFFSET 0) nothing but the lists is read: the sessions are an array that a subquery
+    * makes, whose length the planner does not know, the ordinals a range of the same index, and the words a
+    * query it cannot see, so that it has one fixed estimate for each and intersects the two indexes. The rows
+    * are then given their sessions' rows of the corpus. That join is an inner join by its WHERE, which keeps the
+    * pairs alone, and is written as a full join for its plan: PostgreSQL executes a full join by hashing or by
+    * merging, never by a loop. Written as an inner join it could be planned as a loop over the fence's rows
+    * with the corpus read again for each, wherever the planner takes both for a few rows: it takes a fence for
+    * a few always, and the corpus under a filter (9 sessions estimated where 5,731 passed, on a copy of
+    * production's size), and the loop would then compare hundreds of thousands of rows with thousands. The
+    * pairs are chosen inside a CASE, which the planner does not read as a condition on either side and so does
+    * not use to make the join an inner one. Should a later PostgreSQL reduce it all the same, no answer
+    * changes: the rows are those of the inner join either way, and the cases of SearchManyMatchesTest that read
+    * the join's kind in an executed plan fail. Which side is hashed is the planner's choice. Measured on one
+    * copy of production's size (2026-12-06; that copy's plans): the corpus in 124 of 124 such joins, at most
+    * 1,174 kB in one batch, also where the fence returned 584,537 rows and where the corpus was estimated at
+    * 9 sessions. Were it the fence, a row of it takes about 100 bytes of the hash memory (a table of the
+    * author's: 60 MB for 600,000 rows; beyond `work_mem` times `hash_mem_multiplier` in batches on disk).
+    * `compatible`: a condition on the row's profile, with its AND ([[compatibleProfiles]]), or nothing. `corpus`:
+    * the name of the relation of the reader's sessions with which the rows are joined, the corpus of this comment.
+    * Arguments: those of `compatible`. */
+  private[chronicle] def reached(name: String,sessions: String,ordinals: String,compatible: String,corpus: String): String =
+    s"$name AS MATERIALIZED(SELECT ${listed("ch")},$kept FROM (SELECT ${listed("ch")} FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM $sessions x))$ordinals AND ${compatible}ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN $corpus c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END)"
 }
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
@@ -659,11 +694,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     // profile test of hybrid's leg.
     def picked(hybrid: Boolean): SearchStatement = {
       val readable=corpus(reader,q.filter,scope)
-      val row="id,generation,session_id,revision,ordinal"
-      def of(alias: String): String = row.split(',').map(alias+"."+_).mkString(",")
-      // The compatible profiles, selected once a statement: a list row is of one of them exactly when the test of
-      // one row (IndexProfiles.compatibleSql of its profile) passes.
-      val (compatible,space)=if(hybrid) (s"ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${IndexProfiles.compatibleSql("known.profile")})) AND ",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)) else ("",Nil)
+      val row=PostgresSearch.listRow
+      def of(alias: String): String = PostgresSearch.listed(alias)
+      val (compatible,space)=if(hybrid) (PostgresSearch.compatibleProfiles,List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)) else ("",Nil)
       // Whether the row `m` of `matched` is a piece: its published generation's own, or a row of another generation
       // that a segment of its session's lineage holds (GenerationRows.piece of a row without a generation of its own).
       val piece=s"(m.own OR ${GenerationRows.piece("NULL::uuid","m.lineage","m.lineage_version","m")})"
@@ -684,9 +717,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
         s"${named("unfinished")} AS MATERIALIZED(SELECT t.id FROM (SELECT c.id,0 AS n FROM corpus c UNION ALL SELECT h.session_id,1 FROM ${named("head")} h) t WHERE ${gated("above")} GROUP BY t.id HAVING sum(t.n)<?),"+
         s"${named("rest")} AS(SELECT ${of("m")} FROM matched m WHERE ${gated("above AND NOT tested")} AND CASE WHEN m.ordinal>=$window AND ${unfinished("m")} THEN $piece END UNION ALL SELECT ${of("w")} FROM whole w WHERE ${gated("above AND tested")} AND CASE WHEN w.ordinal>=$window THEN ${unfinished("w")} END),"
       }
-      // What a row of the lists carries of its session beside itself: `own`, and for a row of another generation the
-      // lineage and version its test needs.
-      val kept="c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version"
+      val kept=PostgresSearch.kept
       // The relations after `matched` of the statement that reads every matching row, and their arguments.
       val counted=s"whole AS MATERIALIZED(SELECT ${of("m")} FROM matched m WHERE $piece),"+
         s"many AS MATERIALIZED(SELECT n.own<=? AS tested,CASE WHEN n.own>? THEN true WHEN n.every<=? THEN false ELSE (SELECT count(*) FROM whole)>? END AS above FROM (SELECT count(*) FILTER(WHERE own) AS own,count(*) AS every FROM matched) n),"+
@@ -700,28 +731,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       // count), which every list the text matches holds, and the lists it returns are tested against the query.
       // A text without an indexable part is not sent here; the index would be asked its own query.
       val asked=s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT websearch_to_tsquery('english',?) AS query) w) t)"
-      /** The relation `name`: the matching list rows of the sessions of `sessions` (a relation of ids) at the
-        * ordinals `ordinals` (a condition, or none), as `matched` has its rows, read through the index of a list's
-        * place. Inside the fence (OFFSET 0) nothing but the lists is read: the sessions are an array that a subquery
-        * makes, whose length the planner does not know, the ordinals a range of the same index, and the words a
-        * query it cannot see, so that it has one fixed estimate for each and intersects the two indexes. The rows
-        * are then given their sessions' rows of the corpus. That join is an inner join by its WHERE, which keeps the
-        * pairs alone, and is written as a full join for its plan: PostgreSQL executes a full join by hashing or by
-        * merging, never by a loop. Written as an inner join it could be planned as a loop over the fence's rows
-        * with the corpus read again for each, wherever the planner takes both for a few rows: it takes a fence for
-        * a few always, and the corpus under a filter (9 sessions estimated where 5,731 passed, on a copy of
-        * production's size), and the loop would then compare hundreds of thousands of rows with thousands. The
-        * pairs are chosen inside a CASE, which the planner does not read as a condition on either side and so does
-        * not use to make the join an inner one. Should a later PostgreSQL reduce it all the same, no answer
-        * changes: the rows are those of the inner join either way, and the cases of SearchManyMatchesTest that read
-        * the join's kind in an executed plan fail. Which side is hashed is the planner's choice. Measured on one
-        * copy of production's size (2026-12-06; that copy's plans): the corpus in 124 of 124 such joins, at most
-        * 1,174 kB in one batch, also where the fence returned 584,537 rows and where the corpus was estimated at
-        * 9 sessions. Were it the fence, a row of it takes about 100 bytes of the hash memory (a table of the
-        * author's: 60 MB for 600,000 rows; beyond `work_mem` times `hash_mem_multiplier` in batches on disk).
-        * Arguments: in hybrid the space. */
-      def reached(name: String,sessions: String,ordinals: String): String =
-        s"$name AS MATERIALIZED(SELECT ${of("ch")},$kept FROM (SELECT ${of("ch")} FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM $sessions x))$ordinals AND ${compatible}ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN corpus c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END)"
+      def reached(name: String,sessions: String,ordinals: String): String = PostgresSearch.reached(name,sessions,ordinals,compatible,"corpus")
       ranked match {
         case Ranked.Placed if scope.isEmpty =>
           // The first step through the index, then the gate, then the second step and the count, or one read of
