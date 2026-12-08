@@ -347,6 +347,27 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(ns(db.rows("t")), Vector("a" -> 1))
   }
 
+  database.test("a store that is closing refuses new units of both kinds from the call on, while the unit that runs goes on to its end") { db =>
+    // A writing unit that arrives while another runs waits its turn for a short time here: until the store refuses, it is told admission-timeout.
+    val store = db.store(ServerSuite.Limits.copy(writers = AdmissionConfig(1, 1, 100.millis))); store.direct.prepare()
+    def code(work: => Any): Option[String] = try { work; None } catch { case failure: RuntimeFailure => Some(failure.code) }
+    val holding = new CountDownLatch(1); val release = new CountDownLatch(1)
+    val held = background(store.write { unit => unit.in("t").insert(row("a", 1)); holding.countDown(); assert(release.await(30, TimeUnit.SECONDS)) })
+    assert(holding.await(30, TimeUnit.SECONDS))
+    val closing = background(store.close())
+    try {
+      val refused = Iterator.continually(code(store.write(_.in("t").insert(row("b", 1))))).take(100).find(_ != Some("admission-timeout"))
+      assertEquals(refused, Some(Some("runtime-closed")))
+      // The writing unit still runs, and the store waits for it: a unit that only reads and a call outside units are refused as well.
+      assertEquals(closing.isDone, false)
+      assertEquals(code(store.read(_.in("t").get("a"))), Some("runtime-closed"))
+      assertEquals(code(store.direct.prepared), Some("runtime-closed"))
+    } finally release.countDown()
+    held.get(30, TimeUnit.SECONDS)
+    closing.get(30, TimeUnit.SECONDS)
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+  }
+
   test("a deployment that is away: a unit fails store-unavailable within the selection bound") {
     val socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress)
     val port = socket.getLocalPort

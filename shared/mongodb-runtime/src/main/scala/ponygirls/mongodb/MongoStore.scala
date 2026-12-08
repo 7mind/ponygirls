@@ -29,11 +29,11 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
       try { if (closed.get) throw RuntimeFailure("runtime-closed"); work } finally permits.release()
     } finally { admitted.decrementAndGet(); () }
   }
-  /** New callers are refused; returns when the admitted ones have ended, or after `patience`. */
-  def close(patience: FiniteDuration): Unit = {
-    closed.set(true)
+  /** New callers are refused from now on. */
+  def close(): Unit = closed.set(true)
+  /** Returns when the callers that were admitted have ended, or after `patience`. */
+  def drain(patience: FiniteDuration): Unit =
     if (permits.tryAcquire(config.maxActive, patience.toNanos, TimeUnit.NANOSECONDS)) permits.release(config.maxActive)
-  }
 }
 
 /** One database of a MongoDB replica set as a store of units of work. One store for a process and a database.
@@ -178,12 +178,15 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     }
   }
 
-  /** Refuses new units and calls, waits for the running ones (at most the bound of a unit and its commit), and closes
-    * the connections. */
+  /** Refuses new units and calls from the call on, those that only read with those that may write; then waits for the
+    * running ones (for the writing unit, and then for the others, at most the bound of a unit and its commit), and
+    * closes the connections. */
   def close(): Unit = {
     val patience = limits.unit + limits.commit
-    writers.close(patience)
-    readers.close(patience)
+    writers.close()
+    readers.close()
+    writers.drain(patience)
+    readers.drain(patience)
     settle()
     client.close()
   }
