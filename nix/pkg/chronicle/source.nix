@@ -163,6 +163,9 @@ in {
   # The suites of Chronicle's ClickHouse storage: the same test sources, their runner and the fixture it starts.
   chronicleClickhouseJvmTests = backendSource "chronicle-clickhouse-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ [
     "chronicle/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The suites of Chronicle's MongoDB storage: the same test sources, their runner and the fixture it starts.
+  chronicleMongodbJvmTests = backendSource "chronicle-mongodb-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ [
+    "chronicle/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
   # The runner and the fixture it starts: a MongoDB server the run owns.
   mongodbRuntimeJvmTests = backendSource "mongodb-runtime-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests ++ [
