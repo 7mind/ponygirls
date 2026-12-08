@@ -84,7 +84,7 @@ final class MongoCollectorsTest extends munit.FunSuite {
     println(f"chronicle-mongodb cost: CollectorProgressStore, medians of $runs: a newer report $newer%.1f ms, a repeat $repeat%.1f ms, status $status%.1f ms (load $load)")
   }}
 
-  test("a collector's document holds the sequence as a 64-bit number, the report as the text of its wire JSON and the time of receipt in microseconds, under the owner's id and the collector's; a document that is not this store's is never answered: a report that the wire does not read, a sequence that is not the report's and a missing field are each a storage failure of the class Fault, state stored-row") { MongoFixture { fixture =>
+  test("a collector's document holds the sequence as a 64-bit number, the report as the text of its wire JSON and the time of receipt in microseconds, under the owner's id and the collector's; a document that is not this store's is never answered: a report that the wire does not read, a sequence that is not the report's, a report of another collector than the document's key names and a missing field are each a storage failure of the class Fault, state stored-row") { MongoFixture { fixture =>
     val storage = started(fixture)
     val collectors = storage.collectors
     val beyond = 9007199254740993L
@@ -101,6 +101,8 @@ final class MongoCollectorsTest extends munit.FunSuite {
     planted("unread", _.append("report", Doc.text("{\"collectorId\":\"unread\"}")))
     assertEquals(failed(collectors.status("b")), broken)
     planted("unread", _.append("sequence", Doc.long(2L)))
+    assertEquals(failed(collectors.status("b")), broken)
+    planted("unread", _.append("report", Doc.text(Wire.encode(CollectorProgressUpdate.codecJson, report("another", 1)).noSpaces)))
     assertEquals(failed(collectors.status("b")), broken)
     planted("unread", document => { document.remove("received"); document })
     assertEquals(failed(collectors.status("b")), broken)
