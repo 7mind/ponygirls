@@ -18,12 +18,13 @@ final class MongoAttempt private[mongodb] (private[mongodb] val retryEpoch: Long
 }
 private[mongodb] object MongoAttempt {
   /** The attempt this storage handed out with `claim`; a claim that carries another store's, or none, was not made
-    * here: `internal`. */
+    * here: `internal`. Every operation that reads a claim's attempt reads it here, so none takes a claim of another
+    * kind (`ClaimAttempt`), whatever else the claim says. */
   def of(claim: Claim): MongoAttempt = claim.attempt match {
     case own: MongoAttempt => own
     case _ => throw DomainError("internal", "the claim's attempt was not handed out by this archive")
   }
   /** The budget epoch by which a unit names the ledger's documents of `claim` before it has read the job: the
-    * attempt's; of a claim that was not made here 0, under which the unit finds nothing that is the claim's. */
-  def epoch(claim: Claim): Long = claim.attempt match { case own: MongoAttempt => own.retryEpoch; case _ => 0L }
+    * attempt's ([[of]]: `internal` for a claim that was not made here). */
+  def epoch(claim: Claim): Long = of(claim).retryEpoch
 }

@@ -126,7 +126,7 @@ final class MongoAuthorityTest extends munit.FunSuite {
     assertEquals((atReading, later), ((true, true, Some(2), true, true, false, false), current))
   }}
 
-  test("the job of a claim that may write the ledger or accepted work is the job of a current claim: stale-claim for any other, and with kept parts also for a claim whose revision is no longer its source's head; a job in another budget epoch than the claim's attempt is internal") { MongoFixture { fixture =>
+  test("the job of a claim that may write the ledger or accepted work is the job of a current claim: stale-claim for any other, and with kept parts also for a claim whose revision is no longer its source's head; a claim whose attempt this storage did not hand out is internal, current or not, and so is a job in another budget epoch than the claim's attempt") { MongoFixture { fixture =>
     val storage = started(fixture)
     val of = held(storage)
     def authorized(claim: Claim, prefix: Boolean): StoredJob = storage.reading(unit => storage.authorized(storage.standing(unit, claim), prefix))
@@ -143,9 +143,11 @@ final class MongoAuthorityTest extends munit.FunSuite {
     assertEquals((attempt.retryEpoch, MongoAttempt.epoch(of.claim), attempt.progressed, attempt.toString), (0L, 0L, false, "MongoAttempt"))
     attempt.advance()
     assert(attempt.progressed)
+    // A claim of another kind of attempt is taken by nothing that reads the attempt, although its job is in epoch 0.
     val foreign = of.claim.copy(attempt = ClaimAttempt.unclaimed())
-    assertEquals(MongoAttempt.epoch(foreign), 0L)
-    assertEquals(intercept[DomainError](MongoAttempt.of(foreign)), DomainError("internal", "the claim's attempt was not handed out by this archive"))
+    val unknown = DomainError("internal", "the claim's attempt was not handed out by this archive")
+    assertEquals(List[() => Any](() => MongoAttempt.of(foreign), () => MongoAttempt.epoch(foreign), () => authorized(foreign, prefix = false), () => authorized(foreign.copy(fence = 2L), prefix = false))
+      .map(read => intercept[DomainError](read())), List.fill(4)(unknown))
     storage.writing(JobDocs.put(_, of.job.copy(retryEpoch = 2L)))
     assertEquals(intercept[DomainError](authorized(of.claim, prefix = false)), DomainError("internal", "the claim's attempt was not handed out by this archive"))
     assertEquals(authorized(of.claim.copy(attempt = new MongoAttempt(2L)), prefix = false).retryEpoch, 2L)
