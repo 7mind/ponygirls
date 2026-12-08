@@ -5,8 +5,10 @@ import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 import java.util.UUID
-import org.bson.BsonDocument
+import com.mongodb.client.MongoClients
+import org.bson.{BsonDocument, BsonInt32}
 import ponygirls.mongodb.{MongoStore, WriteUnit}
+import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.*
 
 /** A case's place around the units that the storage makes for the case's own calls (`UnitSeam`): their names, in
@@ -80,6 +82,38 @@ private[mongodb] trait MongoContentFixtures { self: munit.FunSuite =>
   /** The class of a failure of the store, as every caller of the ports takes it (`StorageFailure.classOf`), and its
     * code: the state the storage classified it with, or the code of a class of the stores' common vocabulary. */
   protected def failure(body: => Any): (Option[StorageFailureClass], Option[String]) = raised(body) match { case error => (StorageFailure.classOf(error), StorageFailure.state(error).orElse(StorageFailure.code(error))) }
+
+  /** A statement on the storage's collections as the server's profiler kept it: its collection and its operation in
+    * the server's word for it, the bytes that the server answered it with, and the time bound that it travelled
+    * with, in milliseconds (of a later batch of an answer, its first statement's). */
+  protected final case class Sent(named: String, bytes: Long, bound: Option[Long])
+  /** The statements that the server ran on the storage's collections while `work` ran, in the order in which it took
+    * them: the database's profiler, read by a client of the case's own. */
+  protected def sent(fixture: MongoFixture)(work: => Unit): Vector[Sent] = {
+    val client = MongoClients.create(fixture.db.server.uri)
+    try {
+      val database = client.getDatabase(fixture.db.name)
+      def level(value: Int): Unit = { database.runCommand(new BsonDocument("profile", new BsonInt32(value))); () }
+      def bound(of: BsonDocument): Option[Long] = Option(of.get("maxTimeMS")).map(_.asNumber.longValue)
+      database.getCollection("system.profile").drop()
+      level(2)
+      try work finally level(0)
+      database.getCollection("system.profile", classOf[BsonDocument]).find().sort(new BsonDocument("$natural", new BsonInt32(1))).asScala.toVector.flatMap { kept =>
+        val collection = kept.getString("ns").getValue.stripPrefix(fixture.db.name + ".")
+        val command = kept.getDocument("command", new BsonDocument())
+        val operation = kept.getString("op").getValue match { case "command" => command.getFirstKey; case other => other }
+        Option.when(collection.startsWith("ch_"))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
+          bound(command).orElse(Option(kept.get("originatingCommand")).flatMap(first => bound(first.asDocument)))))
+      }
+    } finally client.close()
+  }
+  /** `work` on a thread of its own, awaited: what a case does beside a unit that its own thread holds open. */
+  protected def elsewhere(work: => Unit): Unit = {
+    var failed = Option.empty[Throwable]
+    val thread = new Thread(() => try work catch { case error: Throwable => failed = Some(error) })
+    thread.start(); thread.join()
+    failed.foreach(error => throw error)
+  }
 
   protected val contentCollections: Vector[Collection] = Vector(Heads.collection, Pieces.collection, RawStrides.collection)
   protected def keys(fixture: MongoFixture, collection: Collection): Vector[String] = fixture.db.rows(collection.name).map(_.getString("_id").getValue)

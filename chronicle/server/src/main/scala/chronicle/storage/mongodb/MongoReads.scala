@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, DomainError, JsonUtf8Size, ReadBudget}
-import chronicle.api.{ContentView, IngestRequest, SessionInfo}
+import chronicle.api.{Chunk, ContentView, IngestRequest, SessionInfo}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.ReadUnit
@@ -40,6 +40,11 @@ private[mongodb] object Reads {
   }
   /** What a derived count costs a read: the JSON `{name: value}`. */
   def count(name: String, value: Int): Long = JsonUtf8Size(Json.obj(name -> Json.fromInt(value)))
+  /** A page of the chunks of the view's generation, at the ordinals from `offset`, at most `limit`, with what it
+    * charges and the count of the generation's chunks ([[PublicationPorts.chunkPage]]): the fetch runs once the read
+    * has charged. A view without a generation has no chunks and charges nothing. */
+  def chunkPage(unit: ReadUnit, generation: Option[ViewedGeneration], offset: Int, limit: Int, within: Option[FiniteDuration]): (Long, Int, () => List[Chunk]) =
+    generation.fold((0L, 0, () => List.empty[Chunk]))(viewed => PublicationPorts.chunkPage(unit, viewed, offset, limit, within))
 
   /** What a session shows of its published generation: nothing while nothing is published or while its owner's
     * indexing is off. */

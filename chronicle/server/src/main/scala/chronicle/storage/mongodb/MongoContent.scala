@@ -198,6 +198,10 @@ private[mongodb] object Content {
     Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", this.keys(keys))).projected(Revisions.describedFields), within)).map(Revisions.described)
       .map(found => (found.source, found.revision) -> found).toMap
   def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), DescribedRevision] = descriptions(unit, keys, None)
+  /** The description of the revision `revision` of `source`: its envelope and its latest time, by its key; None for
+    * a revision the source does not have. */
+  def description(unit: ReadUnit, source: UUID, revision: Int, within: Option[FiniteDuration]): Option[DescribedRevision] =
+    Revisions.collection.in(unit).first(ContentRows.bounded(Query.id(Revisions.key(source, revision)).projected(Revisions.describedFields), within)).map(Revisions.described)
   /** What the stored members of the description of the revision `revision` of `source` cost a read
     * ([[Revisions.described]]), by a statement that answers nothing else of the revision; None for a revision the
     * source does not have. */
