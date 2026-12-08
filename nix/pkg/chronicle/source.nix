@@ -23,7 +23,8 @@ let
   shared = [ "shared/lossless-json/src/main" "shared/baboon-runtime/src/main"
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
-    "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main" ];
+    "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main"
+    "shared/retrieval-mongodb/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
@@ -77,8 +78,10 @@ let
   retrievalClickhouseTests = [ "shared/retrieval-clickhouse/src/test" ];
   # The MongoDB runtime's suites need a MongoDB server: they run in a check of their own, not in shared-jvm.
   mongodbRuntimeTests = [ "shared/mongodb-runtime/src/test" ];
+  # The retrieval index on MongoDB: its suites run in a check of their own, on an owned MongoDB server.
+  retrievalMongodbTests = [ "shared/retrieval-mongodb/src/test" ];
   sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ serviceAuthClickhouseTests
-    ++ retrievalClickhouseTests ++ mongodbRuntimeTests;
+    ++ retrievalClickhouseTests ++ mongodbRuntimeTests ++ retrievalMongodbTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
     "ontology/server/src/main" "ontology/migrations" ];
   ontologyTests = [ "ontology/server/src/test" "ontology/models" "ontology/scripts"
@@ -182,6 +185,11 @@ in {
   retrievalClickhouseJvmTests = backendSource "retrieval-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests
     ++ [ "shared/model-http/src/test" ] ++ retrievalClickhouseTests ++ [
     "shared/retrieval-clickhouse/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The contract suites of the retrieval index are test sources of model-http, the owned-server fixtures of the MongoDB
+  # runtime; the runner and the fixture it starts.
+  retrievalMongodbJvmTests = backendSource "retrieval-mongodb-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests
+    ++ [ "shared/model-http/src/test" ] ++ retrievalMongodbTests ++ [
+    "shared/retrieval-mongodb/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The account browser test loads playwright-core from the Chronicle dashboard's locked dependencies.
   accountWebBrowserTests = backendSource "account-web-browser-tests-source" [ "shared/account-web" "shared/ui-web"
     "chronicle/web/package.json" "chronicle/web/package-lock.json" ];
