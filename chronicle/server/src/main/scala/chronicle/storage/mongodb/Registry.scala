@@ -33,6 +33,9 @@ private[mongodb] object Registry {
   def all(unit: ReadUnit): Vector[StoredProfile] = profiles.in(unit).all(Query.all).map(profile)
   /** The registered profile of that name in the unit's state. */
   def get(unit: ReadUnit, name: String): Option[StoredProfile] = profiles.in(unit).get(name).map(profile)
+  /** The same under the statement's own time bound (`within`; None: the store's bound of a statement). */
+  def get(unit: ReadUnit, name: String, within: Option[scala.concurrent.duration.FiniteDuration]): Option[StoredProfile] =
+    profiles.in(unit).first(within.fold(Query.id(name))(Query.id(name).within)).map(profile)
   /** What registering `declared` writes, decided of the unit's state and before anything is written: the documents of
     * the profiles and of their spaces that the store does not hold, each with its collection. One that the store
     * holds, or that an earlier profile of `declared` brings, must be described the same: otherwise the registration

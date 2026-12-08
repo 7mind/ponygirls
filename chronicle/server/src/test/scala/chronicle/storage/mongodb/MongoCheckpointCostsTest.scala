@@ -97,4 +97,55 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       cost("a supersession of a job that kept none", List(read(windows), put(jobs), head))(storage.writing(storage.supersede(_, List(first.job))))
     } finally log.close()
   }}
+
+  test("what the removal of what ended jobs kept costs: the ending unit reads the windows of its jobs by one statement for every hundred jobs, each job's by the key's index and all in the keys' order, and examines no more keys than its bound, one more, and one for each job asked; beyond the bound it inserts the list and removes nothing; a call of clearEnded with no list is one read of the lists' first document, and with one a unit that reads two lists and the windows of the list's jobs the same way and deletes the windows it removes and the chunks of their kept parts by their keys") { MongoFixture { fixture =>
+    val bounds = CheckpointLimits(chunkChars = 1024, valueChunks = 3, windowParts = 10, candidates = 10, superseded = 4)
+    val storage = started(fixture, bounded(bounds)); val log = new StatementLog(fixture)
+    val leftovers = "ch_window_leftovers"
+    val byKey = "IXSCAN { _id: 1 }"
+    /** Whether a statement read by the key's index alone, a range of it for each job it asked. */
+    def keyed(statement: Statement, ranges: Int): Boolean = statement.plan.contains(List.fill(ranges)(byKey).mkString(", "))
+    try {
+      def cost(what: String, expected: List[String])(work: => Unit): Vector[Statement] = {
+        val sent = log.during(work)
+        println(s"chronicle-mongodb cost: $what: ${sent.size}: ${sent.map(statement => s"${statement.named} (keys ${statement.keys}, documents ${statement.documents}, answered ${statement.answered})").mkString("; ")}")
+        assertEquals(sent.map(_.named).toList, expected, what)
+        assert(!sent.exists(_.scanned), s"$what: no statement reads without an index")
+        sent
+      }
+      def window(job: UUID, run: UUID, number: Int, chunks: Int): StoredWindow =
+        StoredWindow(job, run, 0L, number, Option.when(chunks > 0)(KeptPartial(profile, "content", "input", 1, 8, 2, 1, Vector(2), UUID.randomUUID(), AnnotationPartials.format, "hash", chunks)), None)
+      def plant(windows: Seq[StoredWindow]): Unit =
+        storage.writing(unit => windows.foreach(stored => Windows.putting(stored).and(Values.writing(stored.place, Vector.tabulate(stored.chunks)(number => s"c$number"))).write(unit)))
+      def end(of: Seq[UUID]): Unit = storage.writing { unit => CheckpointPorts.superseding(unit, of, bounds).write(unit) }
+      val jobs = Vector.fill(Windows.JobsAsked + 2)(UUID.randomUUID()).sortBy(_.toString)
+      val run = UUID.randomUUID()
+      // The first job keeps six windows, one of them with two chunks; the last, which a second statement asks for, one.
+      plant(Vector.tabulate(6)(number => window(jobs.head, run, number, if (number == 1) 2 else 0)) :+ window(jobs.last, run, 0, 0))
+      val none = cost("clearEnded, nothing left", List(read(leftovers)))(assertEquals(storage.clearEnded(), false))
+      assert(keyed(none.head, 1), none.head.toString)
+      val within = cost("an ending unit within its bound, of more jobs than a statement asks for", List(read(windows), read(windows), remove(windows), head))(end(jobs.tail))
+      assert(keyed(within(0), Windows.JobsAsked) && keyed(within(1), 1), within.take(2).toString)
+      assertEquals(within.take(2).map(read => read.documents -> read.answered), Vector(0L -> 0L, 1L -> 1L))
+      val beyond = cost("an ending unit beyond its bound", List(read(windows), insert(leftovers), head))(end(jobs.take(1)))
+      assert(keyed(beyond.head, 1), beyond.head.toString)
+      assertEquals((beyond.head.keys, beyond.head.documents, beyond.head.answered), (5L, 5L, 5L), "five of the six windows: the bound and one")
+      // A step reads the lists' first document, and in its unit two lists and the windows; it removes the first two
+      // windows, three documents with the second's chunks.
+      val step = cost("clearEnded, a step that leaves the list as it is", List(read(leftovers), read(leftovers), read(windows), remove(windows), remove(windows), remove(values), head))(
+        assertEquals(storage.clearEnded(), true))
+      assert(step.take(3).forall(keyed(_, 1)), step.take(3).toString)
+      assertEquals(step.take(3).map(_.answered), Vector(1L, 1L, 5L), "the list twice, and of the job's six windows the bound and one")
+      cost("clearEnded, a step that removes the last windows and the list", List(read(leftovers), read(leftovers), read(windows)) ++ List.fill(4)(remove(windows)) ++ List(remove(leftovers), head))(
+        assertEquals(storage.clearEnded(), false))
+      assertEquals(this.kept(fixture), Map.empty)
+      // Three jobs of seven windows each: the statement is cut at its limit, and reads no job to its end for that.
+      val three = jobs.slice(1, 4)
+      plant(three.flatMap(job => Vector.tabulate(7)(number => window(job, run, number, 0))))
+      val cut = cost("an ending unit beyond its bound, of several jobs", List(read(windows), insert(leftovers), head))(end(three))
+      assert(keyed(cut.head, 3), cut.head.toString)
+      assertEquals(cut.head.answered, 5L)
+      assert(cut.head.keys <= 5L + 3L && cut.head.documents <= 5L + 3L, s"${cut.head}: of twenty-one windows")
+    } finally log.close()
+  }}
 }
