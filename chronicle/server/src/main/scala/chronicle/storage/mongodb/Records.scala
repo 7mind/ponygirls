@@ -14,9 +14,9 @@ import scala.concurrent.duration.Deadline
   * a claim that is current at its judging instant, and the statement that writes it judges the lease again, by the
   * server's clock at that statement ([[JobDocs.putLeased]], [[ClaimUnits.supersedeLeased]]): a lease that ends while
   * the record is made leaves the job as it was, and the record answers what it answers a claim that is no longer
-  * current. That statement is the unit's first write; one that wrote nothing is followed by no other, and its unit
-  * ends as a unit that wrote, the store's head moved on. A parking needs no lease and is written as the unit decided
-  * it.
+  * current. That statement is the unit's first write; one that changed nothing is followed by no other, and its
+  * unit ends as a unit that wrote, the store's head moved on. A parking needs no lease and is written as the unit
+  * decided it.
   *
   * A record keeps the job's fence, so a record whose caller did not learn of it is found again under the claim's
   * fence and run, and answered, not written twice. The end of a hold is the unit's reading of the store's clock and
@@ -71,12 +71,14 @@ private[mongodb] object Records {
           else TransientOutcome.Ended
       }
   }
-  /** A claim that its owner's indexing no longer admits is parked while it is current in every other respect, and
-    * is answered `Ended` otherwise, whatever its job stands as. A claim that the indexing admits and that is no
-    * longer current is answered with the record that its job stands as, if it does. */
+  /** The owner's indexing is asked of a claim whose owner is enabled and has the claim's target, as the in-memory
+    * archive and the other stores ask it: such a claim that the indexing no longer admits is parked, or answered
+    * `Ended` where it no longer holds its job. Every other claim that is no longer current is answered with the
+    * record that its job stands as, if it does: also the claim of an owner that is disabled or has another target,
+    * whatever the owner's indexing. */
   def holdProvider(units: ClaimUnits, unit: WriteUnit, standing: Standing, failure: ProviderFailure, progressed: => Boolean): ProviderOutcome = {
     val code = failure.code.take(JobDocs.ErrorChars)
-    if (!standing.admitted) { if (standing.targeted && park(units, unit, standing)) ProviderOutcome.Parked else ProviderOutcome.Ended } else standing.current match {
+    if (standing.targeted && !standing.admitted) { if (park(units, unit, standing)) ProviderOutcome.Parked else ProviderOutcome.Ended } else standing.current match {
       case None => recorded[ProviderOutcome](standing, code)(ProviderOutcome.Held(_, _), ProviderOutcome.Failed(_, None)).getOrElse(ProviderOutcome.Ended)
       case Some((job, head)) =>
         def recorded(consecutive: Int, refund: Int): StoredJob = job.copy(attempts = job.attempts - refund, error = Some(code), failureStage = Some(failure.stage), consecutive = consecutive)

@@ -158,6 +158,15 @@ final class MongoWindowLeftoversTest extends MongoCheckpointCases {
     assertEquals(kept(fixture), before -- held(first) + listed)
     assertEquals(step(storage), (false, 1L))
     assertEquals(kept(fixture), before -- held(first ++ second))
+    // Jobs that keep the bound's documents exactly, and one window more of the job after them: the statement asks
+    // for one window more than the bound holds, and finds it.
+    val Vector(four, five, six) = ordered(3)
+    val (whole, more) = (Vector.tabulate(4)(number => window(four, UUID.randomUUID(), number, 0)), Vector(window(five, UUID.randomUUID(), 0, 0)))
+    plant(storage, whole ++ more)
+    assertEquals(ended(storage, Vector(four, five, six), bounds), (5L, 5L))
+    assertEquals(kept(fixture), before -- held(first ++ second) ++ held(more).map(key => key -> Windows.document(more.head)) + ((leftovers.name -> five.toString) -> list(five, Vector(five, six))))
+    assertEquals(step(storage), (false, 1L))
+    assertEquals(kept(fixture), before -- held(first ++ second))
   }}
 
   test("a list of more jobs than one statement asks for is cleared a hundred jobs a step: a step reads the windows of the first hundred jobs of the list, and the jobs that it finds without a window leave the list with those whose windows it removed") { MongoFixture { fixture =>

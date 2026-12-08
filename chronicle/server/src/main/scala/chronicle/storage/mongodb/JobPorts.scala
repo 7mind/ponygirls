@@ -30,7 +30,7 @@ private[mongodb] trait JobPorts extends JobClaims with SessionArchive with Archi
     * the phase, once the phase has admitted everything that its unit writes ([[UnitBounds.admit]]): it answers what
     * it would write, counted, the number of jobs whose claim-order values it fills, and its writes ([[JobStart]],
     * [[QueueStart.start]]). */
-  private[mongodb] def startJobs(unit: ReadUnit): JobStart = QueueStart.start(unit)
+  private[mongodb] def startJobs(unit: ReadUnit): JobStart = QueueStart.start(unit, limits.jobs.checkpoints)
 
   /** One unit ([[QueueStart.reseed]]); beyond the bounds of a unit it is refused before it writes. */
   def reseedClaimOrder(): ClaimOrderReseed = writing(QueueStart.reseed(_, limits.unit))
@@ -78,7 +78,9 @@ final case class JobLimits(checkpoints: CheckpointLimits, running: Int, asked: I
 object JobLimits {
   /** 4096 Running jobs, as the storage on ClickHouse bounds them: at about half a KiB a job a claim reads 2 MiB of
     * them at the most, and a unit of a claim that ended every one of them and took a job would write 4097 documents
-    * and 20 485 index entries, inside the bounds of a unit ([[UnitBounds.production]]). */
+    * and 20 485 index entries of jobs, and at most 4097 documents with as many index entries of what the ended jobs
+    * kept for their windows ([[CheckpointLimits.superseded]]): together inside the bounds of a unit
+    * ([[UnitBounds.production]]). */
   val Running = 4096
   /** 1000 owners a statement: an owner's id has at most 128 characters, so the names of a statement stay below a
     * MiB of the 16 MiB that a statement may hold. */
