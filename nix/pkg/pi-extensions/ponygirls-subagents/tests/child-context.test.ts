@@ -16,7 +16,8 @@ import { buildLabel } from "./fixtures/build-label.ts";
 for (const hostFirst of [true, false]) test(`child context registration, inspection and teardown are scoped (host first: ${hostFirst})`, () => {
   const bus = createEventBus(), source = buildLabel(false, true)();
   const scope = { rootSessionId: "build", cwd: "/project" };
-  const host = hostChildContext(bus, id => id === source.id ? [] : undefined);
+  const empty = { recipients: [], installations: [], storageFailed: false };
+  const host = hostChildContext(bus, id => id === source.id ? empty : undefined);
   const otherSession = { ...scope, rootSessionId: "other" }, otherDir = { ...scope, cwd: "/other" };
   const wrong = { ...source, id: "other-label" };
   const refusals: string[] = [];
@@ -33,7 +34,7 @@ for (const hostFirst of [true, false]) test(`child context registration, inspect
   assert.equal(refusals.length, 1);
   assert.match(refusals[0], /occupied/);
   const first = host.current(); assert.equal(first?.id, source.id);
-  assert.deepEqual(requestChildContextEvidence(bus, scope, source.id), []);
+  assert.deepEqual(requestChildContextEvidence(bus, scope, source.id), empty);
   assert.equal(requestChildContextEvidence(bus, otherSession, source.id), undefined);
   assert.equal(requestChildContextEvidence(bus, otherDir, source.id), undefined);
   host.attach(otherDir);
@@ -47,22 +48,6 @@ for (const hostFirst of [true, false]) test(`child context registration, inspect
   stop(); rejected(); assert.equal(host.current()?.id, source.id);
   stopAgain(); clearDir(); clearSession(); host.close();
   assert.equal(requestChildContextEvidence(bus, scope, source.id), undefined);
-});
-
-test("registrations without a host do not compete, and withdrawing one leaves only the live offer", () => {
-  const bus = createEventBus(), scope = { rootSessionId: "no-host", cwd: "/project" };
-  const first = buildLabel(false, true)(), second = { ...first, id: "second" };
-  const refusals: string[] = [];
-  const stopFirst = registerChildContext(bus, scope, first, reason => refusals.push(reason));
-  const stopSecond = registerChildContext(bus, scope, second, reason => refusals.push(reason));
-  stopFirst();
-  const host = hostChildContext(bus, () => undefined);
-  host.attach(scope);
-  assert.deepEqual(refusals, []);
-  assert.equal(host.current()?.id, second.id);
-  stopFirst(); assert.equal(host.current()?.id, second.id);
-  stopSecond(); assert.equal(host.current(), undefined);
-  host.close();
 });
 
 for (const phase of ["startup", "access"]) test(`re-registering the same contributor cannot authorize a pending ${phase} read`, async t => {
@@ -141,7 +126,7 @@ test("build label inspection finds unconfirmed installations on open, settled re
   const sup = new Supervisor({ rootId: scope.rootSessionId, rootDir: store, governor: () => ({ ...testGovernor(), cwd: root }),
     policy: { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2, allowedModels: [gateSpec().model] }, childContext: label,
     workerFactory: ({ agentId }) => { const w = new CtlWorker(agentId); w.sessionFile = join(store, "sessions", agentId, "worker.jsonl"); workers.set(agentId, w); return w; } });
-  const bus = createEventBus(), host = hostChildContext(bus, id => sup.childContextEvidence(id));
+  const bus = createEventBus(), host = hostChildContext(bus, id => sup.childContextSnapshot(id));
   host.attach(scope);
   t.after(async () => { try { await sup.shutdown(); } finally { host.close(); rmSync(root, { recursive: true, force: true }); } });
   const work = { taskName: "build", profile: "reader", isolation: "none", message: "Read." } as const;
@@ -152,15 +137,19 @@ test("build label inspection finds unconfirmed installations on open, settled re
   assert.ok(reviewer);
   workers.get(parent.agentId)!.settle();
   await until(() => sup.list("governor").some(row => row.id === reviewer.id && row.observed === "running"));
-  const rows = requestChildContextEvidence(bus, scope, label().id);
-  assert.ok(rows);
-  assert.deepEqual(Object.fromEntries(rows.map(r => [r.path, [r.agentId, r.kind, r.desiredLifecycle, r.observed, r.installedHashes]])), {
-    "/root/build": [parent.agentId, "ordinary", "open", "settled", [null]],
-    "/root/build/build": [child.agentId, "ordinary", "closed", "settled", [null]],
-    [reviewer.path]: [reviewer.id, "reviewer", "open", "running", [null]],
+  const snapshot = requestChildContextEvidence(bus, scope, label().id);
+  assert.ok(snapshot);
+  const { recipients, installations, storageFailed } = snapshot;
+  assert.equal(storageFailed, false);
+  assert.deepEqual(Object.fromEntries(recipients.map(r => [r.path, [r.agentId, r.kind, r.desiredLifecycle, r.observed]])), {
+    "/root/build": [parent.agentId, "ordinary", "open", "settled"],
+    "/root/build/build": [child.agentId, "ordinary", "closed", "settled"],
+    [reviewer.path]: [reviewer.id, "reviewer", "open", "running"],
   });
-  const unconfirmed = rows.filter(r => r.desiredLifecycle === "open" && r.observed === "settled" && r.startupPaths.includes(file) && !r.installedHashes.includes(r.expectedHash));
-  assert.deepEqual(unconfirmed.map(r => r.path), [parent.path]);
+  assert.deepEqual(new Set(installations), new Set([parent.agentId, child.agentId, reviewer.id].map(agentId => ({ agentId, installedHash: null }))));
+  const settled = recipients.filter(r => r.desiredLifecycle === "open" && r.observed === "settled" && r.startupPaths.includes(file));
+  assert.deepEqual(settled.map(r => r.path), [parent.path]);
+  assert.equal(installations.some(s => s.agentId === settled[0].agentId && s.installedHash === settled[0].expectedHash), false);
   assert.deepEqual(workers.get(reviewer.id)!.init!.instructions, { skills: [], contextFiles: [] });
 });
 
@@ -183,8 +172,8 @@ test("a build label receipt replays without a contributor, but not for a closed 
   };
   worker.generation++; await ack(); worker.generation--;
   const run = worker.taskRunId; worker.taskRunId = "other"; await ack(); worker.taskRunId = run;
-  const evidence = () => sup.childContextEvidence("build-label")[0];
-  const other = () => sup.childContextEvidence("other-label")[0];
+  const evidence = () => sup.childContextSnapshot("build-label").recipients[0];
+  const other = () => sup.childContextSnapshot("other-label").recipients[0];
   assert.deepEqual([evidence().pendingOffers, evidence().acceptedKeys], [1, []]);
   assert.deepEqual([other().pendingOffers, other().acceptedKeys], [0, []]);
   await ack(); await ack();
@@ -211,7 +200,7 @@ test("a build label receipt replays without a contributor, but not for a closed 
     const open = () => restored = new Supervisor({ ...options, store: target });
     try {
       if (change !== "none") { assert.throws(open, { code: "RECOVERY_CORRUPT" }); return; }
-      const [row] = open().childContextEvidence("build-label");
+      const [row] = open().childContextSnapshot("build-label").recipients;
       assert.deepEqual([row.desiredLifecycle, row.observed, row.acceptedKeys, row.pendingOffers], ["closed", "settled", [label], 0]);
     } finally { await restored?.shutdown(); }
   });

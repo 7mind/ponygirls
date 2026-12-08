@@ -194,20 +194,20 @@ test("a subagent session survives reload and continues with a rotated provider a
   assert.deepEqual(errors, []);
 });
 
-test("a retained supervisor without child context keeps listing, history and ordinary spawn without planning", async (t) => {
+for (const hasHooks of [false, true]) test(`a retained supervisor ${hasHooks ? "with v1 child hooks" : "without child hooks"} keeps listing, history and ordinary spawn without snapshot inspection`, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "sa-legacy-capability-"));
   const existing = process.env["PI_CODING_AGENT_DIR"];
   process.env["PI_CODING_AGENT_DIR"] = dir;
   const runtimeKey = Symbol.for("ponygirls.subagents.process-runtime.v1");
-  type Retained = { supervisor: Pick<Supervisor, "refreshBackendAuthority" | "storageFailure" | "list" | "listWithCapacity" | "historyFeed" | "shutdown" | "noticesSince" | "cancelCallerWaits" | "gateController" | "spawn">; handoffTimer: ReturnType<typeof setTimeout> | null };
+  type Retained = { supervisor: Pick<Supervisor, "refreshBackendAuthority" | "storageFailure" | "list" | "listWithCapacity" | "historyFeed" | "shutdown" | "noticesSince" | "cancelCallerWaits" | "gateController" | "spawn"> & { childContextEvidence?(): never[] }; handoffTimer: ReturnType<typeof setTimeout> | null };
   const retained = () => (globalThis as Record<symbol, { bindings: Map<string, Retained> } | undefined>)[runtimeKey]?.bindings;
   let session: AgentSession | undefined;
   let legacyBinding: Retained | undefined;
   let root: string | undefined;
   const reports: Array<{ content: string; error: boolean }> = [];
   const errors: unknown[] = [];
-  const inspected: unknown[] = [], refusals: string[] = [];
-  let plans = 0;
+  const inspected: unknown[] = [], refused: string[] = [], planned: string[] = [];
+  const oldInspection = t.mock.fn(() => []);
   const server = createServer((_req, res) => sse(res, false));
   t.after(async () => {
     try {
@@ -260,6 +260,7 @@ test("a retained supervisor without child context keeps listing, history and ord
       const sup = legacyBinding.supervisor;
       legacyBinding.supervisor = {
         refreshBackendAuthority: () => sup.refreshBackendAuthority(),
+        ...(hasHooks ? { childContextEvidence: oldInspection } : {}),
         gateController: sup.gateController, spawn: (...args) => sup.spawn(...args),
         get storageFailure() { return sup.storageFailure; },
         list: caller => sup.list(caller), listWithCapacity: caller => sup.listWithCapacity(caller),
@@ -271,7 +272,7 @@ test("a retained supervisor without child context keeps listing, history and ord
       if (event.reason !== "reload") return;
       const rootSessionId = ctx.sessionManager.getSessionId();
       const scope = { rootSessionId, cwd: ctx.cwd };
-      for (const id of ["build-label", "other-label"]) stops.push(registerChildContext(pi.events, scope, { id, plan() { plans++; throw new Error("unsupported supervisor called plan"); } }, reason => refusals.push(reason)));
+      for (const id of ["build-label", "other-label"]) stops.push(registerChildContext(pi.events, scope, { id, plan() { planned.push(id); return undefined; } }, () => refused.push(id)));
       inspected.push(requestChildContextEvidence(pi.events, scope, "build-label"));
       pi.events.emit("ponygirls-subagents:history-v1", { rootSessionId, respond: (feed: ReturnType<Supervisor["historyFeed"]>) => inspected.push(feed.sources()) });
     });
@@ -294,8 +295,9 @@ test("a retained supervisor without child context keeps listing, history and ord
   assert.deepEqual(reports[1], reports[0]);
   assert.deepEqual(JSON.parse(reports[1]!.content).capacity.limits, { maxRunnable: 1, maxResidentWorkers: 1, maxOpenAgents: 1 });
   await session.prompt("spawn an ordinary child");
-  assert.equal(plans, 0);
-  assert.deepEqual(refusals, []);
+  assert.deepEqual(planned, hasHooks ? ["build-label"] : []);
+  assert.deepEqual(refused, hasHooks ? ["other-label"] : []);
+  assert.equal(oldInspection.mock.callCount(), 0);
   assert.equal(reports[2]!.error, false, reports[2]!.content);
   assert.equal(JSON.parse(reports[2]!.content).path, "/root/child");
   assert.deepEqual(inspected, [undefined, []]);

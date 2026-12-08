@@ -2,7 +2,7 @@ import { basename, sep } from "node:path";
 import { PROJECT_CONTEXT_FILE_NAMES } from "@earendil-works/pi-coding-agent";
 import {
   ChildContextError, type ChildAccessPlan, type ChildContextAccess, type ChildContextContributor,
-  type ChildContextEvidence, type ChildContextPlan, type ChildContextSpawn, type ContextFile,
+  type ChildContextPlan, type ChildContextSnapshot, type ChildContextSpawn, type ContextFile,
 } from "../child-context/contract.ts";
 import { DISCOVERY_KEYS, DISCOVERY_OFF, decodeInstruction, discoveryGrants, isPathTool, nestedInstructionGroups, ownerSource, renderProjectContextFile, trustedInstruction, type Discovery, type InstructionSource } from "./rules.ts";
 import type { InventoryRow } from "./view-contract.ts";
@@ -121,11 +121,13 @@ export function createInstructionContributor(admission: () => Admission | undefi
   };
 }
 
-export function instructionInventory(evidence: readonly ChildContextEvidence[]): InventoryRow[] {
-  return evidence.filter(row => row.kind === "ordinary").map(({ agentId, parentId, path, desiredLifecycle, observed, expectedHash, installedHashes, startupPaths, acceptedKeys, pendingOffers, storageFailed }) => {
-    const confirmed = installedHashes.filter(hash => hash === expectedHash).length;
+export function instructionInventory({ recipients, installations, storageFailed }: ChildContextSnapshot): InventoryRow[] {
+  const byAgent = Map.groupBy(installations, source => source.agentId);
+  return recipients.filter(row => row.kind === "ordinary").map(({ agentId, parentId, path, desiredLifecycle, observed, expectedHash, startupPaths, acceptedKeys, pendingOffers }) => {
+    const sources = byAgent.get(agentId) ?? [];
+    const confirmed = sources.filter(source => source.installedHash === expectedHash).length;
     return { agentId, parentId, label: basename(path), state: desiredLifecycle === "closed" ? "closed" : observed,
       paths: [...new Set([...(confirmed ? startupPaths : []), ...acceptedKeys])],
-      complete: confirmed > 0 && confirmed === installedHashes.length && pendingOffers === 0 && !storageFailed };
+      complete: confirmed > 0 && confirmed === sources.length && pendingOffers === 0 && !storageFailed };
   });
 }

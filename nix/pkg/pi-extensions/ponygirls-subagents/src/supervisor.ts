@@ -26,7 +26,7 @@ import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
 import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
-import type { ChildContextContributor, ChildContextEvidence, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
+import type { ChildContextContributor, ChildContextSnapshot, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
 import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
@@ -1967,17 +1967,17 @@ export class Supervisor implements GateHost {
     if (denial !== undefined) throw denial;
   }
 
-  childContextEvidence(contributorId: string): ChildContextEvidence[] {
-    const rows: ChildContextEvidence[] = [];
-    for (const { record, context } of this.agents.values()) {
-      const sources = [...this.historySources.values()].filter(s => s.agentId === record.id);
-      const owned = record.childContext?.contributorId === contributorId;
-      rows.push({ agentId: record.id, parentId: record.parentId, path: record.path, kind: this.gate.isReviewer(record.id) ? "reviewer" : "ordinary",
-        desiredLifecycle: record.desiredLifecycle, observed: record.observed,
-        startupPaths: record.instructions.contextFiles.map(f => f.path), expectedHash: record.instructionHash, installedHashes: sources.map(s => s.installedInstructionHash ?? null),
-        acceptedKeys: owned ? context.accepted.map(f => f.key) : [], pendingOffers: owned ? context.pendingCount : 0, storageFailed: this.storageFailure !== null });
-    }
-    return rows;
+  childContextSnapshot(contributorId: string): ChildContextSnapshot {
+    return {
+      recipients: Array.from(this.agents.values(), ({ record, context }) => {
+        const owned = record.childContext?.contributorId === contributorId;
+        return { agentId: record.id, parentId: record.parentId, path: record.path, kind: this.gate.isReviewer(record.id) ? "reviewer" : "ordinary",
+          desiredLifecycle: record.desiredLifecycle, observed: record.observed, startupPaths: record.instructions.contextFiles.map(f => f.path), expectedHash: record.instructionHash,
+          acceptedKeys: owned ? context.accepted.map(f => f.key) : [], pendingOffers: owned ? context.pendingCount : 0 };
+      }),
+      installations: Array.from(this.historySources.values(), source => ({ agentId: source.agentId, installedHash: source.installedInstructionHash ?? null })),
+      storageFailed: this.storageFailure !== null,
+    };
   }
 
   private async nativeTool(rt: AgentRuntime, caller: BrokerCaller, tool: string, args: Record<string, unknown>, toolCallId: string, authenticated: boolean): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { contextRevision?: number }> {

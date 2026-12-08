@@ -182,12 +182,15 @@ native output, optionally supplying `failure()` text if decoration fails.
 A contributor fault is reported to the governor; it does not change a native
 tool's outcome. Journal failures are not contributor faults.
 
-`requestChildContextEvidence` reports each ordinary child and managed reviewer
-in the governing session by canonical task path, with separate desired lifecycle
-and observed execution state. Seeing a reviewer does not apply hooks to it.
-`startupPaths` describe the intended snapshot; matching worker installation
-hashes confirm it. Fragment receipts and pending counts are scoped to the
-requested contributor. Acknowledged keys record delivery; pending offers do not.
+`requestChildContextEvidence` returns `undefined` without a compatible host.
+Otherwise the snapshot contains `recipients`, `installations`, and the root's
+`storageFailed` flag. Recipients include ordinary children and managed reviewers
+by agent ID and canonical task path, with separate desired lifecycle and observed
+execution state. Seeing a reviewer does not apply hooks to it. `startupPaths`
+and `expectedHash` describe the intended snapshot. Each history source supplies
+only `{ agentId, installedHash }`; a missing source or null hash is not proof
+of installation. Fragment receipts and pending counts are scoped to the requested
+contributor. Acknowledged keys record delivery; pending offers do not.
 
 A fragment's `offset` is its zero-based UTF-16 position in the tool reply prefix.
 `replay: "tool-result-only"` leaves that text in its original tool result. With

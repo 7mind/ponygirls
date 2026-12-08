@@ -7,5 +7,5 @@ export function contribution(admission: () => Admission | undefined, agentDir: s
 }
 
 export function inventory(supervisor: Supervisor) {
-  return instructionInventory(supervisor.childContextEvidence(INSTRUCTION_CONTRIBUTOR_ID));
+  return instructionInventory(supervisor.childContextSnapshot(INSTRUCTION_CONTRIBUTOR_ID));
 }

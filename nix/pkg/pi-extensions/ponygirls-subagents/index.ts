@@ -259,7 +259,10 @@ export default function (pi: ExtensionAPI): void {
     const scope = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
     const active = () => binding === currentBinding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === scope.rootSessionId && binding.currentCtx.cwd === scope.cwd;
     contextHost?.close();
-    contextHost = typeof binding.supervisor.childContextEvidence === "function" ? hostChildContext(pi.events, id => active() ? binding.supervisor.childContextEvidence(id) : undefined) : undefined;
+    const supervisor = binding.supervisor;
+    const hasSnapshot = typeof supervisor.childContextSnapshot === "function";
+    const hasChildHooks = hasSnapshot || ("childContextEvidence" in supervisor && typeof supervisor.childContextEvidence === "function");
+    contextHost = hasChildHooks ? hostChildContext(pi.events, id => hasSnapshot && active() ? supervisor.childContextSnapshot(id) : undefined) : undefined;
     binding.childContext = () => active() ? contextHost?.current() : undefined;
     contextHost?.attach(scope);
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);

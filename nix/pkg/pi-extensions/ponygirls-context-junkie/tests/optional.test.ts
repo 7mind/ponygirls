@@ -8,10 +8,39 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManag
 import { KeybindingsManager, TUI_KEYBINDINGS, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
-import { hostChildContext } from "../../child-context/contract.ts";
+import { hostChildContext, registerChildContext, requestChildContextEvidence } from "../../child-context/contract.ts";
 import { readContribution } from "./contribution-fixture.ts";
 
 const main = fileURLToPath(new URL("..", import.meta.url));
+
+test("registrations without a host do not compete, and withdrawing one leaves only the live offer", () => {
+  const bus = createEventBus(), scope = { rootSessionId: "no-host", cwd: "/project" };
+  const first = { id: "first", plan: () => undefined }, second = { id: "second", plan: () => undefined };
+  const refusals: string[] = [];
+  const stopFirst = registerChildContext(bus, scope, first, reason => refusals.push(reason));
+  const stopSecond = registerChildContext(bus, scope, second, reason => refusals.push(reason));
+  stopFirst();
+  const host = hostChildContext(bus, () => undefined);
+  host.attach(scope);
+  assert.deepEqual(refusals, []);
+  assert.equal(host.current()?.id, second.id);
+  stopFirst(); assert.equal(host.current()?.id, second.id);
+  stopSecond(); assert.equal(host.current(), undefined);
+  host.close();
+});
+
+test("incompatible inspection versions leave evidence unavailable", () => {
+  const bus = createEventBus(), scope = { rootSessionId: "mixed", cwd: "/project" };
+  const legacy = "ponygirls:child-context:inspect:v1";
+  const host = hostChildContext(bus, () => ({ recipients: [], installations: [], storageFailed: false }));
+  host.attach(scope);
+  let response: unknown;
+  bus.emit(legacy, { ...scope, contributorId: "test", reply: (value: unknown) => { response = value; } });
+  assert.equal(response, undefined);
+  host.close();
+  bus.on(legacy, request => (request as { reply(rows: never[]): void }).reply([]));
+  assert.equal(requestChildContextEvidence(bus, scope, "test"), undefined);
+});
 
 test("Pi dispatches the branch badge to the existing pane without a model request", { timeout: 10000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "context-junkie-badge-"));

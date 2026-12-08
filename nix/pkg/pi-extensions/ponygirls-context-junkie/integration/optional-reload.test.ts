@@ -33,7 +33,7 @@ test("reloading either optional extension revokes the previous session's command
     const commands = session.extensionRunner.getRegisteredCommands().map(c => c.name);
     assert.deepEqual(commands.filter(name => name === "agents" || name === "context-junkie").sort(), extensions.map(p => p === main ? "context-junkie" : "agents").sort());
     assert.equal(publications, 0);
-    assert.deepEqual(requestChildContextEvidence(eventBus, binding, INSTRUCTION_CONTRIBUTOR_ID), extensions.includes(sub) ? [] : undefined);
+    assert.deepEqual(requestChildContextEvidence(eventBus, binding, INSTRUCTION_CONTRIBUTOR_ID), extensions.includes(sub) ? { recipients: [], installations: [], storageFailed: false } : undefined);
     assert.equal(requestChildContextEvidence(eventBus, { ...binding, cwd: root }, INSTRUCTION_CONTRIBUTOR_ID), undefined);
   }
 });

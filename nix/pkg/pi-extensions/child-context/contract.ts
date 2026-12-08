@@ -54,7 +54,7 @@ export interface ChildContextContributor {
   observes?(access: ChildContextAccess): boolean;
   onAccess?(access: ChildContextAccess, directory: Readonly<AccessDirectory>): ChildAccessPlan | undefined;
 }
-export interface ChildContextEvidence {
+export interface ChildContextRecipient {
   agentId: string;
   parentId: string | null;
   path: string;
@@ -63,9 +63,13 @@ export interface ChildContextEvidence {
   observed: "queued" | "starting" | "running" | "awaiting_parent" | "settled" | "lost";
   startupPaths: string[];
   expectedHash: string;
-  installedHashes: (string | null)[];
   acceptedKeys: string[];
   pendingOffers: number;
+}
+export interface ChildContextInstallation { agentId: string; installedHash: string | null }
+export interface ChildContextSnapshot {
+  recipients: ChildContextRecipient[];
+  installations: ChildContextInstallation[];
   storageFailed: boolean;
 }
 
@@ -76,9 +80,9 @@ export interface ChildContextBus {
 
 const REGISTER = "ponygirls:child-context:register:v1";
 const ATTACHED = "ponygirls:child-context:attached:v1";
-const INSPECT = "ponygirls:child-context:inspect:v1";
+const INSPECT = "ponygirls:child-context:inspect:v2";
 interface Registration extends ChildContextScope { contributor: ChildContextContributor; signal: AbortSignal; refuse(reason: string): void }
-interface Inspection extends ChildContextScope { contributorId: string; reply(rows: ChildContextEvidence[]): void }
+interface Inspection extends ChildContextScope { contributorId: string; reply(snapshot: ChildContextSnapshot): void }
 function matches(scope: ChildContextScope | null, other: ChildContextScope | undefined): boolean {
   return scope !== null && other !== undefined && other !== null && scope.rootSessionId === other.rootSessionId && scope.cwd === other.cwd;
 }
@@ -100,13 +104,13 @@ export function registerChildContext(bus: ChildContextBus, scope: ChildContextSc
   return revoke;
 }
 
-export function requestChildContextEvidence(bus: ChildContextBus, scope: ChildContextScope, contributorId: string): ChildContextEvidence[] | undefined {
-  let result: ChildContextEvidence[] | undefined;
-  bus.emit(INSPECT, { ...scope, contributorId, reply: rows => { result = rows; } } satisfies Inspection);
+export function requestChildContextEvidence(bus: ChildContextBus, scope: ChildContextScope, contributorId: string): ChildContextSnapshot | undefined {
+  let result: ChildContextSnapshot | undefined;
+  bus.emit(INSPECT, { ...scope, contributorId, reply: snapshot => { result = snapshot; } } satisfies Inspection);
   return result;
 }
 
-export function hostChildContext(bus: ChildContextBus, evidence: (contributorId: string) => ChildContextEvidence[] | undefined) {
+export function hostChildContext(bus: ChildContextBus, evidence: (contributorId: string) => ChildContextSnapshot | undefined) {
   let scope: ChildContextScope | null = null;
   let active: { request: Registration; lease: ChildContextContributor } | undefined;
   const clear = () => { active?.request.signal.removeEventListener("abort", clear); active = undefined; };
@@ -125,8 +129,8 @@ export function hostChildContext(bus: ChildContextBus, evidence: (contributorId:
   const stopInspect = bus.on(INSPECT, value => {
     const request = value as Inspection;
     if (!matches(scope, request) || typeof request.contributorId !== "string" || typeof request.reply !== "function") return;
-    const rows = evidence(request.contributorId);
-    if (rows !== undefined) request.reply(rows);
+    const snapshot = evidence(request.contributorId);
+    if (snapshot !== undefined) request.reply(snapshot);
   });
   return {
     attach(next: ChildContextScope) {

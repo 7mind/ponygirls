@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { ChildContextEvidence } from "../../child-context/contract.ts";
+import type { ChildContextSnapshot } from "../../child-context/contract.ts";
 
 interface RequestBody {
   model: string;
@@ -193,9 +193,8 @@ export async function runObservedSpawn(t: TestContext, selection: Selection, opt
   const { dir, journalPath, ...result } = await spawn(t, selection, options, options.inspect);
   const journal = readFileSync(journalPath, "utf8").trim().split("\n")
     .map(line => JSON.parse(line.slice(line.indexOf("{"))) as { kind: string; body: Record<string, unknown> });
-  return { ...result, journal, registrations: readFileSync(join(dir, "admission-events"), "utf8").trim().split("\n").filter(Boolean),
-    history: JSON.parse(readFileSync(join(dir, "history-evidence"), "utf8")) as Record<string, unknown>[],
-    evidence: JSON.parse(readFileSync(join(dir, "inventory.json"), "utf8")) as ChildContextEvidence[] };
+  return { ...result, dir, journal, registrations: readFileSync(join(dir, "admission-events"), "utf8").trim().split("\n").filter(Boolean),
+    evidence: JSON.parse(readFileSync(join(dir, "inventory.json"), "utf8")) as ChildContextSnapshot };
 }
 
 export async function verifyExplicitSpawn(t: TestContext, selection: Selection, result: Awaited<ReturnType<typeof runObservedSpawn>>) {
@@ -227,6 +226,7 @@ export async function verifyExplicitSpawn(t: TestContext, selection: Selection, 
     assert.deepEqual(registrations.filter(entry => entry === "spawning"), []);
     assert.ok(!Object.hasOwn(sources[0]!.body, "installedInstructionHash"));
     assert.ok(journal.every(record => record.kind !== "agent.context_offered" && record.kind !== "agent.context_accepted"));
-    assert.deepEqual(evidence.map(row => [row.installedHashes, row.acceptedKeys]), [[[null], []]]);
+    assert.deepEqual(evidence.recipients.map(row => row.acceptedKeys), [[]]);
+    assert.deepEqual(evidence.installations, [{ agentId: evidence.recipients[0].agentId, installedHash: null }]);
   });
 }
