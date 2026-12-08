@@ -405,7 +405,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   }
 }
 private[mongodb] object RetrievalViews {
-  /** The keys one statement names at the most, and the letters of those keys: a source's key has up to 11 096. */
+  /** The keys one statement names at the most, and the letters of those keys: a source's key has up to 11 436 (a
+    * namespace of 384 bytes and an id of 8 192, in base64url form, and the `/` between them). */
   val KeysPerStatement = 1000
   val KeyBytesPerStatement: Long = 4L * 1024 * 1024
   /** The candidates an account-controlled index reads of the queue at a time. */

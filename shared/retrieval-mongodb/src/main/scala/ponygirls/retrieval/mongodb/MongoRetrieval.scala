@@ -114,12 +114,15 @@ object RetrievalLimits {
   * call that would take the count beyond a bound of `limits` fails `unit-too-large`
   * (`ponygirls.storage.StorageFailureClass`) before its first write, and the unit is to be abandoned as after any
   * failed call. The count is the view's: what the caller writes besides in the same unit, and what another view of
-  * the unit writes, is not in it. The largest unit of one call that cannot exceed by itself is a purge of a source of
-  * 100 000 chunks with a publication and a job of its own: 4 300 documents. `putAll` and `purgeAll` exceed with the
-  * sources they are given (beyond 12 500 small new sources, beyond 8 333 small published ones): their caller gives
-  * fewer a unit. A source whose audience has 99 998 labels or more, or whose chunks are more than `limits.unitBytes`,
-  * cannot be projected on this store; nor can one whose document (audience, attributes, owners, and a number for each
-  * page of its chunks) is beyond what a document holds, nor one with a chunk whose words do not fit a page.
+  * the unit writes, is not in it. Under the production bounds the largest unit of one call that cannot exceed by
+  * itself is the purge of a source of 100 000 chunks whose head, indexed chunks and publication are three heads and
+  * whose publication is of another job than its own: its document, three times 391 pages of chunks and twice 1 563
+  * pages of vectors by their names, 4 300 documents (a few more where bytes, and not their number, end a head's
+  * pages). `putAll` and `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond
+  * 8 333 small ones): their caller gives fewer a unit. A source of 99 999 labels or more (fewer by the pages of a
+  * new head), or whose new head's chunks are more than `limits.unitBytes`, cannot be projected on this store; nor
+  * can one whose document (its audience, attributes and owners, and a number for each page of its chunks) is beyond
+  * what a document holds (`MongoStore.DocumentBytes`), nor one with a chunk whose words do not fit a page.
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled. `limits`: the bounds

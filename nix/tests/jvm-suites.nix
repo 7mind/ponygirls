@@ -144,6 +144,15 @@ in {
     runner = "env MONGODB_BIN=${ownedMongod} bash shared/mongodb-runtime/scripts/test-mongodb.sh";
     reports = [ "shared/mongodb-runtime/target/test-reports" ];
   };
+  # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
+  # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.
+  retrieval-mongodb-jvm = suite {
+    name = "retrieval-mongodb-jvm";
+    source = sources.retrievalMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/retrieval-mongodb/scripts/test-mongodb.sh";
+    reports = [ "shared/retrieval-mongodb/target/test-reports" ];
+  };
   # The storage engine's suites against a ClickHouse server the runner owns: a process of nixpkgs' build on loopback
   # ports, data in a private temporary directory, killed with SIGKILL and started again by the fault cases.
   clickhouse-runtime-jvm = suite {

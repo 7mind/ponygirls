@@ -967,7 +967,7 @@
             chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
             blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
-            service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+            service-auth-clickhouse-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1131,6 +1131,8 @@
                 # The runtime that Chronicle's MongoDB storage is built on (shared/mongodb-runtime).
                 mongodb-runtime-jvm;
               inherit (packages) chronicle-cli;
+              # The shared retrieval index on the MongoDB runtime (shared/retrieval-mongodb), which no service is wired to.
+              inherit (checks) retrieval-mongodb-jvm;
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
