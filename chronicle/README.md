@@ -1689,9 +1689,9 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   document of `ch_window_leftovers` (`_id` the first job's id, `jobs` their ids, not indexed): what it writes for
   the windows is at most 4097 documents however many jobs it ends. What a listed job kept is read by no port (every
   read of a window is under a current claim of its job, and a superseded job has none again), and
-  `CheckpointPorts.clearEnded()`, which the maintenance calls until it answers false, removes it: a call is one
-  read where nothing is left, and else one unit that removes the next windows in the order of their keys, at most
-  the bound's documents, and takes the jobs that have none left off the list.
+  `CheckpointPorts.clearEnded()` removes it, for the maintenance to call until it answers false (the pass of unit
+  C4): a call is one read where nothing is left, and else one unit that removes the next windows in the order of
+  their keys, at most the bound's documents, and takes the jobs that have none left off the list.
 - **Bounds** (`CheckpointLimits`, in `JobLimits.checkpoints`). Every unit counts what it writes and is refused
   `UnitTooLarge` beyond the bounds of a unit before its first write. An acceptance writes the checkpoint with at
   most 16 chunks and the ledger's document and removes the window's documents; `continueAnnotation` writes and
@@ -1727,12 +1727,12 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   identities; `windowDecision` with one space and its refusal with a second, also one registered between the read
   and the unit; the published lineage in the order of a reuse, with its root's references),
   `MongoWindowLeftoversTest` (within the bound nothing is left; beyond it the list, what stays, that no port reads
-  it, and the steps of `clearEnded` to the last, also between two processes) and `MongoCheckpointCostsTest`. The
-  suites plant their sources, revisions, jobs and generations through the documents' own writers. Of the contract
-  suites, the cases of `AnnotationAttemptsContract`, `IndexCheckpointsContract`, `WindowReuseContract` and
-  `StoreFailureContract` that need content and jobs alone run once both parts are stated; those of
-  `AnnotationContinuationContract` and the rest wait for publications. `PublishedDecisionContract` has no leg, as on
-  ClickHouse: its cases need a second embedding space.
+  it, and the steps of `clearEnded` to the last, also between two processes; both through an ingest that ends a
+  claimed job) and `MongoCheckpointCostsTest`. The suites plant their sources, revisions, jobs and generations
+  through the documents' own writers. Of the contract suites, `AnnotationAttemptsMongoTest`,
+  `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` run the cases that need content
+  and jobs alone; those of `AnnotationContinuationContract` and the rest wait for publications.
+  `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding space.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
