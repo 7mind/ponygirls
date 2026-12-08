@@ -1437,7 +1437,8 @@ its revision (`Content.claimed`).
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
   `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
-  with what a read charges and cuts by; the index `named` on epoch and message id), `ch_message_pieces`
+  its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
+  and message id), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
   `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
   revisions that each extend the one before; it is named by its source and the revision that began it. A revision
@@ -1465,9 +1466,11 @@ its revision (`Content.claimed`).
   the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
-  measures. Every statement of a read under an admitted budget, and of Find and the context whatever their budget,
-  is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the
-  indexing epoch among them.
+  measures; of a message it fetches the parts of the text that it charged, the id and the role (which the rules of
+  a request bound: 256 and 64 UTF-16 units), and nothing of its other fields, which no rule bounds. Every statement
+  of a read under an admitted budget, and of Find and the context whatever their budget, is ended after 5 seconds
+  (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the indexing epoch among
+  them.
 - **Other than on ClickHouse.**
   - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
     content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),
@@ -1503,21 +1506,25 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
-- Tests: the legs `ArchiveMongoTest` (5 cases), `SessionReadsMongoTest` (4), `SessionReadsBoundaryMongoTest` (2,
-  one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (9) and `MessageContextMongoTest`
-  (12), declared in `MongoContentLegs.scala`: the contracts' cases that name Content, Find and Context and no other
-  part. `MongoContentRowsTest`: each document field by field, a document that is not this store's (`stored-row`),
-  who may read a source, the ranges of keys, what a document measures, and a revision cut and read back.
-  `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals and
-  the replay; the jobs of a head switch; the decision of the unit that writes; two stores; the bound of a document
-  at its last byte; a message of 20 MiB; and an ingest larger than a unit under small bounds: its units, an
-  attempt abandoned for a source that exists and for one that does not, a take-over between two units in one
-  process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who reads, the views,
-  the charges and that the statements before a charge answer numbers, pages across the appends of an epoch, the
-  status page, the last step, a read beside a writer and beside an ingest in flight, a claim's reads, the bound
-  of an admitted statement. `MongoFindTest`: Find over generated texts and literals against the port's rule and
-  the context over generated anchors and budgets against the in-memory reader, in texts of many pieces; a
-  message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
+- Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (22), `SessionReadsBoundaryMongoTest`
+  (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (12) and
+  `MessageContextMongoTest` (13), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
+  storage states. `MongoContentRowsTest`: each document field by field, a document that is not this store's
+  (`stored-row`), who may read a source, the ranges of keys, what a document measures, and a revision cut and read
+  back. `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals
+  and the replay; the jobs of a head switch, and that it reads none of the finished jobs of its source's history;
+  the decision of the unit that writes; two stores; the bound of a document at its last byte; a message of 20 MiB;
+  and an ingest larger than a unit under small bounds: its units, an attempt abandoned for a source that exists and
+  for one that does not, a take-over that asks nothing of a head that no revision may extend, a take-over between
+  two units in one process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who
+  reads, the views, the charges and that the statements before a charge answer numbers, pages across the appends
+  of an epoch, the status page, the last step, a read beside a writer and beside an ingest in flight, a claim's
+  reads and that its reader refuses a message beyond the fetch's budget at every read, octets that are no UTF-8,
+  the bound of an admitted statement, the read of a view's generation among them. `MongoFindTest`: Find over
+  generated texts and literals against the port's rule and the context over generated anchors and budgets against
+  the in-memory reader, in texts of many pieces; a message of megabytes, and one whose other fields are megabytes;
+  one state while a revision lands; the costs, the bounds and `deadline`. No case waits for the server to end a
+  statement at its bound: a case holds a read's unit beyond its store's bound of a unit instead. `CaseSeam`
   (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
 
 **Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;
@@ -1670,9 +1677,12 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
 - **The order of reusable work** is the port's: of the checkpoints that jobs of the claim's source and profile
   accepted for the key's content hash, the published lineage's first (one that the run of a version of the lineage
   accepted, of the versions up to the published one, or one that the run of the lineage's root took by reference),
-  then the newest revision's. The lineage is read only where the source has published and the candidates are of
-  more than one run: its versions by one statement, and the root run's references that name a candidate by one
-  range of that run's work. At most `CheckpointLimits.candidates` checkpoints of a content hash are read (256).
+  then the newest revision's. What the root took it took by its coordinates, which its reference names, also among
+  the decisions of one run. The lineage is read only where the source has published and there is more than one
+  candidate: its versions by one statement, and the root run's references that name a candidate by one range of
+  that run's work. The statement selects the candidates (the key's stage, another run than the claim's) and reads
+  at most `CheckpointLimits.candidates` of them (256), the first in the order of their keys: what the run itself
+  accepted for the content takes no place among them.
 - **`publishedContent`** reads the source's published generation and answers it for a claim whose profile and the
   generation's are registered profiles of one annotation identity (policy and descriptor) and whose revision
   continues the published one: the two profiles by their names, the two revisions' extents by one statement.
@@ -1691,7 +1701,10 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   read of a window is under a current claim of its job, and a superseded job has none again), and
   `CheckpointPorts.clearEnded()` removes it, for the maintenance to call until it answers false (the pass of unit
   C4): a call is one read where nothing is left, and else one unit that removes the next windows in the order of
-  their keys, at most the bound's documents, and takes the jobs that have none left off the list.
+  their keys, at most the bound's documents and no more than a unit holds beside the list's write, and takes the
+  jobs that have none left off the list. So a step is within the bounds of a unit, whatever they are, for what
+  units of those bounds kept, and removes at least a window; an ending unit writes up to the bound and its list
+  beside what ends the jobs, so the bound is to leave a unit that room (4097 of 25 000 documents in production).
 - **Bounds** (`CheckpointLimits`, in `JobLimits.checkpoints`). Every unit counts what it writes and is refused
   `UnitTooLarge` beyond the bounds of a unit before its first write. An acceptance writes the checkpoint with at
   most 16 chunks and the ledger's document and removes the window's documents; `continueAnnotation` writes and
@@ -1701,7 +1714,8 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   of these one atomic unit, so none is cut.
 - **Other than on ClickHouse.** Values are written inside the unit that names them and are bounded (there: staged
   before the unit under a stage that a row names, of any size). A reuse prefers what the published lineage's root
-  run took by reference, as the port says and PostgreSQL does (there it is left out). What a superseded job kept is
+  run took by reference, as the port says and PostgreSQL does (there it is left out), and its bound is of the
+  checkpoints that the run may take (there: of all of the content hash). What a superseded job kept is
   removed within a bound, and beyond it by the maintenance (there: all in the unit that ends the job). The
   operations judge the claim's lease once, at their unit's judging instant, and not again at the commit (there a
   lease that ends inside a unit leaves nothing of it). A claim of another store's attempt is refused `internal` by
@@ -1728,11 +1742,16 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   and the unit; the published lineage in the order of a reuse, with its root's references),
   `MongoWindowLeftoversTest` (within the bound nothing is left; beyond it the list, what stays, that no port reads
   it, and the steps of `clearEnded` to the last, also between two processes; both through an ingest that ends a
-  claimed job) and `MongoCheckpointCostsTest`. The suites plant their sources, revisions, jobs and generations
-  through the documents' own writers. Of the contract suites, `AnnotationAttemptsMongoTest`,
-  `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` run the cases that need content
-  and jobs alone; those of `AnnotationContinuationContract` and the rest wait for publications.
-  `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding space.
+  claimed job; a step under bounds of a unit that are no more than the storage's own), `MongoCheckpointCostsTest`
+  and `MongoReferenceSequencesTest` (sequences that no worker makes, each through the ports on the in-memory
+  archive and on this store, which answer alike: a kept answer recorded after its window was asked whole again;
+  what a lineage's root took among the decisions of one run; a run with hundreds of decisions of one content that
+  takes a donor's). The other suites plant their sources, revisions, jobs and generations through the documents'
+  own writers. Of the contract suites, `AnnotationAttemptsMongoTest`, `AnnotationContinuationMongoTest`,
+  `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` hold the ledger and the accepted
+  work; their cases of the account plane, of a second embedding space and of the removal of embedding parts are no
+  cases of this store. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
+  space.
 
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
@@ -1830,8 +1849,10 @@ spans of a publication, which no member of a port reads.
 - Tests: `MongoRunsTest` (5 cases, no server: a version's runs over generated lineages against a model that keeps
   every version's rows whole, the superseded ranges, a page cut into runs), `MongoPublicationDocsTest` (14: the
   documents and their types, the reads of a generation across runs, `projection` for a page that is not whole,
-  `stored-row`), `MongoPublicationCostsTest` (3: above) and `MongoPublicationTest` (25): a root in parts, read
-  whole; a part that the store refuses, in each phase, and the repeat; a part cut by small bounds of a unit, a
+  `stored-row`), `MongoPublicationCostsTest` (4: above, and that a unit of a version's pieces reads of its parent
+  the pieces at the ordinals it writes and no other, however far apart they lie) and `MongoPublicationTest` (26):
+  a stored cut that cannot be read, which is `stored-row` to the publication that asks for its parent; a root in
+  parts, read whole; a part that the store refuses, in each phase, and the repeat; a part cut by small bounds, a
   repeat after one of its units, and a piece that no unit admits; the worker's publications of a session that
   grows, under the default horizon and under one of two windows, each read as a root of the same revision; a
   version over a version; a root that replaces a lineage, its retirement ended between two units and completed by

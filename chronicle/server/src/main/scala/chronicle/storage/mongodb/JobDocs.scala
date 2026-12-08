@@ -258,9 +258,15 @@ private[mongodb] object JobDocs {
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
   /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
-  /** The unfinished jobs of a source, of every revision and profile: through [[Key]]. A source has few. */
-  def unfinished(unit: ReadUnit, source: UUID): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(Source, source.toString), unfinishedStates)).hinted(Key.keys))
+  /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile: through
+    * [[QueueToday]], the index that leads with a job's state, by the two unfinished states, the owner and the
+    * source. So the read examines none of the source's finished jobs, however long the source's history is. A job
+    * states its source's owner, and a source's owner does not change. No profile is named, so that a job of a
+    * profile that is no longer registered is answered too: the server passes from the keys of one profile to those
+    * of the next, and examines a few keys for each state and profile that an unfinished job of the store has. A
+    * source has few unfinished jobs. */
+  def unfinished(unit: ReadUnit, source: UUID, owner: String): Vector[StoredJob] =
+    read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
   def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =

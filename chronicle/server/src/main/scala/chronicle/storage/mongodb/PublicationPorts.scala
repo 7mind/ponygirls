@@ -201,7 +201,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
       claimed <- extents.get(claim.revision)
       if claimed.continues(of)
       cut <- GenerationDocs.cut(unit, generation.id)
-      restored = ProblemRows.Cut.decode(io.circe.parser.parse(cut).getOrElse(PublicationRows.broken(GenerationDocs.collection, "cut")), claim.sessionId, claim.runId)
+      restored = GenerationDocs.restored(cut, claim.sessionId, claim.runId)
       if restored.horizon == deployment.indexing.metadataHorizonWindows
     } yield PublicationParent(generation.id, generation.lineage, version, restored)
   }
@@ -256,8 +256,6 @@ private[mongodb] object PublicationPorts {
     * generation's document by its id: `within` is its time bound, the bound of the statements of the read that asks
     * (`Reads.bound`). */
   def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int, within: Option[FiniteDuration]): ViewedGeneration = Generations.forView(unit, source, generation, revision, within)
-  /** [[forView]] under the store's bound of a statement: of a read without a budget. */
-  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int): ViewedGeneration = forView(unit, source, generation, revision, None)
   /** The bound of the statements of a read of this concern that takes no budget (`PassageReader`): the bound of an
     * unrestricted read, which has none of its own (`ReadBudget`, ''The deadline class''). */
   def unbudgeted(storage: StorageUnits): Option[FiniteDuration] = Reads.bound(storage, ReadBudget.unrestricted)

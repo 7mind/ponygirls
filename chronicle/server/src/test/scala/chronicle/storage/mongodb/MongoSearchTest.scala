@@ -328,7 +328,7 @@ final class MongoSearchTest extends munit.FunSuite {
       def mirrored(twin: Twin, vector: Int => Seq[Double]): Unit = {
         val published = mongo.reading(Sources.get(_, twin.ours)).flatMap(_.published).getOrElse(fail("nothing of the session is published"))
         val chunks = mongo.reading { unit =>
-          val view = PublicationPorts.forView(unit, twin.ours, published.generation, published.revision)
+          val view = PublicationPorts.forView(unit, twin.ours, published.generation, published.revision, None)
           PublicationPorts.chunkPage(unit, view, 0, view.pieces, None)._3()
         }
         val taken = memory.archive.claim(Set(memory.config.profile), ClaimScope.Owner(twin.owner), 300).getOrElse(fail("the in-memory archive has no job to claim"))

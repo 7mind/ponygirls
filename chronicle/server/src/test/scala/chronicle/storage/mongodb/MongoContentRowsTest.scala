@@ -75,8 +75,8 @@ final class MongoContentRowsTest extends munit.FunSuite {
       (Some(receipt), None, None))
 
     val epoch = ContentEpoch(id, 3)
-    val head = StoredHead(11, "m/11", """{"id":"m/11"}""", 1L << 33, 1L << 32, 65536, 6, 6)
-    assertEquals(Heads.document(epoch, head), Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "rest" -> text("""{"id":"m/11"}"""),
+    val head = StoredHead(11, "m/11", "user", """{"id":"m/11"}""", 1L << 33, 1L << 32, 65536, 6, 6)
+    assertEquals(Heads.document(epoch, head), Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "role" -> text("user"), "rest" -> text("""{"id":"m/11"}"""),
       "cost" -> Doc.long(1L << 33), "size" -> Doc.long(1L << 32), "step" -> Doc.int(65536), "idCost" -> Doc.int(6), "roleCost" -> Doc.int(6)))
     assertEquals(Heads.head(Heads.document(epoch, head)), head)
     val piece = StoredPiece(11, 4, "\u0000\u007f\u0080\u00ff", "fold \ud83d\ude42", 6)
@@ -174,8 +174,8 @@ final class MongoContentRowsTest extends munit.FunSuite {
       storedRow(Revisions.revision(document)); storedRow(Revisions.extent(document)); storedRow(Revisions.described(document))
     }
     val epoch = ContentEpoch(id, 1)
-    val head = Heads.document(epoch, StoredHead(0, "m", "{}", 1L, 0L, 1, 3, 6))
-    List[BsonDocument => Unit](_.remove("step"), _.put("cost", Doc.int(1)), _.put("_id", Doc.text(s"$id/0000000001")), _.put("_id", Doc.text(s"$id/0000000001/1"))).foreach { change =>
+    val head = Heads.document(epoch, StoredHead(0, "m", "user", "{}", 1L, 0L, 1, 3, 6))
+    List[BsonDocument => Unit](_.remove("step"), _.remove("role"), _.put("cost", Doc.int(1)), _.put("_id", Doc.text(s"$id/0000000001")), _.put("_id", Doc.text(s"$id/0000000001/1"))).foreach { change =>
       val changed = head.clone(); change(changed)
       storedRow(Heads.head(changed))
     }
@@ -264,7 +264,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     val (epoch, next, far) = (ContentEpoch(id, 1), ContentEpoch(id, 2), ContentEpoch(id, 10))
     val another = ContentEpoch(UUID.randomUUID(), 1)
     val positions = List(0, 1, 2, 9, 10, 11, 99, 100, 1000000000, Int.MaxValue)
-    def head(position: Int): StoredHead = StoredHead(position, s"m$position", "{}", 1L, 0L, 1, 3, 6)
+    def head(position: Int): StoredHead = StoredHead(position, s"m$position", "user", "{}", 1L, 0L, 1, 3, 6)
     val offsets = List(0L, 1L, 9L, 10L, 1048576L, Int.MaxValue + 1L, Long.MaxValue)
     storage.writing { unit =>
       List(epoch, next, far, another).foreach { of =>

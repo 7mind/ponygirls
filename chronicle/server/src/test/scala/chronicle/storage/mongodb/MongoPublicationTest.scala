@@ -56,7 +56,7 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     seam.outside { case (Units.PublishSwitch, 0) =>
       val staged = stagedOf(storage, claim).getOrElse(fail("nothing is staged before the switch"))
       val pin = ContentView(1, Some(staged.generation))
-      before = Some((publishedOf(storage, made.session), code(storage.passages("a", made.session, 0, 10, Some(pin))), code(storage.reading(PublicationPorts.forView(_, made.session, staged.generation, 1))),
+      before = Some((publishedOf(storage, made.session), code(storage.passages("a", made.session, 0, 10, Some(pin))), code(storage.reading(PublicationPorts.forView(_, made.session, staged.generation, 1, None))),
         selected(fixture, storage).size))
     }
     assert(storage.publishProblems(claim, written))
@@ -392,7 +392,38 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     appended(storage, made.copy(revision = 2), 7)
     assertEquals(storage.publicationParent(claimed(storage)), None)
     assertEquals(read(storage, made.session, rootView), root.content)
-    assertEquals(code(publications(storage).storePublication(first, chunks)), "test")
+    // A stored publication that is refused has written nothing.
+    def searchable: List[Vector[String]] = List(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors).map(keys(fixture, _).sorted)
+    val before = (searchable, head(storage))
+    assertEquals((code(publications(storage).storePublication(first, chunks)), searchable, head(storage)), ("test", before._1, before._2))
+  }}
+
+  test("a stored cut that this storage does not write is the store's stored-row to the publication that asks for its parent, whether it is no JSON, JSON of another shape, a cut that the rule of a cut refuses or one with a value that cannot be read as what it stands for, and it is never a parent") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val first = claimed(storage)
+    val root = Outline.root(made.session, pieces = 12, perPassage = 4, perWindow = 6, "root")
+    assert(storage.publishProblems(first, rootRows(first, root)))
+    val generation = viewOf(storage, made.session).generationId.get
+    appended(storage, made, 5)
+    val next = claimed(storage)
+    val kept = storage.reading(GenerationDocs.cut(_, generation)).getOrElse(fail("the root has a cut"))
+    def stored(cut: String): Unit = storage.writing { unit => GenerationDocs.collection.in(unit).update(com.mongodb.client.model.Filters.eq("_id", generation.toString), ponygirls.mongodb.Doc("$set" -> ponygirls.mongodb.Doc("cut" -> ponygirls.mongodb.Doc.text(cut)))); () }
+    def asked(): String = try { storage.publicationParent(next).fold("no parent")(parent => s"the parent ${parent.generation}") } catch {
+      case refused: DomainError => s"refused ${refused.code}"
+      case error: Throwable if StorageFailure.classOf(error).nonEmpty => s"${StorageFailure.classOf(error).get} ${StorageFailure.state(error).getOrElse("")}"
+      case error: RuntimeException => s"raised ${error.getClass.getName}"
+    }
+    assertEquals(asked(), s"the parent $generation")
+    // The cut as it was written, but for the id of the passage that is open at it, which is no id.
+    val unnamed = io.circe.parser.parse(kept).toOption.flatMap(_.hcursor.downField("state").downField("open").downField("passage").downField("id").set(io.circe.Json.fromString("not-a-uuid")).top)
+      .getOrElse(fail("the root's cut has an open passage")).noSpaces
+    List("no json", """{"window":"first"}""", """{"window":1,"horizon":1,"state":{},"context":0,"validation":{},"firstPieces":[0]}""", kept.replace("\"firstPieces\":[", "\"firstPieces\":[7,"), unnamed).foreach { cut =>
+      stored(cut)
+      assertEquals(asked(), "Fault stored-row", cut)
+    }
+    stored(kept)
+    assertEquals(asked(), s"the parent $generation")
   }}
 
   test("two processes publish one job: the process whose switch had taken its state when the other published is refused for the other writer, and nothing of its switch exists; made again it finds the job published and publishes nothing; the job is published once, whole") { MongoFixture { fixture =>

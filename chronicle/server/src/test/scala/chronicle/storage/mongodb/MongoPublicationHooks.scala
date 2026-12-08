@@ -20,12 +20,18 @@ trait MongoPublicationHooks {
     found.result()
   }
   /** The chunks as a published generation without passages, version 0 of a lineage of its own that has no cut (so it
-    * is no parent), in the place of what the source had published, and the claim's job Complete. Its pieces are
-    * written with their words and their vectors in units that the bounds of a unit admit, where no reader finds them
-    * yet; then one unit writes what a switch writes: the generation with what it holds, its lineage's tag counts,
-    * the scope document, the source's published generation, the entry of the lineage it replaces, and the job. That
-    * entry is completed at once, as the in-memory archive removes the replaced entries in the fixture's step. */
+    * is no parent), in the place of what the source had published, and the claim's job Complete. The job and the
+    * source are judged first, by a unit that only reads: a stored publication that is refused (`test`) has written
+    * nothing. Then its pieces are written with their words and their vectors in units that the bounds of a unit
+    * admit, where no reader finds them yet; then one unit, which judges again, writes what a switch writes: the
+    * generation with what it holds, its lineage's tag counts, the scope document, the source's published
+    * generation, the entry of the lineage it replaces, and the job. That entry is completed at once, as the
+    * in-memory archive removes the replaced entries in the fixture's step. */
   def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
+    def judged(unit: ReadUnit): (StoredJob, StoredSource) = (
+      JobDocs.get(unit, claim.jobId).filter(found => found.state == JobState.Running && found.run == claim.runId).getOrElse(throw DomainError("test", "stored publication fixture job missing")),
+      Sources.get(unit, claim.sessionId).getOrElse(throw DomainError("test", "stored publication fixture source missing")))
+    storage.reading(judged)
     val generation = UUID.randomUUID()
     val bounds = storage.limits.unit
     val pieces = chunks.zipWithIndex.map((indexed, ordinal) => PieceWrite.of(claim.owner, claim.sessionId, generation, ProblemRows.Piece(0, ordinal, indexed.chunk, indexed.vector, ProblemPassages.SourceSpan("", 0, 0, 0))))
@@ -37,8 +43,7 @@ trait MongoPublicationHooks {
       rest = rest.drop(unit.size)
     }
     storage.writing { unit =>
-      val job = JobDocs.get(unit, claim.jobId).filter(found => found.state == JobState.Running && found.run == claim.runId).getOrElse(throw DomainError("test", "stored publication fixture job missing"))
-      val source = Sources.get(unit, claim.sessionId).getOrElse(throw DomainError("test", "stored publication fixture source missing"))
+      val (job, source) = judged(unit)
       val held = Runs.root(generation)
       val stored = StoredGeneration(generation, source.id, claim.profile, PassageFormat.ContextAwareProblems.toString, generation, claim.runId, claim.jobId, claim.revision, 0, pieces.size, None, None,
         retired = false, None)

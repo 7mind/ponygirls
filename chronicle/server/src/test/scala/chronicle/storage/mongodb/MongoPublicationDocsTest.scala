@@ -237,20 +237,20 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     val current = published(storage, generation(source).copy(revision = 2, pieces = 4, passages = 1), 0, Runs.root(UUID.randomUUID()))
     val staged = generation(source).copy(revision = 2)
     storage.writing(GenerationDocs.insert(_, staged, None))
-    val viewed = storage.reading(PublicationPorts.forView(_, source, current.id, 2))
+    val viewed = storage.reading(PublicationPorts.forView(_, source, current.id, 2, None))
     assertEquals((viewed, viewed.id, viewed.pieces, viewed.passages, viewed.holds), (current, current.id, 4, 1, current.holds))
     val noView = ("not-found", "content view not found")
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, UUID.randomUUID(), current.id, 2))), noView)
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 1))), noView)
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, staged.id, 2))), noView)
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, UUID.randomUUID(), 2))), noView)
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, UUID.randomUUID(), current.id, 2, None))), noView)
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 1, None))), noView)
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, staged.id, 2, None))), noView)
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, UUID.randomUUID(), 2, None))), noView)
     storage.writing(GenerationDocs.mark(_, current.id, "LegacyAnnotations", retired = false))
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 2))), ("unavailable", "indexed content view is not in the current passage format"))
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 2, None))), ("unavailable", "indexed content view is not in the current passage format"))
     storage.writing(GenerationDocs.mark(_, current.id, "LegacyAnnotations", retired = true))
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 2))), ("indexed-view-retired", "indexed content view was retired by an explicit rebuild"))
-    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 3))), noView, "a retired generation of another revision is no view at all")
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 2, None))), ("indexed-view-retired", "indexed content view was retired by an explicit rebuild"))
+    assertEquals(refused(storage.reading(PublicationPorts.forView(_, source, current.id, 3, None))), noView, "a retired generation of another revision is no view at all")
     storage.writing(GenerationDocs.mark(_, current.id, GenerationRows.lineageFormat, retired = false))
-    assertEquals(storage.reading(PublicationPorts.forView(_, source, current.id, 2)), current.copy(format = GenerationRows.lineageFormat))
+    assertEquals(storage.reading(PublicationPorts.forView(_, source, current.id, 2, None)), current.copy(format = GenerationRows.lineageFormat))
   }}
 
   test("a page of a generation's chunks is the pieces at its ordinals through the generation's runs, in the order of the ordinals whatever generation wrote each, with the count of the generation's chunks; under a bound it is charged the stored costs of its chunks and the count, and without one nothing; a page that does not hold exactly its ordinals is a fault of the projection") { MongoFixture { fixture =>
@@ -339,7 +339,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(storage.reading(unit => (Generations.finals(unit, next.id, 0, 500), Generations.finals(unit, next.id, 4, 500))), (Vector.empty, Vector.empty))
   }}
 
-  test("a publication reads of its parent, through the parent's runs, the chunks of pieces at given ordinals, the pieces of a range with their passages, their sources and their vectors, and the tags of the pieces of a range; a vector is read back as it was written, in single precision") { MongoFixture { fixture =>
+  test("a publication reads of its parent, through the parent's runs, the chunks of pieces at given ordinals, the pieces of a range with their passages, their sources and their vectors, and the tags of the pieces of a range and of the pieces at given ordinals; a vector is read back as it was written, in single precision") { MongoFixture { fixture =>
     val storage = started(fixture)
     val source = UUID.randomUUID()
     val root = generation(source).copy(pieces = 6)
@@ -359,6 +359,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(storage.reading(Generations.carried(_, second, Vector.empty)), Map.empty)
     assertEquals(storage.reading(Generations.tags(_, second, 3L, 6L)), Map(3L -> List("r", "r3"), 4L -> List("n"), 5L -> List("n")))
     assertEquals(storage.reading(Generations.tags(_, first, 4L, 100L)), Map(4L -> List("r", "r4"), 5L -> List("r", "r5")))
+    assertEquals(storage.reading(Generations.tagsAt(_, second, Vector(5L, 0L, 3L, 5L, 11L))), Map(5L -> List("n"), 0L -> List("r", "r0"), 3L -> List("r", "r3")))
+    assertEquals(storage.reading(Generations.tagsAt(_, first, Vector(4L, 6L, 100L))), Map(4L -> List("r", "r4")), "no further than the parent's pieces")
+    assertEquals(storage.reading(Generations.tagsAt(_, second, Vector.empty)), Map.empty)
     // A piece of the parent that has lost its vector cannot be read as a member.
     storage.writing(_.in(SearchDocs.vectors.name).delete(PieceDocs.key(next.id, 5)))
     assertEquals(refused(storage.reading(Generations.members(_, second, 4L, 6L))), ("projection", "publication projection missing"))

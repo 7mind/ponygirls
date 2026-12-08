@@ -147,7 +147,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * space than the claim's the read is refused, [[NotBuilt]]: this storage does not have the rule of that state,
     * and the answer of the state with one space would be a wrong answer there. A unit that refuses has written
     * nothing. The candidates are read for a key with a content hash alone, and the published lineage is asked only
-    * between candidates of several runs. */
+    * between several candidates. */
   private def finding(unit: ReadUnit, claim: Claim, key: CheckpointKey, decision: Boolean): (StoredJob, Either[Option[WindowWork], StoredCheckpoint]) = {
     val claimed = standing(unit, claim)
     val job = authorized(claimed, prefix = false)
@@ -158,7 +158,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     }
     job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
       case Some(value) => Left(Some(WindowWork.Accepted(value)))
-      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, bounds.candidates),
+      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
         CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
     })
   }
@@ -266,21 +266,27 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     *
     * A read first: on a store where nothing is left, which is every store whose jobs a worker drove, the call is
     * that one read of one document, writes nothing, moves no head and answers false. Otherwise one unit
-    * ([[CheckpointPorts.ClearEnded]]) decides again in its own state and removes at most
-    * [[CheckpointLimits.superseded]] documents, windows with the chunks of their kept parts, or one window's where
-    * that alone is more, and writes the list they were of ([[Windows.clearing]]): at most that many documents and
-    * one more, and as many index entries. Every such unit removes a window or takes a job off its list, so the
-    * calls end. Nothing that a port reads changes by it: no claim reads what a superseded job kept.
+    * ([[CheckpointPorts.ClearEnded]]) decides again in its own state, removes windows with the chunks of their kept
+    * parts and writes the list they were of ([[Windows.clearing]]). Everything that the unit writes is counted
+    * before it is taken: the windows are at most [[CheckpointLimits.superseded]] documents, and no more than a unit
+    * holds beside the list's write. So the unit is within the bounds of a unit, whatever they are, for everything
+    * that units of those bounds kept, and writes at most 4097 documents and as many index entries in production.
+    * Every such unit removes a window or takes a job off its list, so the calls end. Nothing that a port reads
+    * changes by it: no claim reads what a superseded job kept.
     *
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
   private[mongodb] def clearEnded(): Boolean =
     if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
     else unit(CheckpointPorts.ClearEnded) { unit =>
-      val (writes, left) = Windows.clearing(unit, bounds.superseded)
+      val (writes, left) = Windows.clearing(unit, cleared)
       written(unit, writes)
       left
     }
+  /** The documents of windows that one step of [[clearEnded]] removes at the most: the storage's bound of what a
+    * unit removes of ended jobs, and no more than the documents and the index entries of a unit less the one of the
+    * list's write, a window's document and each chunk being a document and an index entry. */
+  private def cleared: Int = math.min(bounds.superseded, math.min(limits.unit.documents, limits.unit.indexEntries) - 1)
 }
 private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
@@ -311,12 +317,13 @@ private[mongodb] object CheckpointPorts {
     registered.find(_.profile == profile).exists(own => registered.exists(other => identifies(own, other) && other.space != own.space))
   /** Which of the candidates of a reuse the published lineage of `source` accepted (`IndexCheckpoints.windowWork`):
     * one that the run of a version of the lineage accepted, of the versions up to the published one, or one that
-    * the run of the lineage's root took by reference. It is asked only where the source has published and the
-    * candidates are of more than one run, between which alone the lineage decides: then one statement reads the
+    * the run of the lineage's root took by reference: the candidate at the coordinates that a reference of the
+    * root's run names. It is asked only where the source has published and there is more than one candidate, also
+    * where all are of one run, of whose decisions the root may have taken one: then one statement reads the
     * lineage's versions with their runs, and one the root run's references of the stage that name a candidate, a
     * range of that run's work. */
   def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
-    source.flatMap(_.published).filter(_ => candidates.map(_.at.run).distinct.size > 1) match {
+    source.flatMap(_.published).filter(_ => candidates.size > 1) match {
       case None => _ => false
       case Some(published) =>
         val versions = Generations.versions(unit, published.lineage, published.version)
@@ -343,13 +350,17 @@ private[mongodb] object CheckpointPorts {
   * @param windowParts the most parts of one window and stage that `discardCheckpoints` removes; a window with more
   *                    is `internal`. Production: 10 000, as on ClickHouse: an annotation window has one part, and
   *                    an embedding window one for each batch of its pieces
-  * @param candidates the most checkpoints of one content hash that a reuse reads, the first in the order of their
-  *                   keys. Production: 256, as on ClickHouse: a source has one for each run that annotated that
-  *                   content itself, and a run that finds one takes it by reference
+  * @param candidates the most checkpoints of one content hash that a reuse reads: of those that the claim's run
+  *                   may take (of the key's stage, of another run), the first in the order of their keys.
+  *                   Production: 256, as on ClickHouse: a source has one for each run that annotated that content
+  *                   itself, and a run that finds one takes it by reference
   * @param superseded the most documents, windows with the chunks of their kept parts, that one unit removes of
   *                   what ended jobs kept for their windows: the unit that ends the jobs
   *                   ([[CheckpointPorts.superseding]]) and each later step ([[CheckpointPorts.clearEnded]]). At
-  *                   least what one window keeps, its document and the chunks of a value. Production: 4096, a
+  *                   least what one window keeps, its document and the chunks of a value. An ending unit writes
+  *                   them and its list beside what ends the jobs, and is refused as any unit where all of that is
+  *                   more than a unit holds, so this bound is to leave a unit that room; a step is its own unit
+  *                   and takes no more than a unit holds. Production: 4096, a
   *                   sixth of the documents and a twenty-fourth of the index entries that a unit may write, so
   *                   that it fits a unit beside what ends the jobs: the naming of a revision, or the documents of
   *                   the jobs that a claim or a start ends (a claim's are 4097 at the most). A job that a worker

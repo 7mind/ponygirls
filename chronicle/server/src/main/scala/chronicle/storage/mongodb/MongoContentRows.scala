@@ -310,18 +310,26 @@ private[mongodb] object Receipts {
 
 /** A message's head: the message without its text, with the numbers that a read charges and cuts by.
   *
+  * The id and the role are fields of their own beside `rest`, which holds them too, so that a read that answers the
+  * two and nothing else of a message (the context of a message) fetches the two and nothing else. Both are bounded
+  * by the rules of a request, which an ingest judges its request by before anything of it is cut
+  * (`ContentPorts.ingest`: `SnapshotValidation.validate`, `UploadValidation.message`): an id is 1 to 256 UTF-16 code
+  * units and a role 1 to 64, so 768 and 192 bytes of UTF-8 at the most. The rules bound no other field of a message:
+  * a `rest` may measure megabytes (a timestamp or a parent id of any length), up to what one document holds.
+  *
   * @param position where the message stands in its epoch, and so in every revision that holds it
   * @param id the message's id
+  * @param role the message's role
   * @param rest the stored message as JSON with an empty text
   * @param cost what the row `{"value"}` of the stored message costs a read (`ReadBudget.bytes`)
   * @param size the UTF-8 bytes of its text
   * @param step the bytes of text that each of its pieces holds, but the last: how this message is cut
   * @param idCost what its id costs a read as a JSON string; `roleCost` what its role does */
-private[mongodb] final case class StoredHead(position: Int, id: String, rest: String, cost: Long, size: Long, step: Int, idCost: Int, roleCost: Int)
+private[mongodb] final case class StoredHead(position: Int, id: String, role: String, rest: String, cost: Long, size: Long, step: Int, idCost: Int, roleCost: Int)
 
 /** The heads of the messages, a document each under `<source>/<base>/<position>` (`ch_messages`): `epoch` text (the
-  * key's first two components, for the index), `id` text, `rest` text, `cost` and `size` long, `step`, `idCost` and
-  * `roleCost` int. The messages of a range of positions are the documents of a range of keys, in the positions'
+  * key's first two components, for the index), `id`, `role` and `rest` text, `cost` and `size` long, `step`, `idCost`
+  * and `roleCost` int. The messages of a range of positions are the documents of a range of keys, in the positions'
   * order. The index `named` (epoch, id) answers a message by its id. One document holds a head: a message whose fields
   * beside its text would measure more than `MongoStore.DocumentBytes` is refused. */
 private[mongodb] object Heads {
@@ -335,14 +343,14 @@ private[mongodb] object Heads {
   /** The value of the field `epoch`: what the index `named` holds of the head's epoch. */
   def epochField(epoch: ContentEpoch): String = epoch.key()
   def document(epoch: ContentEpoch, head: StoredHead): BsonDocument = Doc("_id" -> Doc.text(key(epoch, head.position)), "epoch" -> Doc.text(epochField(epoch)), "id" -> Doc.text(head.id),
-    "rest" -> Doc.text(head.rest), "cost" -> Doc.long(head.cost), "size" -> Doc.long(head.size), "step" -> Doc.int(head.step), "idCost" -> Doc.int(head.idCost),
+    "role" -> Doc.text(head.role), "rest" -> Doc.text(head.rest), "cost" -> Doc.long(head.cost), "size" -> Doc.long(head.size), "step" -> Doc.int(head.step), "idCost" -> Doc.int(head.idCost),
     "roleCost" -> Doc.int(head.roleCost))
   /** The position that the key of a head names. */
   def position(id: String): Int = ContentRows.int(collection, ContentRows.parts(collection, id, 3)(2))
   /** The head that a whole document of the collection holds. */
   def head(document: BsonDocument): StoredHead = {
     val stored = Stored(collection.name, document)
-    StoredHead(position(stored.id), stored.text("id"), stored.text("rest"), stored.long("cost"), stored.long("size"), stored.int("step"), stored.int("idCost"), stored.int("roleCost"))
+    StoredHead(position(stored.id), stored.text("id"), stored.text("role"), stored.text("rest"), stored.long("cost"), stored.long("size"), stored.int("step"), stored.int("idCost"), stored.int("roleCost"))
   }
 }
 

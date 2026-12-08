@@ -176,7 +176,10 @@ private[mongodb] object Publication {
     * '''What the unit writes.''' Three documents a piece, with the index entries of [[PieceWrite]]; a document for
     * each tag whose count the pieces change ([[TagCounts]]); and the staged generation's document. The tags are
     * counted of the pieces that the unit writes, once: of a version also the tags of the parent's pieces at their
-    * ordinals, which the version's pieces take the place of, taken from the counts. In production a unit holds 500
+    * ordinals, which the version's pieces take the place of, taken from the counts. Of its parent the unit reads
+    * those pieces and no other, by their keys ([[Generations.tagsAt]]): a version's pieces before its parent's cut
+    * and its pieces from the cut on can lie any number of ordinals apart, and what the unit reads is as large as
+    * what it writes. In production a unit holds 500
     * pieces of ordinary size (the port's part) and some 58 of the largest size that the profile admits; a single
     * piece that the bounds do not admit is refused, `UnitTooLarge`, before the unit writes.
     *
@@ -193,7 +196,7 @@ private[mongodb] object Publication {
       // What the unit writes of the first pieces of the part, without the changes of the tag counts.
       val own = fresh.scanLeft((1L, StagedDocs.collection.entries.toLong)) { case ((documents, entries), (_, piece)) => (documents + PieceWrite.Documents, entries + piece.indexEntries) }.tail
       val admitted = fresh.take(math.max(1, own.count((documents, entries) => documents <= bounds.documents && entries <= bounds.indexEntries)))
-      val taken = parent.fold(Map.empty[Long, List[String]])((of, _) => Generations.tags(unit, of, admitted.head._2.ordinal.toLong, admitted.last._2.ordinal.toLong + 1L))
+      val taken = parent.fold(Map.empty[Long, List[String]])((of, _) => Generations.tagsAt(unit, of, admitted.map(_._2.ordinal.toLong)))
       def changed(count: Int): Map[String, Long] = TagCounts.change(admitted.take(count).map(_._2.tags), admitted.take(count).flatMap((_, piece) => taken.get(piece.ordinal.toLong)))
       val counted = TagCounts.deltas.of(unit, staging.generation, admitted.flatMap(_._2.tags) ++ taken.values.flatten)
       def tags(count: Int): TagCounts.TagWrites = TagCounts.TagWrites(TagCounts.deltas, staging.generation, changed(count), counted)
@@ -248,7 +251,13 @@ private[mongodb] object Publication {
     * statement of a completed switch: where it finds the lease ended it writes nothing, and the unit is given up
     * with everything it wrote ([[Lapsed]]). A supersession is its unit's one write, and writes nothing then. Either
     * way the publication answers false, and the job, its staged generation and the source are as before the unit:
-    * the job's next claim, of the same run, switches to that generation. */
+    * the job's next claim, of the same run, switches to that generation.
+    *
+    * After that statement the unit only changes the store's head and commits. A lease that ends between the
+    * statement and the commit changes nothing: on this store no unit of another claim can commit in between, since
+    * it would change the head and write the job's document, which this unit has written, and of two such units one
+    * is refused `conflict-with-writer` with nothing of it left. So the judgement at the last statement holds in the
+    * store's order of units, as PostgreSQL's holds from its statement to its commit under the job's row lock. */
   def switch(unit: WriteUnit, standing: Standing, staged: Option[StoredStaging], call: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits, bounds: UnitBounds,
     superseded: StoredJob => Unit): Boolean = {
     val claim = standing.claim
