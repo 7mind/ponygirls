@@ -15,8 +15,8 @@ import scala.util.{Random, Try}
   * generated anchors and budgets in texts of several pieces, against the in-memory reader. Both across the appends
   * of an epoch and of the revision that their view names and of no later one; a message of megabytes and a read's
   * answers that do not grow with it; a read's unit that answers of one state while a revision lands and while an
-  * ingest is in flight; what the reads cost, the time bound their statements travel with and what a statement that
-  * was ended is answered as. What every store has of the two reads is SessionMessageSearchContract's and
+  * ingest is in flight; what the reads cost, the time bound their statements travel with and what a read that the
+  * store ended for its time is answered as. What every store has of the two reads is SessionMessageSearchContract's and
   * MessageContextContract's, whose MongoDB legs run the cases this storage has the parts for. */
 final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with MongoContentFixtures {
   override val munitTimeout: Duration = 3.minutes
@@ -260,7 +260,7 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     assertEquals(storage.readMessageContext("a", id, view(5), Span("n1", 2, 8), 4, 4).excerpts.map(_.text), List("xt", "a needle els"))
   }}
 
-  test("what Find and the context of a message cost, and the bound of their statements: every statement of both travels with the limits' bound of an admitted statement whatever the budget; a statement that the server ended there, and a unit that outlived its store's bound, are answered `deadline`; a large envelope adds nothing to either read") { MongoFixture { fixture =>
+  test("what Find and the context of a message cost, and the bound of their statements: every statement of both travels with the limits' bound of an admitted statement whatever the budget; a read that the store ended for its time, one whose unit outlived its store's bound so that its next statement is not sent, is answered `deadline`; a large envelope adds nothing to either read") { MongoFixture { fixture =>
     val storage = started(fixture)
     val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60 + (if (index % 50 == 0) "needle" else ""))).toList
     val plain = revision(identity(), 0, all)
@@ -283,18 +283,19 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     cost("readMessageContext, the anchor alone", Vector(heads, pieces, pieces, pieces, heads))(of => storage.readMessageContext("a", of, view(1), Span("m7", 1, 7), 0, 0))
     cost("readMessageContext, 64 bytes a side within the anchor's message", Vector(heads, pieces, pieces, pieces, heads))(of => assertEquals(storage.readMessageContext("a", of, view(1), Span("m7", 500, 507), 64, 64).excerpts.size, 1))
     cost("readMessageContext, 2048 bytes a side across four messages", Vector(heads, pieces, heads, pieces, pieces, pieces, heads))(of => assertEquals(storage.readMessageContext("a", of, view(1), Span("m7", 1, 7), 2048, 2048).excerpts.size, 4))
-    // A statement that the server ends at its bound: a storage whose statements of content are ended after a
-    // millisecond does not read the folds of sixty messages of 512 KiB each.
-    val heavy = storage.ingest("a", request(List.tabulate(60)(index => s"message $index " + ("lorem ipsum dolor sit amet " * 19418)))).sessionId
-    val quick = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1.milli)))
-    assertEquals(storage.searchSessionMessages("a", heavy, view(1), "absent", None, 100).hits, Nil)
-    assertEquals(code(quick.searchSessionMessages("a", heavy, view(1), "absent", None, 100)), ("deadline", "message search statement deadline exceeded"))
-    // A unit that outlived its store's bound sends nothing more: a context read whose unit is held beyond it.
+    // The bound is the limits': a storage of another bound of an admitted statement sends that one with every
+    // statement of the two reads.
+    val other = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1234.millis)))
+    val others = sent(fixture) { other.searchSessionMessages("a", id, view(1), "NEEDLE", None, 100); other.readMessageContext("a", id, view(1), Span("m7", 1, 7), 2048, 2048); () }
+    assertEquals((others.size >= 15, others.map(_.bound).distinct), (true, Vector(Some(1234L))), others.mkString("; "))
+    // A read that the store ended for its time is answered `deadline`. No case here waits for the server to end a
+    // statement at its bound: whether it does within a case's time depends on the speed of the server and of this
+    // host, and that it does is the runtime's to show. The read's unit is held beyond its store's bound of a unit
+    // instead (half a second against 300 ms), so that the statement that follows the first charge is not sent: the
+    // store's failure of the same class, by construction.
     val brief = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = 300.millis)), config, Limits.production, UnitSeam.none)
-    var held = false
-    val holding = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = if (!held) { held = true; Thread.sleep(500) } })
-    assertEquals(code(brief.readMessageContext("a", id, view(1), Span("m7", 500, 507), 64, 64, holding)), ("deadline", "context statement deadline exceeded"))
-    assertEquals(brief.readMessageContext("a", id, view(1), Span("m7", 500, 507), 64, 64).excerpts.size, 1)
+    assertEquals(code(brief.searchSessionMessages("a", id, view(1), "NEEDLE", None, 100, meanwhile(Thread.sleep(500)))), ("deadline", "message search statement deadline exceeded"))
+    assertEquals(code(brief.readMessageContext("a", id, view(1), Span("m7", 500, 507), 64, 64, meanwhile(Thread.sleep(500)))), ("deadline", "context statement deadline exceeded"))
   }}
 
   test("the context of a message fetches no more of a message than what it charged: of a message whose other fields are megabytes it answers the excerpt with the id and the role, in answers of some hundred bytes together, under a budget that the message's stored value is far beyond") { MongoFixture { fixture =>

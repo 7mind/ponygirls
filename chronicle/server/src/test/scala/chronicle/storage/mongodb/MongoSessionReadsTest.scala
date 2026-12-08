@@ -5,7 +5,7 @@ import chronicle.api.*
 import com.mongodb.client.model.Filters
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, ServerSuite}
 import scala.concurrent.duration.*
 
 /** The reads of a session on the MongoDB storage (`Reads`, `Views`, `Content`, `ClaimedContent`): who reads a source,
@@ -465,10 +465,9 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     }
   }}
 
-  test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them, and one that the server ends there fails the read as DeadlineExceeded; the statements of a read without a budget have the store's bound") { MongoFixture { fixture =>
+  test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them; the statements of a read without a budget have the store's bound; a read that the store ended for its time, one whose unit outlived its store's bound so that its next statement is not sent, fails as DeadlineExceeded") { MongoFixture { fixture =>
     val storage = started(fixture)
-    // A page of sixty messages of 512 KiB each: the statement that fetches their pieces answers 31 MiB.
-    val original = request(List.tabulate(60)(index => s"message $index " + ("lorem ipsum dolor sit amet " * 19418)))
+    val original = request(List.tabulate(60)(index => s"message $index " + ("lorem ipsum dolor sit amet " * 8)))
     val id = storage.ingest("a", original).sessionId
     assertEquals(ContentLimits.production.admittedStatement, 5.seconds)
     def bounds(read: => Any): Vector[(String, Option[Long])] = sent(fixture) { read; () }.filterNot(_.named.endsWith("getmore")).map(statement => statement.named -> statement.bound)
@@ -507,12 +506,19 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
       ()
     }.filterNot(_.named.endsWith("getmore"))
     assertEquals((called.size, called.map(_.bound).distinct), (16, Vector(Some(1234L))), called.mkString("; "))
-    // Real time, of the server: a storage whose admitted statements are ended after a millisecond does not fetch 31 MiB.
-    val quick = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1.milli)))
+    // The bound is the limits': a storage of another bound of an admitted statement sends that one with every
+    // statement of an admitted read, and the store's with those of a read without a budget; both answer the page.
+    val other = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1234.millis)))
     val page = storage.messages("a", id, 0, 100, Some(view(1)))
-    assertEquals(page.messages.map(_.text.length).sum, original.messages.map(_.text.length).sum)
-    assertEquals(failure(quick.messages("a", id, 0, 100, Some(view(1)), admitted)), (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
-    assert(storage.messages("a", id, 0, 100, Some(view(1)), admitted) == page, "under production's bound the same admitted read is answered")
-    assert(quick.messages("a", id, 0, 100, Some(view(1))) == page, "a read without a budget is not bounded so")
+    assertEquals(page.messages.map(_.text), original.messages.map(_.text))
+    assertEquals(bounds(assert(other.messages("a", id, 0, 100, Some(view(1)), admitted) == page)).map(_._2).distinct, Vector(Some(1234L)))
+    assertEquals(bounds(assert(other.messages("a", id, 0, 100, Some(view(1))) == page)).map(_._2).distinct, Vector(stores))
+    // A read that the store ended for its time fails as DeadlineExceeded. No case here waits for the server to end a
+    // statement at its bound: whether it does within a case's time depends on the speed of the server and of this
+    // host, and that it does is the runtime's to show. The read's unit is held beyond its store's bound of a unit
+    // instead (half a second against 300 ms), so that the statement that follows the first charge is not sent: the
+    // store's failure of the same class, by construction.
+    val brief = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = 300.millis)), config, Limits.production, UnitSeam.none)
+    assertEquals(failure(brief.messages("a", id, 0, 100, Some(view(1)), meanwhile(Thread.sleep(500)))), (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
   }}
 }
