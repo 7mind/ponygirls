@@ -1425,6 +1425,44 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
   `Indexing`: the configuration's default, in epoch 0).
 
+**The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
+(`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
+
+- `ch_collectors` holds a document for each of an owner's collectors under `<owner>/<collector>`: `sequence` (64
+  bits), `report` (the report as it came, as the text of its wire JSON, so that a number beyond 2^53 stays what it
+  was) and `received` (microseconds). The collection has no index beside the one of `_id`: the documents of an owner
+  are the keys under the owner's id, read and counted by that index.
+- A report is one named unit (`collectorReport`). It reads the owner's user and the sequence kept of the collector,
+  each by `_id`, and decides every refusal before its write: `unauthorized` unless the owner is an enabled user; a
+  report whose sequence is not above the kept one is acknowledged with the kept sequence and writes nothing, so its
+  unit commits nothing and moves no head; a collector the owner does not have is counted in by one statement more,
+  which reads no document, and refused `invalid` beyond a hundred; then the document is put. The unit writes one
+  document, which is one index entry.
+- The count and the document are of one unit. Of two processes' reports that would each make an owner's hundredth
+  collector, the one whose unit ends later is refused `conflict-with-writer` and nothing of it exists; made again, as
+  the route makes it (`StoreUnits`), it finds a hundred. Two processes that report one collector meet at its
+  document.
+- `status` is one statement of a unit that only reads. An owner's collectors are answered in the order of their
+  ids' bytes, as PostgreSQL answers them by `ORDER BY collector_id` under the C collation: they are put in that order
+  in the process, because the keys' own order is another one for an id that holds `/` or `%` (the port's caller
+  admits neither in an id). No user is asked: what a disabled owner's collectors reported stays readable.
+- Other than on ClickHouse: a time of receipt is kept in microseconds, cut (PostgreSQL keeps microseconds, the
+  storage on ClickHouse the instant as it came); a collector's id of any length is kept, as on PostgreSQL, where the
+  storage on ClickHouse refuses one beyond what a key holds (the port's caller admits 128 characters); a report
+  beyond what a document holds fails its unit `unit-too-large`.
+- What it costs (`MongoCollectorsTest`, by the server's profiler; medians of 51 on the suites' owned server, one
+  run, load 46): a newer report 4 statements (the user, the kept sequence, the document, the store's head) and the
+  commit, 10.8 ms; a collector the owner did not have 5 (the count); a repeat or an older report the 2 reads and no
+  commit, 6.9 ms; `status` 1 statement, 3.4 ms. Every read goes by the index of `_id`.
+- Tests: the leg `CollectorProgressMongoTest` (the contract's two cases, which name no part), declared in
+  `MongoActivityLegs.scala`, and `MongoCollectorsTest`: what a report's unit reads and writes and that one which is
+  not newer moves no head; who may report; what a document holds, and that a document which is not this store's is a
+  storage failure (`Fault`, state `stored-row`) while a newer report still takes its place; the order of an owner's
+  collectors and whose they are, whatever the ids hold; the limit between two processes, at the end of the unit that
+  ends later and at one collector's document; the precision of a time of receipt, and a report beyond what a
+  document holds. `StatementLog` (`MongoStatements.scala`) reads the statements of a unit, each with its plan, from
+  the profiler of the case's database.
+
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold
 `Mongo` (sbt configuration `MongoSuites`) against MongoDB servers it owns (`nix/tests/with-owned-mongodb.py`: one
