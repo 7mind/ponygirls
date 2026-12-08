@@ -309,14 +309,26 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
-  // ---- A piece whose text is not the bytes of its span (ruling 3 of the unit) ----
+  // ---- A word's place and the stored piece: the check is of the length (rulings 3 and 4 of the unit) ----
 
-  /** The stored pieces that the check of a word's place refuses ([[ArchiveSearchWitnesses.places]], today's check of
-    * a word witness): a piece that has not one span, or whose text is not the bytes of that span. A piece's value is
-    * a row of `ch_chunks` in both stored forms. */
-  private val refusedAsWordPlace="SELECT count(*) FROM ch_chunks ch WHERE jsonb_array_length(ch.value->'spans')<>1 OR (ch.value#>>'{spans,0,start}')::integer<0 OR (ch.value#>>'{spans,0,end}')::integer<=(ch.value#>>'{spans,0,start}')::integer "+
-    "OR octet_length(ch.value->>'text')<>(ch.value#>>'{spans,0,end}')::integer-(ch.value#>>'{spans,0,start}')::integer"
-  test("ruling 3 of the unit: each of a session's two best pieces that holds the clause's words is shown as a word's place and passes that place's check, today's: where the text of one of them is not the bytes of its span the whole request is refused `projection`; a third piece of the session that is so is not read, and the request is answered; by meaning the piece is a place of its span as stored; with the piece as the product writes it the request is answered as before") { database { s =>
+  /** The stored pieces that a search refuses when it shows them as a word's place: those that the place's check
+    * refuses ([[ArchiveSearchWitnesses.places]], today's check of a word witness: exactly one span, its offsets in
+    * order, and the text as many bytes as the span) and those that the read refuses before it (a value without its
+    * spans or without its text, or with a value of another kind in their place). It counts every piece that is not
+    * shown to pass and raises for none: the statement that is counted on production before a deployment, to the
+    * character. The text's bytes are no part of the check, so they are no part of the count. A piece's value is a
+    * row of `ch_chunks` in both stored forms. */
+  private val refusedAsWordPlace=
+    """SELECT count(*) FROM ch_chunks ch
+      |WHERE (CASE WHEN jsonb_typeof(ch.value->'text') = 'string' AND jsonb_typeof(ch.value->'spans') = 'array' THEN
+      |  CASE WHEN jsonb_array_length(ch.value->'spans') = 1
+      |        AND jsonb_typeof(ch.value#>'{spans,0,start}') = 'number' AND jsonb_typeof(ch.value#>'{spans,0,end}') = 'number' THEN
+      |    (ch.value#>>'{spans,0,start}')::numeric >= 0 AND (ch.value#>>'{spans,0,end}')::numeric <= 2147483647
+      |    AND (ch.value#>>'{spans,0,start}')::numeric = trunc((ch.value#>>'{spans,0,start}')::numeric)
+      |    AND (ch.value#>>'{spans,0,end}')::numeric > (ch.value#>>'{spans,0,start}')::numeric
+      |    AND octet_length(ch.value->>'text') = (ch.value#>>'{spans,0,end}')::numeric - (ch.value#>>'{spans,0,start}')::numeric
+      |  END END) IS NOT TRUE""".stripMargin
+  test("rulings 3 and 4 of the unit: each of a session's two best pieces that holds the clause's words is shown as a word's place and passes that place's check, today's, which is of the length: exactly one span, and a text of that span's length in bytes. Where one of the two has another length the whole request is refused `projection`; a third piece of the session that is so is not read, and the request is answered; by meaning the piece is a place of its span as stored. The text's bytes are not compared with the source's: a stored text of the span's length and other bytes is answered, and its place is where the item stands in the stored text. A value without its spans or without its text is refused by the read, before the check. The statement that is counted on production counts each piece that is refused and none that is answered") { database { s =>
     // `gate`: three pieces, which hold the word three times, twice and once, the nearer the more often: its two best
     // pieces are the first two, in both modes. `kettle`: one piece, farther than all of them.
     val kettle=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => at(0.3))
@@ -325,6 +337,12 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     def stored(ordinal: Int): UUID = s.db.transaction(c => Sql.one(c,"SELECT id FROM ch_search_chunks WHERE session_id=? AND ordinal=?",gate,ordinal)(_.getObject(1,classOf[UUID])).get)
     /** Moves the end of the piece's one span by `bytes`, its text left as it is. */
     def moved(id: UUID,bytes: Int): Unit = s.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{spans,0,end}',to_jsonb((value#>>'{spans,0,end}')::integer+?)) WHERE id=?",bytes,id),1))
+    /** `look` while the piece's stored value is `changed`, an SQL expression of the value; the value is put back. */
+    def during[A](id: UUID,changed: String,args: Sql.Param*)(look: => A): A = {
+      val kept=s.db.transaction(c => Sql.one(c,"SELECT value::text FROM ch_chunks WHERE id=?",id)(_.getString(1)).get)
+      s.db.transaction(c => assertEquals(Sql.exec(c,s"UPDATE ch_chunks SET value=$changed WHERE id=?",(args:+(id: Sql.Param))*),1))
+      try look finally s.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=?::jsonb WHERE id=?",kept,id),1))
+    }
     def refusable: Long = s.db.transaction(c => Sql.one(c,refusedAsWordPlace)(_.getLong(1)).get)
     val whole=search(s,card("copper"))
     assertEquals((ids(whole),places(whole,gate),refusable),(List(gate,kettle),List(word(view,"m0",0,6,"copper"),word(view,"m1",0,6,"copper")),0L))
@@ -339,6 +357,23 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       assertEquals((refused.code,refused.detail),("projection","invalid archive word span"))
       assertEquals(places(search(s,card("mode:semantic copper")),gate),List(piece(view,"m0",25,"copper"),piece(view,"m1",20,"copper")))
     } finally moved(stored(1),-1)
+    // Ruling 4: the check is of the length, and the text's bytes are not compared with the source's. The second
+    // piece's stored text is replaced by another of as many bytes, in which the word stands elsewhere: the request
+    // is answered, the statement counts nothing, and the piece's place is where the word stands in the stored text
+    // (bytes 6 to 12 of the message, which there holds " coppe").
+    val (written,other)=("copper copper hinge","hinge copper copper")
+    assertEquals(other.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,written.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+    during(stored(1),"jsonb_set(value,'{text}',to_jsonb(?::text))",other) {
+      val answered=search(s,card("copper"))
+      assertEquals((refusable,ids(answered),places(answered,gate)),(0L,List(gate,kettle),List(word(view,"m0",0,6,"copper"),word(view,"m1",6,12,"copper"))))
+    }
+    // What the read refuses before the check, and the statement counts: a value without its spans, and one without
+    // its text.
+    for(member <- List("spans","text")) during(stored(1),s"value-'$member'") {
+      assertEquals(refusable,1L,member)
+      val refused=intercept[DomainError](search(s,card("copper")))
+      assertEquals((refused.code,refused.detail),("invalid","invalid payload"),member)
+    }
     assertEquals((refusable,search(s,card("copper"))),(0L,whole))
   }}
 
