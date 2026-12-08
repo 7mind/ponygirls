@@ -1425,6 +1425,87 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
   `Indexing`: the configuration's default, in epoch 0).
 
+**Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;
+`JobDocs.scala`, `MongoAttempt.scala`, `Authority.scala`, `Claims.scala`, `ClaimOperations.scala`, `Records.scala`,
+`QueueStart.scala`). Built: of `JobClaims` both claims; of `SessionArchive` `defer`, `renew`, `authorizeModelDispatch`,
+`progress`, `fail`, `holdTransient` and `holdProvider`; of `ArchiveLifecycle` `reseedClaimOrder` and what a start does
+with jobs (`JobPorts.startJobs`). The annotation ledger and the accepted work (`IndexCheckpoints`) are the second part
+of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is the ports' own (`ClaimRule`,
+`FailureRecord`): the storage reads the facts in a unit, asks, and applies the answer.
+
+- `ch_jobs` holds a document a job under the job's id, and `JobDocs` is the one object that writes it (`put` a job
+  whole, `queued` a new one, `superseded`, `reseed`): the ingest's head switch, the claims, the operations, the
+  records, a publication's switch and the start change a job through it. Beside the job's own fields (source, owner,
+  profile, run, revision, state, fence, attempts, the end of its lease or hold, its last failure with its stage, its
+  window counts, the epochs of its last take, since when it waits and its class; a time in microseconds, what a job
+  lacks as null) each write derives two order keys (`sized`: Queued with a window count; `since`: the time since
+  which it waits, the largest number for a job without one) and what the job costs a status page as it is kept and
+  as it is shown parked. Four indexes, each over every job (the runtime has no partial index): `key` (source,
+  revision, profile; unique), `queue_today` (state, profile, owner, source), `queue_waiting` (state, profile, sized,
+  bulk, since, source) and `owner` (owner, `_id`). A renewal and a progress report change no key of any.
+- **The judging instant** (`JobDocs.judged`). The store's clock has whole milliseconds, and so has every stored end
+  of a lease or a hold. A unit judges them a microsecond after its reading of the clock, and counts a new end from
+  the reading itself: an end that equals the reading has been reached and passed, so a lease of no seconds has ended
+  for the next unit while the clock stands, as in the in-memory archive. Every concern that judges a lease or a hold
+  judges it there.
+- **A claim's authority** (`Authority`, `Standing`) is four documents of one state, each read by its id: the job,
+  its source, the owner's user and the owner's target, with the owners' indexing and the profiles the deployment
+  executes. The source stands for the revision, whose document is written once and never changed. **A lease is
+  judged once**, at its unit's judging instant: a unit is one transaction, no other unit takes effect between its
+  reads and its writes, and whatever a later claim does is decided after it.
+- **A claim is a unit that only reads, and then units that write only where that read found work** (`Claims`). The
+  read asks the users and their targets (two reads by id for one owner, both collections whole for all), then for
+  each target profile the Running jobs of the asked owners, whole, and the first `ClaimRule.maxProbes` Queued
+  candidates in the claim's order: today's order by `queue_today`, the waiting order for each step of the lane by
+  `queue_waiting`, where a step that admits several classes or sizes is a merge of at most six ranges of the index
+  and no sort; then the sources of the jobs that the rule can take or end. `ClaimRule` is asked over exactly these
+  jobs. A poll that finds nothing writes nothing. Otherwise one unit ends superseded what the rule ends before it
+  selects, where the read found any, and one unit ends the lease-exhausted jobs and takes the job; each reads the
+  queue again and decides in its own state. In a process the units that write run one after another; between
+  processes the one that ends later is refused `conflict-with-writer`, has taken and ended nothing, and its caller
+  makes the claim again. Nothing is ever held, so no candidate is passed and no claim ends `Contended`.
+- **The operations of a claim and the records of a failure** are one unit each: the authority's four reads and the
+  job's one document. A unit that finds its claim no longer current, or nothing to change, writes nothing and moves
+  no head. A record keeps the job's fence, so a repeated call finds the job as the record left it and answers the
+  record. A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
+  bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
+  unit goes on; the same call made again runs after it.
+- **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
+  source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
+  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` is one unit of two
+  uniform updates over the unfinished jobs, which it counts first.
+- **Bounds.** Every unit that can write many documents counts them before its first write and is refused
+  `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
+  bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
+  what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
+  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs; it
+  names at most `JobLimits.asked` owners in a statement (1000) and reads more in groups.
+- **Other than on ClickHouse.** A lease is judged once a unit, not again at the commit: what a unit writes under a
+  lease that ends while the unit runs stands, decided at the unit's instant (a unit lasts at most the store's bound
+  of a unit). A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
+  passed). A claim reads every Running job of the owners it asks (there: those the rule can act on), which grows
+  with the jobs in work, and its candidates of the waiting order pass by the Queued jobs of owners it does not ask.
+  The renewal of the claim order and a start's jobs are bounded by the documents of one unit. A job is one document
+  with its indexes (there: five rows), and a time is kept in microseconds.
+- What it costs, in statements of the storage's collections as the server's profiler keeps them (`MongoJobCostsTest`;
+  a unit reads the store's clock by one statement more, and a unit that wrote ends with its commit): a poll that
+  finds no job 4 for today's order (the users, the targets, the Running jobs, the candidates) and 5 for a lane (a
+  statement for each of its two steps); a claim that takes a job 13 (the poll's four with the job's source and its
+  revision, then the unit: the same reads again, the job's document, the store's head); `renew`, `progress`, `defer`,
+  `fail` and a hold 6 (the authority's four reads, the job's document, the store's head), and 4 where nothing
+  changes; `authorizeModelDispatch` 4; `reseedClaimOrder` 5. The candidates are read by an `IXSCAN` of their index in
+  its order: a read examines the keys it answers, those it passes by (held jobs, jobs without attempts left, jobs of
+  owners that are not asked) and at most one more for each range, whatever the queue holds behind.
+- Tests: `MongoJobDocsTest` (the document and its types, the keys and costs a write derives, the writes, the reads,
+  and the candidates of both orders against the rule's order and conditions over generated jobs), `MongoAuthorityTest`
+  (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
+  two processes never hold one job; a claim's unit that another process overtook is refused and has taken nothing; a
+  claim decides again in its unit; the three answers of a record with a deadline; a hold by the store's clock; a
+  lease of no seconds; parking; the bounds of a claim's reads and of its units; a start's step and the renewal of
+  the claim order with their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
+  `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
+  The suites write their sources and revisions through the documents' own writers.
+
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
 
