@@ -159,11 +159,19 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
   }
 
-  database.test("a document beyond the server's bound fails the unit unit-too-large; nothing of the unit exists") { db =>
+  database.test("a document of DocumentBytes is stored by a unit; one byte more fails the unit unit-too-large, and nothing of the unit exists") { db =>
     val store = db.store()
-    val large = Doc("_id" -> Doc.text("large"), "b" -> Doc.bytes(new Array[Byte](17 * 1024 * 1024)))
-    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("t").insert(large) }), Some(StorageFailureClass.UnitTooLarge))
-    assertEquals(db.rows("t"), Vector.empty)
+    def sized(id: String, bytes: Int): org.bson.BsonDocument = {
+      def document(payload: Int) = Doc("_id" -> Doc.text(id), "b" -> Doc.bytes(new Array[Byte](payload)))
+      def size(document: org.bson.BsonDocument) = new org.bson.RawBsonDocument(document, new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining()
+      val made = document(bytes - size(document(0)))
+      assertEquals(size(made), bytes)
+      made
+    }
+    store.write(_.in("t").insert(sized("whole", MongoStore.DocumentBytes)))
+    assertEquals(db.rows("t").map(Stored("t", _).id), Vector("whole"))
+    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("t").insert(sized("large", MongoStore.DocumentBytes + 1)) }), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(db.rows("t").map(Stored("t", _).id), Vector("whole"))
   }
 
   database.test("a unique key that a write would duplicate fails the unit, and nothing of it exists") { db =>

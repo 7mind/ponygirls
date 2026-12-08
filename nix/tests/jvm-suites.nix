@@ -9,6 +9,8 @@ let
   ownedPostgres = pkgs.lib.concatStringsSep " " (pkgs.lib.mapAttrsToList (name: value: "${name}=${pkgs.lib.escapeShellArg value}")
     (import ./owned-postgres-environment.nix { inherit pkgs; }));
   withOwnedPostgres = "env ${ownedPostgres} python3 ${./with-owned-postgres.py}";
+  # The server of the MongoDB suites: `mongod` as it starts in the build sandbox (sandboxed-mongod.nix).
+  ownedMongod = "${pkgs.callPackage ./sandboxed-mongod.nix { }}/bin/mongod";
   # The POSIX bridge through which Manure's suites claim their payload roots: the library of manure-backend.
   manurePosix = pkgs.callPackage ../pkg/manure/posix.nix { };
   # The fixture interlock of blabber/scripts/test-postgres.sh: outside the owned fixture, with an unmarked fixture
@@ -133,12 +135,13 @@ in {
       [ "lossless-json" "service-runtime" "service-auth" "model-http" "retrieval-core" "retrieval-postgres" ];
   };
   # The MongoDB runtime's suites against a MongoDB server the runner owns: a process of nixpkgs' `mongodb-ce` on a
-  # loopback port, one member of a replica set of its own, data in a private temporary directory.
+  # loopback port, one member of a replica set of its own, data in a private temporary directory. The server is
+  # started through `ownedMongod`: the plain binary does not start in the build sandbox.
   mongodb-runtime-jvm = suite {
     name = "mongodb-runtime-jvm";
     source = sources.mongodbRuntimeJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env MONGODB_BIN=${pkgs.mongodb-ce}/bin/mongod bash shared/mongodb-runtime/scripts/test-mongodb.sh";
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/mongodb-runtime/scripts/test-mongodb.sh";
     reports = [ "shared/mongodb-runtime/target/test-reports" ];
   };
   # The storage engine's suites against a ClickHouse server the runner owns: a process of nixpkgs' build on loopback

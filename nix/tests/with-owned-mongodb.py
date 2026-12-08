@@ -47,6 +47,9 @@ CACHE_GIB='1'
 # The oplog of an owned server, in MiB: the server's least. Its default is a twentieth of the free disk.
 OPLOG_MIB='990'
 OP_MSG=2013
+SERVER_LOG='mongod.log'
+SERVER_OUTPUT='mongod.out'
+LOG_END_LINES=20
 
 
 class Terminated(Exception):
@@ -235,9 +238,11 @@ def start_server(binary,root,port,name,termination):
     """The server process, answering as the primary of its replica set. Its launch is not interruptible, so that a
     process that was started is always the one the caller stops."""
     (root/'data').mkdir()
-    server=subprocess.Popen([binary,'--dbpath',str(root/'data'),'--port',str(port),'--bind_ip','127.0.0.1','--nounixsocket',
-        '--replSet',name,'--logpath',str(root/'mongod.log'),'--wiredTigerCacheSizeGB',CACHE_GIB,'--oplogSize',OPLOG_MIB,
-        '--setParameter','diagnosticDataCollectionEnabled=false'],stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT,start_new_session=True)
+    # What the process prints before it opens its log (a refused option, an abort at its start) is kept beside the log.
+    with open(root/SERVER_OUTPUT,'wb') as output:
+        server=subprocess.Popen([binary,'--dbpath',str(root/'data'),'--port',str(port),'--bind_ip','127.0.0.1','--nounixsocket',
+            '--replSet',name,'--logpath',str(root/SERVER_LOG),'--wiredTigerCacheSizeGB',CACHE_GIB,'--oplogSize',OPLOG_MIB,
+            '--setParameter','diagnosticDataCollectionEnabled=false'],stdout=output,stderr=subprocess.STDOUT,start_new_session=True)
     try:
         deadline=time.monotonic()+SERVER_START_SECONDS
         initiated=False
@@ -258,8 +263,11 @@ def start_server(binary,root,port,name,termination):
 
 
 def log_end(root):
-    try: return '\n'.join((root/'mongod.log').read_text(errors='replace').splitlines()[-20:])
-    except OSError: return '(no log)'
+    """The last lines of what the server printed and of its log."""
+    def end(name):
+        try: return '\n'.join((root/name).read_text(errors='replace').splitlines()[-LOG_END_LINES:]) or '(empty)'
+        except OSError: return '(none)'
+    return f'printed:\n{end(SERVER_OUTPUT)}\nlog:\n{end(SERVER_LOG)}'
 
 
 def stop_server(server):
