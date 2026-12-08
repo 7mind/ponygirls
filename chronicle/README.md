@@ -1471,11 +1471,12 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   classes or sizes is a merge of at most six ranges of the index and no sort; then the sources of the Queued jobs
   found. A Queued job of a source with a Running job is offered only where the rule ends that Running job
   superseded in the same state, so a unit that ends a job takes the job that waited for it when that is the rule's
-  first. `ClaimRule` is asked over exactly these jobs. A poll that finds nothing writes nothing. Otherwise one unit ends superseded what the rule ends before it
-  selects, where the read found any, and one unit ends the lease-exhausted jobs and takes the job; each reads the
-  queue again and decides in its own state. In a process the units that write run one after another; between
-  processes the one that ends later is refused `conflict-with-writer`, has taken and ended nothing, and its caller
-  makes the claim again. Nothing is ever held, so no candidate is passed and no claim ends `Contended`.
+  first. `ClaimRule` is asked over exactly these jobs. A poll that finds nothing writes nothing. Otherwise one unit
+  ends superseded what the rule ends before it selects, where the read found any, and one unit ends the
+  lease-exhausted jobs and takes the job; each reads the queue again and decides in its own state. In a process the
+  units that write run one after another; between processes the one that ends later is refused
+  `conflict-with-writer`, has taken and ended nothing, and its caller makes the claim again. Nothing is ever held,
+  so no candidate is passed and no claim ends `Contended`.
 - **The operations of a claim and the records of a failure** are one unit each: the authority's four reads and the
   job's one document. A unit that finds its claim no longer current, or nothing to change, writes nothing and moves
   no head. A record keeps the job's fence, so a repeated call finds the job as the record left it and answers the
@@ -1498,11 +1499,14 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   and of what the jobs it ends kept for their windows what the ledger's bound of a supersession lets it remove
   (`CheckpointLimits.superseded`, passed by every unit that ends a job); it names at most `JobLimits.asked` owners
   in a statement (1000) and reads more in groups.
-- **Other than on ClickHouse.** A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
-  passed). A claim reads every Running job of the owners it asks (there: those the rule can act on), which grows
-  with the jobs in work, and its candidates of the waiting order pass by the Queued jobs of owners it does not ask.
-  The renewal of the claim order and a start's jobs are bounded by the documents of one unit. A job is one document
-  with its indexes (there: five rows), and a time is kept in microseconds.
+- **Other than on ClickHouse.** An operation of a claim judges the lease the second time in the statement that
+  writes the job (there: at the commit of its block), and a unit whose lease had ended there has sent a write that
+  changed nothing, so the store's head moves on (there: no block is written). A lease of no seconds has ended for
+  the next unit at once (there: once the store's millisecond has passed). A claim reads every Running job of the
+  owners it asks (there: those the rule can act on), which grows with the jobs in work, and its candidates of the
+  waiting order pass by the Queued jobs of owners it does not ask. The renewal of the claim order and a start's
+  jobs are bounded by the documents of one unit. A job is one document with its indexes (there: five rows), and a
+  time is kept in microseconds.
 - What it costs, in statements of the storage's collections as the server's profiler keeps them (`MongoJobCostsTest`;
   a unit reads the store's clock by one statement more, and a unit that wrote ends with its commit): a poll that
   finds no job 4 for today's order (the users, the targets, the Running jobs, the candidates) and 5 for a lane (a
