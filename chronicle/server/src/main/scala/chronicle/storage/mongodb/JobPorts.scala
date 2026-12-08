@@ -51,9 +51,9 @@ private[mongodb] trait JobPorts extends JobClaims with SessionArchive with Archi
   def holdProvider(claim: Claim, failure: ProviderFailure, deadline: Deadline): ProviderOutcome = later("SessionArchive.holdProvider")
 }
 private[mongodb] object JobPorts {
-  /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): those of the ledger and
-    * of accepted work ([[CheckpointPorts.collections]]). */
-  val collections: Vector[Collection] = CheckpointPorts.collections
+  /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): the jobs
+    * ([[JobDocs.collection]]), and those of the ledger and of accepted work ([[CheckpointPorts.collections]]). */
+  val collections: Vector[Collection] = JobDocs.collection +: CheckpointPorts.collections
 }
 
 /** What the jobs' step of a start decided ([[JobPorts.startJobs]]): the documents and the index entries that its
@@ -78,11 +78,25 @@ private[mongodb] object JobWrites {
 }
 
 /** The bounds that the units of jobs keep ([[Limits.jobs]]), given to the storage's constructor so that a suite can
-  * make them small. Unit C3a declares its own here, each with its reason, and production's values in
-  * [[JobLimits.production]].
+  * make them small.
   *
-  * @param checkpoints the bounds of the ledger and of accepted work ([[CheckpointLimits]]) */
-final case class JobLimits(checkpoints: CheckpointLimits)
+  * @param checkpoints the bounds of the ledger and of accepted work ([[CheckpointLimits]])
+  * @param running the most Running jobs of the owners it asks that one claim judges ([[Claims]]). Each of them
+  *                decides what the claim's rule may take, so a claim that would not read them all takes nothing:
+  *                it is refused, `internal`. They are the jobs in work, whose number the lanes of all processes
+  *                bound, and a claim reads each whole
+  * @param asked the most owners that one statement of a claim names; a claim that asks more reads them in groups
+  *              of so many. It bounds a statement, not what a claim can ask */
+final case class JobLimits(checkpoints: CheckpointLimits, running: Int, asked: Int) {
+  require(running >= 1 && asked >= 1, "a claim judges a Running job and asks an owner")
+}
 object JobLimits {
-  val production: JobLimits = JobLimits(CheckpointLimits.production)
+  /** 4096 Running jobs, as the storage on ClickHouse bounds them: at about half a KiB a job a claim reads 2 MiB of
+    * them at the most, and a unit of a claim that ended every one of them and took a job would write 4097 documents
+    * and 20 485 index entries, inside the bounds of a unit ([[UnitBounds.production]]). */
+  val Running = 4096
+  /** 1000 owners a statement: an owner's id has at most 128 characters, so the names of a statement stay below a
+    * MiB of the 16 MiB that a statement may hold. */
+  val Asked = 1000
+  val production: JobLimits = JobLimits(CheckpointLimits.production, Running, Asked)
 }
