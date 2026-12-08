@@ -317,8 +317,9 @@ final class MongoLedgerTest extends MongoCheckpointCases {
     val chunks = windowOf(storage, ended.claim, 0).map(_.chunks).getOrElse(fail("the window keeps a partial answer"))
     assert(chunks > 1, chunks.toString)
     val before = kept(fixture)
-    val (counted, alone, none) = storage.reading(unit => (CheckpointPorts.superseding(unit, List(ended.job.id, plain.job.id)), JobDocs.superseding(unit, List(ended.job)),
-      CheckpointPorts.superseding(unit, List(plain.job.id, UUID.randomUUID()))))
+    val bounds = storage.limits.jobs.checkpoints
+    val (counted, alone, none) = storage.reading(unit => (CheckpointPorts.superseding(unit, List(ended.job.id, plain.job.id), bounds), JobDocs.superseding(unit, List(ended.job), bounds),
+      CheckpointPorts.superseding(unit, List(plain.job.id, UUID.randomUUID()), bounds)))
     assertEquals((counted.documents, counted.indexEntries), (2L + chunks, 2L + chunks), "two windows, one of them with kept parts")
     assertEquals((alone.documents, alone.indexEntries), (3L + chunks, JobDocs.collection.entries + 2L + chunks), "and the job")
     assertEquals(none, JobWrites.none)
@@ -339,7 +340,7 @@ final class MongoLedgerTest extends MongoCheckpointCases {
         Windows.putting(window).and(Values.writing(window.place, Vector("kept", "parts"))).write(unit)
       }
     }
-    val all = storage.reading(CheckpointPorts.superseding(_, many ++ many))
+    val all = storage.reading(CheckpointPorts.superseding(_, many ++ many, bounds))
     assertEquals((all.documents, all.indexEntries), (9L, 9L))
     storage.writing(all.write)
     assertEquals(kept(fixture), before -- gone)
