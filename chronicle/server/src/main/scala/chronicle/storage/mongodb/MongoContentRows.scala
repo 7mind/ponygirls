@@ -35,7 +35,10 @@ private[mongodb] object ContentRows {
   def bounded(query: Query, within: Option[FiniteDuration]): Query = within.fold(query)(query.within)
   /** The documents whose keys are from `from` to below `until`, as the server orders keys. */
   def between(from: String, until: String): Bson = Filters.and(Filters.gte("_id", from), Filters.lt("_id", until))
+  /** The order of the keys. */
   val ascending: Bson = Doc("_id" -> Doc.int(1))
+  /** A document's key and nothing else of it. */
+  val keyAlone: Bson = Doc("_id" -> Doc.int(1))
   /** The fields `names` of a document, with its key. */
   def only(names: String*): Bson = Doc(names.map(_ -> Doc.int(1))*)
 
@@ -93,9 +96,9 @@ private[mongodb] final case class StoredSource(id: UUID, owner: String, key: Str
   * index `produced` (owner, producer) the sources that carry a producer's session id. A unit never meets the unique
   * index: it reads the source of a key before it writes one. A document is about 1 KiB. */
 private[mongodb] object Sources {
-  val collection: Collection = Collection("ch_sources", Vector(
-    Index("keyed", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1)), unique = true),
-    Index("produced", Doc("owner" -> Doc.int(1), "producer" -> Doc.int(1)), unique = false)))
+  val Keyed: Index = Index("keyed", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1)), unique = true)
+  val Produced: Index = Index("produced", Doc("owner" -> Doc.int(1), "producer" -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_sources", Vector(Keyed, Produced))
   private val Published = "published"
   private def published(value: PublishedGeneration): BsonValue = Doc("generation" -> Doc.text(value.generation.toString), "lineage" -> Doc.text(value.lineage.toString),
     "revision" -> Doc.int(value.revision), "version" -> Doc.int(value.version))
@@ -120,7 +123,13 @@ private[mongodb] object Sources {
   def all(unit: ReadUnit, ids: Iterable[UUID]): Map[UUID, StoredSource] = if (ids.isEmpty) Map.empty else
     collection.in(unit).all(Query(Filters.in("_id", ids.map(_.toString).toSeq.distinct.asJava))).map(source).map(found => found.id -> found).toMap
   /** The source that `owner`'s source key `key` names, by the index `keyed`. */
-  def keyed(unit: ReadUnit, owner: String, key: String): Option[StoredSource] = collection.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key)))).map(source)
+  def keyed(unit: ReadUnit, owner: String, key: String): Option[StoredSource] =
+    collection.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key))).hinted(Keyed.keys)).map(source)
+  /** The sources of `owner` that were not removed, in the unit's state and in no order: one statement, by the owner's
+    * keys of the index `keyed`, which answers each source's whole document, about a KiB. `within` is the statement's
+    * own time bound. */
+  def owned(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Vector[StoredSource] =
+    collection.in(unit).all(ContentRows.bounded(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("tombstone", Doc.flag(false)))).hinted(Keyed.keys), within)).map(source)
   /** Who may read a source, in one place: the source `id` if `reader` may read it in the unit's state, which is while
     * the reader may read its owner's sessions ([[Users.readable]]: an enabled user its own) and the source was not
     * removed. None for any other id and reader, which no read tells apart. Two statements: the source by its id, and
@@ -307,8 +316,8 @@ private[mongodb] final case class StoredHead(position: Int, id: String, rest: St
   * order. The index `named` (epoch, id) answers a message by its id. One document holds a head: a message whose fields
   * beside its text would measure more than `MongoStore.DocumentBytes` is refused. */
 private[mongodb] object Heads {
-  val named: Index = Index("named", Doc("epoch" -> Doc.int(1), "id" -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_messages", Vector(named))
+  val Named: Index = Index("named", Doc("epoch" -> Doc.int(1), "id" -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_messages", Vector(Named))
   def key(epoch: ContentEpoch, position: Int): String = epoch.key(Keys.number(position))
   /** The heads of the epoch at the positions from `from` to below `until`. */
   def between(epoch: ContentEpoch, from: Int, until: Int): Bson = ContentRows.between(key(epoch, from), key(epoch, until))

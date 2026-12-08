@@ -194,8 +194,10 @@ private[mongodb] object Content {
     Revisions.collection.in(unit).all(Query(Filters.in("_id", this.keys(keys)))).map(Revisions.revision).map(found => (found.source, found.revision) -> found).toMap
   /** The descriptions of the revisions `keys`, each that the store has: their envelopes and latest times and nothing
     * else of their documents. One statement, by their keys. */
-  def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), DescribedRevision] = if (keys.isEmpty) Map.empty else
-    Revisions.collection.in(unit).all(Query(Filters.in("_id", this.keys(keys))).projected(Revisions.describedFields)).map(Revisions.described).map(found => (found.source, found.revision) -> found).toMap
+  def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)], within: Option[FiniteDuration]): Map[(UUID, Int), DescribedRevision] = if (keys.isEmpty) Map.empty else
+    Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", this.keys(keys))).projected(Revisions.describedFields), within)).map(Revisions.described)
+      .map(found => (found.source, found.revision) -> found).toMap
+  def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), DescribedRevision] = descriptions(unit, keys, None)
   /** What the stored members of the description of the revision `revision` of `source` cost a read
     * ([[Revisions.described]]), by a statement that answers nothing else of the revision; None for a revision the
     * source does not have. */
@@ -268,7 +270,7 @@ private[mongodb] object Content {
     * the epoch at or beyond that count is a later revision's or no revision's, and is no message of this one. */
   def locate(unit: ReadUnit, extent: RevisionExtent, id: String, within: Option[FiniteDuration]): Option[SizedMessage] = {
     val found = Heads.collection.in(unit).all(ContentRows.bounded(Query(Filters.and(Filters.eq("epoch", Heads.epochField(extent.epoch)), Filters.eq("id", id),
-      Filters.lt("_id", Heads.key(extent.epoch, extent.messages)))).hinted(Heads.named.keys).projected(sizeFields).limited(2), within)).map(sized)
+      Filters.lt("_id", Heads.key(extent.epoch, extent.messages)))).hinted(Heads.Named.keys).projected(sizeFields).limited(2), within)).map(sized)
     if (found.size > 1) throw DomainError("projection", "message projection holds an id twice")
     found.headOption
   }
