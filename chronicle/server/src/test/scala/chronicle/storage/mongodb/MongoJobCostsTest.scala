@@ -81,7 +81,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
     } finally log.close()
   }}
 
-  test("a claim's reads of its candidates read the queue's two indexes in their order and sort nothing: they examine no more keys than they answer and pass by, the Queued jobs in front that are held, without attempts left or of an owner that is not asked, and a key more for each range of the index; so whatever the queue holds behind") { MongoFixture { fixture =>
+  test("a claim's reads of its candidates read the queue's two indexes in their order and sort nothing: they examine no more keys than they answer and pass by, the Queued jobs in front that are held, without attempts left, of an owner that is not asked or of a source with a job in work, and a key more for each range of the index; so whatever the queue holds behind") { MongoFixture { fixture =>
     val storage = started(fixture); val view = hooks(storage); val log = new StatementLog(fixture)
     try {
       val at = now(storage)
@@ -108,10 +108,10 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
         * poll, so the queue is read as a claim reads it, by the storage's own read. */
       def candidates(order: Claims.Order): Vector[Statement] =
         log.during { storage.reading(Claims.read(_, profiles, scope, order, storage.ownersIndexing, storage.limits.jobs)); () }.filter(_.named == "ch_jobs query")
-      val kept = storage.reading(JobDocs.read(_, JobDocs.owned(List("a", "b"))))
       /** The Queued jobs that the index of an order holds in front of the last one a read answers, in that order,
-        * and that the read passes by: every job the index names there that is no candidate. */
-      def passed(read: Vector[StoredJob], indexed: StoredJob => Boolean, order: Ordering[StoredJob]): Int = read.lastOption.fold(0) { last =>
+        * and that the read passes by: every job of `kept`, the jobs of the store, that the index names there and
+        * that is no candidate. */
+      def passed(kept: Vector[StoredJob], read: Vector[StoredJob], indexed: StoredJob => Boolean, order: Ordering[StoredJob]): Int = read.lastOption.fold(0) { last =>
         kept.count(job => indexed(job) && order.lteq(job, last) && !read.exists(_.id == job.id))
       }
       val judged = storage.reading(JobDocs.judged)
@@ -123,31 +123,45 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
         assertEquals(statement.answered, answered.size.toLong, s"$what: answered")
         assert(statement.keys <= answered.size + passedBy + ranges && statement.documents <= statement.keys, s"$what: $statement examines more than it answers (${answered.size}), passes by ($passedBy) and a key for each of its $ranges ranges")
       }
-      def run(round: String): Unit = {
+      /** `inWork`: how many jobs of the asked owner are Running, the sources of which a candidate read names. */
+      def run(round: String, inWork: Int): Unit = {
+        val kept = storage.reading(JobDocs.read(_, JobDocs.owned(List("a", "b", "c"))))
+        val working = storage.reading(JobDocs.running(_, profile, List("a"), storage.limits.jobs.running))
+        assertEquals(working.size, inWork, round)
+        val blocked = working.map(_.source).distinct
         // Today's order, with the large-job permit and without it: the Running jobs, then the candidates.
         for (large <- List(LargeJobs.Admitted, LargeJobs.Skipped)) {
           val Vector(running, queued) = candidates(Claims.Order.Today(large)): @unchecked
-          val read = storage.reading(JobDocs.today(_, profile, List("a"), judged, Nil, large == LargeJobs.Admitted, ClaimRule.maxProbes))
+          val read = storage.reading(JobDocs.today(_, profile, List("a"), judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes))
           assertEquals(read.size, ClaimRule.maxProbes)
-          check(s"$round: today's order, the Running jobs ($large)", running, today, 1, Vector.empty, 0)
-          check(s"$round: today's order ($large)", queued, today, 1, read, passed(read, queuedOf("a"), bySource))
+          check(s"$round: today's order, the Running jobs ($large)", running, today, 1, working, 0)
+          check(s"$round: today's order ($large)", queued, today, 1, read, passed(kept, read, queuedOf("a"), bySource))
         }
         // The waiting order: a class lane's two steps, each one range, and lane 0's, three and six.
         for ((lane, ranges) <- List(ClaimLane.of(1, 1) -> List(1, 1), ClaimLane.of(2, 1) -> List(1, 1), ClaimLane.of(0, 1) -> List(3, 6))) {
           val found = candidates(Claims.Order.Waiting(lane))
           assertEquals(found.size, 3, s"the Running jobs and the lane's two steps: $found")
           ClaimRule.steps(lane).zip(found.tail).zip(ranges).foreach { case ((step, statement), merged) =>
-            val read = storage.reading(JobDocs.waiting(_, profile, List("a"), judged, Nil, step, ClaimRule.maxProbes))
+            val read = storage.reading(JobDocs.waiting(_, profile, List("a"), judged, blocked, step, ClaimRule.maxProbes))
             // The index of the waiting order holds the Queued jobs of every owner that the step admits.
-            check(s"$round: lane ${lane.index}, step ${step.kind}", statement, waiting, merged, read, passed(read, job => job.state == JobState.Queued && step.admits(job.ruled), byWaiting))
+            check(s"$round: lane ${lane.index}, step ${step.kind}", statement, waiting, merged, read, passed(kept, read, job => job.state == JobState.Queued && step.admits(job.ruled), byWaiting))
           }
         }
       }
-      run("60 and 30 jobs")
+      run("60 and 30 jobs", inWork = 0)
       // Twice the queue behind: the same reads examine what they examined.
       queue("a", 60)((index, row) => row.copy(waitingSince = Some(at.plusSeconds(index.toLong))))
       queue("c", 60)((index, row) => row.copy(waitingSince = Some(at.plusSeconds(index.toLong))))
-      run("120, 30 and 60 jobs")
+      run("120, 30 and 60 jobs", inWork = 0)
+      // Jobs in work, each with its source's next revision queued behind it, the heads' jobs of every class and size
+      // in front of the waiting order: a candidate read names the sources of the jobs in work and passes their
+      // heads' jobs by, in the index, as it passes a held job by.
+      (0 until 12).foreach { index =>
+        val older = ingested(storage, "a")
+        view.plant(older.job)(_.copy(state = JobState.Running, attempts = 1, until = Some(at.plusSeconds(3600))))
+        view.plant(revised(storage, older).job)(_.copy(waitingSince = since(-60 - index), bulk = Some(index % 2 == 0), total = Option.when(index % 3 == 0)(150)))
+      }
+      run("12 jobs in work, their heads' jobs in front", inWork = 12)
     } finally log.close()
   }}
 
