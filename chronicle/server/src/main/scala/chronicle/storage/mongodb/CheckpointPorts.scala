@@ -266,21 +266,27 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     *
     * A read first: on a store where nothing is left, which is every store whose jobs a worker drove, the call is
     * that one read of one document, writes nothing, moves no head and answers false. Otherwise one unit
-    * ([[CheckpointPorts.ClearEnded]]) decides again in its own state and removes at most
-    * [[CheckpointLimits.superseded]] documents, windows with the chunks of their kept parts, or one window's where
-    * that alone is more, and writes the list they were of ([[Windows.clearing]]): at most that many documents and
-    * one more, and as many index entries. Every such unit removes a window or takes a job off its list, so the
-    * calls end. Nothing that a port reads changes by it: no claim reads what a superseded job kept.
+    * ([[CheckpointPorts.ClearEnded]]) decides again in its own state, removes windows with the chunks of their kept
+    * parts and writes the list they were of ([[Windows.clearing]]). Everything that the unit writes is counted
+    * before it is taken: the windows are at most [[CheckpointLimits.superseded]] documents, and no more than a unit
+    * holds beside the list's write, so the unit is within the bounds of a unit whatever they are, and writes at
+    * most 4097 documents and as many index entries in production. Every such unit removes a window or
+    * takes a job off its list, so the calls end. Nothing that a port reads changes by it: no claim reads what a
+    * superseded job kept.
     *
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
   private[mongodb] def clearEnded(): Boolean =
     if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
     else unit(CheckpointPorts.ClearEnded) { unit =>
-      val (writes, left) = Windows.clearing(unit, bounds.superseded)
+      val (writes, left) = Windows.clearing(unit, cleared)
       written(unit, writes)
       left
     }
+  /** The documents of windows that one step of [[clearEnded]] removes at the most: the storage's bound of what a
+    * unit removes of ended jobs, and no more than the documents and the index entries of a unit less the one of the
+    * list's write, a window's document and each chunk being a document and an index entry. */
+  private def cleared: Int = math.min(bounds.superseded, math.min(limits.unit.documents, limits.unit.indexEntries) - 1)
 }
 private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
@@ -349,7 +355,10 @@ private[mongodb] object CheckpointPorts {
   * @param superseded the most documents, windows with the chunks of their kept parts, that one unit removes of
   *                   what ended jobs kept for their windows: the unit that ends the jobs
   *                   ([[CheckpointPorts.superseding]]) and each later step ([[CheckpointPorts.clearEnded]]). At
-  *                   least what one window keeps, its document and the chunks of a value. Production: 4096, a
+  *                   least what one window keeps, its document and the chunks of a value. An ending unit writes
+  *                   them and its list beside what ends the jobs, and is refused as any unit where all of that is
+  *                   more than a unit holds, so this bound is to leave a unit that room; a step is its own unit
+  *                   and takes no more than a unit holds. Production: 4096, a
   *                   sixth of the documents and a twenty-fourth of the index entries that a unit may write, so
   *                   that it fits a unit beside what ends the jobs: the naming of a revision, or the documents of
   *                   the jobs that a claim or a start ends (a claim's are 4097 at the most). A job that a worker

@@ -192,16 +192,20 @@ private[mongodb] object Windows {
     * unit's state before the unit writes: what it writes, and whether a list is left once it has. It reads the
     * first two lists and, of the first, the windows of its first [[JobsAsked]] jobs in the order of their keys, at
     * most `bound` + 1. The windows that are within `bound` documents, each with the chunks of its kept parts, are
-    * deleted, and the first of them whatever it measures, so that a step always removes something; the jobs before
-    * the first one that still has a window have none left and leave the list; a list that names no job is deleted.
-    * So a step writes at most `bound` documents, or one window's, and the list's, and each step that finds a list
-    * removes a window or a job of it. Without a list it writes nothing. */
+    * deleted; the jobs before the first one that still has a window have none left and leave the list; a list that
+    * names no job is deleted. So a step writes at most `bound` documents of windows and the list's, as many index
+    * entries, and each step that finds a list removes a window or a job of it. Without a list it writes nothing.
+    *
+    * `bound` is what the step's unit holds beside the list's write ([[CheckpointPorts.clearEnded]]), and a window
+    * with its kept parts is within it: the unit that wrote the window wrote its document, the chunks and the
+    * ledger's document under the same bounds. A window that alone is more, which no unit of these bounds wrote, is
+    * taken whole all the same, so that no step removes nothing; its unit is then judged as any unit is. */
   def clearing(unit: ReadUnit, bound: Int): (JobWrites, Boolean) = WindowLeftovers.first(unit, 2) match {
     case Vector() => JobWrites.none -> false
     case lists =>
       val list = lists.head
       val asked = list.jobs.take(JobsAsked)
-      val found = kept(unit, asked, bound + 1)
+      val found = kept(unit, asked, math.max(bound, 0) + 1)
       val fitting = found.zip(found.scanLeft(0L)((sum, stored) => sum + 1L + stored.chunks).tail).takeWhile((_, sum) => sum <= bound).size
       val (taken, rest) = found.splitAt(math.max(fitting, math.min(found.size, 1)))
       val clear = rest.headOption.fold(asked.size)(next => asked.indexOf(next.job))

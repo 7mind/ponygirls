@@ -127,7 +127,8 @@ final class MongoWindowLeftoversTest extends MongoCheckpointCases {
     assertEquals(end(storage, Vector(job), bounds), (1L, 1L))
     val listed = (leftovers.name -> job.id.toString) -> list(job.id, Vector(job.id))
     assertEquals(kept(fixture), before + listed)
-    // A storage whose units hold the bound and the list, and one whose units hold a document or an index entry less.
+    // A storage whose units hold the bound and the list, and, for the last window, storages whose units hold a
+    // document or an index entry less than that window and the list are.
     def under(unit: UnitBounds): MongoStorage = fixture.storage(fixture.store(), config, bounded(bounds).copy(unit = unit), UnitSeam.none)
     val exact = under(UnitBounds(5, 5))
     assertEquals(step(exact), (true, 1L))
@@ -138,12 +139,40 @@ final class MongoWindowLeftoversTest extends MongoCheckpointCases {
     assertEquals(kept(fixture), before -- held(windows.take(4)) + listed, "the next window alone: the one after it is beyond the bound")
     List(UnitBounds(4, 5), UnitBounds(5, 4)).foreach { narrow =>
       val state = (kept(fixture), head(storage))
-      assertEquals(failed(under(narrow).clearEnded()), (StorageFailureClass.UnitTooLarge, Some("unit-bounds")), "the last window's four documents and the list are five")
+      assertEquals(failed(under(narrow).clearEnded()), (StorageFailureClass.UnitTooLarge, Some("unit-bounds")), "a window of four documents, which no unit of such bounds wrote, and the list are five")
       assertEquals((kept(fixture), head(storage)), state)
     }
     assertEquals(step(exact), (false, 1L))
     assertEquals(kept(fixture), before -- held(windows))
     assertEquals(step(exact), (false, 0L))
+  }}
+
+  test("a step counts everything that it writes, the list's document with the windows, and takes no more windows than its unit holds: under bounds of a unit that are no more than the storage's bound of what a unit removes of ended jobs, every call removes a window and is within the bounds, the last one with the list, and the calls end with false and nothing left") { MongoFixture { fixture =>
+    val bounds = checkpoints(4)
+    val storage = started(fixture, bounded(bounds))
+    val Vector(one, two) = ordered(2)
+    val run = UUID.randomUUID()
+    // Four windows of a document and a chunk each, and a job that kept nothing.
+    val windows = Vector.tabulate(4)(number => window(one, run, number, 1))
+    plant(storage, windows)
+    val before = kept(fixture)
+    assertEquals(ended(storage, Vector(one, two), bounds), (1L, 1L))
+    val listed = (leftovers.name -> one.toString) -> list(one, Vector(one, two))
+    // A unit of four documents: three of windows beside the list's, so a window a step.
+    val narrow = fixture.storage(fixture.store(), config, bounded(bounds).copy(unit = UnitBounds(4, 100)), UnitSeam.none)
+    (1 to 3).foreach { removed =>
+      assertEquals(step(narrow), (true, 1L))
+      assertEquals(kept(fixture), before -- held(windows.take(removed)) + listed)
+    }
+    assertEquals(step(narrow), (false, 1L))
+    assertEquals(kept(fixture), before -- held(windows))
+    assertEquals(step(narrow), (false, 0L))
+    // The same where the index entries of a unit are the fewer.
+    plant(storage, windows)
+    assertEquals(ended(storage, Vector(one), bounds), (1L, 1L))
+    val fewer = fixture.storage(fixture.store(), config, bounded(bounds).copy(unit = UnitBounds(100, 3)), UnitSeam.none)
+    assertEquals(Iterator.continually(step(fewer)).take(5).toList, List.fill(3)((true, 1L)) ++ List((false, 1L), (false, 0L)))
+    assertEquals(kept(fixture), before -- held(windows))
   }}
 
   test("a statement of the ending unit that answers its limit read the windows of its last job in part: that job and the jobs after it are listed, with those that kept nothing, and the jobs before it lose what they kept; the step that reaches a job without a window takes it off the list") { MongoFixture { fixture =>
