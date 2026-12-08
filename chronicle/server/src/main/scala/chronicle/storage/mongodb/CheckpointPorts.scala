@@ -1,53 +1,289 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AnnotationPartial, AnnotationReservation, CheckpointKey, Claim, IndexCheckpoints, IndexingStage, PartialLoad, PublishedContent, WindowDecision, WindowWork}
+import chronicle.{AnnotationPartial, AnnotationReservation, Check, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage, PartialLoad, PublishedContent, WindowDecision, WindowWork}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.mongodb.ReadUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** The annotation ledger and the accepted work of a claimed job: [[IndexCheckpoints]] whole, a part of jobs
-  * (`StorePart.Jobs`, [[JobPorts]]) in a file of its own. A unit of these operations judges its claim as every
-  * operation of a claim does, and the unit of an operation that a case's store can be asked to fail runs under the
-  * operation's name ([[StorageUnits.unit]], [[Units]]).
+  * (`StorePart.Jobs`, [[JobPorts]]) in files of its own: the values ([[Values]]), the ledger and the windows'
+  * partial answers ([[Attempts]], [[Windows]], [[Ledger]]) and the accepted work ([[Work]]). The rest of jobs names
+  * four things of it: this trait, [[CheckpointPorts.collections]], [[CheckpointPorts.superseding]] and
+  * [[CheckpointLimits]].
   *
-  * Unit C3b builds the concern in this file. The rest of jobs names four things of it: this trait,
-  * [[CheckpointPorts.collections]], [[CheckpointPorts.superseding]] and [[CheckpointLimits]]. */
-private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnits {
-  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C3b"))
-  def reserveAnnotation(claim: Claim, key: CheckpointKey): AnnotationReservation = later("IndexCheckpoints.reserveAnnotation")
-  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String): Int = later("IndexCheckpoints.rejectAnnotation")
-  def reserveAnnotation(claim: Claim, key: CheckpointKey, prefix: Boolean): AnnotationReservation = later("IndexCheckpoints.reserveAnnotation")
-  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String, prefix: Boolean): Int = later("IndexCheckpoints.rejectAnnotation")
-  def loadPartial(claim: Claim, key: CheckpointKey): PartialLoad = later("IndexCheckpoints.loadPartial")
-  def discardPartial(claim: Claim, key: CheckpointKey): Unit = later("IndexCheckpoints.discardPartial")
-  def continueAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, partial: AnnotationPartial): Int = later("IndexCheckpoints.continueAnnotation")
-  def acceptAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, continuations: Int, value: Json): Unit = later("IndexCheckpoints.acceptAnnotation")
-  def checkpoint(claim: Claim, key: CheckpointKey): Option[Json] = later("IndexCheckpoints.checkpoint")
-  def checkpoint(claim: Claim, key: CheckpointKey, value: Json): Unit = later("IndexCheckpoints.checkpoint")
-  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = later("IndexCheckpoints.windowWork")
-  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = later("IndexCheckpoints.windowDecision")
-  def publishedContent(claim: Claim): Option[PublishedContent] = later("IndexCheckpoints.publishedContent")
-  def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = later("IndexCheckpoints.discardCheckpoints")
+  * '''Units.''' An operation that only reads is one unit that only reads. An operation that writes is one unit,
+  * under the operation's name ([[StorageUnits.unit]], [[Units]]), so that a case's store can be asked to fail it.
+  * Every unit judges the claim's authority first, of its own state ([[ClaimUnits.authorized]]: `stale-claim` unless
+  * the claim is current), then reads what its rule compares and decides every refusal, and writes last. So the
+  * claim's standing, the ledger's density, the immutability of accepted work and the write are one serial step, and
+  * a unit that is refused, or that finds nothing to change, has written nothing and moves no head.
+  *
+  * '''Values.''' An accepted answer, a part's vectors and a window's kept parts are written by the unit that names
+  * them, as chunks beside the naming document, and deleted by the unit that removes the name ([[Values]]): nothing
+  * is written outside a unit, so no value exists that no document names. A value is cut before its unit, and one
+  * beyond what a value may measure is refused there, a storage failure of the class `UnitTooLarge`
+  * ([[Values.admitted]]), before the claim is judged: nothing of the operation exists.
+  *
+  * '''What a unit writes''' is counted before its first write and admitted under the bounds of a unit
+  * ([[UnitBounds.admit]]); a unit beyond them is refused `UnitTooLarge` and has written nothing. A reservation, a
+  * rejection's record and a reference are one or two documents. The largest are those that write or remove values:
+  *  - an acceptance (`acceptAnnotation`, `checkpoint`) writes the checkpoint with the chunks of its value, at most
+  *    1 + [[CheckpointLimits.valueChunks]] documents (17 in production) and one index entry more, the ledger's
+  *    document, and removes what the store keeps of the window for every run and budget epoch of the job, a
+  *    document with the chunks of its kept parts each;
+  *  - `continueAnnotation` writes the ledger's and the window's document and the chunks of the kept parts, and
+  *    removes the chunks of the earlier ones: at most 2 + 2 × [[CheckpointLimits.valueChunks]] documents;
+  *  - `discardCheckpoints` removes the parts of one window and stage of the run with the chunks of their values: at
+  *    most [[CheckpointLimits.windowParts]] parts, each a document with two index entries and its chunks. In
+  *    production that is 20 000 documents and 30 000 index entries where each value is one chunk; a window whose
+  *    parts and chunks are more than a unit holds is refused `UnitTooLarge`, and stays as it is.
+  *
+  * '''Progress.''' A kept answer, an accepted answer and an accepted part are progress of the claim's attempt
+  * ([[MongoAttempt.advance]]), told once their unit has ended. */
+private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnits with ClaimUnits {
+  private def bounds: CheckpointLimits = limits.jobs.checkpoints
+  /** Runs `writes` as everything that the unit writes: admitted under the bounds of a unit before the first write. */
+  private def written(unit: WriteUnit, writes: JobWrites): Unit = {
+    limits.unit.admit(writes.documents, writes.indexEntries)
+    writes.write(unit)
+  }
+  /** The window's ledger in the budget epoch of the claim's job, and what the store keeps of the window there. */
+  private def ledger(unit: ReadUnit, job: StoredJob, key: CheckpointKey): Vector[StoredAttempt] = Attempts.window(unit, job.id, job.run, job.retryEpoch, key.window)
+  private def window(unit: ReadUnit, job: StoredJob, key: CheckpointKey): Option[StoredWindow] = Windows.get(unit, job.id, job.run, job.retryEpoch, key.window)
+
+  def reserveAnnotation(claim: Claim, key: CheckpointKey): AnnotationReservation = reserved(claim, key, continuations = false, prefix = false)
+  def reserveAnnotation(claim: Claim, key: CheckpointKey, prefix: Boolean): AnnotationReservation = reserved(claim, key, continuations = true, prefix)
+  /** One unit: the claim's authority, the window's ledger and, for a request for the whole window under
+    * continuations, the window; then the next authorization's document, and the window's where its marker is
+    * cleared. An exhausted ledger writes nothing. */
+  private def reserved(claim: Claim, key: CheckpointKey, continuations: Boolean, prefix: Boolean): AnnotationReservation = unit(Units.ReserveAnnotation) { unit =>
+    val job = authorized(standing(unit, claim), prefix)
+    val (reservation, writes) = Ledger.reserve(claim, job.retryEpoch, key, ledger(unit, job, key), window(unit, job, key), continuations, prefix)
+    written(unit, writes)
+    reservation
+  }
+  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String): Int = rejected(claim, key, attempt, reason, prefix = false)
+  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String, prefix: Boolean): Int = rejected(claim, key, attempt, reason, prefix)
+  /** One unit: the claim's authority and the window's ledger; then the reservation's document, where the reason is
+    * new. */
+  private def rejected(claim: Claim, key: CheckpointKey, attempt: Int, reason: String, prefix: Boolean): Int = unit(Units.RejectAnnotation) { unit =>
+    val job = authorized(standing(unit, claim), prefix)
+    val (rejections, writes) = Ledger.reject(claim, key, ledger(unit, job, key), attempt, reason)
+    written(unit, writes)
+    rejections
+  }
+  /** A read: the claim's authority, the window's ledger and the window of one state, and then the kept parts of a
+    * partial answer that is found. */
+  def loadPartial(claim: Claim, key: CheckpointKey): PartialLoad = reading { unit =>
+    val found = standing(unit, claim)
+    val job = authorized(found, prefix = false)
+    Ledger.load(key, ledger(unit, job, key), window(unit, job, key), () => { authorized(found, prefix = true); () }, stored => Values.read(unit, stored.place, stored.chunks))
+  }
+  /** One unit: the claim's authority and the window; then the window without its partial answer and its marker,
+    * and the chunks of the kept parts deleted. A window that has neither writes nothing. */
+  def discardPartial(claim: Claim, key: CheckpointKey): Unit = unit(Units.DiscardPartial) { unit =>
+    val job = authorized(standing(unit, claim), prefix = true)
+    written(unit, Ledger.discard(key, window(unit, job, key)))
+  }
+  /** One unit: the claim's authority, the window's ledger and the window; then the reservation's document, the
+    * window's with the chunks of the kept parts, and the chunks of the earlier kept parts deleted. Committed, it is
+    * progress of the attempt. */
+  def continueAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, partial: AnnotationPartial): Int = {
+    val kept = Values.admitted(partial.keptJson.noSpaces, bounds)
+    val rejections = unit(Units.ContinueAnnotation) { unit =>
+      val job = authorized(standing(unit, claim), prefix = true)
+      val (count, writes) = Ledger.continue(claim, job.retryEpoch, key, ledger(unit, job, key), window(unit, job, key), attempt, partial, kept)
+      written(unit, writes)
+      count
+    }
+    MongoAttempt.of(claim).advance()
+    rejections
+  }
+  /** What an acceptance of the window `window` of a job removes: what the store keeps of that window for every run
+    * and budget epoch of the job (`AnnotationPartials.accepted`). */
+  private def acceptedWindow(unit: ReadUnit, job: UUID, window: Int): JobWrites = Windows.removing(Windows.ofWindow(unit, job, window))
+  /** One unit keeps the decision as the window's checkpoint, with the chunks of its value, records the acceptance
+    * in the ledger and removes what the store keeps of the window. Committed, it is progress of the attempt. */
+  def acceptAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, continuations: Int, value: Json): Unit = {
+    val chunks = Values.admitted(value.noSpaces, bounds)
+    unit(Units.AcceptAnnotation) { unit =>
+      val job = authorized(standing(unit, claim), prefix = continuations > 0)
+      val at = Coordinates.of(claim, key)
+      val work = Work.accepting(job, at, key, value, chunks, Work.get(unit, at))
+      val record = Ledger.accept(claim, key, ledger(unit, job, key), attempt, continuations)
+      written(unit, work.and(record).and(acceptedWindow(unit, job.id, key.window)))
+    }
+    MongoAttempt.of(claim).advance()
+  }
+  /** A read: the claim's authority and what the run holds at the key's coordinates, of one state, and the value of
+    * the run's own checkpoint or of the checkpoint that its reference names. */
+  def checkpoint(claim: Claim, key: CheckpointKey): Option[Json] = reading { unit =>
+    authorized(standing(unit, claim), prefix = false)
+    Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key)))
+  }
+  /** One unit keeps the value if the coordinates hold none and compares it if they hold one. An annotation window's
+    * also removes what the store keeps of the window. Committed, it is progress of the attempt. */
+  def checkpoint(claim: Claim, key: CheckpointKey, value: Json): Unit = {
+    val chunks = Values.admitted(value.noSpaces, bounds)
+    unit(Units.Checkpoint) { unit =>
+      val job = authorized(standing(unit, claim), prefix = false)
+      val at = Coordinates.of(claim, key)
+      val work = Work.accepting(job, at, key, value, chunks, Work.get(unit, at))
+      written(unit, if (key.stage == IndexingStage.Annotation) work.and(acceptedWindow(unit, job.id, key.window)) else work)
+    }
+    MongoAttempt.of(claim).advance()
+  }
+
+  /** What a unit of [[taken]] finds for a window: the claim's job, and the run's accepted work at the key's
+    * coordinates (`Accepted`), or nothing to take (None), or the checkpoint of another run to take. A claim that is
+    * not current is refused before anything else is judged. Then, for a decision: a key that is no decision's is an
+    * `internal` fault, and where a profile of the claim's annotation identity is registered on another embedding
+    * space than the claim's the read is refused, [[NotBuilt]]: this storage does not have the rule of that state,
+    * and the answer of the state with one space would be a wrong answer there. A unit that refuses has written
+    * nothing. The candidates are read for a key with a content hash alone, and the published lineage is asked only
+    * between candidates of several runs. */
+  private def finding(unit: ReadUnit, claim: Claim, key: CheckpointKey, decision: Boolean): (StoredJob, Either[Option[WindowWork], StoredCheckpoint]) = {
+    val claimed = standing(unit, claim)
+    val job = authorized(claimed, prefix = false)
+    if (decision) {
+      Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
+      if (CheckpointPorts.secondSpace(Registry.all(unit), claim.profile))
+        throw new NotBuilt("IndexCheckpoints.windowDecision where a second embedding space of the claim's annotation identity is registered", None)
+    }
+    job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
+      case Some(value) => Left(Some(WindowWork.Accepted(value)))
+      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, bounds.candidates),
+        CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
+    })
+  }
+  /** The two reads of a window's work, `windowWork` and, with `decision`, `windowDecision`, which differ in what
+    * [[finding]] reads and refuses and in the name of the unit, and in nothing else.
+    *
+    * A read first: the run's own work, or a miss, is answered from one state and writes nothing. Where the read
+    * finds another run's work for the key's content hash, one unit decides again in its own state and records the
+    * run's reference to it, one document; the value it answers was read before the unit when the checkpoint that
+    * the unit names is the one the read found (a checkpoint's value is the value of its output's hash), and inside
+    * it otherwise. So every answer is of one unit's state: the read's, where nothing is written, and else the
+    * unit's, with what it wrote. */
+  private def taken(claim: Claim, key: CheckpointKey, decision: Boolean): Option[WindowWork] =
+    reading(unit => finding(unit, claim, key, decision)._2.map(candidate => candidate -> Work.value(unit, candidate))) match {
+      case Left(answer) => answer
+      case Right((read, value)) => unit(if (decision) Units.WindowDecision else Units.WindowWork) { unit =>
+        val (job, again) = finding(unit, claim, key, decision)
+        again match {
+          case Left(answer) => answer
+          case Right(candidate) =>
+            val reused = if (candidate == read) value else Work.value(unit, candidate)
+            written(unit, Work.inserting(StoredReference(Coordinates.of(claim, key), key.inputHash, candidate.output, job.source, job.profile, job.revision, candidate.at)))
+            Some(WindowWork.Reused(reused))
+        }
+      }
+    }
+  /** A read, and a unit where the read finds another run's work ([[taken]]). */
+  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = taken(claim, key, decision = false)
+  /** The port's read of a window's decision, as far as this storage has it: the state in which no profile of the
+    * claim's annotation identity is registered on another embedding space than the claim's. There it is `windowWork`
+    * and nothing else, whatever `published` says, which is not read: the same documents read and the same reference
+    * recorded, in a unit of its own name ([[Units.WindowDecision]]). Beside them one question is asked, whether a
+    * second space is registered, of the registry's documents, one statement.
+    *
+    * '''Where a second space is registered the read is refused''', [[NotBuilt]], as on ClickHouse: by the read, and
+    * by the unit in its own state when a start registered the space between the two; nothing is written. A key that
+    * is no decision's is an `internal` fault in either state, and a claim that is not current is refused before
+    * both. */
+  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = taken(claim, key, decision = true) match {
+    case Some(WindowWork.Accepted(value)) => WindowDecision.Accepted(value)
+    case Some(WindowWork.Reused(value)) => WindowDecision.Reused(value)
+    case None => WindowDecision.Undecided
+  }
+  def publishedContent(claim: Claim): Option[PublishedContent] = reading { unit =>
+    val claimed = standing(unit, claim)
+    authorized(claimed, prefix = false)
+    claimed.source.flatMap(_.published).map(_ => throw new NotBuilt("IndexCheckpoints.publishedContent of a published source", Some("C4")))
+  }
+  /** A read first holds the value of every part to its hash, outside the writers' order; one unit then removes the
+    * parts of its own state, the run's checkpoints and references of the window and stage with the chunks of the
+    * values, having read the value of any part that the read did not hold: a corrupt part is a fault and keeps all.
+    * A window of more than [[CheckpointLimits.windowParts]] parts is `internal`. A stage or a window that no part
+    * has is `internal` too, once the claim was judged. */
+  def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = {
+    if (stage == IndexingStage.Publication || window < 0) {
+      reading { unit => authorized(standing(unit, claim), prefix = false); () }
+      throw DomainError("internal", "invalid checkpoint window")
+    }
+    def parts(unit: ReadUnit): Vector[StoredWork] = {
+      authorized(standing(unit, claim), prefix = false)
+      val held = Work.parts(unit, claim.jobId, claim.runId, stage, window, bounds.windowParts + 1)
+      Check(held.size <= bounds.windowParts, "internal", s"a window holds more than ${bounds.windowParts} parts of a stage")
+      held
+    }
+    def verified(unit: ReadUnit, held: Vector[StoredWork], before: Set[StoredCheckpoint]): Set[StoredCheckpoint] =
+      held.collect { case own: StoredCheckpoint if !before(own) => Work.value(unit, own); own }.toSet
+    val before = reading(unit => verified(unit, parts(unit), Set.empty))
+    unit(Units.DiscardCheckpoints) { unit =>
+      val held = parts(unit)
+      verified(unit, held, before)
+      written(unit, Work.discarding(claim.jobId, claim.runId, stage, window, held))
+      held.size
+    }
+  }
 }
 private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, which a
-    * start makes with their indexes ([[Catalogue]], through [[JobPorts.collections]]): none yet. */
-  val collections: Vector[Collection] = Vector.empty
+    * start makes with their indexes ([[Catalogue]], through [[JobPorts.collections]]). */
+  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection)
   /** What a unit that ends `jobs` superseded removes with them: the partial answers and the chain markers kept for
     * their windows, with the values of the kept parts, which no claim reads again (`Jobs.supersede`;
     * `ArchiveLifecycle`, ''The first phase''). Their ledgers and their accepted work stay.
     *
     * It is decided here, of the unit's state and before the unit writes: the documents and the index entries that
     * the removal deletes, counted, and the removal itself, which the unit runs once it has admitted everything that
-    * it writes ([[JobWrites]]). Every unit that ends a job superseded asks here, through [[JobDocs.superseding]].
-    * Unit C3b fills it: until then the store keeps nothing of a window, and the removal finds nothing. */
-  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = JobWrites.none
+    * it writes ([[JobWrites]], [[Windows.superseding]]). Every unit that ends a job superseded asks here, through
+    * [[JobDocs.superseding]]. */
+  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = Windows.superseding(unit, jobs)
+  /** Whether a profile of `profile`'s annotation identity, its policy and its descriptor, is among `registered` on
+    * another embedding space than `profile`'s. A second profile of the identity on the same space is none, and a
+    * profile that is not registered has none. */
+  def secondSpace(registered: Vector[StoredProfile], profile: String): Boolean =
+    registered.find(_.profile == profile).exists(own => registered.exists(other => other.policy == own.policy && other.descriptor == own.descriptor && other.space != own.space))
+  /** Which of the candidates of a reuse the published lineage of `source` accepted (`IndexCheckpoints.windowWork`):
+    * asked only where the candidates are of more than one run, between which alone the lineage decides, and the
+    * source has published. */
+  def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
+    source.flatMap(_.published).filter(_ => candidates.map(_.at.run).distinct.size > 1) match {
+      case None => _ => false
+      case Some(_) => throw new NotBuilt("the order of reusable work under a published lineage", Some("C4"))
+    }
 }
 
 /** The bounds that the units of the ledger and of accepted work keep ([[JobLimits.checkpoints]]), given to the
-  * storage's constructor so that a suite can make them small: none yet. Unit C3b declares them here, each with its
-  * reason, and production's values in [[CheckpointLimits.production]]. */
-final case class CheckpointLimits()
+  * storage's constructor so that a suite can make them small.
+  *
+  * @param chunkChars the most UTF-16 units of one chunk of a value ([[Values]]). Production: 2^20, the row of a
+  *                   value on ClickHouse: a chunk's document is 1 MiB where the value is ASCII, as most of a JSON
+  *                   value is, and 3 MiB at the most, three bytes a unit
+  * @param valueChunks the most chunks of one value; a larger value is refused before its unit, `UnitTooLarge`.
+  *                    Production: 16, a value of 16 MiB of ASCII, four times what the example configuration lets a
+  *                    model answer (`maxResponseBytes`, 4 MiB), and of 48 MiB at the most. A unit that kept a value
+  *                    of 16 MiB took 77 ms and one of 48 MiB 251 ms, and both committed, with a cache of 1 GiB
+  *                    (the design's measurements of jobs, `02_units`)
+  * @param windowParts the most parts of one window and stage that `discardCheckpoints` removes; a window with more
+  *                    is `internal`. Production: 10 000, as on ClickHouse: an annotation window has one part, and
+  *                    an embedding window one for each batch of its pieces
+  * @param candidates the most checkpoints of one content hash that a reuse reads, the first in the order of their
+  *                   keys. Production: 256, as on ClickHouse: a source has one for each run that annotated that
+  *                   content itself, and a run that finds one takes it by reference */
+final case class CheckpointLimits(chunkChars: Int, valueChunks: Int, windowParts: Int, candidates: Int) {
+  require(chunkChars >= CheckpointLimits.LeastChunkChars, "a chunk holds a character whole")
+  require(CheckpointLimits.UnitBytes * chunkChars <= CheckpointLimits.ChunkBytes, "a chunk's document is at most 8 MiB")
+  require(valueChunks >= 1 && windowParts >= 1 && candidates >= 1, "a value has a chunk, a window a part and a reuse a candidate")
+}
 object CheckpointLimits {
-  val production: CheckpointLimits = CheckpointLimits()
+  /** The UTF-16 units of the longest character, which a chunk holds whole. */
+  val LeastChunkChars = 2
+  /** The most bytes of one UTF-16 unit in UTF-8. */
+  private val UnitBytes = 3L
+  /** What the text of one chunk may measure in UTF-8, so that its document, with its key, stays below 8 MiB. */
+  private val ChunkBytes = 8L * 1024 * 1024 - 4096
+  val production: CheckpointLimits = CheckpointLimits(chunkChars = 1 << 20, valueChunks = 16, windowParts = 10000, candidates = 256)
 }
