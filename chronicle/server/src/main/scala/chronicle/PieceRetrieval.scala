@@ -26,7 +26,16 @@ private[chronicle] final case class PieceText(mode: SearchMode,vector: List[Doub
 private[chronicle] enum VectorWay { case Index, Sessions, Scope }
 
 /** The pieces of one text, for both search doors
-  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, section 4). */
+  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, section 4).
+  *
+  * A text names the reach of its word leg ([[WordReach]]; 4.4, "The reach", and OR.R52 there). Under
+  * [[WordReach.Embedded]] every statement is, text and arguments, what it was before the value: the agents' door
+  * names it, and what that door sends does not change. Under [[WordReach.Every]], for the web's door alone, the
+  * word leg also takes the admitted pieces that have no vector of the deployed embedding space (a session that
+  * waits after a change of the embedding model): such a piece is a candidate by its words alone, in no vector leg,
+  * without a distance, scored by its lexical rank ([[ponygirls.retrieval.CandidateVectors.Optional]]). The wider
+  * reach drops one test, the profile's; who may be found is decided by the admission and by the test of the
+  * published generation's piece, which stand in both forms of the leg under either reach. */
 private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) {
   private def space: Sql.Param = EmbeddingSpaceDescriptor.from(config.embedding).id
   private val window=SearchPolicy.candidatesPerLeg
@@ -114,7 +123,9 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
   }
   /** "WITH admitted[, asked][, excluded], ann[, form, reached, matched, worded, lexical], candidates, ranked,
     * ranked2, scored, sessions": the relations of a search, without a final select. ann = true. In way `Scope`
-    * `admitted` stands in the statement only where a word leg reads it. */
+    * `admitted` stands in the statement only where a word leg reads it. Under [[WordReach.Every]] a row of
+    * `candidates`, `scored` and `sessions` may have no `embedding` and no `distance`, and its `vr` is not a rank
+    * to read; that reach is refused, `internal`, for a text without a word query. */
   def candidates(admission: Admission,text: PieceText,stored: StoredVector,way: VectorWay): SearchStatement = {
     val mode=text.mode match {
       case SearchMode.Semantic => RetrievalMode.Semantic
