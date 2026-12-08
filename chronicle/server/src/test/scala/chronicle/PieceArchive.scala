@@ -131,4 +131,91 @@ private[chronicle] final class PieceArchive(form: SpaceForm) {
       (10,admittedSessions,2,31800+extraKinds*extraRows,31800+extraKinds*extraRows,publishedSessions+1))
     made
   }
+
+  // ---- The sessions that are new with the reach of the word leg (unit W of the campaign of 2026-12-08) ----
+
+  /** A generation of [[waiting]]'s rows: of the session `session` of `owner` in `project`; `own`: of the store's
+    * profile, else of the profile of the second embedding space; `near`: its pieces lie nearer the query than every
+    * other row of the archive, else farther than every one; `pieces`: the words of each piece in the order of the
+    * places, and whether its search row and its list are labelled with the second space's profile. */
+  private final case class Rows(key: String,session: String,owner: String,project: String,own: Boolean,published: Boolean,tombstone: Boolean,retired: Boolean,near: Boolean,pieces: List[(String,Boolean)])
+  /** What every row that no reader may find holds: each word that a case of the reach asks for, more often than any
+    * piece a reader is admitted to, so that it would be the best by words wherever it were a candidate. */
+  private val hiddenWords="wide wide wide wide wide wide calm calm calm veto"
+  private def concealed(key: String,session: String,owner: String,published: Boolean,tombstone: Boolean=false,retired: Boolean=false): Rows =
+    Rows(key,session,owner,"rare",false,published,tombstone,retired,true,List(hiddenWords -> false,hiddenWords -> false))
+  /** The rows. Sessions published under the second space, as a session is that waits after a change of the
+    * embedding model: `waiting` (reader `a`'s own, in `rare`), `shared` (owner `b`'s, who shares with `a`, in `rare`)
+    * and `aside` (`a`'s, in `narrow`). `mixed` (`a`'s, in `rare`): published under the store's profile, three of its
+    * six pieces with a search row and a list labelled with the second space's profile, as OneRetrievalTest's
+    * fixture of the profiles labels one. And what no reader `a` may find, every piece holding [[hiddenWords]]: beside
+    * the published generation of `waiting` a staged one, a retired one and a replaced one that is not retired; the
+    * session `unread` of owner `c`; a tombstone; a session without a published generation. The words: `wide` in
+    * eight admitted pieces of `rare`'s filter (five of them without a vector of the store's space) and one of
+    * `aside`; `calm` in one piece of `waiting` and, twice, in one embedded piece of `mixed`; `veto` in the piece of
+    * `waiting` that holds `wide` most often. */
+  private val waitingRows=List(
+    Rows("waiting","waiting","a","rare",false,true,false,false,true,List("wide wide wide veto" -> false,"wide wide" -> false,"wide" -> false,"calm" -> false)),
+    concealed("waiting-staged","waiting","a",false),concealed("waiting-retired","waiting","a",false,retired=true),concealed("waiting-replaced","waiting","a",false),
+    Rows("shared","shared","b","rare",false,true,false,false,true,List("wide wide wide wide" -> false,"plain" -> false)),
+    Rows("aside","aside","a","narrow",false,true,false,false,true,List("wide wide" -> false,"plain" -> false)),
+    Rows("mixed","mixed","a","rare",true,true,false,false,false,List("wide wide" -> false,"wide" -> false,"calm calm" -> false,"wide wide wide wide wide" -> true,"wide" -> true,"plain" -> true)),
+    concealed("unread","unread","c",true),concealed("gone","gone","a",true,tombstone=true),concealed("unpublished","unpublished","a",false))
+  /** The sessions of [[waiting]] that reader `a` is admitted to, the three sessions it is not, the pieces of `mixed`
+    * that are labelled with the second space's profile, and the pieces that no search of reader `a` may find, by
+    * the kind of what hides them. `space`: the configuration whose embedding space is the second one. */
+  final case class Waiting(space: Config,waiting: UUID,shared: UUID,aside: UUID,mixed: UUID,unread: UUID,gone: UUID,unpublished: UUID,relabelled: Set[UUID],hidden: Map[String,Set[UUID]]) {
+    val admitted: Set[UUID] = Set(waiting,shared,aside,mixed)
+    /** The sessions published under the second space that reader `a` is admitted to. */
+    val published: Set[UUID] = Set(waiting,shared,aside)
+  }
+  /** Plants [[waitingRows]] into a planted archive, by SQL: a second embedding space of the store's dimensions is
+    * registered in the store's form, as a release before a change of the embedding model left it; a piece of a
+    * generation of that space has its vector where that space stores it (of the form `piece` in its rows, with the
+    * dimensions of the store's space; of the form `text` in the second space's tables), and none of the store's
+    * space. The word index has no pending entry afterwards and the statistics are of these rows. */
+  def waiting(s: PostgresStore,made: Archive): Waiting = {
+    val other=s.config.copy(embedding=s.config.embedding.copy(revision="piece-plan-second-space"))
+    assertEquals(other.embedding.dimensions,s.config.embedding.dimensions)
+    val base=Fixtures.snapshot()
+    val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
+    val source=Wire.encode(SourceIdentity.codecJson,base.source).noSpaces
+    val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+    val values=(for((rows,index) <- waitingRows.zipWithIndex; (((words,labelled),place)) <- rows.pieces.zipWithIndex) yield
+      s"('${rows.key}','${rows.session}','${rows.owner}','${rows.project}',${rows.own},${rows.published},${rows.tombstone},${rows.retired},$place,'$words x${rows.key.replace("-","")}$place',$labelled,${if(rows.near) 0.0000001*(index*10+place+1) else 1.35+0.001*place},${(index*10+place)*2.399})").mkString(",")
+    val served=form match { case SpaceForm.Text => "NULL::vector"; case SpaceForm.Piece => "ch.embedding" }
+    s.db.transaction { c =>
+      PostgresAdapter.registered(c,IndexProfileCatalog.current(other),form)
+      Sql.exec(c,s"""CREATE TABLE piece_wait AS SELECT v.*,md5('piece-wait-source-'||session)::uuid AS sid,md5('piece-wait-generation-'||key)::uuid AS gid,md5('piece-wait-chunk-'||key||'-'||o)::uuid AS cid
+        FROM (VALUES $values) v(key,session,owner,project,own,published,tombstone,retired,o,words,labelled,theta,turn)""")
+      try {
+        Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT sid,owner,'piece-wait-'||session,1,(array_agg(DISTINCT gid) FILTER (WHERE published))[1],bool_or(tombstone) FROM piece_wait GROUP BY sid,owner,session")
+        Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_wait")
+        Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
+          SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('wait '||session)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM piece_wait""",metadata,source)
+        Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,CASE WHEN own THEN ? ELSE ? END,'ContextAwareProblems',retired FROM piece_wait",s.config.profile,other.profile)
+        Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+          SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(turn),sin(theta)*sin(turn)]::vector,o FROM piece_wait ORDER BY key,o""",chunk)
+        Sql.exec(c,s"""INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal)
+          SELECT ch.id,ch.generation,g.session_id,g.revision,CASE WHEN f.labelled THEN ? ELSE g.profile END,ch.document,$served,ch.ordinal FROM piece_wait f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.key,f.o""",other.profile)
+        PostgresAdapter.settled(c,s.config)
+        PostgresAdapter.settled(c,other)
+      } finally { Sql.exec(c,"DROP TABLE piece_wait"); () }
+    }
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      assertEquals(Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)),Some(0L),"the word index's pending list was flushed and is not empty")
+    }
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    def session(name: String): UUID = s.db.transaction(c => Sql.one(c,"SELECT id FROM ch_sources WHERE source_key=?",s"piece-wait-$name")(uuid(_,1)).get)
+    def pieces(key: String): List[UUID] = s.db.transaction(c => Sql.rows(c,"SELECT ch.id FROM ch_chunks ch WHERE ch.generation=md5('piece-wait-generation-'||?)::uuid ORDER BY ch.ordinal",key)(uuid(_,1)))
+    val planted=Waiting(other,session("waiting"),session("shared"),session("aside"),session("mixed"),session("unread"),session("gone"),session("unpublished"),pieces("mixed").drop(3).toSet,
+      Map("a staged generation of an admitted session" -> "waiting-staged","a retired generation of an admitted session" -> "waiting-retired","a replaced generation of an admitted session" -> "waiting-replaced",
+        "a session of an owner the reader may not read" -> "unread","a tombstone" -> "gone","a session without a published generation" -> "unpublished").map((kind,key) => kind -> pieces(key).toSet))
+    // What the fixture is: the lists as planted, each labelled as its search row; the published generations.
+    assertEquals((count(s,"SELECT count(*) FROM ch_search_words w JOIN ch_search_chunks sc ON sc.id=w.id AND sc.profile=w.profile WHERE w.profile=?",other.profile),planted.relabelled.size,planted.hidden.values.map(_.size).toList,
+      count(s,"SELECT count(*) FROM ch_sources WHERE published IS NOT NULL"),count(s,"SELECT count(*) FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english','wide')")),
+      (waitingRows.filterNot(_.own).map(_.pieces.size).sum+3,3,List(2,2,2,2,2,2),publishedSessions+1+6,9+12))
+    planted
+  }
 }
