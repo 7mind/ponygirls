@@ -223,8 +223,10 @@ final class MongoPagesSuite extends ServerSuite {
     assertEquals(unchanged(unit => assertEquals(unit.fail(other, t0), None)), nothing)
     assertEquals(unchanged(unit => assertEquals(unit.outstanding(held), Outstanding(Set.empty, Set.empty))), nothing)
     assertEquals((opened.backend.store.read(_.head), opened.backend.held("unchanged")), before)
-    // Beside them, a call that changes something writes once, and the head moves by one: its document, with its three index entries.
-    val changed = opened.unit(1, 3)(_.put(held.head.copy(archived = true)))
+    // Beside them, a call that changes something writes once, and the head moves by one. It writes its document, with its three index
+    // entries, and as a projection it declares the room its source needs: 6 documents and 10 index entries for a source of one label
+    // whose head and publication are a page of chunks and a page of vectors.
+    val changed = opened.unit(6, 10)(_.put(held.head.copy(archived = true)))
     assertEquals(changed, (true, Encoded.bytes(opened.backend.document("unchanged", "one").get).toLong))
     assertEquals(opened.backend.store.read(_.head), before._1 + 1)
   }

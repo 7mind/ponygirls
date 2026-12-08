@@ -124,20 +124,29 @@ object RetrievalLimits {
   * counted by nobody. Beside it the library bounds the bytes of what its own calls write in a unit
   * (`limits.unitBytes`), counted for the unit over all its views and indexes, with the same failure.
   *
+  * '''The room of one source.''' A source that is projected can always be removed, purged, and replaced by a
+  * projection as large, each in one unit. So a projection is refused `unit-too-large`, before its first write,
+  * unless a unit of the store has the room its source needs (`SourceDoc.need`): what the largest call about the
+  * source can come to declare while it is projected with audiences of no more labels and heads of no more pages, of
+  * chunks and of their jobs' vectors. For a source of A labels whose head is P pages of chunks and whose job's
+  * vectors are Q pages that is 1 + 3 P + 2 Q documents, and of index entries the greater of 4 + A + 3 P + 2 Q and
+  * 3 + 2 A + 3 P + Q: the purge of its document when that names the chunks of three such heads and the vectors of
+  * two such jobs, and a replacement as large over a parked head, which writes as many labels as it takes away; and
+  * more where the document names a larger earlier head, job or publication. Under the production bounds of the store
+  * the largest audience of one source is 49 998 labels, 49 996 for a head of one page of chunks and a job of one
+  * page of vectors, and 48 630 for a source of the most chunks. A view cannot read the bound of its unit: the
+  * library asks the unit by declaring the greater of what its calls write in the unit, added up, and the room of
+  * the largest source they project in it.
+  *
   * Under the production bounds of the store the documents of one call about one source are 4 300 at the most (the
   * purge of a source of 100 000 chunks whose head, indexed chunks and publication are three heads and whose
   * publication is of another job than its own: its document, three times 391 pages of chunks and twice 1 563 pages
   * of vectors by their names; a few more where bytes, and not their number, end a head's pages). `putAll` and
   * `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond 8 333 small ones):
-  * their caller gives fewer a unit. A call about one source exceeds by the source's labels, which every such call
-  * counts again. A new source of 99 999 labels less its pages cannot be projected. A source of fewer can, and then
-  * its publication exceeds from 99 998 labels less the pages it deletes, its removal from 99 997 less the pages it
-  * deletes, and its purge from 99 999 less the pages it names (from 95 700 for a source of the most pages). Its
-  * caller projects such a source with fewer labels first, which is one unit: a projection that only takes labels
-  * away counts each label once, and one that puts other labels in their place counts both. A source whose new
-  * head's chunks are more than `limits.unitBytes` cannot be projected on this store; nor can one whose document (its
-  * audience, attributes and owners, and a number for each page of its chunks) is beyond what a document holds
-  * (`MongoStore.DocumentBytes`), nor one with a chunk whose words do not fit a page.
+  * their caller gives fewer a unit. A source whose new head's chunks are more than `limits.unitBytes` cannot be
+  * projected on this store; nor can one whose document (its audience, attributes and owners, and a number for each
+  * page of its chunks) is beyond what a document holds (`MongoStore.DocumentBytes`), nor one with a chunk whose
+  * words do not fit a page.
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled. `limits`: the library's own bounds
@@ -268,7 +277,7 @@ object MongoRetrieval {
       layouts.get(LayoutId) match {
         case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
         case None =>
-          unit.admit(1L, 1L)
+          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
           layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
       }
     }

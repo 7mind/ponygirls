@@ -25,24 +25,54 @@ private[mongodb] final case class Change(key: String, old: Option[SourceDoc], ne
     case Some(left) => left.entries.toLong + old.fold(0)(_.entriesGone(left))
     case None => old.fold(0)(_.entries).toLong
   }
+  /** The documents and the index entries that the change writes and deletes: a document for the source's document,
+    * which is written or deleted, and for each page that is added or loses its last name, by its name; the index
+    * entries of the source's document ([[entries]]) and one for each such page. */
+  def counted: (Long, Long) = {
+    val moved = pages.size.toLong + chunksGone.size + vectorsGone.size
+    (1 + moved, entries + moved)
+  }
 }
 
-/** The bytes that the library's calls have written in the units that are open, by an upper estimate. The count of
-  * bytes is a unit's, as its count of documents and index entries is (`WriteUnit.admit`): whichever view, and
-  * whichever index of the library, a call is made through, it adds to the count of its unit. The runtime counts no
-  * bytes, so this count is the library's own, and what the caller writes besides in the unit is not in it. A unit
-  * is held weakly: its count ends with it. */
-private[mongodb] object UnitBytes {
-  private val counted = new java.util.WeakHashMap[WriteUnit, java.lang.Long]
-  /** Adds `bytes` to the count of `unit`, or fails `unit-too-large` where the count would pass `bound`. */
-  def admit(unit: WriteUnit, bytes: Long, bound: Long): Unit = synchronized {
-    val next = Math.addExact(Option(counted.get(unit)).fold(0L)(_.longValue), bytes)
-    if (next > bound) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
-    counted.put(unit, next)
-    ()
+/** What the library's calls have counted in the units that are open: whichever view, and whichever index of the
+  * library, a call is made through, it adds to the counts of its unit. A unit is held weakly: its counts end with it.
+  *
+  * '''Documents and index entries''' are declared to the unit (`WriteUnit.admit`), which holds them against the
+  * store's bound of a unit with what the caller declares for its own writes. The library declares the greater of two
+  * numbers: what its calls write in the unit, added up, and the room that the largest source projected in the unit
+  * needs ([[SourceDoc.need]]). So a projection is refused `unit-too-large`, by the unit, exactly where one unit could
+  * not hold what a later call about the source may have to write and delete; a view cannot read the unit's bound, and
+  * asks the unit in this way. A batch that writes more than its largest source needs declares what it writes, and no
+  * more. Where the caller has declared writes of its own in the unit, the room is asked for beside them.
+  *
+  * '''Bytes''' are the library's own count, since the runtime counts none: of the documents and pages that its calls
+  * write, by an upper estimate. What the caller writes besides is not in it. */
+private[mongodb] object UnitCounts {
+  private final class Counted { var bytes = 0L; var documents = 0L; var entries = 0L; var needDocuments = 0L; var needEntries = 0L }
+  private val units = new java.util.WeakHashMap[WriteUnit, Counted]
+  private def of(unit: WriteUnit): Counted = Option(units.get(unit)).getOrElse { val held = new Counted; units.put(unit, held); held }
+  /** Adds `documents` and `entries` to what the library writes in `unit` and holds the unit to have the room `need`
+    * (documents, index entries; zeros for a call that projects no source): the unit is told what the greater of the
+    * two has grown by, and fails `unit-too-large` beyond the store's bound of a unit. */
+  def declare(unit: WriteUnit, documents: Long, entries: Long, need: (Long, Long)): Unit = synchronized {
+    val held = of(unit)
+    val (written, writtenEntries) = (Math.addExact(held.documents, documents), Math.addExact(held.entries, entries))
+    val (needed, neededEntries) = (math.max(held.needDocuments, need._1), math.max(held.needEntries, need._2))
+    unit.admit(math.max(written, needed) - math.max(held.documents, held.needDocuments), math.max(writtenEntries, neededEntries) - math.max(held.entries, held.needEntries))
+    held.documents = written; held.entries = writtenEntries; held.needDocuments = needed; held.needEntries = neededEntries
   }
-  /** The count of `unit` so far. */
-  def of(unit: WriteUnit): Long = synchronized(Option(counted.get(unit)).fold(0L)(_.longValue))
+  /** Adds `bytes` to the count of `unit`, or fails `unit-too-large` where the count would pass `bound`. */
+  def weigh(unit: WriteUnit, bytes: Long, bound: Long): Unit = synchronized {
+    val held = of(unit)
+    val next = Math.addExact(held.bytes, bytes)
+    if (next > bound) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
+    held.bytes = next
+  }
+  /** The bytes counted in `unit` so far. */
+  def bytes(unit: WriteUnit): Long = synchronized(Option(units.get(unit)).fold(0L)(_.bytes))
+  /** The documents and the index entries that the library's calls have written and deleted in `unit` so far, added
+    * up: no more than was declared for them, and less where a projection asked for the room of its source. */
+  def written(unit: WriteUnit): (Long, Long) = synchronized(Option(units.get(unit)).fold((0L, 0L))(held => (held.documents, held.entries)))
 }
 
 /** The whole index over a unit of the store that may write.
@@ -62,13 +92,14 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   private def newId(): String = UUID.randomUUID().toString
 
   /** Declares what a call is about to write, before its first write, so that a refused call has written nothing.
-    * Documents (written, changed and deleted) and their index entries are declared to the unit (`WriteUnit.admit`),
-    * which adds them to what every view of every index, and the caller for its own writes, declared in it before,
-    * and fails `unit-too-large` beyond the store's bound of a unit. The bytes are added to the library's count of
-    * the unit ([[UnitBytes]]), which fails the same beyond `limits.unitBytes`. */
-  private def admit(documents: Long, entries: Long, bytes: Long): Unit = {
-    UnitBytes.admit(unit, bytes, limits.unitBytes)
-    unit.admit(documents, entries)
+    * The bytes are added to the library's count of the unit, which fails `unit-too-large` beyond `limits.unitBytes`.
+    * Documents (written, changed and deleted) and their index entries are declared to the unit with the room `need`
+    * that the sources projected by the call need ([[UnitCounts]]): the unit adds them to what every view of every
+    * index, and the caller for its own writes, declared in it before, and fails `unit-too-large` beyond the store's
+    * bound of a unit. */
+  private def admit(documents: Long, entries: Long, bytes: Long, need: (Long, Long)): Unit = {
+    UnitCounts.weigh(unit, bytes, limits.unitBytes)
+    UnitCounts.declare(unit, documents, entries, need)
   }
   /** Documents in runs that one insert carries: at most [[RetrievalWrites.BytesPerInsert]] by `bytes`, a document
     * larger than that alone. */
@@ -87,11 +118,16 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   /** Makes the changes of one call, all of them or, where they are beyond the bound of a unit, none: the pages they
     * add, the documents they leave (new ones by one insert, changed ones each by itself), then the deletion of the
     * pages that lost their last name and of the documents of deleted sources. A change that changes nothing is
-    * passed over. What is declared: a document for each source's document that is written or deleted and for each
-    * page that is added or deleted, by its name; the index entries of the sources' documents ([[Change.entries]]) and
-    * one for each page; the bytes of the documents and pages that are written. `unit-too-large` also for a source's
-    * document beyond what a document holds. */
-  private def make(changes: Vector[Change]): Unit = {
+    * passed over. What is declared ([[Change.counted]]): a document for each source's document that is written or
+    * deleted and for each page that is added or deleted, by its name; the index entries of the sources' documents and
+    * one for each page; and the bytes of the documents and pages that are written. `unit-too-large` also for a
+    * source's document beyond what a document holds.
+    *
+    * `projection`: the changes are projections of their sources. Each must leave its source removable, purgeable
+    * and replaceable by a projection as large, each in one unit: the unit is held to have the room that the largest
+    * of the documents they leave needs ([[SourceDoc.need]]), and refuses the call where it has not. No other call
+    * makes that room greater, so none asks for it. */
+  private def make(changes: Vector[Change], projection: Boolean = false): Unit = {
     val effective = changes.filterNot(_.nothing)
     if (effective.nonEmpty) {
       val left = effective.flatMap(change => change.next.map { next =>
@@ -103,8 +139,9 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       val gone = effective.filter(_.next.isEmpty)
       val pages = effective.flatMap(_.pages)
       val (chunksGone, vectorsGone) = (effective.flatMap(_.chunksGone), effective.flatMap(_.vectorsGone))
-      val unnamed = chunksGone.size.toLong + vectorsGone.size
-      admit(left.size + gone.size + pages.size + unnamed, effective.iterator.map(_.entries).sum + pages.size + unnamed, left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum)
+      val counted = effective.map(_.counted)
+      val need = if (projection) left.iterator.map(_._2.need).foldLeft((0L, 0L))((most, one) => (math.max(most._1, one._1), math.max(most._2, one._2))) else (0L, 0L)
+      admit(counted.iterator.map(_._1).sum, counted.iterator.map(_._2).sum, left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum, need)
       inserted(Chunks, pages)
       val (fresh, changed) = left.partition(_._1.old.isEmpty)
       inserted(Sources, fresh.map((_, _, document, bytes) => document -> bytes))
@@ -125,23 +162,17 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       // A head whose owners do not all allow indexing is parked: what was indexed before stays beside it.
       val parked = !allowed(asked.owners)
       val packed = ChunkPages.pack(newId(), source.chunks, limits)
-      val epoch = projected.epoch + 1
-      val job = index.profile match {
-        // The job of the new head takes the place of the source's earlier job: no claim of that one stays current.
-        case Some(configured) => Some(JobDoc.queued(newId(), newId(), epoch, configured.id, packed.head.count))
-        case None => projected.job.map(earlier => if (earlier.state == JobState.Complete) earlier else earlier.copy(state = JobState.Superseded, fence = earlier.fence + 1))
-      }
-      val head = projected.copy(version = source.version, digest = asked.digest, target = asked.target, epoch = epoch, head = Some(packed.head), parked = parked,
-        indexed = if (parked) projected.indexed else Some(packed.head), job = job)
+      // The target is the profile's id where the index has one, and the head is queued for it.
+      val head = projected.headed(source.version, asked.digest, asked.target, packed.head, parked, index.profile.map(_ => (newId(), newId())))
       Change(asked.key, asked.old, Some(head), packed.pages)
     } else {
       // A parked head as it is once every owner allows: its own chunks are the indexed ones. No chunk is written again.
-      val settled = if (projected.parked && allowed(asked.owners)) projected.copy(parked = false, indexed = projected.head) else projected
+      val settled = if (projected.parked && allowed(asked.owners)) projected.settled else projected
       Change(asked.key, asked.old, Some(settled), Vector.empty)
     }
   }
 
-  def put(source: SourceProjection): Unit = make(Vector(change(projecting(source, this.source), allowed)))
+  def put(source: SourceProjection): Unit = make(Vector(change(projecting(source, this.source), allowed)), projection = true)
 
   /** `put` of each, with what the projections read of the store read together: the sources' documents, then the
     * owners' preferences for the new heads and the parked ones. Every check is made in the order of `sources` before
@@ -155,7 +186,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       val documents = held(sources.collect { case source if names(source.id) => keyOf(source.id) })
       val asked = sources.toVector.map(projecting(_, documents.get))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
-      make(asked.map(change(_, allows)))
+      make(asked.map(change(_, allows)), projection = true)
     }
 
   /** The publication without owners is read, then the caller is asked for the owners of its version, then the
@@ -182,8 +213,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
           // No replacement is outstanding when the job of the head is complete: the head is what was published. The
           // replaced job's vectors stay while the publication names them.
           if (held.target == configured.id && held.owners.nonEmpty && held.job.exists(done => done.epoch == held.epoch && done.state == JobState.Complete)) {
-            val epoch = held.epoch + 1
-            make(Vector(left(key, held, held.copy(epoch = epoch, job = Some(JobDoc.queued(newId(), newId(), epoch, configured.id, held.head.fold(0)(_.count)))))))
+            make(Vector(left(key, held, held.queuedAgain(newId(), newId(), configured.id))))
           }
         }
       }
@@ -193,10 +223,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   def remove(id: String): Unit = {
     sourceId(id)
     val key = keyOf(id)
-    source(key).foreach { held =>
-      make(Vector(left(key, held, held.copy(eligible = false, epoch = held.epoch + 1, head = None, parked = false, indexed = None, audience = Vector.empty, pub = None,
-        job = held.job.map(withdrawn => withdrawn.copy(state = JobState.Superseded, fence = withdrawn.fence + 1))))))
-    }
+    source(key).foreach(held => make(Vector(left(key, held, held.removed))))
   }
 
   def purge(id: String): Unit = {
@@ -252,7 +279,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     if (offered.nonEmpty) {
       val pages = offered.groupBy(vector => Keys.vectorPage(taken.id, Keys.firstOf(vector.n))).toVector.sortBy(_._2.head.n)
       def bytes(added: Vector[HeldVector]): Long = RetrievalWrites.PageFraming + added.iterator.map(vector => vector.vector.length.toLong * RetrievalWrites.ComponentBytes + RetrievalWrites.VectorFraming).sum
-      admit(pages.size, pages.size, pages.iterator.map((_, added) => bytes(added)).sum)
+      admit(pages.size, pages.size, pages.iterator.map((_, added) => bytes(added)).sum, (0L, 0L))
       val (grown, fresh) = pages.partition((key, _) => existing(key))
       inserted(Vectors, fresh.map((key, added) => Doc("_id" -> Doc.text(key), "held" -> Doc.array(added.map(_.document))) -> bytes(added)))
       grown.foreach { (key, added) =>
@@ -288,8 +315,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       val generation = newId()
       // One write of the source's document, which comes to name the head's pages and the job's pages as its publication:
       // nothing is copied, and every query moves from the earlier publication to this one at the unit's commit.
-      make(Vector(left(key, held, held.copy(parked = false, indexed = Some(head), job = Some(taken.copy(state = JobState.Complete, lease = None)),
-        pub = Some(PubDoc(generation, held.version, configured.id, configured.space.id, held.owners, taken.id, head))))))
+      make(Vector(left(key, held, held.published(generation, configured.id, configured.space.id, taken, head))))
       generation
     }
   }

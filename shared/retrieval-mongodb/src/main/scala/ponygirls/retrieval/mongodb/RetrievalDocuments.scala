@@ -32,6 +32,8 @@ private[mongodb] object Keys {
   def vectorPage(job: String, first: Int): String = s"$job/$first"
   /** The pages of vectors a job of `count` chunks has, whether they exist yet or not. */
   def vectorPages(job: String, count: Int): Vector[String] = (0 until count by MongoRetrieval.PageVectors).toVector.map(vectorPage(job, _))
+  /** How many pages of vectors a job of `count` chunks has. */
+  def vectorPageCount(count: Int): Int = (count + MongoRetrieval.PageVectors - 1) / MongoRetrieval.PageVectors
   /** The first ordinal of the page of vectors that holds the ordinal `n`. */
   def firstOf(n: Int): Int = n - n % MongoRetrieval.PageVectors
   /** What an account's key in the preference documents is made of. */
@@ -234,6 +236,68 @@ private[mongodb] final case class SourceDoc(version: String, digest: String, tar
   def entriesGone(next: SourceDoc): Int = {
     val labels = if (audience.isEmpty) (if (next.audience.isEmpty) 0 else 1) else { val kept = next.audience.toSet; audience.count(label => !kept(label)) }
     labels + (if (queue == next.queue) 0 else 1)
+  }
+  /** What a call leaves of the document where it changes what the document names; the pages that the call deletes
+    * are those that this document names and the one it leaves does not.
+    *
+    * With a new head, of the version, the digest of its chunks and the profile `target` it is projected for.
+    * `queued`: the ids of the job and of its run where the index has a profile, and the job of the new head takes
+    * the place of the source's earlier job, so that no claim of that one stays current; without a profile the
+    * earlier job stays, a complete one as it is and any other superseded. A head that is `parked` leaves beside it
+    * what was indexed before. */
+  def headed(version: String, digest: String, target: String, head: Head, parked: Boolean, queued: Option[(String, String)]): SourceDoc = {
+    val next = epoch + 1
+    val job = queued match {
+      case Some((id, run)) => Some(JobDoc.queued(id, run, next, target, head.count))
+      case None => this.job.map(earlier => if (earlier.state == JobState.Complete) earlier else earlier.copy(state = JobState.Superseded, fence = earlier.fence + 1))
+    }
+    copy(version = version, digest = digest, target = target, epoch = next, head = Some(head), parked = parked, indexed = if (parked) indexed else Some(head), job = job)
+  }
+  /** With its parked head as the indexed one. */
+  def settled: SourceDoc = copy(parked = false, indexed = head)
+  /** Removed from the index: no head, no audience and no publication, and its job superseded; the job's pages of
+    * vectors stay named until the next head's job or a purge. */
+  def removed: SourceDoc = copy(eligible = false, epoch = epoch + 1, head = None, parked = false, indexed = None, audience = Vector.empty, pub = None,
+    job = job.map(withdrawn => withdrawn.copy(state = JobState.Superseded, fence = withdrawn.fence + 1)))
+  /** With `head`, its own, published under `generation` by its job `taken`: the document comes to name the head's
+    * pages and the job's pages as its publication, and the head is the indexed one. */
+  def published(generation: String, profile: String, space: String, taken: JobDoc, head: Head): SourceDoc =
+    copy(parked = false, indexed = Some(head), job = Some(taken.copy(state = JobState.Complete, lease = None)), pub = Some(PubDoc(generation, version, profile, space, owners, taken.id, head)))
+  /** With a new job queued for the head it has, in the place of its job. */
+  def queuedAgain(id: String, run: String, profile: String): SourceDoc = {
+    val next = epoch + 1
+    copy(epoch = next, job = Some(JobDoc.queued(id, run, next, profile, head.fold(0)(_.count))))
+  }
+  /** The room a unit must have for this source while it is projected with audiences of no more labels and heads of
+    * no more pages than this one's, of chunks and of their jobs' vectors: the documents and the index entries that
+    * one call about the source can then come to declare at the most. With `p` the pages of this head's chunks and
+    * `q` the pages of the vectors of a job of this head, two calls are the largest.
+    *
+    * '''A purge of the document when it names the most''' (`named`). Until a head is published again, that is the
+    * pages of chunks this document names or, where that is more, the publication's with those of two such heads (a
+    * parked head and the head that was indexed before it); and the pages of vectors it names or, where that is more,
+    * those of a job of this head beside the publication's. Once such a head is published, the chunks of three such
+    * heads and the vectors of two such jobs. A removal and a publication delete no more, and their document's
+    * entries are within four and the labels.
+    *
+    * '''A replacement as large over the document from which it deletes the most''' (`replaced`): the pages of
+    * chunks that are not the publication's, which are this document's or, where that is more, those of two such
+    * heads (a parked head and the head that was indexed before it); and the pages of vectors of one job, this
+    * document's or, where that is more, one of this head. It writes a document of as many labels and a head of `p`
+    * pages, and takes the labels and the place in the queue away.
+    *
+    * What the document names of a larger earlier head, job or publication is counted as it is, so the room is closed:
+    * a projection that is no larger, over whatever this document has become, leaves a document whose room is no
+    * greater, and a publication, an attribution that queues a job again and a removal change nothing that the room
+    * is taken from. So no call but a projection makes the room of a source greater, and every later call about the
+    * source declares no more than this. */
+  def need: (Long, Long) = {
+    val (p, q) = (head.fold(0)(_.starts.size), head.fold(0)(found => Keys.vectorPageCount(found.count)))
+    val (publishedChunks, publishedVectors) = pub.fold((0, 0))(found => (found.chunks.starts.size, Keys.vectorPageCount(found.chunks.count)))
+    val (chunks, vectors, labels) = (chunkPages.size, vectorPages.size, audience.size)
+    val named = math.max(math.max(chunks, 2 * p + publishedChunks) + math.max(vectors, q + publishedVectors), 3 * p + 2 * q).toLong
+    val replaced = (math.max(chunks - publishedChunks, 2 * p) + math.max(job.fold(0)(found => Keys.vectorPageCount(found.count)), q)).toLong
+    (math.max(1 + named, 1 + p + replaced), math.max(4 + labels + named, 3 + math.max(labels, 1) + labels + p + replaced))
   }
   def document(key: String, ns: String): BsonDocument = Doc("_id" -> Doc.text(key), "ns" -> Doc.text(ns), "version" -> Doc.text(version), "digest" -> Doc.text(digest),
     "target" -> Doc.text(target), "epoch" -> Doc.long(epoch), "head" -> Doc.optional(head)(_.document), "parked" -> Doc.flag(parked), "indexed" -> Doc.optional(indexed)(_.document),

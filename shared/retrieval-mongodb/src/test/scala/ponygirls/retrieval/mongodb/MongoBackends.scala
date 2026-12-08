@@ -72,17 +72,25 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
     ()
   }
 
-  /** Makes the calls of `work` in one unit, through one view of `adapter`, and holds that together they declare
-    * exactly `documents` documents and `entries` index entries to the unit. A unit in which the caller has declared
-    * all of the store's bound of a unit but that much admits them; one in which it has declared one document more,
-    * or one index entry more, is refused `unit-too-large` and moves no head. Answers whether the unit that was kept
+  /** Makes the calls of `work` in one unit, through one view of `adapter`, and holds that together they have the
+    * library declare exactly `documents` documents and `entries` index entries to the unit: what they write or, where
+    * that is more, the room that the largest source they project needs. A unit in which the caller has declared all
+    * of the store's bound of a unit but that much admits them; one in which it has declared one document more, or
+    * one index entry more, is refused `unit-too-large` and moves no head. Answers whether the unit that was kept
     * sent a write, and the bytes the library counted in it. */
   def counted(adapter: MongoRetrieval, documents: Long, entries: Long)(work: RetrievalUnit => Any): (Boolean, Long) = {
+    val (wrote, bytes, _) = declaring(adapter, documents, entries)(work)
+    (wrote, bytes)
+  }
+  /** [[counted]], answering the documents and the index entries that the library counted as written and deleted in
+    * the unit that was kept: no more than it declared, and less where a projection asked for the room of its source. */
+  def writing(adapter: MongoRetrieval, documents: Long, entries: Long)(work: RetrievalUnit => Any): (Long, Long) = declaring(adapter, documents, entries)(work)._3
+  private def declaring(adapter: MongoRetrieval, documents: Long, entries: Long)(work: RetrievalUnit => Any): (Boolean, Long, (Long, Long)) = {
     val (most, mostEntries) = (store.limits.unitDocuments.toLong, store.limits.unitIndexEntries.toLong)
-    def beside(declared: (Long, Long)): (Boolean, Long) = store.write { unit =>
+    def beside(declared: (Long, Long)): (Boolean, Long, (Long, Long)) = store.write { unit =>
       unit.admit(declared._1, declared._2)
       work(adapter.on(unit))
-      (unit.wrote, UnitBytes.of(unit))
+      (unit.wrote, UnitCounts.bytes(unit), UnitCounts.written(unit))
     }
     val head = store.read(_.head)
     List((most - documents + 1, mostEntries - entries), (most - documents, mostEntries - entries + 1)).foreach { declared =>

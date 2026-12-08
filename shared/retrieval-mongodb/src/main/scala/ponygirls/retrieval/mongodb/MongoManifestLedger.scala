@@ -56,7 +56,8 @@ final class MongoManifestLedger(val namespace: String) {
   }
   /** The ledger inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
     * Nothing here opens or ends a unit. An adoption writes one document, which it declares to the unit before
-    * (`WriteUnit.admit`: one document, one index entry). */
+    * (one document, one index entry, counted with what the library's other calls write in the unit:
+    * [[UnitCounts]]). */
   def on(unit: WriteUnit): ManifestLedger = new ManifestLedger {
     def current: Option[AdoptedManifest] = MongoManifestLedger.this.current(unit)
     def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): AdoptedManifest = {
@@ -66,7 +67,7 @@ final class MongoManifestLedger(val namespace: String) {
         case Some((_, held)) if held.manifest.id == manifest.id => held
         case latest =>
           val adopted = AdoptedManifest(manifest, source, at.truncatedTo(ChronoUnit.MICROS))
-          unit.admit(1L, 1L)
+          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
           unit.in(MongoRetrieval.Manifests).insert(Doc("_id" -> Doc.text(prefix + place(latest.fold(FirstPlace)(_._1 + 1))), "id" -> Doc.text(manifest.id),
             "document" -> Doc.text(manifest.json.noSpaces), "source" -> Doc.text(code(source)), "at" -> Doc.instant(adopted.adoptedAt)))
           adopted
