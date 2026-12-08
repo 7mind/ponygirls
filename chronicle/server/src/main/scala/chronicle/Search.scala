@@ -1,7 +1,7 @@
 package chronicle
 import chronicle.api.*
 import java.util.UUID
-import java.sql.Connection
+import java.sql.{Connection,ResultSet}
 import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
 
 /** Search over what is published: ranked hits, facet counts and the tag catalog. Every read guarantees, whatever its
@@ -442,6 +442,12 @@ object PostgresSearch {
     * `or`): such a query may match any list. A lexeme stands in quotes in a tree, so no tree of a lexeme is this
     * text. */
   private[chronicle] val unindexable = "T"
+  /** The lock statement of a search by meaning, sent before the first statement of the retrieval of pieces
+    * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.9). A start of another process locks the tables in
+    * the order of its migrations, and the retrieval's statements name these three in another order than a search of
+    * the release before the stored forms did; this statement names them in that release's order first, so that a
+    * search and a start wait for each other in no cycle. The mode is the one a read of them takes. */
+  private[chronicle] val pieceLocks = "LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE"
   /** The query, in SQL, that matches every word list holding together the words of the query whose tree is `tree`
     * (an SQL expression: the text `querytree` gives for a `tsquery`, which is the query without its negated parts):
     * each phrase operator (`<->`, `<2>` ...) of the tree is read as AND. It matches every list the query matches,
@@ -510,6 +516,7 @@ object PostgresSearch {
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
+  private val retrieval=new PieceRetrieval(config,budget,ranking)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
     * ch_generations row `published` (none: the tag filter reads the generation of `s.published`). */
   private def filter(f: SearchFilter,published: Option[String]): (String,List[Sql.Param]) = {
@@ -951,6 +958,15 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = searchLegacy(reader,q,vector,ReadBudget.unrestricted)
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,SessionScope.none,vector,true,ReadMaterialization(readBudget))
   private final case class Reference(id: UUID,sessionId: UUID,view: ContentView,score: Double)
+  /** The typed text of `q` as the one text of the retrieval of pieces: its vector, and in hybrid mode, for a text
+    * that is not empty, its word query, the typed text rewritten term by term as the lists are cut
+    * ([[WordRule.websearch]]). A negated term is part of that query: it decides the word leg's candidates and the
+    * lexical credit and removes no candidate of the vector leg. No exclusion is passed. */
+  private def pieceText(q: SearchQuery,vector: Option[List[Double]]): PieceText = {
+    val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
+    val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query))))
+    PieceText(q.mode,asked,words,Nil)
+  }
   private def referenceBytes(total: Int,reference: Option[Reference]): Long = JsonUtf8Size(io.circe.Json.obj(
     "total"->io.circe.Json.fromInt(total),"id"->reference.map(r => io.circe.Json.fromString(r.id.toString)).getOrElse(io.circe.Json.Null),
     "generation"->reference.flatMap(_.view.generationId).map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),
@@ -971,29 +987,36 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     if(!scope.isEmpty) { SessionScopePolicy.validate(scope); SearchPolicy.validate(q.filter) }
     val within=scoped(c,reader,scope)
     val semanticLeg= !legacy && q.mode!=SearchMode.Lexical
-    // A text in lexical and in hybrid mode: one count, once a search, chooses the statement of every pass. It is taken
-    // when the first pass has built the statement that ranks every piece: building it refuses what a search refuses
-    // before it reads (a malformed filter, a missing or malformed vector). In lexical mode the count is the read's
-    // first statement that reads the lists: the transaction gets the lists' working memory before it.
-    lazy val ranked=if(!legacy && q.query.nonEmpty && q.mode!=SearchMode.Semantic) {
-      if(q.mode==SearchMode.Lexical) SearchPolicy.configureLists(c)
+    // A text in lexical mode: one count, once a search, chooses the statement. It is taken when the statement that
+    // ranks every piece is built: building it refuses what a search refuses before it reads (a malformed filter).
+    // The count is the read's first statement that reads the lists: the transaction gets the lists' working memory
+    // before it.
+    lazy val ranked=if(!legacy && q.query.nonEmpty && q.mode==SearchMode.Lexical) {
+      SearchPolicy.configureLists(c)
       taken(c,q,within.isDefined)
     } else Ranked.Every
-    def execute(pass: LegPass): List[(Int,Option[Reference],Long)] = {
-      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector,stored) else { val every=statement(reader,q,vector,stored,pass,within); if(ranked==Ranked.Every) every else statement(reader,q,vector,stored,pass,within,ranked) },q)
-      Sql.rows(c,page.sql,page.args*) { r =>
-        // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
-        val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>
-          Reference(r.getObject("id",classOf[UUID]),id,ContentView(r.getInt("revision"),Some(r.getObject("generation",classOf[UUID]))),r.getDouble("score"))
-        }
-        (r.getInt("total"),reference,if(semanticLeg) r.getLong("ann_rows") else 0L)
+    def read(r: ResultSet): (Int,Option[Reference],Long) = {
+      // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
+      val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>
+        Reference(r.getObject("id",classOf[UUID]),id,ContentView(r.getInt("revision"),Some(r.getObject("generation",classOf[UUID]))),r.getDouble("score"))
       }
+      (r.getInt("total"),reference,if(semanticLeg) r.getLong("ann_rows") else 0L)
     }
-    // Under a scope the leg ranks the scope's pieces exactly: complete, whatever the vector index could reach.
-    val rows=if(!semanticLeg) execute(LegPass.Index).map((total,reference,_) => (total,reference))
-      else if(within.isDefined) SemanticLeg.scoped(execute(LegPass.Exact)).map((total,reference,_) => (total,reference)) else
-      SemanticLeg.complete(c,budget,List(()))(passes => execute(passes.getOrElse((),LegPass.Index)))(rows => Map(() -> rows.head._3))(_ => visibleCount(c,reader,q,PostgresSearch.compared(stored)))
-        .map((total,reference,_) => (total,reference))
+    def execute: List[(Int,Option[Reference],Long)] = {
+      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector,stored) else { val every=statement(reader,q,vector,stored,LegPass.Index,within); if(ranked==Ranked.Every) every else statement(reader,q,vector,stored,LegPass.Index,within,ranked) },q)
+      Sql.rows(c,page.sql,page.args*)(read)
+    }
+    // A mode that ranks by meaning: the retrieval of the pieces of the typed text, over the reader's admitted
+    // sessions. What a search refuses before it reads a piece is refused before its lock statement: a malformed
+    // filter, a missing vector, a malformed one.
+    val rows=(if(!semanticLeg) execute else {
+      val form=PostgresSearch.compared(stored)
+      val admission=admitted(reader,q.filter,within)
+      val text=pieceText(q,vector)
+      PostgresSearch.queryVector(form,text.vector,config)
+      Sql.exec(c,PostgresSearch.pieceLocks)
+      retrieval.run(c,admission,text,form)(pageStatement(_,q))(read)(_.head._3)
+    }).map((total,reference,_) => (total,reference))
     materialization.admit(ReadSources.sum(rows.map((total,reference) => referenceBytes(total,reference))))
     val references=rows.flatMap(_._2)
     val checked=references.map(reference => reference.copy(view=archive.selectView(c,reader,reference.sessionId,Some(reference.view),materialization)))
